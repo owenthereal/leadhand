@@ -1719,7 +1719,20 @@ impl FakeSupervisor {
             group: Spawn::default_for(env).group,
             on_spawn: Some(&log),
         };
-        run_argv_spawn(argv, env, cwd, stdin, timeout, spawn)
+        let out = run_argv_spawn(argv, env, cwd, stdin, timeout, spawn);
+        if self.drive_child
+            && out.code == -Signal::KILL.as_raw()
+            && crash_killed_this_group(&self.env)
+        {
+            // The armed crash point fired and SIGKILLed this drive's group (the command's own
+            // crash point, or a runner's), so the command died of it. The kernel hands a
+            // process's SIGKILL to one of its threads and the others run on until that thread
+            // takes it: this thread can see the command dead before this process's own
+            // SIGKILL, already sent, lands. Wait for it rather than report the command's
+            // death first, as `crash_point` waits after its own group kill.
+            thread::sleep(Duration::from_secs(10));
+        }
+        out
     }
 
     /// `git` for the world (gitfixture's run_git); in a drive child it stays in the drive's
@@ -1833,6 +1846,29 @@ impl Drop for FakeSupervisor {
             && !thread::panicking()
         {
             panic::resume_unwind(payload);
+        }
+    }
+}
+
+/// Whether the crash point `env` arms has fired with a group kill that reaches this process:
+/// LEADHAND_CRASH_AT names a point, LEADHAND_CRASH_KILL_PGID names this process's group (or
+/// 0), and LEADHAND_CRASH_COUNTER, when set, has counted past LEADHAND_CRASH_SKIP.
+fn crash_killed_this_group(env: &Env) -> bool {
+    let set = |key: &str| env.get(key).filter(|v| !v.is_empty());
+    let number = |key: &str| set(key).and_then(|v| v.to_str()?.trim().parse::<i64>().ok());
+    let own = i64::from(getpgrp().as_raw_pid());
+    if set("LEADHAND_CRASH_AT").is_none()
+        || !number("LEADHAND_CRASH_KILL_PGID").is_some_and(|g| g == 0 || g == own)
+    {
+        return false;
+    }
+    match set("LEADHAND_CRASH_COUNTER") {
+        None => true,
+        Some(counter) => {
+            let seen = fs::read_to_string(counter)
+                .ok()
+                .and_then(|text| text.trim().parse::<i64>().ok());
+            seen.is_some_and(|seen| seen > number("LEADHAND_CRASH_SKIP").unwrap_or(0))
         }
     }
 }
