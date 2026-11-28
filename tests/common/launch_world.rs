@@ -78,11 +78,15 @@ argv=$(q "$0"); for a in "$@"; do argv="$argv, $(q "$a")"; done
 /// child lists them (every descriptor the shell inherited reaches it, plus `ls`'s own, which
 /// the next step drops), and `stat` reads each through its stdin (an `fstat`: a `stat` of
 /// `/dev/fd/N` on macOS gives devfs's device). The shell's 0, 1 and 2 are first copied to
-/// three free descriptors, so the redirections around `stat` do not hide them. GNU `stat`
-/// (Linux's, or one first on a Mac's PATH) and BSD `stat` take different flags.
+/// three free descriptors, so the redirections around `stat` do not hide them. The `stat` is
+/// the platform's own (`sh_fd_id!`), and nothing probes which one PATH holds: on macOS BSD
+/// `stat`, called as `/usr/bin/stat`, since a GNU `stat` first on a Mac's PATH prints a device
+/// of 2^31 or more sign-extended to 64 bits, a number past `i64` that `stat_dev` never gives;
+/// on Linux GNU `stat` from PATH.
 macro_rules! sh_open_fds {
     () => {
-        r#"open_fds() {
+        concat!(
+            r#"open_fds() {
     fds_list=$(ls /dev/fd)
     fds_free=""
     for fds_n in 3 4 5 6 7 8 9; do
@@ -91,21 +95,38 @@ macro_rules! sh_open_fds {
     set -- $fds_free
     fds_a=$1 fds_b=$2 fds_c=$3
     eval "exec $fds_a<&0 $fds_b<&1 $fds_c<&2"
-    if stat -L -c %i - </dev/null >/dev/null 2>&1; then fds_gnu=1; else fds_gnu=; fi
     FDS=""
     for fds_n in $fds_list; do
         case "$fds_n" in 0) fds_src=$fds_a ;; 1) fds_src=$fds_b ;; 2) fds_src=$fds_c ;; *) fds_src=$fds_n ;; esac
-        if [ -n "$fds_gnu" ]; then
-            fds_id=$(eval "stat -L -c '%d %i' - <&$fds_src" 2>/dev/null)
-        else
-            fds_id=$(eval "stat -f '%d %i' <&$fds_src" 2>/dev/null)
-        fi
-        [ -n "$fds_id" ] || continue
+"#,
+            sh_fd_id!(),
+            r#"        [ -n "$fds_id" ] || continue
         set -- $fds_id
         FDS="$FDS${FDS:+, }{\"fd\": $fds_n, \"dev\": $1, \"ino\": $2}"
     done
     eval "exec $fds_a<&- $fds_b<&- $fds_c<&-"
 }
+"#
+        )
+    };
+}
+
+/// `sh_open_fds!`'s line that sets `fds_id` to the device and inode of descriptor `fds_src`,
+/// read through `stat`'s stdin: BSD `stat` by its path on macOS.
+#[cfg(target_os = "macos")]
+macro_rules! sh_fd_id {
+    () => {
+        r#"        fds_id=$(eval "/usr/bin/stat -f '%d %i' <&$fds_src" 2>/dev/null)
+"#
+    };
+}
+
+/// `sh_open_fds!`'s line that sets `fds_id` to the device and inode of descriptor `fds_src`,
+/// read through `stat`'s stdin: GNU `stat` from PATH on Linux.
+#[cfg(not(target_os = "macos"))]
+macro_rules! sh_fd_id {
+    () => {
+        r#"        fds_id=$(eval "stat -L -c '%d %i' - <&$fds_src" 2>/dev/null)
 "#
     };
 }
