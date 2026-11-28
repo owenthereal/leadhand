@@ -528,7 +528,7 @@ mod tests {
         // it gets SIGTERM, Codex being gone already.
         static TAGS: AtomicU64 = AtomicU64::new(0);
         let n = TAGS.fetch_add(1, Ordering::Relaxed);
-        let tag = format!("r{}-{n}:d1:1", std::process::id());
+        let tag = format!("tracker-stray-{}-{n}:d1:1", std::process::id());
         let tmp = tempfile::tempdir().unwrap();
         let mut codex = Command::new("true");
         detach_session(&mut codex);

@@ -671,7 +671,9 @@ mod tests {
     /// A run with one worker folder, `d1`, whose workspace is a Git repository; and a `PATH`
     /// for the runner children that holds `git` and never a real `codex`. Each world's run ID
     /// is its own (the pid and a counter), so no two tests' dispatch tags match: a runner's
-    /// tag sweep stops every process carrying its tag.
+    /// tag sweep stops every process carrying its tag. Each test helper that makes a tag gives
+    /// it a prefix of its own and a counter of its own: these worlds `r<pid>-`, `own.rs`'s
+    /// stray test `own-strays-`, and `tracker.rs`'s stray test `tracker-stray-`.
     struct World {
         _fixture: Fixture,
         root: PathBuf,
