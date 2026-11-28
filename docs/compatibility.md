@@ -152,15 +152,17 @@ Codex workers and the runner:
   - started strictly before the runner whose tag it sweeps for: the runner makes the tag and
     gives it only to Codex, so every true carrier started after it. The floor is the
     runner's recorded start time (`runner.json`'s `runner.start`; when that is no start time,
+    the runner's own sweeps have no floor, and a sweep by another process takes
     `spawn.json`'s `start`, but only if `spawn.json` names the same pid). A tie passes, since
     Linux start times are 10 ms clock ticks and a fast child can share its runner's; a start
     that cannot be ordered against the floor, or no floor at all, leaves the match in, as
     before; or
   - is on a protected parent chain (a parent, its parent, and so on, read from the process
-    table at the sweep): the sweeping process's own, and, for a cancel the live runner
-    carries out, the chain of the process that asked for it (the `cancel` file's `by_pid`,
-    that process included). This covers what the floor does not: a supervisor relaunched
-    after the runner started, and its terminal.
+    table at the sweep): the sweeping process's own, and, in the live runner's sweeps once a
+    cancel has been asked for, the chain of the process that asked (the `cancel` file's
+    `by_pid`, that process included), for as long as that process is there to read it from.
+    This covers what the floor does not: a supervisor relaunched after the runner started,
+    and its terminal.
 
   One behaviour changes: `leadhand stop-dispatch` run from a tool shell of the dispatch it
   stops no longer has the tagged shells above it added by the sweep, whether the runner is
