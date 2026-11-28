@@ -715,8 +715,9 @@ mod tests {
         // without the variable.
         static TAGS: AtomicU64 = AtomicU64::new(0);
         let n = TAGS.fetch_add(1, Ordering::Relaxed);
-        // A prefix of its own: the tracker's and the shell worlds' tags are `r<pid>-<n>:d1:1`,
-        // and two tests sharing a tag would stop each other's processes.
+        // A prefix of its own: the shell worlds' tags are `r<pid>-<n>:d1:1` and the tracker's
+        // `tracker-stray-<pid>-<n>:d1:1`, and two tests sharing a tag would stop each other's
+        // processes.
         let tag = format!("own-strays-{}-{n}:d1:1", std::process::id());
         let (_tmp, wd) = worker_dir();
         let mut stray = waiting_kid(Some(&tag));
@@ -844,6 +845,15 @@ mod tests {
         for name in [RUNNER, RESULT] {
             assert!(wd.join(name).exists(), "{name}");
         }
+        // The error is the failed move itself, of runner.json (the first generation file
+        // there), not a step before the moves.
+        assert_eq!(
+            moved.unwrap_err().message,
+            format!(
+                "[Errno 13] Permission denied: '{}'",
+                wd.join(RUNNER).display()
+            )
+        );
     }
 
     #[test]

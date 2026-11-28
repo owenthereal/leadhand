@@ -671,7 +671,9 @@ mod tests {
     /// A run with one worker folder, `d1`, whose workspace is a Git repository; and a `PATH`
     /// for the runner children that holds `git` and never a real `codex`. Each world's run ID
     /// is its own (the pid and a counter), so no two tests' dispatch tags match: a runner's
-    /// tag sweep stops every process carrying its tag.
+    /// tag sweep stops every process carrying its tag. Each test helper that makes a tag gives
+    /// it a prefix of its own and a counter of its own: these worlds `r<pid>-`, `own.rs`'s
+    /// stray test `own-strays-`, and `tracker.rs`'s stray test `tracker-stray-`.
     struct World {
         _fixture: Fixture,
         root: PathBuf,
@@ -960,10 +962,17 @@ mod tests {
                     .ok()
                     .flatten()
                     .and_then(|runner| crate::dispatch::field::<StoppedProc>(&runner, "codex"));
+                // Its group only when it leads one, as `Tracker::signal` does; else it alone.
                 if let Some(codex) = codex
-                    && let (Some(pgid), Some(id)) = (codex.pgid, codex.id())
+                    && let Some(id) = codex.id()
                 {
-                    crate::procs::signal_group_if_same(&id, pgid, rustix::process::Signal::KILL);
+                    let kill = rustix::process::Signal::KILL;
+                    let grouped = codex.pgid.is_some_and(|pgid| {
+                        codex.pid == pgid && crate::procs::signal_group_if_same(&id, pgid, kill)
+                    });
+                    if !grouped {
+                        crate::procs::signal_if_same(&id, kill);
+                    }
                 }
                 panic!("the runner was still running after 60 s");
             }
@@ -1662,7 +1671,7 @@ mod tests {
         ] {
             // On a thread of its own, so that a feed that never returns fails the test.
             let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
+            let worker = thread::spawn(move || {
                 let tmp = tempfile::tempdir().unwrap();
                 let mut tracker = Tracker::new(tmp.path(), None, None, None);
                 let term = AtomicBool::new(term);
@@ -1681,12 +1690,20 @@ mod tests {
                     shell.finish,
                     fs::read_to_string(tmp.path().join(STOPPING)).unwrap(),
                 );
-                tmp.close().unwrap();
+                // Removed when dropped: a folder that cannot be removed doesn't fail the test.
+                drop(tmp);
                 let _ = tx.send(fed);
             });
-            let (finish, ack) = rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("feed never returned");
+            let (finish, ack) = match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(got) => got,
+                // The thread ended without sending: its panic is the test's.
+                Err(RecvTimeoutError::Disconnected) => std::panic::resume_unwind(
+                    worker
+                        .join()
+                        .expect_err("the thread ended without sending what was fed"),
+                ),
+                Err(RecvTimeoutError::Timeout) => panic!("feed never returned"),
+            };
             assert_eq!(finish.map(|f| f.stopped_for), Some(Some(want)));
             assert!(
                 ack.contains(&format!("\"reason\": \"{}\"", want.as_str())),

@@ -922,6 +922,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn base_worktree_path_does_not_take_a_leading_double_slash_workspace_for_a_worktree() {
+        // pathlib keeps a leading `//`, so `//repo/.worktrees` is not `/repo/.worktrees`.
+        assert_eq!(
+            base_worktree_path(
+                Path::new("/repo"),
+                Path::new("//repo/.worktrees/ws"),
+                OsStr::new("r1")
+            ),
+            PathBuf::from("/repo/.worktrees/r1--base")
+        );
+    }
+
     /// A repository and a worktree of it added with plain Git at `<repo>/.worktrees/<name>`, as
     /// a run the Python started has it: no run record, no marker. The repository and the
     /// worktree.

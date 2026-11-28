@@ -404,11 +404,40 @@ mod deck {
         ));
         let msgs = t.messages(&d, None);
         assert!(
-            msgs.iter().any(|(l, m)| l == "warning" && m.contains("R2")),
+            msgs.iter()
+                .any(|(l, m)| l == "warning"
+                    && m.contains("requirement R2 is uncovered (cards none)")),
             "{msgs:?}"
         );
         assert!(
-            !msgs.iter().any(|(l, m)| l == "error" && m.contains("R2")),
+            !msgs
+                .iter()
+                .any(|(l, m)| l == "error" && m.contains("requirement R2 ")),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn test_uncovered_requirement_is_warning_when_the_repository_path_holds_the_id() {
+        let mut t = DeckCase::new();
+        let d = t.write(&deck_text_with(
+            &[(1, "implementer", "no", "none")],
+            "- R1 Thing → cards 1\n- R2 Other → cards none\n",
+            "make build",
+            "",
+        ));
+        let repo = common::git::make_repo_named(&t.tmp, "R2 repo", "main");
+        let msgs = t.messages(&d, Some(&repo));
+        assert!(
+            msgs.iter()
+                .any(|(l, m)| l == "warning"
+                    && m.contains("requirement R2 is uncovered (cards none)")),
+            "{msgs:?}"
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|(l, m)| l == "error" && m.contains("requirement R2 ")),
             "{msgs:?}"
         );
     }

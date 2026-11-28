@@ -34,7 +34,7 @@ struct ProcsFile {
 }
 
 /// The pids whose environment the last tag sweep could not read, or `unsupported` where the
-/// process table could not be read at all.
+/// process table could not be read at all or the environment reader failed its self-check.
 #[derive(Clone, Debug, PartialEq)]
 enum Unreadable {
     Pids(Vec<i32>),
@@ -178,7 +178,8 @@ impl Tracker {
     }
 
     /// `find_tagged`: every live process carrying the dispatch tag. Processes whose
-    /// environment cannot be read (or a platform where none can) are noted in `procs.json`.
+    /// environment cannot be read (or a platform where none can, or an environment reader
+    /// that fails its self-check) are noted in `procs.json`.
     pub fn find_tagged(&mut self) {
         let Some(tag) = &self.tag else {
             return;
@@ -528,7 +529,7 @@ mod tests {
         // it gets SIGTERM, Codex being gone already.
         static TAGS: AtomicU64 = AtomicU64::new(0);
         let n = TAGS.fetch_add(1, Ordering::Relaxed);
-        let tag = format!("r{}-{n}:d1:1", std::process::id());
+        let tag = format!("tracker-stray-{}-{n}:d1:1", std::process::id());
         let tmp = tempfile::tempdir().unwrap();
         let mut codex = Command::new("true");
         detach_session(&mut codex);

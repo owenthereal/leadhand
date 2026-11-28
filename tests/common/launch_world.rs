@@ -78,11 +78,15 @@ argv=$(q "$0"); for a in "$@"; do argv="$argv, $(q "$a")"; done
 /// child lists them (every descriptor the shell inherited reaches it, plus `ls`'s own, which
 /// the next step drops), and `stat` reads each through its stdin (an `fstat`: a `stat` of
 /// `/dev/fd/N` on macOS gives devfs's device). The shell's 0, 1 and 2 are first copied to
-/// three free descriptors, so the redirections around `stat` do not hide them. GNU `stat`
-/// (Linux's, or one first on a Mac's PATH) and BSD `stat` take different flags.
+/// three free descriptors, so the redirections around `stat` do not hide them. The `stat` is
+/// the platform's own (`sh_fd_id!`), and nothing probes which one PATH holds: on macOS BSD
+/// `stat`, called as `/usr/bin/stat`, since a GNU `stat` first on a Mac's PATH prints a device
+/// of 2^31 or more sign-extended to 64 bits, a number past `i64` that `stat_dev` never gives;
+/// on Linux GNU `stat` from PATH.
 macro_rules! sh_open_fds {
     () => {
-        r#"open_fds() {
+        concat!(
+            r#"open_fds() {
     fds_list=$(ls /dev/fd)
     fds_free=""
     for fds_n in 3 4 5 6 7 8 9; do
@@ -91,21 +95,38 @@ macro_rules! sh_open_fds {
     set -- $fds_free
     fds_a=$1 fds_b=$2 fds_c=$3
     eval "exec $fds_a<&0 $fds_b<&1 $fds_c<&2"
-    if stat -L -c %i - </dev/null >/dev/null 2>&1; then fds_gnu=1; else fds_gnu=; fi
     FDS=""
     for fds_n in $fds_list; do
         case "$fds_n" in 0) fds_src=$fds_a ;; 1) fds_src=$fds_b ;; 2) fds_src=$fds_c ;; *) fds_src=$fds_n ;; esac
-        if [ -n "$fds_gnu" ]; then
-            fds_id=$(eval "stat -L -c '%d %i' - <&$fds_src" 2>/dev/null)
-        else
-            fds_id=$(eval "stat -f '%d %i' <&$fds_src" 2>/dev/null)
-        fi
-        [ -n "$fds_id" ] || continue
+"#,
+            sh_fd_id!(),
+            r#"        [ -n "$fds_id" ] || continue
         set -- $fds_id
         FDS="$FDS${FDS:+, }{\"fd\": $fds_n, \"dev\": $1, \"ino\": $2}"
     done
     eval "exec $fds_a<&- $fds_b<&- $fds_c<&-"
 }
+"#
+        )
+    };
+}
+
+/// `sh_open_fds!`'s line that sets `fds_id` to the device and inode of descriptor `fds_src`,
+/// read through `stat`'s stdin: BSD `stat` by its path on macOS.
+#[cfg(target_os = "macos")]
+macro_rules! sh_fd_id {
+    () => {
+        r#"        fds_id=$(eval "/usr/bin/stat -f '%d %i' <&$fds_src" 2>/dev/null)
+"#
+    };
+}
+
+/// `sh_open_fds!`'s line that sets `fds_id` to the device and inode of descriptor `fds_src`,
+/// read through `stat`'s stdin: GNU `stat` from PATH on Linux.
+#[cfg(not(target_os = "macos"))]
+macro_rules! sh_fd_id {
+    () => {
+        r#"        fds_id=$(eval "stat -L -c '%d %i' - <&$fds_src" 2>/dev/null)
 "#
     };
 }
@@ -730,11 +751,18 @@ impl World {
         same_process(rec.pid, rec.start.as_deref())
     }
 
+    /// Waits (at most `WAIT`, then fails naming the pid) until nothing of the process `rec`
+    /// names is left: it is gone or a zombie (`alive` false), and so is every thread of it
+    /// (`thread_left`). A process whose main thread has exited reads as a zombie while another
+    /// of its threads still runs and keeps its descriptors open, an inherited run.lock's
+    /// among them.
     #[track_caller]
     pub fn wait_gone(&self, rec: &Start) {
-        wait_for(&format!("pid {} to exit", rec.pid), None, || {
-            (!World::alive(rec)).then_some(())
-        });
+        wait_for(
+            &format!("pid {} and every thread of it to exit", rec.pid),
+            None,
+            || (!World::alive(rec) && !thread_left(rec)).then_some(()),
+        );
     }
 
     #[track_caller]
@@ -812,6 +840,54 @@ impl Drop for World {
         self.held.clear(); // the hold cleanups, registered after the world's, run first
         self.cleanup();
     }
+}
+
+/// Whether a thread of the process `rec` names is still alive, though the process may read
+/// as a zombie: on Linux `/proc/<pid>/stat` shows the main thread's state, `Z` once that
+/// thread has exited, while another thread (the fake `claude`'s signal thread, say) still
+/// runs and holds the descriptor table they share. A thread is alive until its own
+/// `/proc/<pid>/task/<tid>/stat` reads `Z` or `X`, or it is gone from the list. Before it
+/// is marked so, the last thread to exit has closed the table and run the final release of
+/// each file, which drops a flock on it. The pid must still have the start time `rec` was
+/// logged with: a pid that is gone, or another process's, has no thread of it left, since a
+/// process is reaped only once all its threads are dead.
+#[cfg(target_os = "linux")]
+fn thread_left(rec: &Start) -> bool {
+    let pid = rec.pid;
+    let Some(main) = stat_fields(&format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    if main.get(19).map(|ticks| format!("ticks:{ticks}")) != rec.start {
+        return false;
+    }
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    tasks.flatten().any(|task| {
+        let path = format!(
+            "/proc/{pid}/task/{}/stat",
+            task.file_name().to_string_lossy()
+        );
+        stat_fields(&path)
+            .is_some_and(|f| !matches!(f.first().map(String::as_str), Some("Z" | "X")))
+    })
+}
+
+/// Never outside Linux: macOS frees a process's descriptors when its last thread exits,
+/// before it becomes a zombie, so a process `World::alive` counts gone has no thread left.
+#[cfg(not(target_os = "linux"))]
+fn thread_left(_rec: &Start) -> bool {
+    false
+}
+
+/// The fields of a `/proc` stat line after the command name, which may hold spaces and
+/// parentheses, so they are read after its last `)`; None when the line cannot be read.
+#[cfg(target_os = "linux")]
+fn stat_fields(path: &str) -> Option<Vec<String>> {
+    let raw = fs::read(path).ok()?;
+    let close = raw.iter().rposition(|&b| b == b')')?;
+    let rest = String::from_utf8_lossy(raw.get(close + 1..)?).into_owned();
+    Some(rest.split_whitespace().map(str::to_owned).collect())
 }
 
 /// The run's holder.json, read (`read_json(run_paths(run_dir).holder)`).

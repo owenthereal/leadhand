@@ -449,8 +449,9 @@ mod tests {
     #[cfg(feature = "testing")]
     #[test]
     fn a_main_worktree_listed_without_a_path_is_refused() {
-        // A listing whose main working tree has no path (as Git would list a repository whose
-        // working tree is `/`) is refused: an empty top would be read from the process's cwd.
+        // A listing whose main working tree has no path (as Git is assumed to list a repository
+        // whose working tree is `/`; not checked) is refused: an empty top would be read from
+        // the process's cwd.
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
         let linked = repo.join(".worktrees/my slug");
