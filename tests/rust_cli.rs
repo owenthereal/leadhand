@@ -370,7 +370,7 @@ mod release_build {
     use crate::common::supervisor::{FakeSupervisor, run_dir};
     use crate::common::{Env, TIMEOUT, TempRoot, cli, jv, patch_env, py_str, run_argv};
 
-    const HOOKS: [&str; 13] = [
+    pub(super) const HOOKS: [&str; 13] = [
         "LEADHAND_TESTING",
         "LEADHAND_CRASH_AT",
         "LEADHAND_CRASH_LOG",
@@ -402,10 +402,10 @@ mod release_build {
 
     /// A process group that LEADHAND_CRASH_KILL_PGID names: it survives only if the hook is
     /// ignored. Killed with its group on drop.
-    struct Decoy(Child);
+    pub(super) struct Decoy(Child);
 
     impl Decoy {
-        fn start() -> Decoy {
+        pub(super) fn start() -> Decoy {
             let child = Command::new("sleep")
                 .arg("60")
                 .process_group(0)
@@ -415,7 +415,7 @@ mod release_build {
             Decoy(child)
         }
 
-        fn pid(&self) -> u32 {
+        pub(super) fn pid(&self) -> u32 {
             self.0.id()
         }
 
@@ -644,7 +644,7 @@ mod release_build_dispatch {
     /// What these tests add to the shared dispatch world (`common::dispatch_world::World`):
     /// the hooked environment, and the same dispatch line run by the release build or by the
     /// testing build.
-    trait Hooks {
+    pub(super) trait Hooks {
         fn hooked_env(&self, hooks: &[(&str, &Path)]) -> Env;
         fn release(&self, did: &str, env: &Env) -> Out;
         fn run_testing(&self, did: &str, env: &Env) -> Out;
@@ -769,6 +769,213 @@ mod release_build_dispatch {
             ["still running: run the same command again (dispatch d2)"],
             "{r}"
         );
+    }
+}
+
+mod release_build_commands {
+    //! Review focus 4 for `record`, `run` and `pause` (deliberate change 5): each, run by the
+    //! release build with LEADHAND_TESTING=1 and one hook it reads in a testing build, gives
+    //! the unhooked result. Each case's control runs the same command through LEADHAND_BIN
+    //! (the testing build), which honours the hook. `start` reads no hook, so its test only
+    //! shows that a release `start` runs with every hook variable set.
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use super::release_build::{Decoy, HOOKS};
+    use super::release_build_dispatch::Hooks;
+    use super::*;
+    use crate::common::dispatch_world::World;
+    use crate::common::json::Json;
+    use crate::common::launch_world::{self, FIRST_MESSAGE_END, RunOpts};
+    use crate::common::rundir::{epoch_seconds, read_records, run_paths};
+    use crate::common::supervisor::{FakeSupervisor, card};
+    use crate::common::{Env, Out, TIMEOUT, cli, path_str, read_json, run_argv, shlex_quote};
+
+    /// The path LEADHAND_TEST_CLI names.
+    const ROUTER: &str = "/x/router";
+
+    /// The release build with `args`, in `env`, from `cwd`.
+    fn run_release(args: &[&OsStr], env: &Env, cwd: &Path, timeout: Duration) -> Out {
+        let bin = require_release_bin();
+        let mut argv = vec![bin.as_os_str()];
+        argv.extend_from_slice(args);
+        run_argv(&argv, env, cwd, None, timeout)
+    }
+
+    /// The path the release build names itself by: its own, resolved.
+    fn release_self() -> String {
+        let bin = require_release_bin();
+        let real =
+            fs::canonicalize(&bin).unwrap_or_else(|e| panic!("resolving {}: {e}", bin.display()));
+        path_str(&real).to_string()
+    }
+
+    #[test]
+    fn test_release_record_ignores_the_clock_offset_hook() {
+        // `record started` gives the worker a deadline: the CLI's clock plus the dispatch's
+        // budget. One fresh run per build, the same card, so the same budget; with the clock an
+        // hour ahead, the testing build's deadline is an hour further off than the release
+        // build's.
+        require_release_bin();
+        let lead = |release: bool| -> f64 {
+            let w = World::new();
+            let a = w.sup.next();
+            assert_eq!(a["action"], "dispatch", "{a}");
+            let did = a["dispatch_id"].as_str().unwrap();
+            let args = os_args![
+                "record",
+                w.run_dir,
+                "started",
+                "--dispatch",
+                did,
+                "--worker",
+                "agent0001"
+            ];
+            let env = w.hooked_env(&[]).with("LEADHAND_TEST_CLOCK_OFFSET", "3600");
+            let before = launch_world::now();
+            let r = if release {
+                run_release(&args, &env, &w.tmp, TIMEOUT)
+            } else {
+                cli(&args, &env, &w.tmp)
+            }
+            .ok();
+            let e = r.json();
+            assert_eq!(e["kind"], "worker_started", "{r}");
+            epoch_seconds(e["deadline"].as_str().unwrap()) - before
+        };
+        let released = lead(true);
+        let tested = lead(false);
+        assert!(
+            (tested - released - 3600.0).abs() <= 60.0,
+            "deadlines {released} s ahead (release) and {tested} s ahead (testing): the release \
+             build honoured LEADHAND_TEST_CLOCK_OFFSET, or the testing build did not"
+        );
+    }
+
+    #[test]
+    fn test_release_run_ignores_the_cli_hook() {
+        // `run` names the CLI to the supervisor it launches, in LEADHAND_CLI and in the first
+        // message: the release build names itself.
+        let me = release_self();
+        let w = launch_world::World::new();
+        let env = w.env.with("LEADHAND_TEST_CLI", ROUTER);
+        assert_eq!(env.get("LEADHAND_TESTING"), Some(OsStr::new("1")));
+        let r = run_release(
+            &os_args!["run", w.run_dir],
+            &env,
+            &w.elsewhere,
+            Duration::from_secs(60),
+        );
+        assert_eq!(r.code, 0, "{r}");
+        let r = w.run_with(
+            &[],
+            RunOpts {
+                env: &[("LEADHAND_TEST_CLI", ROUTER)],
+                ..RunOpts::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{r}");
+        let first = |cli: &str| {
+            format!(
+                "Run the leadhand deck in {}. leadhand CLI: {cli}{FIRST_MESSAGE_END}",
+                w.run_dir.display()
+            )
+        };
+        let starts = w.starts();
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        let (released, tested) = (&starts[0], &starts[1]);
+        assert_eq!(
+            released.rec["env"]["LEADHAND_CLI"],
+            me.as_str(),
+            "the release build named LEADHAND_TEST_CLI: {}",
+            released.rec
+        );
+        assert_eq!(released.argv().last().unwrap(), &first(&me));
+        assert_eq!(tested.rec["env"]["LEADHAND_CLI"], ROUTER, "{}", tested.rec);
+        assert_eq!(tested.argv().last().unwrap(), &first(ROUTER));
+    }
+
+    #[test]
+    fn test_release_pause_ignores_the_cli_hook() {
+        // `pause` names the command that continues the run, `<cli> run <run dir>`: the release
+        // build names itself.
+        let me = release_self();
+        let w = World::new();
+        let env = w.hooked_env(&[("LEADHAND_TEST_CLI", Path::new(ROUTER))]);
+        let args = os_args!["pause", w.run_dir, "--json"];
+        let continues = |cli: &str| {
+            format!(
+                "{} run {}",
+                shlex_quote(cli),
+                shlex_quote(path_str(&w.run_dir))
+            )
+        };
+        let r = run_release(&args, &env, &w.tmp, TIMEOUT).ok();
+        assert_eq!(
+            r.json()["command"],
+            continues(&me).as_str(),
+            "the release build named LEADHAND_TEST_CLI: {r}"
+        );
+        let r = cli(&args, &env, &w.tmp).ok();
+        assert_eq!(r.json()["command"], continues(ROUTER).as_str(), "{r}");
+    }
+
+    #[test]
+    fn test_release_start_runs_with_every_hook_variable_set() {
+        // No hook to ignore: two fresh runs, one started with every hook variable set and one
+        // with none, each in a run folder of its own, each logged as started.
+        require_release_bin();
+        let decoy = Decoy::start();
+        let mut ids: Vec<Json> = Vec::new();
+        for hooked in [true, false] {
+            let w = FakeSupervisor::new(&[card(1)]);
+            let mut env = w.clock_env();
+            for k in HOOKS {
+                env.remove(k);
+            }
+            if hooked {
+                env.set("LEADHAND_TESTING", "1")
+                    .set("LEADHAND_CRASH_AT", "after_start")
+                    .set("LEADHAND_CRASH_LOG", w.tmp.join("crash log"))
+                    .set("LEADHAND_CRASH_COUNTER", w.tmp.join("crash counter"))
+                    .set("LEADHAND_CRASH_SKIP", "0")
+                    .set("LEADHAND_CRASH_KILL_PGID", decoy.pid().to_string())
+                    .set("LEADHAND_TEST_CODEX_BIN", w.tmp.join("fake codex"))
+                    .set("LEADHAND_TEST_CARD_LOOP_ONLY", "1")
+                    .set("LEADHAND_INSTALLED_VENDORS", "claude,codex")
+                    .set("LEADHAND_MINUTE_SECONDS", "1")
+                    .set("LEADHAND_TEST_CLOCK_OFFSET", "3600")
+                    .set("LEADHAND_TEST_CLI", ROUTER)
+                    .set("LEADHAND_TEST_FOREGROUND_WAIT", "1");
+                let unset: Vec<&str> = HOOKS.into_iter().filter(|k| env.get(k).is_none()).collect();
+                assert_eq!(unset, Vec::<&str>::new());
+            }
+            let r = run_release(
+                &os_args!["start", w.deck_path, "--repo", w.repo],
+                &env,
+                &w.tmp,
+                TIMEOUT,
+            );
+            assert_eq!(r.code, 0, "hooked={hooked}: {r}");
+            let stdout = r.stdout_text();
+            let dir = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("run: "))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("hooked={hooked}: no `run: <dir>` line\n{r}"));
+            let paths = run_paths(&dir);
+            let run_id = read_json(&paths.run_json)["run_id"].clone();
+            let started: Vec<Json> = read_records(&paths.events)
+                .into_iter()
+                .filter(|e| e["kind"] == "run_started")
+                .collect();
+            assert_eq!(started.len(), 1, "hooked={hooked}: {started:?}");
+            assert_json_eq!(started[0]["run_id"], run_id, "hooked={hooked}");
+            ids.push(run_id);
+        }
+        assert_ne!(ids[0], ids[1]);
     }
 }
 
