@@ -201,8 +201,8 @@ pub fn parse_deck(path: &Path) -> Result<Deck> {
     let mut cards = Vec::new();
     while i < n {
         // Every round of this loop, and of a card's loop below, moves `i` forward. One that
-        // didn't would push the same card or field for ever, so a build with debug assertions
-        // stops at the end of that round instead, before the card is built.
+        // didn't would push the same card or field for ever; with debug assertions it panics
+        // in that round instead: after the requirements, before a card is built, or at its end.
         let before = i;
         let line = lines[i];
         let ln = i + 1;
