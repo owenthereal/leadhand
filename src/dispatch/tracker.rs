@@ -345,12 +345,16 @@ impl Tracker {
     /// `descendants`. Only `dispatch` replaces a generation, and only under `owner.lock`, so the
     /// record is one critical section under it, from its re-check through its rename. The
     /// re-check: `runner.json` still names this tracker's tag (which ends in its generation),
-    /// and no runner is alive (a live runner makes its own records). A record that cannot be
-    /// made is not an error, as for a snapshot.
+    /// and no runner is alive (a live runner makes its own records). A look whose sweep did not
+    /// run (`unsupported`) saw nothing to refuse, and records nothing: a list an earlier sweep
+    /// recorded stays. A record that cannot be made is not an error, as for a snapshot.
     pub fn record_refusals(&self, _owner: &OwnerLock) {
         let Some(tag) = &self.tag else {
             return;
         };
+        if self.unreadable == Unreadable::Unsupported {
+            return;
+        }
         let runner = read_json_object(&self.wd.join(RUNNER)).ok().flatten();
         let ours = runner.is_some_and(|r| field::<String>(&r, "tag").as_ref() == Some(tag));
         if !ours || !matches!(runner_alive_in(&self.wd), Ok(false)) {
@@ -363,11 +367,13 @@ impl Tracker {
         }
     }
 
-    /// Whether a look's record would change `procs.json` as it is now. When it would not, a
-    /// look need not take `owner.lock` at all; when it would, `record_refusals` decides again,
-    /// under the lock.
+    /// Whether a look's record would change `procs.json` as it is now: never when its sweep did
+    /// not run. When it would not, a look need not take `owner.lock` at all; when it would,
+    /// `record_refusals` decides again, under the lock.
     pub fn has_refusals_to_record(&self) -> bool {
-        self.tag.is_some() && self.with_refusals().is_some()
+        self.tag.is_some()
+            && self.unreadable != Unreadable::Unsupported
+            && self.with_refusals().is_some()
     }
 
     /// `procs.json` as it is now, with `tag_refused` the last sweep's refusals (removed when
@@ -810,6 +816,40 @@ mod tests {
             let procs_json: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(procs_json.get("tag_unreadable"), want.as_ref(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_look_whose_sweep_could_not_run_leaves_the_recorded_refusals() {
+        // A look whose tag sweep did not run ("unsupported": the process table could not be
+        // read, or the environment reader failed its self-check) records nothing, so the
+        // `tag_refused` an earlier sweep recorded stays as the file holds it. The sweep's result
+        // is set here, as `find_tagged` leaves it: no test can make that failure portably. No
+        // sweep runs, so no process is looked for under the tag.
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let tag = "tracker-look-unsupported:d1:1";
+        let runner = format!(
+            "{{\"runner\": {{\"pid\": 1, \"pgid\": 1, \"start\": \"gone\"}}, \"codex\": null, \
+             \"tag\": \"{tag}\"}}"
+        );
+        fs::write(wd.join(RUNNER), runner).unwrap();
+        let before = "{\n  \"descendants\": [],\n  \"tag_refused\": [\n    4242\n  ]\n}";
+        fs::write(wd.join(PROCS), before).unwrap();
+        let owner = super::super::own::owner_lock(wd, None).unwrap();
+        let mut tracker = Tracker::new(wd, None, None, Some(tag.to_string()));
+        tracker.unreadable = Unreadable::Unsupported;
+        tracker.refused = Vec::new();
+        tracker.record_refusals(&owner);
+        assert_eq!(fs::read_to_string(wd.join(PROCS)).unwrap(), before);
+        assert!(!tracker.has_refusals_to_record());
+        // The control: the same look with its sweep run, refusing nothing, clears the list.
+        tracker.unreadable = Unreadable::Pids(Vec::new());
+        assert!(tracker.has_refusals_to_record());
+        tracker.record_refusals(&owner);
+        let text = fs::read_to_string(wd.join(PROCS)).unwrap();
+        let procs_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(procs_json.get("tag_refused"), None, "{text}");
+        assert_eq!(procs_json.get("descendants"), Some(&serde_json::json!([])));
     }
 
     #[test]
