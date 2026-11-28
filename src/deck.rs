@@ -200,6 +200,10 @@ pub fn parse_deck(path: &Path) -> Result<Deck> {
     let mut requirements = Vec::new();
     let mut cards = Vec::new();
     while i < n {
+        // Every round of this loop, and of a card's loop below, moves `i` forward. One that
+        // didn't would push the same card or field for ever, so a build with debug assertions
+        // stops at the end of that round instead, before the card is built.
+        let before = i;
         let line = lines[i];
         let ln = i + 1;
         if py_strip(line) == "## Requirements" {
@@ -222,6 +226,7 @@ pub fn parse_deck(path: &Path) -> Result<Deck> {
                     cards: ints(numbers, i, "requirement cards")?,
                 });
             }
+            debug_assert!(i > before, "parse_deck made no progress");
             continue;
         }
         if let Some((number, title)) = card_heading(line) {
@@ -232,6 +237,7 @@ pub fn parse_deck(path: &Path) -> Result<Deck> {
             let mut unknown = Vec::new();
             let mut in_ctx = false;
             while i < n && !lines[i].starts_with("## ") {
+                let at = i;
                 let text = lines[i];
                 let fm = field_line(text);
                 if let Some((key, value)) = fm
@@ -239,6 +245,7 @@ pub fn parse_deck(path: &Path) -> Result<Deck> {
                 {
                     fields.push((key, py_strip(value), i + 1));
                     i += 1;
+                    debug_assert!(i > at, "parse_deck's card loop made no progress");
                     continue;
                 }
                 if let Some((key, _)) = fm {
@@ -251,7 +258,9 @@ pub fn parse_deck(path: &Path) -> Result<Deck> {
                     ctx.push(text);
                 }
                 i += 1;
+                debug_assert!(i > at, "parse_deck's card loop made no progress");
             }
+            debug_assert!(i > before, "parse_deck made no progress");
             let joined = ctx.join("\n");
             let mut context = py_strip(&joined);
             if let Some(rest) = context.strip_prefix("Context:") {
@@ -269,6 +278,7 @@ pub fn parse_deck(path: &Path) -> Result<Deck> {
             ));
         }
         i += 1;
+        debug_assert!(i > before, "parse_deck made no progress");
     }
 
     Ok(Deck {
@@ -938,6 +948,30 @@ Context: pointers to the plan section and files, not copies.
                 Ok(Err("line 1: expected '# Deck: <title>' first".to_string())),
                 "the deck {text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn an_empty_deck_has_no_requirements_or_cards() {
+        let dir = Dir::new();
+        let text = "# Deck: T\nSource: s\nBase: main @ abc1234\nBranch: b\n";
+        let d = parse_deck(&dir.write(text)).unwrap();
+        assert_eq!((d.requirements.len(), d.cards.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_deck_whose_last_line_is_a_card_heading_has_that_card() {
+        let dir = Dir::new();
+        let header = "# Deck: T\nSource: s\nBase: main @ abc1234\nBranch: b\n\n";
+        for end in ["\n", ""] {
+            let text = format!("{header}## Card 4: Last{end}");
+            let d = parse_deck(&dir.write(&text)).unwrap();
+            let cards: Vec<(u32, &str, usize)> = d
+                .cards
+                .iter()
+                .map(|c| (c.number, &*c.title, c.covers.len()))
+                .collect();
+            assert_eq!(cards, [(4, "Last", 0)], "{text:?}");
         }
     }
 
