@@ -329,6 +329,20 @@ mod snapshot {
         let r = w.cli(&os_args!["next", run_dir]);
         assert_eq!(r.code, 0, "{r}");
         assert_json_eq!(r.json()["action"], Json::from("dispatch"));
+        // The live files themselves, not built-in defaults: a bad live setting is its error.
+        let text = fs::read_to_string(&w.config_file).unwrap();
+        fs::write(
+            &w.config_file,
+            text + "\n[run]\ncard_review = \"nonsense\"\n",
+        )
+        .unwrap();
+        let r = w.cli(&os_args!["next", run_dir]);
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(
+            r.stderr_text(),
+            "error: run.card_review: 'nonsense' is not one of always, by-risk\n",
+            "{r}"
+        );
     }
 
     #[test]
