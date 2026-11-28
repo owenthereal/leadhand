@@ -458,9 +458,11 @@ fn requester(wd: &Path) -> Option<i32> {
     (pid > 0 && pid != getpid().as_raw_pid()).then_some(pid)
 }
 
-/// A test's hold on a look's record: `record_refusals` on the worker folder a hold names stops
-/// just after its re-check, says so on `reached`, and waits there until `release` sends (or is
-/// dropped). Each hold is taken once, by the first such record.
+/// A test's hold on a worker folder: a look's record (`record_refusals`, just after its
+/// re-check) or a cancel (`cancel_locked`, once it has seen the runner gone and before it
+/// looks for a result again) on the folder a hold names stops there, says so on `reached`, and
+/// waits until `release` sends (or is dropped). Each hold is taken once, by the first of them
+/// to reach it.
 #[cfg(test)]
 pub(crate) mod hold {
     use std::path::{Path, PathBuf};
@@ -493,8 +495,8 @@ pub(crate) mod hold {
         Hold { reached, release }
     }
 
-    /// Where a record on `wd` stops while a hold names it.
-    pub(super) fn reached(wd: &Path) {
+    /// Where a record or a cancel on `wd` stops while a hold names it.
+    pub(crate) fn reached(wd: &Path) {
         let held = {
             let mut held = HELD.lock().unwrap();
             let at = held.iter().position(|h| h.wd == wd);

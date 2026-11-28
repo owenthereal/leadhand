@@ -1961,6 +1961,54 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_cancel_that_sees_the_runner_gone_returns_the_result_it_left_and_sweeps_nothing() {
+        // A runner writes result.json before it exits, so a cancel that has just seen it gone
+        // looks for the result once more before it stops anything itself: a result that landed
+        // after the cancel's last look is returned as it is, and the cancel's own tag sweep
+        // never runs. The window is forced: the result is moved aside until the cancel is held
+        // just after it saw the runner gone, then put back. A tagged process that sweep would
+        // stop (started after the runner, and no ancestor of this process) is left running.
+        use super::super::cancel::{CANCEL_TIMEOUT, cancel};
+        let w = World::new();
+        w.write_request(&w.request());
+        let out = rust_runner(&w.wd, &w.env("ready"));
+        assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
+        let done = w.result().expect("result.json");
+        let tag = recorded_tag(&w.wd).expect("runner.json records the tag");
+        let floor = recorded(&w.wd, "runner").and_then(|r| r.start);
+        let floor = floor.expect("runner.json records the runner's start");
+        let procs = w.wd.join(crate::dispatch::PROCS);
+        let procs_before = fs::read_to_string(&procs).ok();
+        let aside = w.root.join("result aside.json");
+        fs::rename(w.wd.join(RESULT), &aside).unwrap();
+        let mut stray = tagged_kid(&tag);
+        assert_eq!(
+            crate::procs::started_before(&stray.start(), &floor),
+            Some(false),
+            "the tagged process started before the runner"
+        );
+        let hold = super::super::tracker::hold::hold(&w.wd);
+        let cancelling = {
+            let wd = w.wd.clone();
+            thread::spawn(move || cancel(&wd, CANCEL_TIMEOUT))
+        };
+        assert!(
+            hold.reached.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the cancel never saw the runner gone"
+        );
+        fs::rename(&aside, w.wd.join(RESULT)).unwrap();
+        hold.release.send(()).unwrap();
+        let r = cancelling.join().unwrap().unwrap();
+        assert_eq!(r, done, "the cancel did not return the runner's result");
+        assert!(
+            stray.running(),
+            "the cancel's own sweep stopped a tagged process after the runner had left its result"
+        );
+        assert_eq!(fs::read_to_string(&procs).ok(), procs_before);
+    }
+
     /// A stand-in for Codex that reports what it inherited into `$PROBE_OUT`: whether
     /// descriptor `$PROBE_FD` is open, then whether it survives a SIGHUP it sends itself.
     #[cfg(feature = "testing")]

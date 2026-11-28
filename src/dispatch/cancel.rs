@@ -110,6 +110,13 @@ pub(crate) fn cancel_locked(
         }
         thread::sleep(POLL);
     }
+    #[cfg(test)]
+    super::tracker::hold::reached(wd);
+    // A runner writes its result before it exits, so a result it wrote is there now: one that
+    // landed after the loop's last look is returned, with nothing stopped here.
+    if let Some(done) = load_result(wd)? {
+        return Ok(done);
+    }
     // The runner is gone: stop what it left, then finalize.
     let mut tracker = Tracker::load(wd)?;
     let left = stop(&mut tracker, Some(deadline));
