@@ -148,14 +148,43 @@ fn ancestors_with(pid: i32, parent_of: impl Fn(i32) -> Option<i32>) -> Vec<i32> 
 /// correct reader never finds one with a NUL in it. A reader that does would find anything.
 const IMPOSSIBLE_ENTRY: &[u8] = b"LEADHAND_TAG_SWEEP_CHECK=\0";
 
+/// Whether `answer`, the environment reader's answer for `IMPOSSIBLE_ENTRY` in this process's
+/// environment, is a failed self-check (`Some(true)`). The first failed one, by `said`, writes
+/// one line saying so to `err`; later ones write nothing. A write error is ignored.
+fn note_failed_self_check(
+    answer: Option<bool>,
+    err: &mut dyn std::io::Write,
+    said: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if answer != Some(true) {
+        return false;
+    }
+    if !said.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let _ = writeln!(
+            err,
+            "leadhand: the process-environment reader failed its self-check; tag sweeps are skipped"
+        );
+    }
+    true
+}
+
+/// Whether this process has said its environment reader failed the self-check.
+static SAID_FAILED_SELF_CHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// This user's live processes whose initial environment holds `entry` (`NAME=value`), and
 /// the pids of this user's live processes whose environment could not be read; never the
 /// calling process (`procs.tagged_processes`). `None` when the process table cannot be read,
 /// or when the environment reader finds `IMPOSSIBLE_ENTRY` in this process's environment: its
-/// answers cannot be trusted then, and a stop that swept on them could signal anything.
+/// answers cannot be trusted then, and a stop that swept on them could signal anything. That
+/// failure is said once per process on stderr (`note_failed_self_check`).
 pub fn tagged(entry: &str) -> Option<(Vec<ProcInfo>, Vec<i32>)> {
     let (me, uid) = (getpid().as_raw_pid(), getuid().as_raw());
-    if sys::env_has(me, IMPOSSIBLE_ENTRY) == Some(true) {
+    if note_failed_self_check(
+        sys::env_has(me, IMPOSSIBLE_ENTRY),
+        &mut std::io::stderr(),
+        &SAID_FAILED_SELF_CHECK,
+    ) {
         return None;
     }
     let (mut found, mut unreadable) = (Vec::new(), Vec::new());
@@ -644,6 +673,24 @@ pub(crate) mod tests {
         // `tagged`'s check guards only while this process's own environment can be read: a
         // `None` here would leave a reader that finds anything unchecked.
         assert_eq!(sys::env_has(me(), IMPOSSIBLE_ENTRY), Some(false));
+    }
+
+    #[test]
+    fn a_failed_self_check_says_so_once() {
+        let said = std::sync::atomic::AtomicBool::new(false);
+        let mut err = Vec::new();
+        assert!(note_failed_self_check(Some(true), &mut err, &said));
+        assert!(note_failed_self_check(Some(true), &mut err, &said));
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "leadhand: the process-environment reader failed its self-check; tag sweeps are skipped\n"
+        );
+        for answer in [Some(false), None] {
+            let said = std::sync::atomic::AtomicBool::new(false);
+            let mut err = Vec::new();
+            assert!(!note_failed_self_check(answer, &mut err, &said));
+            assert!(err.is_empty());
+        }
     }
 
     #[test]

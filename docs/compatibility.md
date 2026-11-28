@@ -142,7 +142,10 @@ Codex workers and the runner:
   macOS, under Known limits). A process whose
   environment cannot be read is listed in `procs.json` (`tag_unreadable`: its pid, or the
   string `"unsupported"` when the process table could not be read or the environment reader
-  failed its self-check) and is covered by the snapshot only; on a platform with neither source the scan is skipped. Recovery re-checks the recorded set before re-dispatching. Only the SIGINT
+  failed its self-check) and is covered by the snapshot only. A failed self-check is also
+  said once per process on stderr (in the runner, `runner.err`):
+  `leadhand: the process-environment reader failed its self-check; tag sweeps are skipped`.
+  On a platform with neither source the scan is skipped. Recovery re-checks the recorded set before re-dispatching. Only the SIGINT
   step was exercised (nothing was left after it); the SIGTERM/SIGKILL escalation to
   descendant groups is design, not observation.
 - Decision (a second proof of ownership for the sweep): a wrong answer from the environment
