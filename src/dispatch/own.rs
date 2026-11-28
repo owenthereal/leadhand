@@ -1267,6 +1267,36 @@ mod tests {
     }
 
     #[test]
+    fn a_look_under_its_callers_owner_lock_records_at_once() {
+        // `dispatch` holds owner.lock when it asks who owns the dispatch, and passes its guard
+        // down: the look records its refusal under that guard, and answers before a look that
+        // waited for the lock (one its own caller holds) could have given up.
+        let tag = guard_tag("look-guarded");
+        let (_tmp, wd) = worker_dir();
+        let (early, _runner, floor) = started_before_a_runner(&tag);
+        gone_runner(&wd, &floor, &tag);
+        fs::write(wd.join(PROCS), "{\"descendants\": []}").unwrap();
+        let guard = owner_lock(&wd, None).unwrap();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let look = {
+            let wd = wd.clone();
+            thread::spawn(move || answered.send(owner_state(&wd, Some(&guard))).unwrap())
+        };
+        let state = answer.recv_timeout(OBSERVE_LOCK_WAIT);
+        assert_eq!(
+            state,
+            Ok(Ok(OwnerState::Dead)),
+            "the look did not answer within OBSERVE_LOCK_WAIT"
+        );
+        look.join().unwrap();
+        assert_eq!(
+            procs_field(&wd, "tag_refused"),
+            Some(serde_json::json!([early.pid()]))
+        );
+        assert_eq!(procs_field(&wd, "descendants"), Some(serde_json::json!([])));
+    }
+
+    #[test]
     fn a_refusal_is_not_an_error_when_procs_json_cannot_be_written() {
         use std::os::unix::fs::PermissionsExt;
         // A record that cannot be made is not an error, as for a snapshot: with the worker
