@@ -140,8 +140,9 @@ Codex workers and the runner:
   scans again before "stopped" is confirmed. The tree snapshot is kept; on macOS it is the
   only cover for an escaped shell, which the sweep can't see (the tagged-process sweep on
   macOS, under Known limits). A process whose
-  environment cannot be read is listed in `procs.json` (`tag_unreadable`) and is covered by
-  the snapshot only; on a platform with neither source the scan is skipped. Recovery re-checks the recorded set before re-dispatching. Only the SIGINT
+  environment cannot be read is listed in `procs.json` (`tag_unreadable`: its pid, or the
+  string `"unsupported"` when the process table could not be read or the environment reader
+  failed its self-check) and is covered by the snapshot only; on a platform with neither source the scan is skipped. Recovery re-checks the recorded set before re-dispatching. Only the SIGINT
   step was exercised (nothing was left after it); the SIGTERM/SIGKILL escalation to
   descendant groups is design, not observation.
 - The thread ID is in `thread.started.thread_id`. `codex exec` accepts options before or
@@ -331,7 +332,9 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
 - Escaped Codex processes (M4, narrowed): a process that clears its own environment
   (`env -i`, or a daemon that drops `LEADHAND_DISPATCH_TAG`) after leaving Codex's process
   tree, or one whose environment cannot be read (recorded in `procs.json` as
-  `tag_unreadable`), is found only by the process-tree snapshot, and can outlive "stopped".
+  `tag_unreadable`: its pid, or the string `"unsupported"` when the process table could not
+  be read or the environment reader failed its self-check), is found only by the
+  process-tree snapshot, and can outlive "stopped".
 - The tagged-process sweep on macOS (R51, P10, P14; found while converting the tests to Rust): the
   macOS process table does not show the environment of SIP-protected platform binaries such
   as `/bin/sh`, `/bin/zsh` and `/bin/bash`, so the sweep for `LEADHAND_DISPATCH_TAG` cannot

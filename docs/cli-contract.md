@@ -234,7 +234,7 @@ Configuration sources, merged in this order: the preset, the user file, then the
 | `spawn.json` | `dispatch` | JSON `{pid, start, at}`: the runner it spawned. `start` uses the process start-time format; `at` is epoch seconds. |
 | `runner.json` | runner | JSON: `runner` (`{pid, pgid, start}`), `codex` (`{pid, pgid, start}` or null), `generation`, `tag`, `started_wall`, `started_at`, and `launching` (`{at}`, plus `aborted: true` when the launch was abandoned). |
 | `heartbeat` | runner | An empty file, touched every second (wall clock). It is stale after 60 s. |
-| `procs.json` | runner | JSON `{descendants: [{pid, pgid, start}]}`, plus `tag_unreadable` (pids) when some environments could not be read. |
+| `procs.json` | runner | JSON `{descendants: [{pid, pgid, start}]}`, plus `tag_unreadable` when the last tag sweep could not read some environments: their pids, or the string `"unsupported"` when the process table could not be read or the environment reader failed its self-check. |
 | `stream.jsonl` | Codex (`--json` stdout) | Codex's own events. |
 | `codex.stderr` | Codex | Text. |
 | `last-message.md` | Codex (`-o`) | The reply. |
