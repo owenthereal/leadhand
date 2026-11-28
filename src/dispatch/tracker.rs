@@ -20,14 +20,14 @@ use rustix::process::getpid;
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 
-use super::own::SPAWN;
+use super::own::{OwnerLock, SPAWN, runner_alive_in};
 use super::request::StoppedProc;
 use super::runner::{Action, Event, Ladder, Liveness, Runner, Sig};
 use super::{PROCS, RUNNER, TAG_VAR, field, proc_record, read_json_object};
 use crate::error::Result;
 use crate::procs::{self, ProcId, ProcInfo};
 use crate::store::write_json_atomic;
-use crate::wire::PyMap;
+use crate::wire::{PyMap, PyStr};
 
 /// `procs.json`: the recorded processes still alive, by pid; the last tag sweep's unreadable
 /// environments when there were any; and the processes it matched and left out (`screen`)
@@ -40,6 +40,10 @@ struct ProcsFile {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tag_refused: Vec<i32>,
 }
+
+/// `procs.json`'s field for what the last tag sweep left out: the one field a look's record
+/// changes (`Tracker::record_refusals`).
+const TAG_REFUSED: &str = "tag_refused";
 
 /// The pids whose environment the last tag sweep could not read, or `unsupported` where the
 /// process table could not be read at all or the environment reader failed its self-check.
@@ -199,7 +203,8 @@ impl Tracker {
     /// of ownership leaves out (`screen`), whose pids it keeps for `procs.json`'s
     /// `tag_refused`. Processes whose environment cannot be read (or a platform where none
     /// can, or an environment reader that fails its self-check) are noted in `procs.json`. It
-    /// writes nothing itself: a snapshot writes what it found.
+    /// writes nothing itself: a snapshot writes what it found, and a sweep that only looks
+    /// makes its record with `record_refusals`.
     pub fn find_tagged(&mut self) {
         let Some(tag) = &self.tag else {
             return;
@@ -307,6 +312,72 @@ impl Tracker {
         out.sort_by_key(|p| p.pid);
         out
     }
+
+    /// The record of a tag sweep that only looks (`owner_state`, and `stop_strays` before it
+    /// decides whether anything is left), made under `owner.lock`, whose guard `_owner` is
+    /// (C13, X1). It makes `procs.json`'s `tag_refused` what the last sweep refused, an empty
+    /// list included (so a list that no longer holds is cleared), and changes no other field:
+    /// a look must not turn what it found into signal targets, which a later stop loads from
+    /// `descendants`. Only `dispatch` replaces a generation, and only under `owner.lock`, so the
+    /// record is one critical section under it, from its re-check through its rename. The
+    /// re-check: `runner.json` still names this tracker's tag (which ends in its generation),
+    /// and no runner is alive (a live runner makes its own records). A record that cannot be
+    /// made is not an error, as for a snapshot.
+    pub fn record_refusals(&self, _owner: &OwnerLock) {
+        let Some(tag) = &self.tag else {
+            return;
+        };
+        let runner = read_json_object(&self.wd.join(RUNNER)).ok().flatten();
+        let ours = runner.is_some_and(|r| field::<String>(&r, "tag").as_ref() == Some(tag));
+        if !ours || !matches!(runner_alive_in(&self.wd), Ok(false)) {
+            return;
+        }
+        #[cfg(test)]
+        hold::reached(&self.wd);
+        if let Some(procs) = self.with_refusals() {
+            let _ = write_json_atomic(&self.wd.join(PROCS), &procs);
+        }
+    }
+
+    /// Whether a look's record would change `procs.json` as it is now. When it would not, a
+    /// look need not take `owner.lock` at all; when it would, `record_refusals` decides again,
+    /// under the lock.
+    pub fn has_refusals_to_record(&self) -> bool {
+        self.tag.is_some() && self.with_refusals().is_some()
+    }
+
+    /// `procs.json` as it is now, with `tag_refused` the last sweep's refusals (removed when
+    /// there are none), when that changes it; `None` when the file holds them already or
+    /// cannot be read. A missing file, or one that is no JSON object, is
+    /// `{"descendants": []}`: what `load` makes of it.
+    fn with_refusals(&self) -> Option<PyMap<Box<RawValue>>> {
+        let mut procs = match read_json_object(&self.wd.join(PROCS)).ok()? {
+            Some(procs) => procs,
+            None => {
+                let none = RawValue::from_string("[]".to_string()).ok()?;
+                PyMap(vec![(PyStr::from("descendants"), none)])
+            }
+        };
+        let key = PyStr::from(TAG_REFUSED);
+        let at = procs.0.iter().position(|(k, _)| *k == key);
+        let held = at.map(|at| serde_json::from_str::<Vec<i32>>(procs.0[at].1.get()).ok());
+        let want = (!self.refused.is_empty()).then_some(&self.refused);
+        if held.as_ref().map(Option::as_ref) == want.map(Some) {
+            return None;
+        }
+        let Some(pids) = want else {
+            procs.0.retain(|(k, _)| *k != key);
+            return Some(procs);
+        };
+        // In a snapshot's layout: the array indented as the value of a top-level field.
+        let text = crate::wire::to_pretty(pids).ok()?.replace('\n', "\n  ");
+        let value = RawValue::from_string(text).ok()?;
+        match at {
+            Some(at) => procs.0[at].1 = value,
+            None => procs.0.push((key, value)),
+        }
+        Some(procs)
+    }
 }
 
 /// The second proof of ownership, applied to what a tag sweep found: the processes it adds,
@@ -348,6 +419,55 @@ fn floor_of(wd: &Path, runner: &PyMap<Box<RawValue>>) -> Option<String> {
         return None;
     }
     field::<String>(&spawn, "start").filter(is_start)
+}
+
+/// A test's hold on a look's record: `record_refusals` on the worker folder a hold names stops
+/// just after its re-check, says so on `reached`, and waits there until `release` sends (or is
+/// dropped). Each hold is taken once, by the first such record.
+#[cfg(test)]
+pub(crate) mod hold {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    /// A hold, as the record sees it.
+    struct Held {
+        wd: PathBuf,
+        reached: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+    pub(crate) struct Hold {
+        pub(crate) reached: Receiver<()>,
+        pub(crate) release: Sender<()>,
+    }
+
+    /// Holds the next record on `wd`.
+    pub(crate) fn hold(wd: &Path) -> Hold {
+        let (reached_tx, reached) = channel();
+        let (release, release_rx) = channel();
+        HELD.lock().unwrap().push(Held {
+            wd: wd.to_path_buf(),
+            reached: reached_tx,
+            release: release_rx,
+        });
+        Hold { reached, release }
+    }
+
+    /// Where a record on `wd` stops while a hold names it.
+    pub(super) fn reached(wd: &Path) {
+        let held = {
+            let mut held = HELD.lock().unwrap();
+            let at = held.iter().position(|h| h.wd == wd);
+            at.map(|at| held.remove(at))
+        };
+        if let Some(held) = held {
+            let _ = held.reached.send(());
+            let _ = held.release.recv();
+        }
+    }
 }
 
 fn record_of(p: &ProcInfo) -> StoppedProc {

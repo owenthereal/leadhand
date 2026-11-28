@@ -2,12 +2,13 @@
 //! `_runner_alive`, `runner_alive`, `_runner_target`, `_beat`, `_owner_state`, `runner_state`,
 //! `_supersede`, `_spawn_runner`).
 //!
-//! Every ownership decision (look at the folder, then cancel, supersede or spawn) and every
-//! cancel runs under the worker folder's `owner.lock`, held only for that step, never while
-//! waiting for a runner to finish. A runner holds `runner.lock` for its whole life: a held lock
-//! means a live runner, whatever its recorded pid says. A runner is judged gone only from its
-//! lock and the start times recorded for it; a process that cannot be looked up counts as gone
-//! there, as in the Python, but never while it holds `runner.lock`.
+//! Every ownership decision (look at the folder, then cancel, supersede or spawn), every
+//! cancel, and every look's record of what its tag sweep refused runs under the worker
+//! folder's `owner.lock`, held only for that step, never while waiting for a runner to finish.
+//! A runner holds `runner.lock` for its whole life: a held lock means a live runner, whatever
+//! its recorded pid says. A runner is judged gone only from its lock and the start times
+//! recorded for it; a process that cannot be looked up counts as gone there, as in the Python,
+//! but never while it holds `runner.lock`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
@@ -206,8 +207,34 @@ pub enum OwnerState {
     None,
 }
 
-/// `_owner_state`.
-pub fn owner_state(wd: &Path) -> Result<OwnerState> {
+/// How long a look that holds no `owner.lock` waits for it to record its tag sweep's refusals
+/// (C14): a state query must not hang on another leadhand process's 30-second cancel. Shorter
+/// in this crate's unit tests.
+#[cfg(not(test))]
+const OBSERVE_LOCK_WAIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const OBSERVE_LOCK_WAIT: Duration = Duration::from_millis(300);
+
+/// A look's record (`Tracker::record_refusals`) for a caller that holds no `owner.lock`: under
+/// the lock taken for the record alone and released with it, waited for at most
+/// `OBSERVE_LOCK_WAIT`. A lock still busy then means another leadhand process is handling the
+/// dispatch, and makes its own record: this look writes nothing, and that is no error; nor is
+/// a lock that cannot be taken at all. When `procs.json` already holds what the look refused,
+/// the lock is not taken.
+fn record_refusals_unlocked(wd: &Path, tracker: &Tracker) {
+    if !tracker.has_refusals_to_record() {
+        return;
+    }
+    if let Ok(owner) = owner_lock(wd, Some(Instant::now() + OBSERVE_LOCK_WAIT)) {
+        tracker.record_refusals(&owner);
+    }
+}
+
+/// `_owner_state`. Its tag sweep only looks: what it refused is recorded under `owner.lock`,
+/// with the caller's guard `owner` when the caller holds it (as `dispatch` does: a second lock
+/// from the same process would wait on itself), else with the lock taken for the record alone
+/// (`record_refusals_unlocked`).
+pub fn owner_state(wd: &Path, owner: Option<&OwnerLock>) -> Result<OwnerState> {
     let now = wall_now();
     if runner_locked(wd)? {
         return Ok(if now - beat(wd) > HEARTBEAT_STALE {
@@ -228,6 +255,10 @@ pub fn owner_state(wd: &Path) -> Result<OwnerState> {
     }
     let mut tracker = Tracker::load(wd)?;
     tracker.find_tagged();
+    match owner {
+        Some(owner) => tracker.record_refusals(owner),
+        None => record_refusals_unlocked(wd, &tracker),
+    }
     Ok(if tracker.alive().is_empty() {
         OwnerState::Dead
     } else {
@@ -266,7 +297,9 @@ impl RunnerState {
 /// `stop_strays`: stops the recorded Codex processes of a dispatch whose runner is gone (a
 /// SIGKILLed runner leaves Codex's tool and helper processes under init, P14). What is still
 /// alive after `timeout`, empty when everything is stopped. A live runner is left alone: it
-/// stops its own.
+/// stops its own. Its first tag sweep only looks, and records what it refused as
+/// `owner_state`'s does, under `owner.lock` taken for the record alone: so a sweep that
+/// refuses everything it finds leaves its record too. The lock is released before the stop.
 pub fn stop_strays(worker_dir: &Path, timeout: Duration) -> Result<Vec<StoppedProc>> {
     let wd = worker_dir;
     if !wd.join(RUNNER).exists() || runner_alive_in(wd)? {
@@ -274,6 +307,7 @@ pub fn stop_strays(worker_dir: &Path, timeout: Duration) -> Result<Vec<StoppedPr
     }
     let mut tracker = Tracker::load(wd)?;
     tracker.find_tagged();
+    record_refusals_unlocked(wd, &tracker);
     if tracker.alive().is_empty() {
         return Ok(Vec::new());
     }
@@ -283,7 +317,8 @@ pub fn stop_strays(worker_dir: &Path, timeout: Duration) -> Result<Vec<StoppedPr
 
 /// `runner_state`: a live runner whose heartbeat is stale is looked at again for `recheck`
 /// (default `HUNG_RECHECK`) before it counts as hung: after a laptop sleep the runner
-/// refreshes it as soon as it runs again.
+/// refreshes it as soon as it runs again. Each look takes `owner.lock` for its record alone,
+/// so the wait between them holds no lock.
 pub fn runner_state(worker_dir: &Path, recheck: Option<Duration>) -> Result<RunnerState> {
     let wd = worker_dir;
     if load_result(wd)?.is_some() {
@@ -299,7 +334,7 @@ pub fn runner_state(worker_dir: &Path, recheck: Option<Duration>) -> Result<Runn
         OwnerState::Dead => RunnerState::Dead,
         OwnerState::None => RunnerState::None,
     };
-    let mut state = of(owner_state(wd)?);
+    let mut state = of(owner_state(wd, None)?);
     if state == RunnerState::Hung {
         let (seen, until) = (beat(wd), Instant::now() + recheck.unwrap_or(HUNG_RECHECK));
         while Instant::now() < until {
@@ -311,7 +346,7 @@ pub fn runner_state(worker_dir: &Path, recheck: Option<Duration>) -> Result<Runn
             }
             thread::sleep(POLL);
         }
-        state = of(owner_state(wd)?);
+        state = of(owner_state(wd, None)?);
     }
     if load_result(wd)?.is_some() {
         return Ok(RunnerState::Finished);
@@ -689,7 +724,7 @@ mod tests {
         };
         let wd = Path::new(&wd);
         let answer = match std::env::var(SWEEP_CALL).as_deref() {
-            Ok("owner_state") => format!("{:?}", owner_state(wd)),
+            Ok("owner_state") => format!("{:?}", owner_state(wd, None)),
             Ok("stop_strays") => {
                 let left = super::stop_strays(wd, Duration::from_secs(15));
                 format!(
@@ -1051,6 +1086,227 @@ mod tests {
     }
 
     #[test]
+    fn stop_strays_records_a_refusal_when_nothing_else_is_left() {
+        // A sweep that refuses everything it finds returns before any stop, and so before any
+        // snapshot: its look still records the refusal. And once that process is gone, the
+        // next look clears the list.
+        let tag = guard_tag("only-refused");
+        let (_tmp, wd) = worker_dir();
+        let (mut early, _runner, floor) = started_before_a_runner(&tag);
+        gone_runner(&wd, &floor, &tag);
+        assert!(!wd.join(PROCS).exists());
+        assert_eq!(
+            super::stop_strays(&wd, Duration::from_secs(15)).unwrap(),
+            []
+        );
+        assert!(
+            early.running(),
+            "a tagged process started before the runner was stopped"
+        );
+        let pid = early.pid();
+        assert_eq!(
+            procs_field(&wd, "tag_refused"),
+            Some(serde_json::json!([pid]))
+        );
+        early.kill();
+        assert_eq!(
+            super::stop_strays(&wd, Duration::from_secs(15)).unwrap(),
+            []
+        );
+        assert_eq!(procs_field(&wd, "tag_refused"), None, "a stale tag_refused");
+        assert_eq!(procs_field(&wd, "descendants"), Some(serde_json::json!([])));
+    }
+
+    #[test]
+    fn a_look_adds_no_signal_target() {
+        // W1: a look records what it refused and nothing else. Two tagged processes, each with
+        // a caller child of its own: K1's child looks (owner_state), which refuses K1 and sees
+        // K2. Had the look written K2 into `descendants`, K2's child's stop_strays would load
+        // it as a recorded process and stop it, its own caller's parent.
+        let tag = guard_tag("look");
+        let (_tmp, wd) = worker_dir();
+        gone_runner(&wd, "gone", &tag);
+        fs::write(wd.join(PROCS), "{\"descendants\": []}").unwrap();
+        let mut k1 = sweeper(&wd, &tag);
+        let mut k2 = sweeper(&wd, &tag);
+        assert_eq!(k1.call("owner_state").as_deref(), Some("Ok(Orphaned)"));
+        assert_eq!(
+            procs_field(&wd, "tag_refused"),
+            Some(serde_json::json!([k1.kid.pid()]))
+        );
+        assert_eq!(procs_field(&wd, "descendants"), Some(serde_json::json!([])));
+        let answer = k2.call("stop_strays");
+        assert!(k2.kid.running(), "the caller's tagged parent was stopped");
+        assert_eq!(answer.as_deref(), Some("Ok([])"));
+        assert!(
+            k1.kid.ends(),
+            "a tagged process outside the caller's chain outlived stop_strays"
+        );
+        assert_eq!(
+            procs_field(&wd, "tag_refused"),
+            Some(serde_json::json!([k2.kid.pid()]))
+        );
+    }
+
+    #[test]
+    fn a_look_writes_nothing_for_another_generation() {
+        // A look's record is bound to the generation it swept for: once runner.json names
+        // another tag (a replacement's), `procs.json` is left exactly as it was. Nor does it
+        // write while a runner is alive, which records its own sweeps.
+        let tag = guard_tag("look-generation");
+        let (_tmp, wd) = worker_dir();
+        let (early, _runner, floor) = started_before_a_runner(&tag);
+        gone_runner(&wd, &floor, &tag);
+        let before = "{\"descendants\": []}";
+        fs::write(wd.join(PROCS), before).unwrap();
+        let mut tracker = Tracker::load(&wd).unwrap();
+        tracker.find_tagged();
+        let owner = owner_lock(&wd, None).unwrap();
+        gone_runner(&wd, &floor, &tag.replace(":d1:1", ":d1:2"));
+        tracker.record_refusals(&owner);
+        assert_eq!(fs::read_to_string(wd.join(PROCS)).unwrap(), before);
+        gone_runner(&wd, &floor, &tag);
+        let runner = holding_runner_lock(&wd);
+        tracker.record_refusals(&owner);
+        assert_eq!(fs::read_to_string(wd.join(PROCS)).unwrap(), before);
+        runner.kill();
+        // The control: its own generation, no runner alive: the refusal is recorded.
+        tracker.record_refusals(&owner);
+        assert_eq!(
+            procs_field(&wd, "tag_refused"),
+            Some(serde_json::json!([early.pid()]))
+        );
+        assert_eq!(procs_field(&wd, "descendants"), Some(serde_json::json!([])));
+    }
+
+    #[test]
+    fn a_replacement_cannot_publish_while_a_look_is_recording() {
+        // X1: a look's record is one critical section under owner.lock, from its re-check
+        // through its rename. Held just after the re-check, it keeps a replacement (which takes
+        // owner.lock, as `dispatch` does) from publishing its generation until it is done: the
+        // look's record lands in the old generation, and the new generation's `procs.json` is
+        // left as the replacement wrote it.
+        let tag = guard_tag("look-hold");
+        let (_tmp, wd) = worker_dir();
+        let (early, _runner, floor) = started_before_a_runner(&tag);
+        gone_runner(&wd, &floor, &tag);
+        let hold = super::super::tracker::hold::hold(&wd);
+        let look = {
+            let wd = wd.clone();
+            thread::spawn(move || owner_state(&wd, None).unwrap())
+        };
+        assert!(
+            hold.reached.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the look never reached its record"
+        );
+        let descendant = sleeper();
+        let theirs = format!("{{\"descendants\": [{}]}}", descendant.record());
+        let (published, done) = std::sync::mpsc::channel();
+        let replace = {
+            let (wd, theirs) = (wd.clone(), theirs.clone());
+            let next = format!(
+                "{{\"runner\": null, \"codex\": null, \"tag\": \"{}\"}}",
+                tag.replace(":d1:1", ":d1:2")
+            );
+            thread::spawn(move || {
+                let _owner = owner_lock(&wd, None).unwrap();
+                supersede(&wd).unwrap();
+                fs::write(wd.join(RUNNER), next).unwrap();
+                fs::write(wd.join(PROCS), theirs).unwrap();
+                published.send(()).unwrap();
+            })
+        };
+        assert!(
+            done.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the replacement published its generation while the look was recording"
+        );
+        hold.release.send(()).unwrap();
+        assert_eq!(look.join().unwrap(), OwnerState::Dead);
+        replace.join().unwrap();
+        assert_eq!(fs::read_to_string(wd.join(PROCS)).unwrap(), theirs);
+        let old = fs::read_to_string(wd.join(SUPERSEDED).join("1").join(PROCS)).unwrap();
+        let old: serde_json::Value = serde_json::from_str(&old).unwrap();
+        assert_eq!(
+            old.get("tag_refused"),
+            Some(&serde_json::json!([early.pid()])),
+            "{old}"
+        );
+    }
+
+    #[test]
+    fn a_look_skips_its_record_when_the_lock_stays_busy() {
+        // C14: a look that cannot take owner.lock within OBSERVE_LOCK_WAIT writes nothing (the
+        // holder handles the dispatch, and makes its own record) and still answers.
+        let tag = guard_tag("look-busy");
+        let (_tmp, wd) = worker_dir();
+        let (early, _runner, floor) = started_before_a_runner(&tag);
+        gone_runner(&wd, &floor, &tag);
+        let before = "{\"descendants\": []}";
+        fs::write(wd.join(PROCS), before).unwrap();
+        let held = owner_lock(&wd, None).unwrap();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let look = {
+            let wd = wd.clone();
+            thread::spawn(move || answered.send(owner_state(&wd, None)).unwrap())
+        };
+        let state = answer.recv_timeout(OBSERVE_LOCK_WAIT + Duration::from_secs(5));
+        drop(held);
+        look.join().unwrap();
+        assert_eq!(
+            state,
+            Ok(Ok(OwnerState::Dead)),
+            "the look did not answer within its wait for the lock"
+        );
+        assert_eq!(fs::read_to_string(wd.join(PROCS)).unwrap(), before);
+        // The control: with owner.lock free, the same look records the refusal.
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Dead);
+        assert_eq!(
+            procs_field(&wd, "tag_refused"),
+            Some(serde_json::json!([early.pid()]))
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_not_an_error_when_procs_json_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+        // A record that cannot be made is not an error, as for a snapshot: with the worker
+        // folder read-only, first with no owner.lock (it cannot be created), then with one (the
+        // write itself fails), stop_strays still answers that nothing is left. As root,
+        // permissions do not stop a write.
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let tag = guard_tag("read-only");
+        let (_tmp, wd) = worker_dir();
+        let (mut early, _runner, floor) = started_before_a_runner(&tag);
+        gone_runner(&wd, &floor, &tag);
+        let mode = |mode| fs::set_permissions(&wd, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        let without_lock = super::stop_strays(&wd, Duration::from_secs(15));
+        mode(0o755);
+        File::create(wd.join(OWNER_LOCK)).unwrap();
+        mode(0o555);
+        let with_lock = super::stop_strays(&wd, Duration::from_secs(15));
+        mode(0o755);
+        assert_eq!(without_lock, Ok(Vec::new()));
+        assert_eq!(with_lock, Ok(Vec::new()));
+        assert!(!wd.join(PROCS).exists());
+        assert!(
+            early.running(),
+            "a tagged process started before the runner was stopped"
+        );
+        // The control: writable again, the refusal is recorded.
+        assert_eq!(
+            super::stop_strays(&wd, Duration::from_secs(15)).unwrap(),
+            []
+        );
+        assert_eq!(
+            procs_field(&wd, "tag_refused"),
+            Some(serde_json::json!([early.pid()]))
+        );
+    }
+
+    #[test]
     fn a_runner_holding_its_lock_is_never_gone_whatever_its_record_says() {
         // "Gone" (a record whose start time does not match, or none at all) never makes a
         // runner holding runner.lock dead or orphaned.
@@ -1062,35 +1318,35 @@ mod tests {
         ] {
             fs::write(wd.join(RUNNER), record).unwrap();
             File::create(wd.join(HEARTBEAT)).unwrap();
-            assert_eq!(owner_state(&wd).unwrap(), OwnerState::Running);
+            assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Running);
             assert!(runner_alive(&wd).unwrap());
             assert_eq!(runner_target(&wd).unwrap(), None);
             age(&wd.join(HEARTBEAT), 600);
-            assert_eq!(owner_state(&wd).unwrap(), OwnerState::Stale);
+            assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Stale);
         }
         runner.kill();
-        assert_eq!(owner_state(&wd).unwrap(), OwnerState::Dead);
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Dead);
         assert!(!runner_alive(&wd).unwrap());
     }
 
     #[test]
     fn a_spawned_runner_counts_as_starting_until_runner_json() {
         let (_tmp, wd) = worker_dir();
-        assert_eq!(owner_state(&wd).unwrap(), OwnerState::None);
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::None);
         let kid = sleeper();
         let record = kid.record();
         let with_at = |at: f64| format!("{}, \"at\": {at}}}", record.trim_end_matches('}'));
         fs::write(wd.join(SPAWN), with_at(wall_now())).unwrap();
-        assert_eq!(owner_state(&wd).unwrap(), OwnerState::Running);
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Running);
         assert_eq!(
             runner_target(&wd).unwrap().map(|id| id.pid),
             Some(kid.pid())
         );
         fs::write(wd.join(SPAWN), with_at(wall_now() - 120.0)).unwrap();
-        assert_eq!(owner_state(&wd).unwrap(), OwnerState::Stale);
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Stale);
         // Once runner.json is written, spawn.json no longer speaks for the runner.
         fs::write(wd.join(RUNNER), "{\"runner\": null, \"codex\": null}").unwrap();
-        assert_eq!(owner_state(&wd).unwrap(), OwnerState::Dead);
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Dead);
         assert_eq!(runner_target(&wd).unwrap(), None);
         kid.kill();
     }
@@ -1323,7 +1579,7 @@ mod tests {
         fs::write(wd.join(RUNNER), record).unwrap();
         let procs = format!("{{\"descendants\": [{}]}}", without_group(&tool));
         fs::write(wd.join(PROCS), procs).unwrap();
-        assert_eq!(owner_state(&wd).unwrap(), OwnerState::Orphaned);
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Orphaned);
         assert_eq!(
             super::runner_state(&wd, None).unwrap(),
             RunnerState::Orphaned
@@ -1340,7 +1596,7 @@ mod tests {
             []
         );
         assert!(tracker.stopped().iter().all(|p| p.pgid.is_none()));
-        assert_eq!(owner_state(&wd).unwrap(), OwnerState::Dead);
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Dead);
         assert!(!wd.join(SUPERSEDED).exists());
         codex.kill();
         tool.kill();
