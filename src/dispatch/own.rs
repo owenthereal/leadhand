@@ -1267,10 +1267,13 @@ mod tests {
     }
 
     #[test]
-    fn a_look_under_its_callers_owner_lock_records_at_once() {
+    fn a_look_under_its_callers_owner_lock_records_its_refusal() {
         // `dispatch` holds owner.lock when it asks who owns the dispatch, and passes its guard
-        // down: the look records its refusal under that guard, and answers before a look that
-        // waited for the lock (one its own caller holds) could have given up.
+        // down: the look records its refusal under that guard. A look that tried to take the
+        // lock itself would conflict with its own caller's guard (a flock belongs to the open
+        // file, so it conflicts within one process too), give up after OBSERVE_LOCK_WAIT and
+        // record nothing: the `tag_refused` assertion shows it did not. The wait for the
+        // answer only guards against a hang.
         let tag = guard_tag("look-guarded");
         let (_tmp, wd) = worker_dir();
         let (early, _runner, floor) = started_before_a_runner(&tag);
@@ -1282,12 +1285,8 @@ mod tests {
             let wd = wd.clone();
             thread::spawn(move || answered.send(owner_state(&wd, Some(&guard))).unwrap())
         };
-        let state = answer.recv_timeout(OBSERVE_LOCK_WAIT);
-        assert_eq!(
-            state,
-            Ok(Ok(OwnerState::Dead)),
-            "the look did not answer within OBSERVE_LOCK_WAIT"
-        );
+        let state = answer.recv_timeout(OBSERVE_LOCK_WAIT + Duration::from_secs(5));
+        assert_eq!(state, Ok(Ok(OwnerState::Dead)), "the look did not answer");
         look.join().unwrap();
         assert_eq!(
             procs_field(&wd, "tag_refused"),
