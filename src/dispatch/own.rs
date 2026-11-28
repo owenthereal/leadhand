@@ -207,9 +207,9 @@ pub enum OwnerState {
     None,
 }
 
-/// How long a look that holds no `owner.lock` waits for it to record its tag sweep's refusals
-/// (C14): a state query must not hang on another leadhand process's 30-second cancel. Shorter
-/// in this crate's unit tests.
+/// How long a look that holds no `owner.lock` waits for it to record its tag sweep's refusals:
+/// a state query must not hang on another leadhand process's 30-second cancel. Shorter in this
+/// crate's unit tests.
 #[cfg(not(test))]
 const OBSERVE_LOCK_WAIT: Duration = Duration::from_secs(2);
 #[cfg(test)]
@@ -1016,9 +1016,9 @@ mod tests {
 
     #[test]
     fn stop_strays_takes_the_floor_from_spawn_json_when_the_runner_record_has_none() {
-        // C3: with no start time in runner.json's record, spawn.json's is the floor, but only
-        // when spawn.json names the same runner (pid): one of a later runner would give a floor
-        // too late, and leave real strays running.
+        // With no start time in runner.json's record, spawn.json's is the floor, but only when
+        // spawn.json names the same runner (pid): one of a later runner would give a floor too
+        // late, and leave real strays running.
         let tag = guard_tag("spawn-floor");
         let (_tmp, wd) = worker_dir();
         let (mut early, _runner, floor) = started_before_a_runner(&tag);
@@ -1119,8 +1119,8 @@ mod tests {
 
     #[test]
     fn a_look_adds_no_signal_target() {
-        // W1: a look records what it refused and nothing else. Two tagged processes, each with
-        // a caller child of its own: K1's child looks (owner_state), which refuses K1 and sees
+        // A look records what it refused and nothing else. Two tagged processes, each with a
+        // caller child of its own: K1's child looks (owner_state), which refuses K1 and sees
         // K2. Had the look written K2 into `descendants`, K2's child's stop_strays would load
         // it as a recorded process and stop it, its own caller's parent.
         let tag = guard_tag("look");
@@ -1181,8 +1181,8 @@ mod tests {
 
     #[test]
     fn a_replacement_cannot_publish_while_a_look_is_recording() {
-        // X1: a look's record is one critical section under owner.lock, from its re-check
-        // through its rename. Held just after the re-check, it keeps a replacement (which takes
+        // A look's record is one critical section under owner.lock, from its re-check through
+        // its rename. Held just after the re-check, it keeps a replacement (which takes
         // owner.lock, as `dispatch` does) from publishing its generation until it is done: the
         // look's record lands in the old generation, and the new generation's `procs.json` is
         // left as the replacement wrote it.
@@ -1235,7 +1235,7 @@ mod tests {
 
     #[test]
     fn a_look_skips_its_record_when_the_lock_stays_busy() {
-        // C14: a look that cannot take owner.lock within OBSERVE_LOCK_WAIT writes nothing (the
+        // A look that cannot take owner.lock within OBSERVE_LOCK_WAIT writes nothing (the
         // holder handles the dispatch, and makes its own record) and still answers.
         let tag = guard_tag("look-busy");
         let (_tmp, wd) = worker_dir();

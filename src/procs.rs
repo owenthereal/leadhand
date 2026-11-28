@@ -870,7 +870,7 @@ pub(crate) mod tests {
 
     #[test]
     fn ancestors_with_ends_at_a_pid_already_in_the_chain() {
-        // Review Focus 2: a parent cycle ends the walk.
+        // A parent cycle ends the walk.
         assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 7)])), [3]);
         assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 4), (4, 3)])), [3, 4]);
         assert_eq!(
@@ -884,7 +884,7 @@ pub(crate) mod tests {
 
     #[test]
     fn ancestors_with_ends_where_there_is_no_parent() {
-        // Review Focus 2: a missing parent ends the walk, after the last pid that has one.
+        // A missing parent ends the walk, after the last pid that has one.
         assert_eq!(ancestors_with(7, table(&[(7, 3)])), [3]);
         assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 4)])), [3, 4]);
         assert_eq!(ancestors_with(7, table(&[])), Vec::<i32>::new());

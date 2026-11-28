@@ -150,7 +150,7 @@ impl Tracker {
     /// recorded start (`None` when it has none: no floor), and each tag sweep also leaves out
     /// the process that asked for a cancel and its parent chain (`requester`, read at the
     /// sweep). A live runner carries out a cancel itself, so its own chain, which every sweep
-    /// leaves out, is not the requester's (Q6).
+    /// leaves out, is not the requester's.
     pub fn for_runner(mut self, floor: Option<String>) -> Tracker {
         self.floor = floor;
         self.runner = true;
@@ -338,9 +338,9 @@ impl Tracker {
     }
 
     /// The record of a tag sweep that only looks (`owner_state`, and `stop_strays` before it
-    /// decides whether anything is left), made under `owner.lock`, whose guard `_owner` is
-    /// (C13, X1). It makes `procs.json`'s `tag_refused` what the last sweep refused, an empty
-    /// list included (so a list that no longer holds is cleared), and changes no other field:
+    /// decides whether anything is left), made under `owner.lock`, whose guard `_owner` is. It
+    /// makes `procs.json`'s `tag_refused` what the last sweep refused, an empty list included
+    /// (so a list that no longer holds is cleared), and changes no other field:
     /// a look must not turn what it found into signal targets, which a later stop loads from
     /// `descendants`. Only `dispatch` replaces a generation, and only under `owner.lock`, so the
     /// record is one critical section under it, from its re-check through its rename. The
@@ -432,7 +432,7 @@ fn screen(
     (added, refused)
 }
 
-/// D1's floor for a dispatch whose runner is gone (C3): `runner.json`'s `runner.start`, when
+/// D1's floor for a dispatch whose runner is gone: `runner.json`'s `runner.start`, when
 /// it is a start time; else `spawn.json`'s `start`, when it is one and `spawn.json` names the
 /// pid of `runner.json`'s `runner` (a `spawn.json` of a later runner would give a floor too
 /// late, and leave real strays running); else none. A `spawn.json` that cannot be read gives
@@ -457,7 +457,7 @@ fn floor_of(wd: &Path, runner: &PyMap<Box<RawValue>>) -> Option<String> {
 /// `by_pid` is anything else: no requester, and the sweep is as it would be without one. The
 /// pid is not checked: one that is not alive has no chain, and no sweep finds it. It comes
 /// with no start time, so a reused pid can name another process, whose chain is then left
-/// out instead; that only ever leaves a stray running (Q6).
+/// out instead; that only ever leaves a stray running.
 fn requester(wd: &Path) -> Option<i32> {
     let cancel = read_json_object(&wd.join(CANCEL)).ok().flatten()?;
     let pid = field::<i32>(&cancel, "by_pid")?;
@@ -931,10 +931,10 @@ mod tests {
 
     #[test]
     fn a_requester_is_a_pid_above_0_that_is_not_this_process() {
-        // Review Focus 1: the cancel file's `by_pid` is the requester only when it is an
-        // integer above 0 and not this process. No file, a file that cannot be read or is no
-        // JSON object, or any other `by_pid`, is no requester, and never a panic. A pid that is
-        // not alive is still the requester: it has no chain, and no sweep finds it.
+        // The cancel file's `by_pid` is the requester only when it is an integer above 0 and
+        // not this process. No file, a file that cannot be read or is no JSON object, or any
+        // other `by_pid`, is no requester, and never a panic. A pid that is not alive is still
+        // the requester: it has no chain, and no sweep finds it.
         let tmp = tempfile::tempdir().unwrap();
         let wd = tmp.path();
         let cancel = wd.join(CANCEL);
@@ -1002,8 +1002,8 @@ mod tests {
 
     #[test]
     fn a_runners_sweep_leaves_the_requester_and_a_loaded_tracker_never_asks() {
-        // Q6: the runner's tracker (`for_runner`) also leaves out the process the cancel file
-        // names (with its parent chain), read at the sweep, and lists it in `tag_refused`. No
+        // The runner's tracker (`for_runner`) also leaves out the process the cancel file names
+        // (with its parent chain), read at the sweep, and lists it in `tag_refused`. No
         // requester, one that is no live process, or a cancel file that is no record leaves the
         // sweep as it was: never "sweep nothing". A tracker made by `load`, whose sweep is its
         // caller's own, never reads `by_pid`.

@@ -1914,7 +1914,7 @@ mod tests {
     #[cfg(feature = "testing")]
     #[test]
     fn a_cancel_through_a_live_runner_leaves_the_requesters_chain() {
-        // D2 in the runner (Q6): a live runner carries out a cancel itself, so its own parent
+        // D2 in the runner: a live runner carries out a cancel itself, so its own parent
         // chain is not the requester's. It also leaves out the process that asked (the cancel
         // file's `by_pid`) and that process's parent chain, read at each sweep, and names them
         // in `tag_refused`; a tagged process outside that chain is stopped.
