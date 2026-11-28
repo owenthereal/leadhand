@@ -447,6 +447,29 @@ mod tests {
             }
         }
 
+        /// Its start time, as the process table shows it.
+        fn start(&self) -> String {
+            procs::identify(self.pid())
+                .expect("the process is alive")
+                .start
+        }
+
+        fn running(&mut self) -> bool {
+            self.0.try_wait().unwrap().is_none()
+        }
+
+        /// Whether it ends (and is reaped) within 10 s.
+        fn ends(&mut self) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.running() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            true
+        }
+
         fn kill(mut self) {
             if let Some(id) = procs::identify(self.pid()) {
                 procs::signal_group_if_same(&id, self.pid(), Signal::KILL);
@@ -555,6 +578,182 @@ mod tests {
         let wd = tmp.path().join("worker dir");
         fs::create_dir(&wd).unwrap();
         (tmp, wd)
+    }
+
+    /// A dispatch tag for one of the tests of the second proof of ownership,
+    /// `own-guard-<test>-<this pid>-<n>:d1:1`: each such test names its own `<test>`, so no two
+    /// tests, here or elsewhere, share a tag and stop each other's processes.
+    fn guard_tag(test: &str) -> String {
+        static TAGS: AtomicU64 = AtomicU64::new(0);
+        let n = TAGS.fetch_add(1, Ordering::Relaxed);
+        format!("own-guard-{test}-{}-{n}:d1:1", std::process::id())
+    }
+
+    /// The pause between two spawns whose start times must differ: Linux's start times are
+    /// 10 ms clock ticks, so two processes spawned in turn can share one.
+    const SPAWN_PAUSE: Duration = Duration::from_millis(50);
+
+    /// A process carrying `tag`, then (after a pause) an untagged one, the stand-in runner, and
+    /// the runner's start time: D1's floor. That the tagged one started strictly before the
+    /// floor is asserted from their start times: spawn order alone allows a tie, which D1 lets
+    /// through.
+    fn started_before_a_runner(tag: &str) -> (Kid, Kid, String) {
+        let early = waiting_kid(Some(tag));
+        thread::sleep(SPAWN_PAUSE);
+        let runner = waiting_kid(None);
+        let floor = runner.start();
+        assert_eq!(
+            procs::started_before(&early.start(), &floor),
+            Some(true),
+            "the tagged process did not start strictly before the runner"
+        );
+        (early, runner, floor)
+    }
+
+    /// A process carrying `tag` that started after the runner whose start time is `floor`
+    /// (not strictly before it: asserted), as every true carrier of the tag does.
+    fn started_after_the_runner(tag: &str, floor: &str) -> Kid {
+        thread::sleep(SPAWN_PAUSE);
+        let late = waiting_kid(Some(tag));
+        assert_eq!(
+            procs::started_before(&late.start(), floor),
+            Some(false),
+            "the tagged process started before the runner"
+        );
+        late
+    }
+
+    /// `runner.json` of a gone runner (pid 1, holding no `runner.lock` here) recorded with
+    /// start time `start`, and its dispatch tag.
+    fn gone_runner(wd: &Path, start: &str, tag: &str) {
+        let record = format!(
+            "{{\"runner\": {{\"pid\": 1, \"pgid\": 1, \"start\": \"{start}\"}}, \"codex\": null, \
+             \"tag\": \"{tag}\"}}"
+        );
+        fs::write(wd.join(RUNNER), record).unwrap();
+    }
+
+    /// `procs.json`'s field `key`; `None` when it has none.
+    fn procs_field(wd: &Path, key: &str) -> Option<serde_json::Value> {
+        let text = fs::read_to_string(wd.join(PROCS)).unwrap();
+        let procs: serde_json::Value = serde_json::from_str(&text).unwrap();
+        procs.get(key).cloned()
+    }
+
+    /// The worker folder `sweeper_parent_child` is given; unset in an ordinary run.
+    const SWEEP_PARENT: &str = "LEADHAND_OWN_TEST_SWEEP_PARENT";
+    /// The worker folder `sweeping_child` makes its call on, and the call; unset in an ordinary
+    /// run.
+    const SWEEP_WD: &str = "LEADHAND_OWN_TEST_SWEEP_WD";
+    const SWEEP_CALL: &str = "LEADHAND_OWN_TEST_SWEEP_CALL";
+
+    /// Not a test of its own: the process `sweeper` starts (this test binary, running this test
+    /// alone). It says it is ready; then for each line on its stdin, which names a call, it
+    /// starts `sweeping_child` to make that call on the worker folder it was given, and prints
+    /// the child's answer line; it ends when its stdin closes. Does nothing in an ordinary run.
+    #[test]
+    fn sweeper_parent_child() {
+        let Some(wd) = std::env::var_os(SWEEP_PARENT) else {
+            return;
+        };
+        // On a line of its own: libtest has printed `test <name> ... ` without a newline.
+        println!("\nready");
+        for call in std::io::stdin().lines() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "dispatch::own::tests::sweeping_child",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env_remove(SWEEP_PARENT)
+                .env(SWEEP_WD, &wd)
+                .env(SWEEP_CALL, call.unwrap())
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&out.stdout);
+            let answer = out.lines().find(|l| l.starts_with("answer "));
+            println!("{}", answer.unwrap_or("answer none"));
+        }
+    }
+
+    /// Not a test of its own: `sweeper_parent_child`'s child (this test binary again). It makes
+    /// the call `SWEEP_CALL` names on the worker folder `SWEEP_WD`, and prints its answer.
+    /// Does nothing in an ordinary run.
+    #[test]
+    fn sweeping_child() {
+        let Some(wd) = std::env::var_os(SWEEP_WD) else {
+            return;
+        };
+        let wd = Path::new(&wd);
+        let answer = match std::env::var(SWEEP_CALL).as_deref() {
+            Ok("owner_state") => format!("{:?}", owner_state(wd)),
+            Ok("stop_strays") => {
+                let left = super::stop_strays(wd, Duration::from_secs(15));
+                format!(
+                    "{:?}",
+                    left.map(|l| l.iter().map(|p| p.pid).collect::<Vec<_>>())
+                )
+            }
+            call => format!("no such call {call:?}"),
+        };
+        println!("\nanswer {answer}");
+    }
+
+    /// A process carrying `tag` (`sweeper_parent_child`, in a session of its own) whose child
+    /// makes a call on the worker folder `wd` when asked: a caller with a tagged parent, as
+    /// `stop-dispatch` run from one of the dispatch's tool shells is. Returned once it has said
+    /// it is ready: it runs then, past its `exec`, so a sweep sees its environment.
+    struct Sweeper {
+        kid: Kid,
+        out: BufReader<std::process::ChildStdout>,
+    }
+
+    fn sweeper(wd: &Path, tag: &str) -> Sweeper {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "dispatch::own::tests::sweeper_parent_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(SWEEP_PARENT, wd)
+        .env(super::super::TAG_VAR, tag)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        detach_session(&mut cmd);
+        let mut kid = Kid(cmd.spawn().unwrap());
+        let mut out = BufReader::new(kid.0.stdout.take().unwrap());
+        let mut line = String::new();
+        while line.trim() != "ready" {
+            line.clear();
+            let read = out.read_line(&mut line).unwrap();
+            assert!(read > 0, "the sweeper ended before it was ready");
+        }
+        Sweeper { kid, out }
+    }
+
+    impl Sweeper {
+        /// Its child's answer to `call` (`owner_state` or `stop_strays`); `None` when the
+        /// sweeper ended first.
+        fn call(&mut self, call: &str) -> Option<String> {
+            use std::io::Write;
+            let stdin = self.kid.0.stdin.as_mut().unwrap();
+            writeln!(stdin, "{call}").ok()?;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if self.out.read_line(&mut line).unwrap_or(0) == 0 {
+                    return None;
+                }
+                if let Some(answer) = line.trim().strip_prefix("answer ") {
+                    return Some(answer.to_string());
+                }
+            }
+        }
     }
 
     fn age(path: &Path, seconds: u64) {
@@ -750,6 +949,105 @@ mod tests {
         );
         longer.kill();
         untagged.kill();
+    }
+
+    #[test]
+    fn stop_strays_leaves_a_tagged_process_that_started_before_the_runner() {
+        // D1: the runner made the tag, so a process carrying it that started before the runner
+        // is no true carrier. It is left running and named in `tag_refused`; one started after
+        // the runner is stopped.
+        let tag = guard_tag("floor");
+        let (_tmp, wd) = worker_dir();
+        let (mut early, _runner, floor) = started_before_a_runner(&tag);
+        let mut late = started_after_the_runner(&tag, &floor);
+        gone_runner(&wd, &floor, &tag);
+        assert_eq!(
+            super::stop_strays(&wd, Duration::from_secs(15)).unwrap(),
+            []
+        );
+        assert!(
+            late.ends(),
+            "a tagged process started after the runner outlived stop_strays"
+        );
+        assert!(
+            early.running(),
+            "a tagged process started before the runner was stopped"
+        );
+        assert_eq!(
+            procs_field(&wd, "tag_refused"),
+            Some(serde_json::json!([early.pid()]))
+        );
+    }
+
+    #[test]
+    fn stop_strays_takes_the_floor_from_spawn_json_when_the_runner_record_has_none() {
+        // C3: with no start time in runner.json's record, spawn.json's is the floor, but only
+        // when spawn.json names the same runner (pid): one of a later runner would give a floor
+        // too late, and leave real strays running.
+        let tag = guard_tag("spawn-floor");
+        let (_tmp, wd) = worker_dir();
+        let (mut early, _runner, floor) = started_before_a_runner(&tag);
+        let mut late = started_after_the_runner(&tag, &floor);
+        gone_runner(&wd, "gone", &tag);
+        let spawn = |pid: i32| {
+            let record = format!("{{\"pid\": {pid}, \"start\": \"{floor}\", \"at\": 0}}");
+            fs::write(wd.join(SPAWN), record).unwrap();
+        };
+        spawn(1);
+        assert_eq!(
+            super::stop_strays(&wd, Duration::from_secs(15)).unwrap(),
+            []
+        );
+        assert!(
+            late.ends(),
+            "a tagged process started after the runner outlived stop_strays"
+        );
+        assert!(
+            early.running(),
+            "a tagged process started before the runner was stopped"
+        );
+        assert_eq!(
+            procs_field(&wd, "tag_refused"),
+            Some(serde_json::json!([early.pid()]))
+        );
+        // Another runner's spawn.json: no floor, and the sweep stops what carries the tag, as
+        // before D1.
+        spawn(2);
+        assert_eq!(
+            super::stop_strays(&wd, Duration::from_secs(15)).unwrap(),
+            []
+        );
+        assert!(
+            early.ends(),
+            "with no floor, a tagged process outlived stop_strays"
+        );
+        assert_eq!(procs_field(&wd, "tag_refused"), None);
+    }
+
+    #[test]
+    fn stop_strays_leaves_the_callers_ancestors() {
+        // D2: a sweep never stops its caller's parent chain. A tagged process's child calls
+        // stop_strays: the tagged parent is left running and named in `tag_refused`, and a
+        // tagged process outside that chain is stopped.
+        let tag = guard_tag("chain");
+        let (_tmp, wd) = worker_dir();
+        let mut sibling = waiting_kid(Some(&tag));
+        gone_runner(&wd, "gone", &tag);
+        let mut parent = sweeper(&wd, &tag);
+        let answer = parent.call("stop_strays");
+        assert!(
+            parent.kid.running(),
+            "the caller's tagged parent was stopped"
+        );
+        assert_eq!(answer.as_deref(), Some("Ok([])"));
+        assert!(
+            sibling.ends(),
+            "a tagged process outside the caller's chain outlived stop_strays"
+        );
+        assert_eq!(
+            procs_field(&wd, "tag_refused"),
+            Some(serde_json::json!([parent.kid.pid()]))
+        );
     }
 
     #[test]

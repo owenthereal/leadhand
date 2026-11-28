@@ -673,7 +673,8 @@ mod tests {
     /// is its own (the pid and a counter), so no two tests' dispatch tags match: a runner's
     /// tag sweep stops every process carrying its tag. Each test helper that makes a tag gives
     /// it a prefix of its own and a counter of its own: these worlds `r<pid>-`, `own.rs`'s
-    /// stray test `own-strays-`, and `tracker.rs`'s stray test `tracker-stray-`.
+    /// stray test `own-strays-` and its guard tests `own-guard-<test>-`, and `tracker.rs`'s
+    /// stray test `tracker-stray-`.
     struct World {
         _fixture: Fixture,
         root: PathBuf,
