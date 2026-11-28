@@ -7,8 +7,9 @@
 //! while its pid still has that start time; a zombie counts as gone. With a dispatch tag, a
 //! snapshot also sweeps up every process of this user carrying it, so a process that left
 //! Codex's tree before a snapshot saw it is stopped too (M4); but never one that started
-//! before the runner whose tag it is, nor one on the sweeping process's parent chain
-//! (`screen`), which `procs.json` names instead.
+//! before the runner whose tag it is, nor one on a protected parent chain: the sweeping
+//! process's, and in the runner, that of the process that asked for a cancel (`screen`,
+//! `requester`). `procs.json` names those instead.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use serde_json::value::RawValue;
 use super::own::{OwnerLock, SPAWN, runner_alive_in};
 use super::request::StoppedProc;
 use super::runner::{Action, Event, Ladder, Liveness, Runner, Sig};
-use super::{PROCS, RUNNER, TAG_VAR, field, proc_record, read_json_object};
+use super::{CANCEL, PROCS, RUNNER, TAG_VAR, field, proc_record, read_json_object};
 use crate::error::Result;
 use crate::procs::{self, ProcId, ProcInfo};
 use crate::store::write_json_atomic;
@@ -86,6 +87,9 @@ pub struct Tracker {
     /// The start time of the runner whose tag the sweep looks for: D1's floor (`screen`).
     /// `None` when there is none to be had; the sweep then adds what it finds, as before D1.
     floor: Option<String>,
+    /// Whether this is the runner's own tracker (`for_runner`), whose sweeps also leave out
+    /// the chain of whoever asked for a cancel (`requester`).
+    runner: bool,
     /// The pids the last tag sweep matched and left out (`screen`), sorted: `procs.json`'s
     /// `tag_refused`.
     refused: Vec<i32>,
@@ -112,6 +116,7 @@ impl Tracker {
             saved: None,
             unreadable: Unreadable::Pids(Vec::new()),
             floor: None,
+            runner: false,
             refused: Vec::new(),
         }
     }
@@ -120,7 +125,8 @@ impl Tracker {
     /// records it, the descendants `procs.json` last recorded (those with a pid and a start
     /// time), the dispatch tag, and D1's floor (`floor_of`). A record is judged by its pid and
     /// start time alone, as the Python judges it (`proc_record`); one with no integer pid is no
-    /// process.
+    /// process. Its sweeps are its caller's own: they leave out the caller's chain, and never
+    /// read the `cancel` file's requester (`for_runner`).
     pub fn load(wd: &Path) -> Result<Tracker> {
         let runner = read_json_object(&wd.join(RUNNER))?.unwrap_or_default();
         let saved = read_json_object(&wd.join(PROCS))?.unwrap_or_default();
@@ -138,6 +144,17 @@ impl Tracker {
             }
         }
         Ok(tracker)
+    }
+
+    /// This tracker as the runner's own (`run_runner`): D1's floor is `floor`, the runner's
+    /// recorded start (`None` when it has none: no floor), and each tag sweep also leaves out
+    /// the process that asked for a cancel and its parent chain (`requester`, read at the
+    /// sweep). A live runner carries out a cancel itself, so its own chain, which every sweep
+    /// leaves out, is not the requester's (Q6).
+    pub fn for_runner(mut self, floor: Option<String>) -> Tracker {
+        self.floor = floor;
+        self.runner = true;
+        self
     }
 
     /// Codex's exit status, once our child has exited (it is reaped then).
@@ -216,8 +233,15 @@ impl Tracker {
             }
             Some((found, unreadable)) => {
                 self.unreadable = Unreadable::Pids(unreadable);
-                // D2's chain, read at the sweep: this process's parent, its parent, and so on.
-                let protected = procs::ancestors(getpid().as_raw_pid());
+                // D2's chains, read at the sweep: this process's parent, its parent, and so on;
+                // and in the runner, the process that asked for a cancel, with its own.
+                let mut protected = procs::ancestors(getpid().as_raw_pid());
+                if self.runner
+                    && let Some(pid) = requester(&self.wd)
+                {
+                    protected.push(pid);
+                    protected.extend(procs::ancestors(pid));
+                }
                 let (added, refused) = screen(found, self.floor.as_deref(), &protected);
                 self.refused = refused;
                 for p in &added {
@@ -419,6 +443,19 @@ fn floor_of(wd: &Path, runner: &PyMap<Box<RawValue>>) -> Option<String> {
         return None;
     }
     field::<String>(&spawn, "start").filter(is_start)
+}
+
+/// Who asked for the cancel of the dispatch in `wd`: the `cancel` file's `by_pid`, when it is
+/// an integer above 0 and not this process (whose chain every sweep leaves out already).
+/// `None` when there is no `cancel` file, or it cannot be read, or is no JSON object, or its
+/// `by_pid` is anything else: no requester, and the sweep is as it would be without one. The
+/// pid is not checked: one that is not alive has no chain, and no sweep finds it. It comes
+/// with no start time, so a reused pid can name another process, whose chain is then left
+/// out instead; that only ever leaves a stray running (Q6).
+fn requester(wd: &Path) -> Option<i32> {
+    let cancel = read_json_object(&wd.join(CANCEL)).ok().flatten()?;
+    let pid = field::<i32>(&cancel, "by_pid")?;
+    (pid > 0 && pid != getpid().as_raw_pid()).then_some(pid)
 }
 
 /// A test's hold on a look's record: `record_refusals` on the worker folder a hold names stops
@@ -841,5 +878,142 @@ mod tests {
             let (added, refused) = screen(sweep.to_vec(), floor, &[]);
             assert_eq!((pids(&added), refused), (pids(&sweep), vec![]), "{floor:?}");
         }
+    }
+
+    /// The pid of a process this test started and reaped: no process now, unless reused since.
+    fn gone_pid() -> i32 {
+        let mut child = Command::new("true").stdin(Stdio::null()).spawn().unwrap();
+        child.wait().unwrap();
+        pid_of(&child)
+    }
+
+    #[test]
+    fn a_requester_is_a_pid_above_0_that_is_not_this_process() {
+        // Review Focus 1: the cancel file's `by_pid` is the requester only when it is an
+        // integer above 0 and not this process. No file, a file that cannot be read or is no
+        // JSON object, or any other `by_pid`, is no requester, and never a panic. A pid that is
+        // not alive is still the requester: it has no chain, and no sweep finds it.
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let cancel = wd.join(CANCEL);
+        assert_eq!(requester(wd), None, "no cancel file");
+        let me = std::process::id();
+        let gone = gone_pid();
+        for (text, want) in [
+            ("{\"token\": \"t\"}".to_string(), None),
+            ("{\"by_pid\": \"x\"}".into(), None),
+            ("{\"by_pid\": 0}".into(), None),
+            ("{\"by_pid\": -4}".into(), None),
+            (format!("{{\"by_pid\": {me}}}"), None),
+            ("{\"by_pid\": null}".into(), None),
+            ("{\"by_pid\": true}".into(), None),
+            ("{\"by_pid\": 7.5}".into(), None),
+            ("{\"by_pid\": 4294967297}".into(), None),
+            ("{\"by_pid\": [7]}".into(), None),
+            ("[{\"by_pid\": 7}]".into(), None),
+            ("7".into(), None),
+            ("\"by_pid\"".into(), None),
+            ("{\"by_pid\": 7".into(), None),
+            (String::new(), None),
+            ("{\"by_pid\": 1}".into(), Some(1)),
+            (format!("{{\"by_pid\": {gone}}}"), Some(gone)),
+        ] {
+            fs::write(&cancel, &text).unwrap();
+            assert_eq!(requester(wd), want, "{text:?}");
+        }
+        fs::write(&cancel, b"{\"by_pid\": 7, \"token\": \"\xff\"}").unwrap();
+        assert_eq!(requester(wd), None, "not UTF-8");
+        fs::remove_file(&cancel).unwrap();
+        fs::create_dir(&cancel).unwrap();
+        assert_eq!(requester(wd), None, "a folder where the file would be");
+        assert!(procs::ancestors(gone).is_empty(), "a gone pid's chain");
+    }
+
+    /// A process whose environment a sweep reads, carrying `tag`: this test binary as
+    /// `procs::tests::waiting_child` (the macOS process table shows its environment, unlike a
+    /// platform binary's), in a session of its own, waiting for its stdin to close. Returned
+    /// once it has printed: it runs then, past its `exec`. Killed and reaped when the test ends.
+    struct Waiting(Child);
+
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn waiting(tag: &str) -> Waiting {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["procs::tests::waiting_child", "--exact", "--test-threads=1"])
+            .env(procs::tests::WAITING, "1")
+            .env(TAG_VAR, tag)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        detach_session(&mut cmd);
+        let mut kid = Waiting(cmd.spawn().unwrap());
+        let mut out = std::io::BufReader::new(kid.0.stdout.as_mut().unwrap());
+        let read = std::io::BufRead::read_line(&mut out, &mut String::new()).unwrap();
+        assert!(read > 0, "the waiting child ended before it ran");
+        kid
+    }
+
+    #[test]
+    fn a_runners_sweep_leaves_the_requester_and_a_loaded_tracker_never_asks() {
+        // Q6: the runner's tracker (`for_runner`) also leaves out the process the cancel file
+        // names (with its parent chain), read at the sweep, and lists it in `tag_refused`. No
+        // requester, one that is no live process, or a cancel file that is no record leaves the
+        // sweep as it was: never "sweep nothing". A tracker made by `load`, whose sweep is its
+        // caller's own, never reads `by_pid`.
+        static TAGS: AtomicU64 = AtomicU64::new(0);
+        let n = TAGS.fetch_add(1, Ordering::Relaxed);
+        let tag = format!("tracker-requester-{}-{n}:d1:1", std::process::id());
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let kid = waiting(&tag);
+        let pid = pid_of(&kid.0);
+        let by = |pid: i32| format!("{{\"requested_at\": \"now\", \"by_pid\": {pid}}}");
+        // A gone runner, with no floor: only the requester can leave the process out.
+        let runner = format!(
+            "{{\"runner\": {{\"pid\": 1, \"pgid\": 1, \"start\": \"gone\"}}, \"codex\": null, \
+             \"tag\": \"{tag}\"}}"
+        );
+        fs::write(wd.join(RUNNER), runner).unwrap();
+        let gone = gone_pid();
+        for (case, cancel, loaded, want) in [
+            ("runner, no cancel file", None, false, (vec![], true)),
+            ("runner, named", Some(by(pid)), false, (vec![pid], false)),
+            ("runner, gone pid", Some(by(gone)), false, (vec![], true)),
+            ("runner, junk", Some("[".into()), false, (vec![], true)),
+            ("loaded, named", Some(by(pid)), true, (vec![], true)),
+        ] {
+            match &cancel {
+                Some(text) => fs::write(wd.join(CANCEL), text).unwrap(),
+                None => {
+                    let _ = fs::remove_file(wd.join(CANCEL));
+                }
+            }
+            let mut tracker = if loaded {
+                Tracker::load(wd).unwrap()
+            } else {
+                Tracker::new(wd, None, None, Some(tag.clone())).for_runner(None)
+            };
+            tracker.find_tagged();
+            let added = tracker.alive().iter().any(|p| p.pid == pid);
+            assert_eq!((tracker.refused.clone(), added), want, "{case}");
+        }
+        // The runner's tracker reads the cancel file at each sweep: a requester named, or no
+        // longer named, between two sweeps counts from the next.
+        let mut tracker = Tracker::new(wd, None, None, Some(tag.clone())).for_runner(None);
+        let mut refusals = Vec::new();
+        for cancel in [None, Some(by(pid)), None] {
+            let _ = fs::remove_file(wd.join(CANCEL));
+            if let Some(text) = &cancel {
+                fs::write(wd.join(CANCEL), text).unwrap();
+            }
+            tracker.find_tagged();
+            refusals.push(tracker.refused.clone());
+        }
+        assert_eq!(refusals, [vec![], vec![pid], vec![]]);
     }
 }

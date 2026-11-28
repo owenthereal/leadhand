@@ -193,7 +193,8 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
             let _ = stdin.write_all(&prompt);
         });
     }
-    let mut tracker = Tracker::new(wd, record.codex.clone(), Some(child), Some(tag));
+    let mut tracker = Tracker::new(wd, record.codex.clone(), Some(child), Some(tag))
+        .for_runner(record.runner.start.clone());
     let (finish, fault) = watch(wd, &req, &mut tracker, &term, signals, exits)?;
     // `proc.wait()`: Codex is reaped once everything is gone.
     let codex_exit = finish
@@ -674,7 +675,7 @@ mod tests {
     /// tag sweep stops every process carrying its tag. Each test helper that makes a tag gives
     /// it a prefix of its own and a counter of its own: these worlds `r<pid>-`, `own.rs`'s
     /// stray test `own-strays-` and its guard tests `own-guard-<test>-`, and `tracker.rs`'s
-    /// stray test `tracker-stray-`.
+    /// stray test `tracker-stray-` and its requester test `tracker-requester-`.
     struct World {
         _fixture: Fixture,
         root: PathBuf,
@@ -959,22 +960,7 @@ mod tests {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                let codex = read_json_object(&wd.join(RUNNER))
-                    .ok()
-                    .flatten()
-                    .and_then(|runner| crate::dispatch::field::<StoppedProc>(&runner, "codex"));
-                // Its group only when it leads one, as `Tracker::signal` does; else it alone.
-                if let Some(codex) = codex
-                    && let Some(id) = codex.id()
-                {
-                    let kill = rustix::process::Signal::KILL;
-                    let grouped = codex.pgid.is_some_and(|pgid| {
-                        codex.pid == pgid && crate::procs::signal_group_if_same(&id, pgid, kill)
-                    });
-                    if !grouped {
-                        crate::procs::signal_if_same(&id, kill);
-                    }
-                }
+                kill_recorded_codex(wd);
                 panic!("the runner was still running after 60 s");
             }
             thread::sleep(Duration::from_millis(20));
@@ -983,6 +969,30 @@ mod tests {
             status,
             stdout: stdout.join().unwrap(),
             stderr: stderr.join().unwrap(),
+        }
+    }
+
+    /// The record `key` (`runner` or `codex`) of `wd`'s `runner.json`, when it has one.
+    fn recorded(wd: &Path, key: &str) -> Option<StoppedProc> {
+        read_json_object(&wd.join(RUNNER))
+            .ok()
+            .flatten()
+            .and_then(|runner| crate::dispatch::field::<StoppedProc>(&runner, key))
+    }
+
+    /// Kills the Codex `wd`'s `runner.json` records, by that identity: its group only when it
+    /// leads one, as `Tracker::signal` does; else it alone.
+    fn kill_recorded_codex(wd: &Path) {
+        if let Some(codex) = recorded(wd, "codex")
+            && let Some(id) = codex.id()
+        {
+            let kill = rustix::process::Signal::KILL;
+            let grouped = codex.pgid.is_some_and(|pgid| {
+                codex.pid == pgid && crate::procs::signal_group_if_same(&id, pgid, kill)
+            });
+            if !grouped {
+                crate::procs::signal_if_same(&id, kill);
+            }
         }
     }
 
@@ -1553,6 +1563,401 @@ mod tests {
             crate::procs::identify(pid),
             None,
             "the escaped writer outlived the dispatch"
+        );
+    }
+
+    /// A process this test started, in a session of its own: it and its group are killed, and
+    /// it is reaped, when the test ends, pass or fail.
+    #[cfg(feature = "testing")]
+    struct Kid(Child);
+
+    #[cfg(feature = "testing")]
+    impl Drop for Kid {
+        fn drop(&mut self) {
+            if let Ok(None) = self.0.try_wait()
+                && let Some(id) = crate::procs::identify(self.pid())
+            {
+                let kill = rustix::process::Signal::KILL;
+                crate::procs::signal_group_if_same(&id, self.pid(), kill);
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    impl Kid {
+        fn pid(&self) -> i32 {
+            i32::try_from(self.0.id()).unwrap()
+        }
+
+        /// Its start time, as the process table shows it.
+        fn start(&self) -> String {
+            crate::procs::identify(self.pid())
+                .expect("the process is alive")
+                .start
+        }
+
+        fn running(&mut self) -> bool {
+            self.0.try_wait().unwrap().is_none()
+        }
+
+        /// Whether it ends (and is reaped) within 10 s.
+        fn ends(&mut self) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.running() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            true
+        }
+    }
+
+    /// A process carrying the dispatch tag `tag` whose environment a sweep reads: this test
+    /// binary as `procs::tests::waiting_child` (the macOS process table shows its environment,
+    /// unlike a platform binary's), in a session of its own, waiting for its stdin, held open
+    /// here, to close. Returned once it has printed: it runs then, past its `exec`.
+    #[cfg(feature = "testing")]
+    fn tagged_kid(tag: &str) -> Kid {
+        use std::io::BufRead;
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["procs::tests::waiting_child", "--exact", "--test-threads=1"])
+            .env(crate::procs::tests::WAITING, "1")
+            .env(crate::dispatch::TAG_VAR, tag)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        detach_session(&mut cmd);
+        let mut kid = Kid(cmd.spawn().unwrap());
+        let mut out = std::io::BufReader::new(kid.0.stdout.as_mut().unwrap());
+        let read = out.read_line(&mut String::new()).unwrap();
+        assert!(read > 0, "the tagged process ended before it ran");
+        kid
+    }
+
+    /// The pause between two spawns whose start times must differ: Linux's start times are
+    /// 10 ms clock ticks, so two processes spawned in turn can share one.
+    #[cfg(feature = "testing")]
+    const SPAWN_PAUSE: Duration = Duration::from_millis(50);
+
+    /// `procs.json`'s field `key` in `wd`; `None` when it has none.
+    #[cfg(feature = "testing")]
+    fn procs_field(wd: &Path, key: &str) -> Option<serde_json::Value> {
+        let text = fs::read_to_string(wd.join(crate::dispatch::PROCS)).unwrap();
+        let procs: serde_json::Value = serde_json::from_str(&text).unwrap();
+        procs.get(key).cloned()
+    }
+
+    /// `runner.json`'s `tag` in `wd`.
+    #[cfg(feature = "testing")]
+    fn recorded_tag(wd: &Path) -> Option<String> {
+        let runner = read_json_object(&wd.join(RUNNER)).ok().flatten()?;
+        crate::dispatch::field(&runner, "tag")
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn the_runner_leaves_a_tagged_process_that_started_before_it() {
+        // D1 in the runner: its floor is its own recorded start. The runner makes the tag and
+        // gives it only to Codex, so a process carrying it that started before the runner is no
+        // true carrier: the runner's stop (here once Codex has finished by itself) leaves it
+        // running, names it in `tag_refused`, and does not count it as stopped.
+        let w = World::new();
+        w.write_request(&w.request());
+        let tag = format!("{}:d1:1", w.run_id);
+        let mut early = tagged_kid(&tag);
+        let early_start = early.start();
+        thread::sleep(SPAWN_PAUSE);
+        let out = rust_runner(&w.wd, &w.env("ready"));
+        assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
+        // What the test relies on: the runner swept for this tag, and, from the real start
+        // times, the process started strictly before it (spawn order alone allows a tie on
+        // Linux's ticks, which D1 lets through).
+        assert_eq!(recorded_tag(&w.wd), Some(tag));
+        let floor = recorded(&w.wd, "runner").and_then(|r| r.start);
+        let floor = floor.expect("runner.json records the runner's start");
+        assert_eq!(
+            crate::procs::started_before(&early_start, &floor),
+            Some(true),
+            "the tagged process did not start strictly before the runner"
+        );
+        assert!(
+            early.running(),
+            "a tagged process started before the runner was stopped"
+        );
+        assert_eq!(
+            procs_field(&w.wd, "tag_refused"),
+            Some(serde_json::json!([early.pid()]))
+        );
+        let r = w.result().expect("result.json");
+        assert!(
+            !r.stopped.iter().any(|p| p.pid == early.pid()),
+            "{:?}",
+            r.stopped
+        );
+    }
+
+    /// A scenario whose Codex runs until it is stopped (for a minute at most), and starts
+    /// nothing of its own.
+    #[cfg(feature = "testing")]
+    const RUNS_ON: &str = "{\"type\": \"thread.started\", \"thread_id\": \"{thread}\"}\n\
+        {\"action\": \"sleep\", \"seconds\": 60}\n";
+
+    /// The Rust runner on `wd` (`rust_runner`), on a thread of its own while the test goes on.
+    /// Dropped before it is finished (the test failed first), it kills the runner and the
+    /// Codex its record names, by their identities, and waits for the thread.
+    #[cfg(feature = "testing")]
+    struct Background {
+        wd: PathBuf,
+        thread: Option<JoinHandle<Output>>,
+    }
+
+    #[cfg(feature = "testing")]
+    impl Background {
+        fn start(wd: &Path, env: Vec<(OsString, OsString)>) -> Background {
+            let dir = wd.to_path_buf();
+            Background {
+                wd: wd.to_path_buf(),
+                thread: Some(thread::spawn(move || rust_runner(&dir, &env))),
+            }
+        }
+
+        /// Codex, once `runner.json` records it alive. The first `runner.json` has no Codex,
+        /// and a cancel then finalizes with nothing to stop or sweep.
+        fn live_codex(&self) -> StoppedProc {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(codex) = recorded(&self.wd, "codex").filter(StoppedProc::alive) {
+                    return codex;
+                }
+                let running = self.thread.as_ref().is_some_and(|t| !t.is_finished());
+                assert!(running, "the runner ended before it recorded a live Codex");
+                assert!(
+                    Instant::now() < deadline,
+                    "runner.json recorded no live Codex within 30 s"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// The runner's output, once it has exited.
+        fn finish(mut self) -> Output {
+            let thread = self.thread.take().unwrap();
+            thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    impl Drop for Background {
+        fn drop(&mut self) {
+            let Some(thread) = self.thread.take() else {
+                return;
+            };
+            // The runner alone: it is in this test's process group.
+            if let Some(id) = recorded(&self.wd, "runner").and_then(|r| r.id()) {
+                crate::procs::signal_if_same(&id, rustix::process::Signal::KILL);
+            }
+            kill_recorded_codex(&self.wd);
+            let _ = thread.join();
+        }
+    }
+
+    /// The worker folder `requester_parent_child` passes on; unset in an ordinary run.
+    #[cfg(feature = "testing")]
+    const REQUESTER_PARENT: &str = "LEADHAND_SHELL_TEST_REQUESTER_PARENT";
+    /// The worker folder `requesting_child` cancels the dispatch of; unset in an ordinary run.
+    #[cfg(feature = "testing")]
+    const REQUESTER_WD: &str = "LEADHAND_SHELL_TEST_REQUESTER_WD";
+
+    /// Not a test of its own: the process `requester` starts (this test binary, running this
+    /// test alone). It says it is ready, then runs `requesting_child` on the worker folder it
+    /// was given, sharing its stdin and stdout, and waits for it; it says when that has ended,
+    /// then waits for its stdin to close. Does nothing in an ordinary run.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn requester_parent_child() {
+        let Some(wd) = std::env::var_os(REQUESTER_PARENT) else {
+            return;
+        };
+        // On a line of its own: libtest has printed `test <name> ... ` without a newline.
+        println!("\nparent ready");
+        let _ = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "dispatch::shell::tests::requesting_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_remove(REQUESTER_PARENT)
+            .env(REQUESTER_WD, wd)
+            .stderr(Stdio::null())
+            .status();
+        println!("\nchild ended");
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+    }
+
+    /// Not a test of its own: `requester_parent_child`'s child (this test binary again). It
+    /// says it is ready, with its pid; waits for a line on its stdin (and ends, cancelling
+    /// nothing, if its stdin closes first); cancels the dispatch in the worker folder
+    /// `REQUESTER_WD`, as `stop-dispatch` does; and prints what the cancel returned
+    /// (`answer_of`). Does nothing in an ordinary run.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn requesting_child() {
+        use super::super::cancel::{CANCEL_TIMEOUT, cancel};
+        let Some(wd) = std::env::var_os(REQUESTER_WD) else {
+            return;
+        };
+        println!("\nrequester ready {}", std::process::id());
+        if std::io::stdin().read_line(&mut String::new()).unwrap_or(0) == 0 {
+            return;
+        }
+        let answer = match cancel(Path::new(&wd), CANCEL_TIMEOUT) {
+            Ok(r) => answer_of(&r),
+            Err(e) => format!("error {e}"),
+        };
+        println!("\nanswer {answer}");
+    }
+
+    /// What `requesting_child` prints of the result its cancel returned.
+    #[cfg(feature = "testing")]
+    fn answer_of(r: &DispatchResult) -> String {
+        format!("{:?} {:?} {:?}", r.status, r.exit_reason, r.cancel_token)
+    }
+
+    /// A requester with a tagged parent outside Codex's tree, as `stop-dispatch` run from a
+    /// tool shell that has left it is: the parent (`requester_parent_child`, in a session of
+    /// its own) and its child (`requesting_child`) both carry `tag`, and the child cancels the
+    /// dispatch in `wd` once released. Returned once both have said they are ready: they run
+    /// then, past their `exec`, so a sweep sees their environments.
+    #[cfg(feature = "testing")]
+    struct Requester {
+        parent: Kid,
+        child: i32,
+        _kill_child: KillOnDrop,
+        out: std::io::BufReader<std::process::ChildStdout>,
+    }
+
+    #[cfg(feature = "testing")]
+    fn requester(wd: &Path, tag: &str) -> Requester {
+        use std::io::BufRead;
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "dispatch::shell::tests::requester_parent_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(REQUESTER_PARENT, wd)
+        .env(crate::dispatch::TAG_VAR, tag)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        detach_session(&mut cmd);
+        let mut parent = Kid(cmd.spawn().unwrap());
+        let mut out = std::io::BufReader::new(parent.0.stdout.take().unwrap());
+        let mut ready = |what: &str| -> String {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = out.read_line(&mut line).unwrap();
+                assert!(read > 0, "the requester ended before {what}");
+                if let Some(rest) = line.trim().strip_prefix(what) {
+                    return rest.trim().to_string();
+                }
+            }
+        };
+        ready("parent ready");
+        let child: i32 = ready("requester ready").parse().unwrap();
+        let id = crate::procs::identify(child).expect("the requester is alive");
+        Requester {
+            parent,
+            child,
+            _kill_child: KillOnDrop(id),
+            out,
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    impl Requester {
+        /// Lets the child make its cancel.
+        fn release(&mut self) {
+            use std::io::Write;
+            let stdin = self.parent.0.stdin.as_mut().unwrap();
+            assert!(
+                writeln!(stdin, "cancel").is_ok(),
+                "the requester ended before it was released"
+            );
+        }
+
+        /// What the child's cancel returned (`answer_of`, or `error …`); `None` when the child
+        /// ended without saying.
+        fn answer(&mut self) -> Option<String> {
+            use std::io::BufRead;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if self.out.read_line(&mut line).unwrap_or(0) == 0 || line.trim() == "child ended" {
+                    return None;
+                }
+                if let Some(answer) = line.trim().strip_prefix("answer ") {
+                    return Some(answer.to_string());
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_cancel_through_a_live_runner_leaves_the_requesters_chain() {
+        // D2 in the runner (Q6): a live runner carries out a cancel itself, so its own parent
+        // chain is not the requester's. It also leaves out the process that asked (the cancel
+        // file's `by_pid`) and that process's parent chain, read at each sweep, and names them
+        // in `tag_refused`; a tagged process outside that chain is stopped.
+        let w = World::new();
+        w.write_request(&w.request());
+        let tag = format!("{}:d1:1", w.run_id);
+        let scenario = w.root.join("runs on.jsonl");
+        fs::write(&scenario, RUNS_ON).unwrap();
+        let runner = Background::start(&w.wd, w.env_with(&scenario));
+        let codex = runner.live_codex();
+        assert_eq!(recorded_tag(&w.wd), Some(tag.clone()));
+        let mut sibling = tagged_kid(&tag);
+        let mut asking = requester(&w.wd, &tag);
+        // Codex is recorded alive, and the sibling, the parent and the requester are each past
+        // their `exec`: only now may the cancel go.
+        asking.release();
+        let answer = asking.answer();
+        let out = runner.finish();
+        assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
+        assert!(
+            asking.parent.running(),
+            "the requester's tagged parent was stopped"
+        );
+        assert!(
+            sibling.ends(),
+            "a tagged process outside the requester's chain outlived the cancel"
+        );
+        assert!(!codex.alive(), "Codex outlived the cancel");
+        let r = w.result().expect("result.json");
+        assert_eq!(r.exit_reason, ExitReason::Cancelled);
+        assert!(r.cancel_token.is_some(), "{r:?}");
+        assert_eq!(
+            answer,
+            Some(answer_of(&r)),
+            "the requester's cancel did not return the dispatch's result"
+        );
+        // The runner's last snapshot was taken while the requester still waited for the
+        // result, so it names both.
+        let mut chain = vec![asking.parent.pid(), asking.child];
+        chain.sort_unstable();
+        assert_eq!(
+            procs_field(&w.wd, "tag_refused"),
+            Some(serde_json::json!(chain))
         );
     }
 
