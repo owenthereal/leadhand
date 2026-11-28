@@ -467,6 +467,7 @@ mod reconcile {
 
     /// The result the reconciliation records for a dead worker is marked `reconciled`; one the
     /// supervisor records is not.
+    /// Marked, since it was read from what a dead worker left; a finished runner's is its own.
     #[test]
     fn test_a_result_the_reconciliation_records_is_marked_reconciled() {
         let mut w = session_world(&[card(1)]);
@@ -774,6 +775,7 @@ mod codex {
         let charge_id = format!("{did}:claude:{worker}");
         let res = one(w.events("result_recorded"));
         assert_json_eq!(res["charge_ids"], ja![charge_id.as_str()], "{res}");
+        // Not `reconciled`: the runner finished, so it is recorded as `record result` would.
         assert!(res.get("reconciled").is_none(), "{res}");
         let ids = field(&w.charges(), "charge_id");
         assert!(json_in(&charge_id, &ids), "{ids}");

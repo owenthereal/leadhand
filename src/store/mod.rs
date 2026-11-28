@@ -59,7 +59,9 @@ pub(crate) fn temp_name(name: &OsStr) -> OsString {
     out
 }
 
-/// How many fresh temporary names a writer tries before giving up.
+/// The bound on a writer's fresh temporary names: `safedir` and `store::atomic` try one more
+/// than `TEMP_TRIES` (the first name, then a retry on each of `TEMP_TRIES` clashes), and
+/// `git::preserve`'s scratch index tries `TEMP_TRIES`.
 pub(crate) const TEMP_TRIES: u32 = 100;
 
 /// The directory holding `file`: `.` for a bare name, as Python's `Path.parent`.

@@ -34,7 +34,7 @@ struct ProcsFile {
 }
 
 /// The pids whose environment the last tag sweep could not read, or `unsupported` where the
-/// process table could not be read at all.
+/// process table could not be read at all or the environment reader failed its self-check.
 #[derive(Clone, Debug, PartialEq)]
 enum Unreadable {
     Pids(Vec<i32>),
@@ -178,7 +178,8 @@ impl Tracker {
     }
 
     /// `find_tagged`: every live process carrying the dispatch tag. Processes whose
-    /// environment cannot be read (or a platform where none can) are noted in `procs.json`.
+    /// environment cannot be read (or a platform where none can, or an environment reader
+    /// that fails its self-check) are noted in `procs.json`.
     pub fn find_tagged(&mut self) {
         let Some(tag) = &self.tag else {
             return;
