@@ -845,6 +845,15 @@ mod tests {
         for name in [RUNNER, RESULT] {
             assert!(wd.join(name).exists(), "{name}");
         }
+        // The error is the failed move itself, of runner.json (the first generation file
+        // there), not a step before the moves.
+        assert_eq!(
+            moved.unwrap_err().message,
+            format!(
+                "[Errno 13] Permission denied: '{}'",
+                wd.join(RUNNER).display()
+            )
+        );
     }
 
     #[test]
