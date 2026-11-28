@@ -605,4 +605,18 @@ mod tests {
             Some(PathBuf::from("/r/.worktrees/2026-01-02-retry--base"))
         );
     }
+
+    #[test]
+    fn base_worktree_path_does_not_take_a_leading_double_slash_workspace_for_a_worktree() {
+        // pathlib keeps a leading `//`, so `//r/.worktrees` is not `/r/.worktrees`.
+        let meta = RunMeta {
+            repo: Some("/r".into()),
+            workspace: Some(Some("//r/.worktrees/retry".into())),
+            ..RunMeta::default()
+        };
+        assert_eq!(
+            base_worktree_path(Path::new("/docs/runs/2026-01-02-retry"), &meta),
+            Some(PathBuf::from("/r/.worktrees/2026-01-02-retry--base"))
+        );
+    }
 }
