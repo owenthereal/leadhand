@@ -111,10 +111,12 @@ pub fn started_before(a: &str, b: &str) -> Option<bool> {
     }
 }
 
-/// `pid`'s parent, its parent, and so on, nearest first, read from the live process table;
-/// `pid` itself is left out. The chain ends at pid 1 (included), before a parent of 0, at a
-/// pid already in it, or at a process that is gone; it is empty for pid 1, a pid of 0 or
-/// less, or a pid that is gone.
+/// `pid`'s parent, its parent, and so on, nearest first, read from the process table; `pid`
+/// itself is left out. The walk ends as `ancestors_with` describes; here a pid has no parent
+/// when the table has no entry for it. A zombie still has an entry, so it is walked through:
+/// its parent is the live process that will reap it. The table is read one step at a time, so
+/// a process that leaves the table mid-walk ends the chain there, and a pid reused mid-walk
+/// can bend it.
 pub fn ancestors(pid: i32) -> Vec<i32> {
     ancestors_with(pid, |p| sys::proc_info(p).map(|i| i.ppid))
 }
@@ -710,6 +712,8 @@ pub(crate) mod tests {
         assert_eq!(started_before("ticks:9", "ticks:10"), Some(true));
         assert_eq!(started_before("ticks:10", "ticks:9"), Some(false));
         assert_eq!(started_before("ticks:0", "ticks:1"), Some(true));
+        // Leading zeros parse.
+        assert_eq!(started_before("ticks:05", "ticks:6"), Some(true));
         // The largest u64 still parses.
         assert_eq!(
             started_before("ticks:18446744073709551614", "ticks:18446744073709551615"),
@@ -856,5 +860,19 @@ pub(crate) mod tests {
         assert!(!chain.contains(&me()));
         assert_eq!(ancestors(0), Vec::<i32>::new());
         assert_eq!(ancestors((1 << 22) + 12345), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn ancestors_walk_through_a_zombie() {
+        let mut child = sleeper(false);
+        let pid = child.pid();
+        child.0.kill().unwrap();
+        assert!(
+            eventually(|| sys::proc_info(pid).is_some_and(|i| i.zombie)),
+            "killed and not reaped: in the table as a zombie"
+        );
+        // Its parent, this process, will reap it: a real ancestor still.
+        assert_eq!(ancestors(pid).first(), Some(&me()));
+        child.0.wait().unwrap();
     }
 }
