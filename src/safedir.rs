@@ -448,6 +448,12 @@ mod tests {
             wrote.is_err(),
             "a writer whose every temporary name clashed did not give up"
         );
+        // It gave up on a clash, not on some other error.
+        let message = wrote.unwrap_err().message;
+        assert!(
+            message.starts_with("[Errno 17] File exists: '"),
+            "{message}"
+        );
         assert!(
             !tmp.path().join("brief.md").exists(),
             "brief.md was written"
