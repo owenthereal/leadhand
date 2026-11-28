@@ -751,11 +751,18 @@ impl World {
         same_process(rec.pid, rec.start.as_deref())
     }
 
+    /// Waits (at most `WAIT`, then fails naming the pid) until nothing of the process `rec`
+    /// names is left: it is gone or a zombie (`alive` false), and so is every thread of it
+    /// (`thread_left`). A process whose main thread has exited reads as a zombie while another
+    /// of its threads still runs and keeps its descriptors open, an inherited run.lock's
+    /// among them.
     #[track_caller]
     pub fn wait_gone(&self, rec: &Start) {
-        wait_for(&format!("pid {} to exit", rec.pid), None, || {
-            (!World::alive(rec)).then_some(())
-        });
+        wait_for(
+            &format!("pid {} and every thread of it to exit", rec.pid),
+            None,
+            || (!World::alive(rec) && !thread_left(rec)).then_some(()),
+        );
     }
 
     #[track_caller]
@@ -833,6 +840,54 @@ impl Drop for World {
         self.held.clear(); // the hold cleanups, registered after the world's, run first
         self.cleanup();
     }
+}
+
+/// Whether a thread of the process `rec` names is still alive, though the process may read
+/// as a zombie: on Linux `/proc/<pid>/stat` shows the main thread's state, `Z` once that
+/// thread has exited, while another thread (the fake `claude`'s signal thread, say) still
+/// runs and holds the descriptor table they share. A thread is alive until its own
+/// `/proc/<pid>/task/<tid>/stat` reads `Z` or `X`, or it is gone from the list. Before it
+/// is marked so, the last thread to exit has closed the table and run the final release of
+/// each file, which drops a flock on it. The pid must still have the start time `rec` was
+/// logged with: a pid that is gone, or another process's, has no thread of it left, since a
+/// process is reaped only once all its threads are dead.
+#[cfg(target_os = "linux")]
+fn thread_left(rec: &Start) -> bool {
+    let pid = rec.pid;
+    let Some(main) = stat_fields(&format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    if main.get(19).map(|ticks| format!("ticks:{ticks}")) != rec.start {
+        return false;
+    }
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    tasks.flatten().any(|task| {
+        let path = format!(
+            "/proc/{pid}/task/{}/stat",
+            task.file_name().to_string_lossy()
+        );
+        stat_fields(&path)
+            .is_some_and(|f| !matches!(f.first().map(String::as_str), Some("Z" | "X")))
+    })
+}
+
+/// Never outside Linux: macOS frees a process's descriptors when its last thread exits,
+/// before it becomes a zombie, so a process `World::alive` counts gone has no thread left.
+#[cfg(not(target_os = "linux"))]
+fn thread_left(_rec: &Start) -> bool {
+    false
+}
+
+/// The fields of a `/proc` stat line after the command name, which may hold spaces and
+/// parentheses, so they are read after its last `)`; None when the line cannot be read.
+#[cfg(target_os = "linux")]
+fn stat_fields(path: &str) -> Option<Vec<String>> {
+    let raw = fs::read(path).ok()?;
+    let close = raw.iter().rposition(|&b| b == b')')?;
+    let rest = String::from_utf8_lossy(raw.get(close + 1..)?).into_owned();
+    Some(rest.split_whitespace().map(str::to_owned).collect())
 }
 
 /// The run's holder.json, read (`read_json(run_paths(run_dir).holder)`).
