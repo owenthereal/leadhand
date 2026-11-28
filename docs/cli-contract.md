@@ -155,6 +155,11 @@ Other lines:
 - **A failed `status.json` write.** `next` and `record` rewrite status.json at every
   checkpoint. When that fails, they print `leadhand: could not write status.json: <error>` on
   stderr and carry on. A contract test reads this line.
+- **A failed self-check of the process-environment reader.** When a tag sweep finds that the
+  reader fails its self-check, the process prints, once, on stderr:
+  `leadhand: the process-environment reader failed its self-check; tag sweeps are skipped`,
+  and carries on without the sweep. `dispatch`, `stop-dispatch`, `next` and `record` can
+  print it; the runner's goes to `runner.err`.
 - **Briefs are contract output** (S1-R10). Their text lines carry the card's fields and the
   settings that shape the work, so a field or setting a brief renders is asserted there.
   Briefs are written to `<ws>/.leadhand/<card or run>/<dispatch id>/brief.md` and copied to the
@@ -234,14 +239,14 @@ Configuration sources, merged in this order: the preset, the user file, then the
 | `spawn.json` | `dispatch` | JSON `{pid, start, at}`: the runner it spawned. `start` uses the process start-time format; `at` is epoch seconds. |
 | `runner.json` | runner | JSON: `runner` (`{pid, pgid, start}`), `codex` (`{pid, pgid, start}` or null), `generation`, `tag`, `started_wall`, `started_at`, and `launching` (`{at}`, plus `aborted: true` when the launch was abandoned). |
 | `heartbeat` | runner | An empty file, touched every second (wall clock). It is stale after 60 s. |
-| `procs.json` | runner | JSON `{descendants: [{pid, pgid, start}]}`, plus `tag_unreadable` when the last tag sweep could not read some environments: their pids, or the string `"unsupported"` when the process table could not be read or the environment reader failed its self-check; and `tag_refused`: the pids the last tag sweep matched and left out, because they started before the runner or are on a protected parent chain (sorted, and only when there were any). |
+| `procs.json` | runner; once the runner is gone, also a cancel, recovery and a look | JSON `{descendants: [{pid, pgid, start}]}`, plus `tag_unreadable` when the last tag sweep could not read some environments: their pids, or the string `"unsupported"` when the process table could not be read or the environment reader failed its self-check; and `tag_refused`: the pids the last tag sweep matched and left out, because they started before the runner or are on a protected parent chain (sorted, and only when there were any). `tag_refused` names what the sweep did not add, not what was left running: a pid listed there can still be stopped through a record, its own or its process group leader's. When a requester inside Codex's tree asks for the stop, it, its shell and Codex are listed, and Codex and whatever a snapshot recorded are stopped all the same. A look (`dispatch` or recovery deciding who owns the dispatch, or a stop of strays before it stops anything) changes `tag_refused` alone. |
 | `stream.jsonl` | Codex (`--json` stdout) | Codex's own events. |
 | `codex.stderr` | Codex | Text. |
 | `last-message.md` | Codex (`-o`) | The reply. |
 | `reply.raw.md` | runner | The reply, kept when it has no parseable status line. |
 | `untracked.json` | runner | JSON `{at, paths}`, plus `error`: the untracked files when the first runner launched Codex. They are never committed as the worker's (I3). |
 | `commit.json` | runner | JSON `{at, branch, head_before}`: the commit intent. |
-| `cancel` | `stop-dispatch`, `next` | JSON `{requested_at, by_pid, token, deadline_wall}`. Its existence is the request. |
+| `cancel` | `stop-dispatch`, `next`, `dispatch` | JSON `{requested_at, by_pid, token, deadline_wall}`. Its existence is the request. `by_pid` also decides whose parent chain a live runner's tag sweep protects: that process's, the process included. It has no start time, so a reused pid protects another process's chain. |
 | `stopping.json` | runner | JSON `{reason, at}`: the runner's acknowledgement. `reason` is a stop reason or `finished`. |
 | `result.json` | runner (written last) | JSON. See below. |
 | `owner.lock`, `runner.lock`, `finalize.lock` | `dispatch`, `stop-dispatch` and the runner | Lock files (see "Locks"). |
@@ -581,7 +586,7 @@ existed a Rust process and a Python process excluded each other.
 | `<run>/state.lock` | exclusive, blocking | Around every JSONL append and tail repair, every read, and every read-compute-append sequence. It is re-entrant within a process. |
 | `<run>/run.lock` | exclusive, non-blocking | By `run`, for the supervisor's whole life. See below. |
 | `<docs_dir>/runs.md.lock` | exclusive, blocking | Around the read-modify-replace of `runs.md`. |
-| `workers/<id>/owner.lock` | exclusive, non-blocking with retries | Around each ownership decision (inspect, cancel, supersede, spawn) and each cancel. Never while waiting for a runner. |
+| `workers/<id>/owner.lock` | exclusive, non-blocking with retries | Around each ownership decision (inspect, cancel, supersede, spawn), each cancel, and each look's record of what its tag sweep left out (`procs.json`'s `tag_refused`). Never while waiting for a runner. Recovery (its look at a runner, and its stop of strays) takes it for that record alone and waits for it at most 2 s; if it is still busy then, the look records nothing. |
 | `workers/<id>/runner.lock` | exclusive, non-blocking (2 s of retries) | By a runner for its whole life. A held lock means a live runner, whatever its recorded pid says. Others probe it with a non-blocking lock and unlock at once. |
 | `workers/<id>/finalize.lock` | exclusive, blocking | Around finalizing a dispatch: classify, charge, attempt, `result.json`. |
 | `$LEADHAND_CRASH_COUNTER` | exclusive, blocking | Testing only: around the crash counter's update. |

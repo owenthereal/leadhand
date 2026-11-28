@@ -167,20 +167,28 @@ Codex workers and the runner:
     This covers what the floor does not: a supervisor relaunched after the runner started,
     and its terminal.
 
-  One behaviour changes: `leadhand stop-dispatch` run from a tool shell of the dispatch it
-  stops no longer has the tagged shells above it added by the sweep, whether the runner is
-  alive or gone. Codex is still stopped from its record, and while Codex is alive its tree
-  snapshot still records its descendants (those shells among them), so in the usual case
-  they are stopped all the same; a requester whose shell has left Codex's tree is no longer
-  found. A sweep that only looks (deciding who owns the dispatch, in `dispatch` and in
-  recovery, and the first look of the stop of strays after a relaunch) never adds what it
-  found to `procs.json`: it sets `tag_refused` alone, an empty list clearing a stale one, and
-  keeps every other field as the file holds it. It does so under the worker folder's
-  `owner.lock`, held from its check through its write, and only while `runner.json` still
-  names the generation it swept for and no runner is alive, so a replacement generation's
-  file is never overwritten. A look whose caller does not hold the lock waits at most 2 s for
-  it; if it is still busy, another leadhand process is handling the dispatch, and the look
-  records nothing. A record that cannot be written is not an error.
+  Two behaviours change. First, `leadhand stop-dispatch` run from a tool shell of the
+  dispatch it stops no longer has the tagged shells above it added by the sweep, whether the
+  runner is alive or gone. Codex is still stopped from its record, and so is each shell a
+  snapshot recorded: while Codex is alive its tree snapshot records its descendants (those
+  shells among them), and a recorded process stays a target for as long as it is alive, even
+  after it leaves Codex's tree, in the runner and, through `procs.json`'s `descendants`, in a
+  later stop. So in the usual case they are stopped all the same; only a requester whose
+  shell left Codex's tree before any snapshot recorded it is no longer found. Second, a
+  dispatch whose only live process is one the sweep left out now counts as dead, not
+  orphaned: unless a stop was asked for, `dispatch` replaces it without cancelling it first
+  (or, when the runner was the one that `dispatch` started, reports that the runner exited
+  without a result), and recovery's `reconciled` event says `runner: "dead"`. A sweep that
+  only looks (deciding who owns the dispatch, in `dispatch` and in recovery, and the first
+  look of the stop of strays after a relaunch) never adds what it found to `procs.json`: it
+  sets `tag_refused` alone, an empty list clearing a stale one (a look whose sweep could not
+  run leaves the recorded list as it is), and keeps every other field as the file holds it.
+  It does so under the worker folder's `owner.lock`, held from its check through its write,
+  and only while `runner.json` still names the generation it swept for and no runner is
+  alive, so a replacement generation's file is never overwritten. A look whose caller does
+  not hold the lock waits at most 2 s for it; if it is still busy, another leadhand process
+  is handling the dispatch, and the look records nothing. A record that cannot be written is
+  not an error.
 - The thread ID is in `thread.started.thread_id`. `codex exec` accepts options before or
   after `resume` and after the thread ID, and `-m` and `-c` are accepted with `resume`.
   Resumed turns ran on the requested model and effort, which were also the thread's original
@@ -373,8 +381,11 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   process-tree snapshot, and can outlive "stopped". So can a tagged process the sweep leaves
   out (`tag_refused`): one that started before the runner and later `exec`s with the tag;
   one that started after a backwards step of the wall clock on macOS, whose start times are
-  wall-clock times; and a tagged shell above the process that asked for the stop, once it has
-  left Codex's tree.
+  wall-clock times; a tagged shell above the process that asked for the stop, when it left
+  Codex's tree before any snapshot recorded it; and, since the `cancel` file's `by_pid` has
+  no start time, a true stray that is another process now holding that pid, or on its parent
+  chain: once the pid is reused, the live runner's sweeps protect that chain in the
+  requester's place.
 - The tagged-process sweep on macOS (R51, P10, P14; found while converting the tests to Rust): the
   macOS process table does not show the environment of SIP-protected platform binaries such
   as `/bin/sh`, `/bin/zsh` and `/bin/bash`, so the sweep for `LEADHAND_DISPATCH_TAG` cannot
