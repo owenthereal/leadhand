@@ -48,7 +48,8 @@ pub struct ProcInfo {
     pub ppid: i32,
     pub pgid: i32,
     /// An opaque start time, byte-identical to the Python `procs` module's: `"<sec>.<usec:06>"` on
-    /// macOS, `"ticks:<field 22 of /proc/<pid>/stat>"` on Linux. Only ever compared for equality.
+    /// macOS, `"ticks:<field 22 of /proc/<pid>/stat>"` on Linux. A process's identity is still
+    /// decided by equality alone; `procs::started_before` orders two starts of one format.
     pub start: String,
     /// Exited and not yet reaped: it cannot run or write anything, so it counts as gone.
     pub zombie: bool,
