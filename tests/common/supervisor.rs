@@ -1851,14 +1851,16 @@ impl Drop for FakeSupervisor {
 }
 
 /// Whether the crash point `env` arms has fired with a group kill that reaches this process:
-/// LEADHAND_CRASH_AT names a point, LEADHAND_CRASH_KILL_PGID names this process's group (or
-/// 0), and LEADHAND_CRASH_COUNTER, when set, has counted past LEADHAND_CRASH_SKIP.
+/// LEADHAND_CRASH_AT names a point, LEADHAND_CRASH_KILL_PGID names this process's group, and
+/// LEADHAND_CRASH_COUNTER, when set, has counted past LEADHAND_CRASH_SKIP. A
+/// LEADHAND_CRASH_KILL_PGID of 0 does not count: it names each crashing process's own group,
+/// which for a runner is not this one.
 fn crash_killed_this_group(env: &Env) -> bool {
     let set = |key: &str| env.get(key).filter(|v| !v.is_empty());
     let number = |key: &str| set(key).and_then(|v| v.to_str()?.trim().parse::<i64>().ok());
     let own = i64::from(getpgrp().as_raw_pid());
     if set("LEADHAND_CRASH_AT").is_none()
-        || !number("LEADHAND_CRASH_KILL_PGID").is_some_and(|g| g == 0 || g == own)
+        || !number("LEADHAND_CRASH_KILL_PGID").is_some_and(|g| g == own)
     {
         return false;
     }
