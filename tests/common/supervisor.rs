@@ -1724,12 +1724,13 @@ impl FakeSupervisor {
             && out.code == -Signal::KILL.as_raw()
             && crash_killed_this_group(&self.env)
         {
-            // The armed crash point fired and SIGKILLed this drive's group (the command's own
-            // crash point, or a runner's), so the command died of it. The kernel hands a
-            // process's SIGKILL to one of its threads and the others run on until that thread
-            // takes it: this thread can see the command dead before this process's own
-            // SIGKILL, already sent, lands. Wait for it rather than report the command's
-            // death first, as `crash_point` waits after its own group kill.
+            // The command died of SIGKILL, and the world's crash arming says its point has
+            // SIGKILLed this drive's group (the command's own crash point, or a runner's). On
+            // macOS the kernel hands a process's SIGKILL to one of its threads and the others
+            // run on until that thread takes it: this thread can see the command dead before
+            // this process's own SIGKILL, already sent, lands. Wait for it rather than report
+            // the command's death first, as `crash_point` waits after its own group kill. If
+            // it never lands, the command's death is reported as before.
             thread::sleep(Duration::from_secs(10));
         }
         out
@@ -1850,9 +1851,10 @@ impl Drop for FakeSupervisor {
     }
 }
 
-/// Whether the crash point `env` arms has fired with a group kill that reaches this process:
+/// Whether the crash arming in `env` says its point has SIGKILLed this process's group:
 /// LEADHAND_CRASH_AT names a point, LEADHAND_CRASH_KILL_PGID names this process's group, and
-/// LEADHAND_CRASH_COUNTER, when set, has counted past LEADHAND_CRASH_SKIP. A
+/// LEADHAND_CRASH_COUNTER, when set, has counted past LEADHAND_CRASH_SKIP. With no counter
+/// the point fires at its first pass and nothing records it, so the arming alone counts. A
 /// LEADHAND_CRASH_KILL_PGID of 0 does not count: it names each crashing process's own group,
 /// which for a runner is not this one.
 fn crash_killed_this_group(env: &Env) -> bool {
