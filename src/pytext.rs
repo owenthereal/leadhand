@@ -99,6 +99,9 @@ pub fn py_splitlines_bytes(s: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let (mut start, mut i) = (0, 0);
     while i < s.len() {
+        // Every round moves `i` forward. One that didn't would push the same line for ever,
+        // so a build with debug assertions stops at the end of that round instead.
+        let before = i;
         let end = match &s[i..] {
             [b'\r', b'\n', ..] => 2,
             [b'\n' | b'\r' | 0x0b | 0x0c | 0x1c | 0x1d | 0x1e, ..] => 1,
@@ -108,11 +111,13 @@ pub fn py_splitlines_bytes(s: &[u8]) -> Vec<&[u8]> {
         };
         if end == 0 {
             i += 1;
+            debug_assert!(i > before, "py_splitlines_bytes made no progress");
             continue;
         }
         out.push(&s[start..i]);
         i += end;
         start = i;
+        debug_assert!(i > before, "py_splitlines_bytes made no progress");
     }
     if start < s.len() {
         out.push(&s[start..]);
@@ -618,6 +623,23 @@ pub(crate) mod tests {
         for (case, want) in cases.iter().zip(theirs) {
             let ours: Vec<String> = py_splitlines_bytes(case).iter().map(|l| hex(l)).collect();
             assert_eq!(ours, want, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn splitlines_of_os_bytes_at_the_loop_edges() {
+        // Bytes that end partway into a multi-byte line end, nothing at all, and nothing but a
+        // line end: Python's split of the same OS text, and no round of the loop that fails to
+        // advance.
+        let cases: [(&[u8], &[&[u8]]); 5] = [
+            (b"a\xc2", &[b"a\xc2"]),
+            (b"a\xe2\x80", &[b"a\xe2\x80"]),
+            (b"", &[]),
+            (b"\r", &[b""]),
+            (b"\r\n", &[b""]),
+        ];
+        for (case, want) in cases {
+            assert_eq!(py_splitlines_bytes(case), want, "{case:?}");
         }
     }
 

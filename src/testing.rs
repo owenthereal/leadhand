@@ -34,11 +34,6 @@ fn process_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
-/// True when the test hooks are honoured: a `testing` build with `LEADHAND_TESTING=1`.
-pub fn enabled() -> bool {
-    enabled_in(&process_env)
-}
-
 /// The time, shifted by `LEADHAND_TEST_CLOCK_OFFSET` seconds.
 pub fn now() -> SystemTime {
     now_in(&process_env).unwrap_or_else(|e| fail_loudly(e))
