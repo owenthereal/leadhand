@@ -2,10 +2,10 @@
 //!
 //! A process's identity is (pid, start time): a pid alone can be reused, so code that
 //! signals a recorded process first checks that the pid still has the start time it was
-//! recorded with. The start time is opaque, only ever compared for equality, and
-//! byte-identical to the Python `procs` module's, so a Rust process and a Python process can verify
-//! each other's recorded identities. Zombies (exited, not yet reaped) count as gone: they cannot
-//! run or write anything.
+//! recorded with. The start time is opaque, compared for equality as an identity (only
+//! `started_before` orders two of them), and byte-identical to the Python `procs` module's,
+//! so a Rust process and a Python process can verify each other's recorded identities.
+//! Zombies (exited, not yet reaped) count as gone: they cannot run or write anything.
 
 use std::collections::{HashMap, HashSet};
 
@@ -65,18 +65,126 @@ pub fn descendants(root: i32) -> Vec<ProcInfo> {
     out
 }
 
+/// A start time of one of the two forms `ProcInfo::start` takes, as numbers to compare.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum StartTime {
+    /// Linux: `ticks:<n>`, clock ticks since boot.
+    Ticks(u64),
+    /// macOS: `<sec>.<usec>`, seconds and microseconds since the epoch.
+    Micros(u64, u64),
+}
+
+/// `s` as a u64 when it is one or more plain ASCII digits, nothing else (no sign, no space).
+fn plain_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+impl StartTime {
+    fn parse(s: &str) -> Option<StartTime> {
+        if let Some(ticks) = s.strip_prefix("ticks:") {
+            return plain_u64(ticks).map(StartTime::Ticks);
+        }
+        let (sec, usec) = s.split_once('.')?;
+        if usec.len() != 6 {
+            return None;
+        }
+        Some(StartTime::Micros(plain_u64(sec)?, plain_u64(usec)?))
+    }
+}
+
+/// Whether start time `a` is strictly earlier than start time `b`: `Some(false)` when they are
+/// equal or `b` is earlier, `None` when they cannot be ordered. Each must be exactly one of
+/// `ProcInfo::start`'s two forms, and both the same one: `ticks:<n>` (Linux), compared by `n`,
+/// or `<sec>.<usec>` with exactly six digits after the point (macOS), compared by seconds and
+/// then microseconds. Every number is one or more plain ASCII digits (leading zeros allowed)
+/// that fits in a u64: no sign, no space, no empty part, nothing before or after. Anything else
+/// (`"gone"`, `""`, `"1.5"`, a number too large) does not parse, and neither does a pair of the
+/// two forms. So `started_before(s, s)` is `Some(false)` exactly when `s` parses.
+pub fn started_before(a: &str, b: &str) -> Option<bool> {
+    match (StartTime::parse(a)?, StartTime::parse(b)?) {
+        (a @ StartTime::Ticks(_), b @ StartTime::Ticks(_))
+        | (a @ StartTime::Micros(..), b @ StartTime::Micros(..)) => Some(a < b),
+        _ => None,
+    }
+}
+
+/// `pid`'s parent, its parent, and so on, nearest first, read from the process table; `pid`
+/// itself is left out. The walk ends as `ancestors_with` describes; here a pid has no parent
+/// when the table has no entry for it. A zombie still has an entry, so it is walked through:
+/// its parent is the live process that will reap it. The table is read one step at a time, so
+/// a process that leaves the table mid-walk ends the chain there, and a pid reused mid-walk
+/// can bend it.
+pub fn ancestors(pid: i32) -> Vec<i32> {
+    ancestors_with(pid, |p| sys::proc_info(p).map(|i| i.ppid))
+}
+
+/// `ancestors`, with each process's parent from `parent_of` (`None`: no such process). The
+/// walk starts at `pid` and adds each parent in turn. It ends without adding the parent when
+/// `parent_of` gives `None`, when the parent is 0 (or less: no process), or when the parent is
+/// `pid` or already in the chain (a cycle, or a process its own parent); and it ends just after
+/// adding pid 1, whose parent is never asked. Pid 1 and a pid of 0 or less have no chain, and
+/// `parent_of` is not asked about them. Each round adds a pid not yet in the chain, so the walk
+/// always ends.
+fn ancestors_with(pid: i32, parent_of: impl Fn(i32) -> Option<i32>) -> Vec<i32> {
+    let mut chain = Vec::new();
+    let mut current = pid;
+    while current > 1 {
+        let Some(parent) = parent_of(current) else {
+            break;
+        };
+        if parent <= 0 || parent == pid || chain.contains(&parent) {
+            break;
+        }
+        chain.push(parent);
+        current = parent;
+    }
+    chain
+}
+
 /// An entry no environment can hold: an environment is a run of NUL-terminated entries, so a
 /// correct reader never finds one with a NUL in it. A reader that does would find anything.
 const IMPOSSIBLE_ENTRY: &[u8] = b"LEADHAND_TAG_SWEEP_CHECK=\0";
+
+/// Whether `answer`, the environment reader's answer for `IMPOSSIBLE_ENTRY` in this process's
+/// environment, is a failed self-check (`Some(true)`). The first failed one, by `said`, writes
+/// one line saying so to `err`; later ones write nothing. A write error is ignored.
+fn note_failed_self_check(
+    answer: Option<bool>,
+    err: &mut dyn std::io::Write,
+    said: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if answer != Some(true) {
+        return false;
+    }
+    if !said.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let _ = writeln!(
+            err,
+            "leadhand: the process-environment reader failed its self-check; tag sweeps are skipped"
+        );
+    }
+    true
+}
+
+/// Whether this process has said its environment reader failed the self-check.
+static SAID_FAILED_SELF_CHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// This user's live processes whose initial environment holds `entry` (`NAME=value`), and
 /// the pids of this user's live processes whose environment could not be read; never the
 /// calling process (`procs.tagged_processes`). `None` when the process table cannot be read,
 /// or when the environment reader finds `IMPOSSIBLE_ENTRY` in this process's environment: its
-/// answers cannot be trusted then, and a stop that swept on them could signal anything.
+/// answers cannot be trusted then, and a stop that swept on them could signal anything. That
+/// failure is said once per process on stderr (`note_failed_self_check`).
 pub fn tagged(entry: &str) -> Option<(Vec<ProcInfo>, Vec<i32>)> {
     let (me, uid) = (getpid().as_raw_pid(), getuid().as_raw());
-    if sys::env_has(me, IMPOSSIBLE_ENTRY) == Some(true) {
+    if note_failed_self_check(
+        sys::env_has(me, IMPOSSIBLE_ENTRY),
+        &mut std::io::stderr(),
+        &SAID_FAILED_SELF_CHECK,
+    ) {
         return None;
     }
     let (mut found, mut unreadable) = (Vec::new(), Vec::new());
@@ -568,6 +676,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_failed_self_check_says_so_once() {
+        let said = std::sync::atomic::AtomicBool::new(false);
+        let mut err = Vec::new();
+        assert!(note_failed_self_check(Some(true), &mut err, &said));
+        assert!(note_failed_self_check(Some(true), &mut err, &said));
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "leadhand: the process-environment reader failed its self-check; tag sweeps are skipped\n"
+        );
+        for answer in [Some(false), None] {
+            let said = std::sync::atomic::AtomicBool::new(false);
+            let mut err = Vec::new();
+            assert!(!note_failed_self_check(answer, &mut err, &said));
+            assert!(err.is_empty());
+        }
+    }
+
+    #[test]
     fn signal_group_if_same_needs_a_live_matching_leader() {
         let mut kid = sleeper(true);
         let pid = kid.pid();
@@ -619,5 +745,181 @@ pub(crate) mod tests {
         assert!(signal_if_same(&id, Signal::TERM));
         assert_eq!(kid.0.wait().unwrap().signal(), Some(Signal::TERM.as_raw()));
         assert!(!signal_if_same(&id, Signal::TERM), "gone");
+    }
+
+    // ----------------------------------------------------------------------
+    // Ordering start times, and the parent chain
+
+    #[test]
+    fn started_before_orders_linux_ticks_by_value() {
+        assert_eq!(started_before("ticks:5", "ticks:6"), Some(true));
+        assert_eq!(started_before("ticks:6", "ticks:5"), Some(false));
+        assert_eq!(started_before("ticks:5", "ticks:5"), Some(false));
+        // By value, not by text: "ticks:10" sorts before "ticks:9" as a string.
+        assert_eq!(started_before("ticks:9", "ticks:10"), Some(true));
+        assert_eq!(started_before("ticks:10", "ticks:9"), Some(false));
+        assert_eq!(started_before("ticks:0", "ticks:1"), Some(true));
+        // Leading zeros parse.
+        assert_eq!(started_before("ticks:05", "ticks:6"), Some(true));
+        // The largest u64 still parses.
+        assert_eq!(
+            started_before("ticks:18446744073709551614", "ticks:18446744073709551615"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn started_before_orders_macos_seconds_then_microseconds() {
+        assert_eq!(
+            started_before("1700000000.000042", "1700000000.000043"),
+            Some(true)
+        );
+        assert_eq!(
+            started_before("1700000000.000043", "1700000000.000042"),
+            Some(false)
+        );
+        assert_eq!(
+            started_before("1700000000.000042", "1700000000.000042"),
+            Some(false)
+        );
+        // Seconds decide before microseconds, by value: "10.000000" sorts before "9.999999"
+        // as a string.
+        assert_eq!(started_before("9.999999", "10.000000"), Some(true));
+        assert_eq!(started_before("10.000000", "9.999999"), Some(false));
+        assert_eq!(started_before("1.999999", "2.000000"), Some(true));
+        assert_eq!(started_before("2.000000", "1.999999"), Some(false));
+        assert_eq!(started_before("0.000000", "0.000001"), Some(true));
+        assert_eq!(
+            started_before("18446744073709551614.999999", "18446744073709551615.000000"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn started_before_refuses_mixed_formats_and_anything_else() {
+        // The control: two well-formed starts of one format are ordered.
+        assert_eq!(started_before("1.500000", "1.600000"), Some(true));
+        assert_eq!(started_before("ticks:5", "1.000000"), None);
+        assert_eq!(started_before("1.000000", "ticks:5"), None);
+        assert_eq!(started_before("gone", "ticks:5"), None);
+        assert_eq!(started_before("", ""), None);
+        assert_eq!(started_before("1.5", "1.6"), None);
+        let malformed = [
+            "",
+            "gone",
+            "ticks:",
+            "ticks:+5",
+            "ticks:-5",
+            "ticks: 5",
+            " ticks:5",
+            "ticks:5 ",
+            "ticks:5x",
+            "ticks:0x5",
+            "TICKS:5",
+            "ticks5",
+            "ticks:\u{0665}",
+            "ticks:1.000000",
+            "ticks:18446744073709551616",
+            "1",
+            "1.",
+            ".000000",
+            "1.5",
+            "1.00000",
+            "1.0000000",
+            "+1.000000",
+            "-1.000000",
+            "1.+00000",
+            "1.-00000",
+            " 1.000000",
+            "1.000000 ",
+            "1. 00000",
+            "1,000000",
+            "1.000000.0",
+            "1.00000a",
+            "1.0000\u{0665}",
+            "18446744073709551616.000000",
+        ];
+        for bad in malformed {
+            for good in ["ticks:5", "1.000000"] {
+                assert_eq!(started_before(bad, good), None, "{bad:?} before {good:?}");
+                assert_eq!(started_before(good, bad), None, "{good:?} before {bad:?}");
+            }
+            assert_eq!(started_before(bad, bad), None, "{bad:?} before itself");
+        }
+    }
+
+    /// A process table as a parent lookup: each `(pid, ppid)` pair, and no entry for any other
+    /// pid.
+    fn table(pairs: &[(i32, i32)]) -> impl Fn(i32) -> Option<i32> {
+        let parents: HashMap<i32, i32> = pairs.iter().copied().collect();
+        move |pid| parents.get(&pid).copied()
+    }
+
+    #[test]
+    fn ancestors_with_walks_up_to_pid_1() {
+        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 1), (1, 0)])), [3, 1]);
+        // Pid 1 ends the chain once added, whatever the lookup gives as its parent.
+        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 1), (1, 5)])), [3, 1]);
+        assert_eq!(ancestors_with(7, table(&[(7, 1), (1, 7)])), [1]);
+        // Nearest first.
+        assert_eq!(
+            ancestors_with(9, table(&[(9, 8), (8, 4), (4, 2), (2, 1)])),
+            [8, 4, 2, 1]
+        );
+    }
+
+    #[test]
+    fn ancestors_with_ends_at_a_pid_already_in_the_chain() {
+        // A parent cycle ends the walk.
+        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 7)])), [3]);
+        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 4), (4, 3)])), [3, 4]);
+        assert_eq!(
+            ancestors_with(7, table(&[(7, 3), (3, 4), (4, 5), (5, 3)])),
+            [3, 4, 5]
+        );
+        // A process its own parent.
+        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 3)])), [3]);
+        assert_eq!(ancestors_with(7, table(&[(7, 7)])), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn ancestors_with_ends_where_there_is_no_parent() {
+        // A missing parent ends the walk, after the last pid that has one.
+        assert_eq!(ancestors_with(7, table(&[(7, 3)])), [3]);
+        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 4)])), [3, 4]);
+        assert_eq!(ancestors_with(7, table(&[])), Vec::<i32>::new());
+        // A parent of 0 (the kernel), or one that cannot be a pid, ends it without being added.
+        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 0)])), [3]);
+        assert_eq!(ancestors_with(7, table(&[(7, 0)])), Vec::<i32>::new());
+        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, -1)])), [3]);
+        assert_eq!(ancestors_with(7, table(&[(7, -1)])), Vec::<i32>::new());
+        // Pid 1, and a pid of 0 or less, have no chain, whatever the lookup gives.
+        let everyone = table(&[(1, 5), (0, 5), (-3, 5), (5, 6)]);
+        assert_eq!(ancestors_with(1, &everyone), Vec::<i32>::new());
+        assert_eq!(ancestors_with(0, &everyone), Vec::<i32>::new());
+        assert_eq!(ancestors_with(-3, &everyone), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn ancestors_of_this_process_begin_with_its_parent() {
+        let chain = ancestors(me());
+        assert_eq!(chain.first(), Some(&Pid::as_raw(getppid())));
+        assert!(!chain.contains(&me()));
+        assert_eq!(ancestors(0), Vec::<i32>::new());
+        assert_eq!(ancestors((1 << 22) + 12345), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn ancestors_walk_through_a_zombie() {
+        let mut child = sleeper(false);
+        let pid = child.pid();
+        child.0.kill().unwrap();
+        assert!(
+            eventually(|| sys::proc_info(pid).is_some_and(|i| i.zombie)),
+            "killed and not reaped: in the table as a zombie"
+        );
+        // Its parent, this process, will reap it: a real ancestor still.
+        assert_eq!(ancestors(pid).first(), Some(&me()));
+        child.0.wait().unwrap();
     }
 }

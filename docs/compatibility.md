@@ -142,9 +142,53 @@ Codex workers and the runner:
   macOS, under Known limits). A process whose
   environment cannot be read is listed in `procs.json` (`tag_unreadable`: its pid, or the
   string `"unsupported"` when the process table could not be read or the environment reader
-  failed its self-check) and is covered by the snapshot only; on a platform with neither source the scan is skipped. Recovery re-checks the recorded set before re-dispatching. Only the SIGINT
+  failed its self-check) and is covered by the snapshot only. A failed self-check is also
+  said once per process on stderr (in the runner, `runner.err`):
+  `leadhand: the process-environment reader failed its self-check; tag sweeps are skipped`.
+  On a platform with neither source the scan is skipped. Recovery re-checks the recorded set before re-dispatching. Only the SIGINT
   step was exercised (nothing was left after it); the SIGTERM/SIGKILL escalation to
   descendant groups is design, not observation.
+- Decision (a second proof of ownership for the sweep): a wrong answer from the environment
+  reader can make the sweep match processes that are not the dispatch's (one wrong line once
+  made it match every process of the user). So the sweep leaves out, and lists in
+  `procs.json` (`tag_refused`: their pids, sorted), every match that:
+  - started strictly before the runner whose tag it sweeps for: the runner makes the tag and
+    gives it only to Codex, so every true carrier started after it. The floor is the
+    runner's recorded start time (`runner.json`'s `runner.start`; when that is no start time,
+    the runner's own sweeps have no floor, and a sweep by another process takes
+    `spawn.json`'s `start`, but only if `spawn.json` names the same pid). A tie passes, since
+    Linux start times are 10 ms clock ticks and a fast child can share its runner's; a start
+    that cannot be ordered against the floor, or no floor at all, leaves the match in, as
+    before; or
+  - is on a protected parent chain (a parent, its parent, and so on, read from the process
+    table at the sweep): the sweeping process's own, and, in the live runner's sweeps once a
+    cancel has been asked for, the chain of the process that asked (the `cancel` file's
+    `by_pid`, that process included), for as long as that process is there to read it from.
+    This covers what the floor does not: a supervisor relaunched after the runner started,
+    and its terminal.
+
+  Two behaviours change. First, `leadhand stop-dispatch` run from a tool shell of the
+  dispatch it stops no longer has the tagged shells above it added by the sweep, whether the
+  runner is alive or gone. Codex is still stopped from its record, and so is each shell a
+  snapshot recorded: while Codex is alive its tree snapshot records its descendants (those
+  shells among them), and a recorded process stays a target for as long as it is alive, even
+  after it leaves Codex's tree, in the runner and, through `procs.json`'s `descendants`, in a
+  later stop. So in the usual case they are stopped all the same; only a requester whose
+  shell left Codex's tree before any snapshot recorded it is no longer found. Second, a
+  dispatch whose only live process is one the sweep left out now counts as dead, not
+  orphaned: unless a stop was asked for, `dispatch` replaces it without cancelling it first
+  (or, when the runner was the one that `dispatch` started, reports that the runner exited
+  without a result), and recovery's `reconciled` event says `runner: "dead"`. A sweep that
+  only looks (deciding who owns the dispatch, in `dispatch` and in recovery, and the first
+  look of the stop of strays after a relaunch) never adds what it found to `procs.json`: it
+  sets `tag_refused` alone, an empty list clearing a stale one (a look whose sweep could not
+  run leaves the recorded list as it is), and keeps every other field as the file holds it.
+  It does so under the worker folder's `owner.lock`, held from its check through its write,
+  and only while `runner.json` still names the generation it swept for and no runner is
+  alive, so a replacement generation's file is never overwritten. A look whose caller does
+  not hold the lock waits at most 2 s for it; if it is still busy, another leadhand process
+  is handling the dispatch, and the look records nothing. A record that cannot be written is
+  not an error.
 - The thread ID is in `thread.started.thread_id`. `codex exec` accepts options before or
   after `resume` and after the thread ID, and `-m` and `-c` are accepted with `resume`.
   Resumed turns ran on the requested model and effort, which were also the thread's original
@@ -334,7 +378,14 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   tree, or one whose environment cannot be read (recorded in `procs.json` as
   `tag_unreadable`: its pid, or the string `"unsupported"` when the process table could not
   be read or the environment reader failed its self-check), is found only by the
-  process-tree snapshot, and can outlive "stopped".
+  process-tree snapshot, and can outlive "stopped". So can a tagged process the sweep leaves
+  out (`tag_refused`): one that started before the runner and later `exec`s with the tag;
+  one that started after a backwards step of the wall clock on macOS, whose start times are
+  wall-clock times; a tagged shell above the process that asked for the stop, when it left
+  Codex's tree before any snapshot recorded it; and, since the `cancel` file's `by_pid` has
+  no start time, a true stray that is another process now holding that pid, or on its parent
+  chain: once the pid is reused, the live runner's sweeps protect that chain in the
+  requester's place.
 - The tagged-process sweep on macOS (R51, P10, P14; found while converting the tests to Rust): the
   macOS process table does not show the environment of SIP-protected platform binaries such
   as `/bin/sh`, `/bin/zsh` and `/bin/bash`, so the sweep for `LEADHAND_DISPATCH_TAG` cannot

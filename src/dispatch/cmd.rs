@@ -272,11 +272,11 @@ pub fn dispatch(req: &DispatchRequest, wait: Duration) -> Result<DispatchResult>
             return Ok(done);
         }
         {
-            let _owner = owner_lock(&wd, None)?;
+            let owner = owner_lock(&wd, None)?;
             if let Some(done) = load_result(&wd)? {
                 return Ok(done);
             }
-            let state = owner_state(&wd)?;
+            let state = owner_state(&wd, Some(&owner))?;
             let gone = matches!(
                 state,
                 OwnerState::Orphaned | OwnerState::Dead | OwnerState::None

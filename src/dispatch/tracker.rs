@@ -6,7 +6,10 @@
 //! Each process is recorded as (pid, pgid, start time), and counts as the one recorded only
 //! while its pid still has that start time; a zombie counts as gone. With a dispatch tag, a
 //! snapshot also sweeps up every process of this user carrying it, so a process that left
-//! Codex's tree before a snapshot saw it is stopped too (M4).
+//! Codex's tree before a snapshot saw it is stopped too (M4); but never one that started
+//! before the runner whose tag it is, nor one on a protected parent chain: the sweeping
+//! process's, and in the runner, that of the process that asked for a cancel (`screen`,
+//! `requester`). `procs.json` names those instead.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -14,24 +17,34 @@ use std::process::{Child, ExitStatus};
 use std::thread;
 use std::time::Instant;
 
+use rustix::process::getpid;
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use super::own::{OwnerLock, SPAWN, runner_alive_in};
 use super::request::StoppedProc;
 use super::runner::{Action, Event, Ladder, Liveness, Runner, Sig};
-use super::{PROCS, RUNNER, TAG_VAR, field, proc_record, read_json_object};
+use super::{CANCEL, PROCS, RUNNER, TAG_VAR, field, proc_record, read_json_object};
 use crate::error::Result;
 use crate::procs::{self, ProcId, ProcInfo};
 use crate::store::write_json_atomic;
+use crate::wire::{PyMap, PyStr};
 
-/// `procs.json`: the recorded processes still alive, by pid, and the last tag sweep's
-/// unreadable environments when there were any.
+/// `procs.json`: the recorded processes still alive, by pid; the last tag sweep's unreadable
+/// environments when there were any; and the processes it matched and left out (`screen`)
+/// when there were any.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct ProcsFile {
     descendants: Vec<StoppedProc>,
     #[serde(skip_serializing_if = "Unreadable::is_empty")]
     tag_unreadable: Unreadable,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tag_refused: Vec<i32>,
 }
+
+/// `procs.json`'s field for what the last tag sweep left out: the one field a look's record
+/// changes (`Tracker::record_refusals`).
+const TAG_REFUSED: &str = "tag_refused";
 
 /// The pids whose environment the last tag sweep could not read, or `unsupported` where the
 /// process table could not be read at all or the environment reader failed its self-check.
@@ -71,6 +84,15 @@ pub struct Tracker {
     seen: Vec<StoppedProc>,
     saved: Option<ProcsFile>,
     unreadable: Unreadable,
+    /// The start time of the runner whose tag the sweep looks for: D1's floor (`screen`).
+    /// `None` when there is none to be had; the sweep then adds what it finds, as before D1.
+    floor: Option<String>,
+    /// Whether this is the runner's own tracker (`for_runner`), whose sweeps also leave out
+    /// the chain of whoever asked for a cancel (`requester`).
+    runner: bool,
+    /// The pids the last tag sweep matched and left out (`screen`), sorted: `procs.json`'s
+    /// `tag_refused`.
+    refused: Vec<i32>,
 }
 
 impl Tracker {
@@ -93,19 +115,25 @@ impl Tracker {
             seen: Vec::new(),
             saved: None,
             unreadable: Unreadable::Pids(Vec::new()),
+            floor: None,
+            runner: false,
+            refused: Vec::new(),
         }
     }
 
     /// The tracker of a dispatch whose runner is gone (`_Tracker.load`): Codex as `runner.json`
     /// records it, the descendants `procs.json` last recorded (those with a pid and a start
-    /// time), and the dispatch tag. A record is judged by its pid and start time alone, as the
-    /// Python judges it (`proc_record`); one with no integer pid is no process.
+    /// time), the dispatch tag, and D1's floor (`floor_of`). A record is judged by its pid and
+    /// start time alone, as the Python judges it (`proc_record`); one with no integer pid is no
+    /// process. Its sweeps are its caller's own: they leave out the caller's chain, and never
+    /// read the `cancel` file's requester (`for_runner`).
     pub fn load(wd: &Path) -> Result<Tracker> {
         let runner = read_json_object(&wd.join(RUNNER))?.unwrap_or_default();
         let saved = read_json_object(&wd.join(PROCS))?.unwrap_or_default();
         let codex = field::<Box<RawValue>>(&runner, "codex").and_then(|raw| proc_record(&raw));
         let tag = field::<String>(&runner, "tag").filter(|tag| !tag.is_empty());
         let mut tracker = Tracker::new(wd, codex, None, tag);
+        tracker.floor = floor_of(wd, &runner);
         let descendants: Vec<Box<RawValue>> = field(&saved, "descendants").unwrap_or_default();
         for raw in &descendants {
             if let Some(rec) = proc_record(raw)
@@ -116,6 +144,17 @@ impl Tracker {
             }
         }
         Ok(tracker)
+    }
+
+    /// This tracker as the runner's own (`run_runner`): D1's floor is `floor`, the runner's
+    /// recorded start (`None` when it has none: no floor), and each tag sweep also leaves out
+    /// the process that asked for a cancel and its parent chain (`requester`, read at the
+    /// sweep). A live runner carries out a cancel itself, so its own chain, which every sweep
+    /// leaves out, is not the requester's.
+    pub fn for_runner(mut self, floor: Option<String>) -> Tracker {
+        self.floor = floor;
+        self.runner = true;
+        self
     }
 
     /// Codex's exit status, once our child has exited (it is reaped then).
@@ -177,18 +216,35 @@ impl Tracker {
         }
     }
 
-    /// `find_tagged`: every live process carrying the dispatch tag. Processes whose
-    /// environment cannot be read (or a platform where none can, or an environment reader
-    /// that fails its self-check) are noted in `procs.json`.
+    /// `find_tagged`: every live process carrying the dispatch tag, but those the second proof
+    /// of ownership leaves out (`screen`), whose pids it keeps for `procs.json`'s
+    /// `tag_refused`. Processes whose environment cannot be read (or a platform where none
+    /// can, or an environment reader that fails its self-check) are noted in `procs.json`. It
+    /// writes nothing itself: a snapshot writes what it found, and a sweep that only looks
+    /// makes its record with `record_refusals`.
     pub fn find_tagged(&mut self) {
         let Some(tag) = &self.tag else {
             return;
         };
         match procs::tagged(&format!("{TAG_VAR}={tag}")) {
-            None => self.unreadable = Unreadable::Unsupported,
+            None => {
+                self.unreadable = Unreadable::Unsupported;
+                self.refused = Vec::new();
+            }
             Some((found, unreadable)) => {
                 self.unreadable = Unreadable::Pids(unreadable);
-                for p in &found {
+                // D2's chains, read at the sweep: this process's parent, its parent, and so on;
+                // and in the runner, the process that asked for a cancel, with its own.
+                let mut protected = procs::ancestors(getpid().as_raw_pid());
+                if self.runner
+                    && let Some(pid) = requester(&self.wd)
+                {
+                    protected.push(pid);
+                    protected.extend(procs::ancestors(pid));
+                }
+                let (added, refused) = screen(found, self.floor.as_deref(), &protected);
+                self.refused = refused;
+                for p in &added {
                     self.add(record_of(p));
                 }
             }
@@ -214,6 +270,7 @@ impl Tracker {
         let current = ProcsFile {
             descendants,
             tag_unreadable: self.unreadable.clone(),
+            tag_refused: self.refused.clone(),
         };
         if self.saved.as_ref() != Some(&current) {
             // As the Python: a snapshot that cannot be written is not a failure.
@@ -278,6 +335,183 @@ impl Tracker {
         let mut out: Vec<StoppedProc> = self.codex.iter().chain(&self.seen).cloned().collect();
         out.sort_by_key(|p| p.pid);
         out
+    }
+
+    /// The record of a tag sweep that only looks (`owner_state`, and `stop_strays` before it
+    /// decides whether anything is left), made under `owner.lock`, whose guard `_owner` is. It
+    /// makes `procs.json`'s `tag_refused` what the last sweep refused, an empty list included
+    /// (so a list that no longer holds is cleared), and changes no other field:
+    /// a look must not turn what it found into signal targets, which a later stop loads from
+    /// `descendants`. Only `dispatch` replaces a generation, and only under `owner.lock`, so the
+    /// record is one critical section under it, from its re-check through its rename. The
+    /// re-check: `runner.json` still names this tracker's tag (which ends in its generation),
+    /// and no runner is alive (a live runner makes its own records). A look whose sweep did not
+    /// run (`unsupported`) saw nothing to refuse, and records nothing: a list an earlier sweep
+    /// recorded stays. A record that cannot be made is not an error, as for a snapshot.
+    pub fn record_refusals(&self, _owner: &OwnerLock) {
+        let Some(tag) = &self.tag else {
+            return;
+        };
+        if self.unreadable == Unreadable::Unsupported {
+            return;
+        }
+        let runner = read_json_object(&self.wd.join(RUNNER)).ok().flatten();
+        let ours = runner.is_some_and(|r| field::<String>(&r, "tag").as_ref() == Some(tag));
+        if !ours || !matches!(runner_alive_in(&self.wd), Ok(false)) {
+            return;
+        }
+        #[cfg(test)]
+        hold::reached(&self.wd);
+        if let Some(procs) = self.with_refusals() {
+            let _ = write_json_atomic(&self.wd.join(PROCS), &procs);
+        }
+    }
+
+    /// Whether a look's record would change `procs.json` as it is now: never when its sweep did
+    /// not run. When it would not, a look need not take `owner.lock` at all; when it would,
+    /// `record_refusals` decides again, under the lock.
+    pub fn has_refusals_to_record(&self) -> bool {
+        self.tag.is_some()
+            && self.unreadable != Unreadable::Unsupported
+            && self.with_refusals().is_some()
+    }
+
+    /// `procs.json` as it is now, with `tag_refused` the last sweep's refusals (removed when
+    /// there are none), when that changes it; `None` when the file holds them already or
+    /// cannot be read. A missing file, or one that is no JSON object, is
+    /// `{"descendants": []}`: what `load` makes of it.
+    fn with_refusals(&self) -> Option<PyMap<Box<RawValue>>> {
+        let mut procs = match read_json_object(&self.wd.join(PROCS)).ok()? {
+            Some(procs) => procs,
+            None => {
+                let none = RawValue::from_string("[]".to_string()).ok()?;
+                PyMap(vec![(PyStr::from("descendants"), none)])
+            }
+        };
+        let key = PyStr::from(TAG_REFUSED);
+        let at = procs.0.iter().position(|(k, _)| *k == key);
+        let held = at.map(|at| serde_json::from_str::<Vec<i32>>(procs.0[at].1.get()).ok());
+        let want = (!self.refused.is_empty()).then_some(&self.refused);
+        if held.as_ref().map(Option::as_ref) == want.map(Some) {
+            return None;
+        }
+        let Some(pids) = want else {
+            procs.0.retain(|(k, _)| *k != key);
+            return Some(procs);
+        };
+        // In a snapshot's layout: the array indented as the value of a top-level field.
+        let text = crate::wire::to_pretty(pids).ok()?.replace('\n', "\n  ");
+        let value = RawValue::from_string(text).ok()?;
+        match at {
+            Some(at) => procs.0[at].1 = value,
+            None => procs.0.push((key, value)),
+        }
+        Some(procs)
+    }
+}
+
+/// The second proof of ownership, applied to what a tag sweep found: the processes it adds,
+/// and the pids of those it leaves out, sorted. It leaves out a process that started strictly
+/// before `floor` (D1: the runner made the tag and gives it only to Codex, so every true
+/// carrier started after it; a tie passes, since a fast child can share its runner's 10 ms
+/// tick on Linux), and one in `protected` (D2: a parent chain no sweep stops). A start that
+/// cannot be ordered against the floor (`procs::started_before` is `None`: either does not
+/// parse, or they are of different formats) is not left out by D1, and with no floor D1
+/// leaves out nothing: a missing or unusable floor leaves the sweep as it was before D1.
+fn screen(
+    found: Vec<ProcInfo>,
+    floor: Option<&str>,
+    protected: &[i32],
+) -> (Vec<ProcInfo>, Vec<i32>) {
+    let (refused, added): (Vec<ProcInfo>, Vec<ProcInfo>) = found.into_iter().partition(|p| {
+        floor.is_some_and(|floor| procs::started_before(&p.start, floor) == Some(true))
+            || protected.contains(&p.pid)
+    });
+    let mut refused: Vec<i32> = refused.iter().map(|p| p.pid).collect();
+    refused.sort_unstable();
+    (added, refused)
+}
+
+/// D1's floor for a dispatch whose runner is gone: `runner.json`'s `runner.start`, when
+/// it is a start time; else `spawn.json`'s `start`, when it is one and `spawn.json` names the
+/// pid of `runner.json`'s `runner` (a `spawn.json` of a later runner would give a floor too
+/// late, and leave real strays running); else none. A `spawn.json` that cannot be read gives
+/// none: a missing floor only ever leaves the sweep as it was, never an error.
+fn floor_of(wd: &Path, runner: &PyMap<Box<RawValue>>) -> Option<String> {
+    let is_start = |start: &String| procs::started_before(start, start).is_some();
+    let record = field::<PyMap<Box<RawValue>>>(runner, "runner")?;
+    if let Some(start) = field::<String>(&record, "start").filter(is_start) {
+        return Some(start);
+    }
+    let pid = field::<i32>(&record, "pid")?;
+    let spawn = read_json_object(&wd.join(SPAWN)).ok().flatten()?;
+    if field::<i32>(&spawn, "pid") != Some(pid) {
+        return None;
+    }
+    field::<String>(&spawn, "start").filter(is_start)
+}
+
+/// Who asked for the cancel of the dispatch in `wd`: the `cancel` file's `by_pid`, when it is
+/// an integer above 0 and not this process (whose chain every sweep leaves out already).
+/// `None` when there is no `cancel` file, or it cannot be read, or is no JSON object, or its
+/// `by_pid` is anything else: no requester, and the sweep is as it would be without one. The
+/// pid is not checked: one that is not alive has no chain, and no sweep finds it. It comes
+/// with no start time, so a reused pid can name another process, whose chain is then left
+/// out instead; that only ever leaves a stray running.
+fn requester(wd: &Path) -> Option<i32> {
+    let cancel = read_json_object(&wd.join(CANCEL)).ok().flatten()?;
+    let pid = field::<i32>(&cancel, "by_pid")?;
+    (pid > 0 && pid != getpid().as_raw_pid()).then_some(pid)
+}
+
+/// A test's hold on a worker folder: a look's record (`record_refusals`, just after its
+/// re-check) or a cancel (`cancel_locked`, once it has seen the runner gone and before it
+/// looks for a result again) on the folder a hold names stops there, says so on `reached`, and
+/// waits until `release` sends (or is dropped). Each hold is taken once, by the first of them
+/// to reach it.
+#[cfg(test)]
+pub(crate) mod hold {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    /// A hold, as the record sees it.
+    struct Held {
+        wd: PathBuf,
+        reached: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+    pub(crate) struct Hold {
+        pub(crate) reached: Receiver<()>,
+        pub(crate) release: Sender<()>,
+    }
+
+    /// Holds the next record on `wd`.
+    pub(crate) fn hold(wd: &Path) -> Hold {
+        let (reached_tx, reached) = channel();
+        let (release, release_rx) = channel();
+        HELD.lock().unwrap().push(Held {
+            wd: wd.to_path_buf(),
+            reached: reached_tx,
+            release: release_rx,
+        });
+        Hold { reached, release }
+    }
+
+    /// Where a record or a cancel on `wd` stops while a hold names it.
+    pub(crate) fn reached(wd: &Path) {
+        let held = {
+            let mut held = HELD.lock().unwrap();
+            let at = held.iter().position(|h| h.wd == wd);
+            at.map(|at| held.remove(at))
+        };
+        if let Some(held) = held {
+            let _ = held.reached.send(());
+            let _ = held.release.recv();
+        }
     }
 }
 
@@ -582,5 +816,246 @@ mod tests {
             let procs_json: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(procs_json.get("tag_unreadable"), want.as_ref(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_look_whose_sweep_could_not_run_leaves_the_recorded_refusals() {
+        // A look whose tag sweep did not run ("unsupported": the process table could not be
+        // read, or the environment reader failed its self-check) records nothing, so the
+        // `tag_refused` an earlier sweep recorded stays as the file holds it. The sweep's result
+        // is set here, as `find_tagged` leaves it: no test can make that failure portably. No
+        // sweep runs, so no process is looked for under the tag.
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let tag = "tracker-look-unsupported:d1:1";
+        let runner = format!(
+            "{{\"runner\": {{\"pid\": 1, \"pgid\": 1, \"start\": \"gone\"}}, \"codex\": null, \
+             \"tag\": \"{tag}\"}}"
+        );
+        fs::write(wd.join(RUNNER), runner).unwrap();
+        let before = "{\n  \"descendants\": [],\n  \"tag_refused\": [\n    4242\n  ]\n}";
+        fs::write(wd.join(PROCS), before).unwrap();
+        let owner = super::super::own::owner_lock(wd, None).unwrap();
+        let mut tracker = Tracker::new(wd, None, None, Some(tag.to_string()));
+        tracker.unreadable = Unreadable::Unsupported;
+        tracker.refused = Vec::new();
+        tracker.record_refusals(&owner);
+        assert_eq!(fs::read_to_string(wd.join(PROCS)).unwrap(), before);
+        assert!(!tracker.has_refusals_to_record());
+        // The control: the same look with its sweep run, refusing nothing, clears the list.
+        tracker.unreadable = Unreadable::Pids(Vec::new());
+        assert!(tracker.has_refusals_to_record());
+        tracker.record_refusals(&owner);
+        let text = fs::read_to_string(wd.join(PROCS)).unwrap();
+        let procs_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(procs_json.get("tag_refused"), None, "{text}");
+        assert_eq!(procs_json.get("descendants"), Some(&serde_json::json!([])));
+    }
+
+    #[test]
+    fn procs_json_lists_what_the_tag_sweep_refused() {
+        // `procs.json` names what the last tag sweep matched and left out (D1, D2), as sorted
+        // pids, and has no such key when it left nothing out. The sweep's result is set here,
+        // as the sweep leaves it (`screen` sorts it).
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tracker = Tracker::new(tmp.path(), None, None, None);
+        for (refused, want) in [
+            (vec![4242, 4243], Some(serde_json::json!([4242, 4243]))),
+            (Vec::new(), None),
+        ] {
+            tracker.refused = refused;
+            tracker.snapshot(false);
+            let text = fs::read_to_string(tmp.path().join("procs.json")).unwrap();
+            let procs_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(procs_json.get("tag_refused"), want.as_ref(), "{text}");
+            assert_eq!(procs_json.get("descendants"), Some(&serde_json::json!([])));
+        }
+    }
+
+    /// A process-table entry for `screen`: only its pid and start time matter there.
+    fn found(pid: i32, start: &str) -> ProcInfo {
+        ProcInfo {
+            pid,
+            ppid: 1,
+            pgid: pid,
+            start: start.to_string(),
+            zombie: false,
+            uid: 0,
+        }
+    }
+
+    #[test]
+    fn a_sweep_leaves_out_what_started_before_the_floor_or_is_protected() {
+        let sweep = [
+            found(30, "1700000000.000001"),
+            found(10, "1700000000.000002"),
+            // A tie with the floor, a later start, one that does not parse, another format.
+            found(20, "1700000000.000003"),
+            found(50, "1700000000.000009"),
+            found(40, "gone"),
+            found(60, "ticks:1"),
+        ];
+        let floor = Some("1700000000.000003");
+        let pids = |procs: &[ProcInfo]| procs.iter().map(|p| p.pid).collect::<Vec<i32>>();
+        // D1: only a start strictly before the floor is left out; the pids sorted.
+        let (added, refused) = screen(sweep.to_vec(), floor, &[]);
+        assert_eq!(
+            (pids(&added), refused),
+            (vec![20, 50, 40, 60], vec![10, 30])
+        );
+        // D2: a protected pid is left out whatever its start, with or without a floor.
+        let (added, refused) = screen(sweep.to_vec(), floor, &[60, 1, 50]);
+        assert_eq!(
+            (pids(&added), refused),
+            (vec![20, 40], vec![10, 30, 50, 60])
+        );
+        let (added, refused) = screen(sweep.to_vec(), None, &[40]);
+        assert_eq!(
+            (pids(&added), refused),
+            (vec![30, 10, 20, 50, 60], vec![40])
+        );
+        // No floor, or one no start can be ordered against, and nothing protected: everything
+        // is added, as before the guards; never "sweep nothing".
+        for floor in [None, Some("gone"), Some("ticks:x")] {
+            let (added, refused) = screen(sweep.to_vec(), floor, &[]);
+            assert_eq!((pids(&added), refused), (pids(&sweep), vec![]), "{floor:?}");
+        }
+    }
+
+    /// The pid of a process this test started and reaped: no process now, unless reused since.
+    fn gone_pid() -> i32 {
+        let mut child = Command::new("true").stdin(Stdio::null()).spawn().unwrap();
+        child.wait().unwrap();
+        pid_of(&child)
+    }
+
+    #[test]
+    fn a_requester_is_a_pid_above_0_that_is_not_this_process() {
+        // The cancel file's `by_pid` is the requester only when it is an integer above 0 and
+        // not this process. No file, a file that cannot be read or is no JSON object, or any
+        // other `by_pid`, is no requester, and never a panic. A pid that is not alive is still
+        // the requester: it has no chain, and no sweep finds it.
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let cancel = wd.join(CANCEL);
+        assert_eq!(requester(wd), None, "no cancel file");
+        let me = std::process::id();
+        let gone = gone_pid();
+        for (text, want) in [
+            ("{\"token\": \"t\"}".to_string(), None),
+            ("{\"by_pid\": \"x\"}".into(), None),
+            ("{\"by_pid\": 0}".into(), None),
+            ("{\"by_pid\": -4}".into(), None),
+            (format!("{{\"by_pid\": {me}}}"), None),
+            ("{\"by_pid\": null}".into(), None),
+            ("{\"by_pid\": true}".into(), None),
+            ("{\"by_pid\": 7.5}".into(), None),
+            ("{\"by_pid\": 4294967297}".into(), None),
+            ("{\"by_pid\": [7]}".into(), None),
+            ("[{\"by_pid\": 7}]".into(), None),
+            ("7".into(), None),
+            ("\"by_pid\"".into(), None),
+            ("{\"by_pid\": 7".into(), None),
+            (String::new(), None),
+            ("{\"by_pid\": 1}".into(), Some(1)),
+            (format!("{{\"by_pid\": {gone}}}"), Some(gone)),
+        ] {
+            fs::write(&cancel, &text).unwrap();
+            assert_eq!(requester(wd), want, "{text:?}");
+        }
+        fs::write(&cancel, b"{\"by_pid\": 7, \"token\": \"\xff\"}").unwrap();
+        assert_eq!(requester(wd), None, "not UTF-8");
+        fs::remove_file(&cancel).unwrap();
+        fs::create_dir(&cancel).unwrap();
+        assert_eq!(requester(wd), None, "a folder where the file would be");
+        assert!(procs::ancestors(gone).is_empty(), "a gone pid's chain");
+    }
+
+    /// A process whose environment a sweep reads, carrying `tag`: this test binary as
+    /// `procs::tests::waiting_child` (the macOS process table shows its environment, unlike a
+    /// platform binary's), in a session of its own, waiting for its stdin to close. Returned
+    /// once it has printed: it runs then, past its `exec`. Killed and reaped when the test ends.
+    struct Waiting(Child);
+
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn waiting(tag: &str) -> Waiting {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["procs::tests::waiting_child", "--exact", "--test-threads=1"])
+            .env(procs::tests::WAITING, "1")
+            .env(TAG_VAR, tag)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        detach_session(&mut cmd);
+        let mut kid = Waiting(cmd.spawn().unwrap());
+        let mut out = std::io::BufReader::new(kid.0.stdout.as_mut().unwrap());
+        let read = std::io::BufRead::read_line(&mut out, &mut String::new()).unwrap();
+        assert!(read > 0, "the waiting child ended before it ran");
+        kid
+    }
+
+    #[test]
+    fn a_runners_sweep_leaves_the_requester_and_a_loaded_tracker_never_asks() {
+        // The runner's tracker (`for_runner`) also leaves out the process the cancel file names
+        // (with its parent chain), read at the sweep, and lists it in `tag_refused`. No
+        // requester, one that is no live process, or a cancel file that is no record leaves the
+        // sweep as it was: never "sweep nothing". A tracker made by `load`, whose sweep is its
+        // caller's own, never reads `by_pid`.
+        static TAGS: AtomicU64 = AtomicU64::new(0);
+        let n = TAGS.fetch_add(1, Ordering::Relaxed);
+        let tag = format!("tracker-requester-{}-{n}:d1:1", std::process::id());
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let kid = waiting(&tag);
+        let pid = pid_of(&kid.0);
+        let by = |pid: i32| format!("{{\"requested_at\": \"now\", \"by_pid\": {pid}}}");
+        // A gone runner, with no floor: only the requester can leave the process out.
+        let runner = format!(
+            "{{\"runner\": {{\"pid\": 1, \"pgid\": 1, \"start\": \"gone\"}}, \"codex\": null, \
+             \"tag\": \"{tag}\"}}"
+        );
+        fs::write(wd.join(RUNNER), runner).unwrap();
+        let gone = gone_pid();
+        for (case, cancel, loaded, want) in [
+            ("runner, no cancel file", None, false, (vec![], true)),
+            ("runner, named", Some(by(pid)), false, (vec![pid], false)),
+            ("runner, gone pid", Some(by(gone)), false, (vec![], true)),
+            ("runner, junk", Some("[".into()), false, (vec![], true)),
+            ("loaded, named", Some(by(pid)), true, (vec![], true)),
+        ] {
+            match &cancel {
+                Some(text) => fs::write(wd.join(CANCEL), text).unwrap(),
+                None => {
+                    let _ = fs::remove_file(wd.join(CANCEL));
+                }
+            }
+            let mut tracker = if loaded {
+                Tracker::load(wd).unwrap()
+            } else {
+                Tracker::new(wd, None, None, Some(tag.clone())).for_runner(None)
+            };
+            tracker.find_tagged();
+            let added = tracker.alive().iter().any(|p| p.pid == pid);
+            assert_eq!((tracker.refused.clone(), added), want, "{case}");
+        }
+        // The runner's tracker reads the cancel file at each sweep: a requester named, or no
+        // longer named, between two sweeps counts from the next.
+        let mut tracker = Tracker::new(wd, None, None, Some(tag.clone())).for_runner(None);
+        let mut refusals = Vec::new();
+        for cancel in [None, Some(by(pid)), None] {
+            let _ = fs::remove_file(wd.join(CANCEL));
+            if let Some(text) = &cancel {
+                fs::write(wd.join(CANCEL), text).unwrap();
+            }
+            tracker.find_tagged();
+            refusals.push(tracker.refused.clone());
+        }
+        assert_eq!(refusals, [vec![], vec![pid], vec![]]);
     }
 }
