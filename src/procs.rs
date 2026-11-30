@@ -5,7 +5,13 @@
 //! recorded with. The start time is opaque, compared for equality as an identity (only
 //! `started_before` orders two of them), and byte-identical to the Python `procs` module's,
 //! so a Rust process and a Python process can verify each other's recorded identities.
-//! Zombies (exited, not yet reaped) count as gone: they cannot run or write anything.
+//! Zombies (exited, not yet reaped, every thread of them: `ProcInfo::zombie`) count as gone:
+//! they cannot run or write anything.
+//!
+//! Whether a recorded process is still there has three answers (`Presence`): alive, gone, or
+//! unknown when the table cannot say. Unknown is treated as alive wherever being wrong is
+//! unsafe (a launch, the run-anchor check, a stop's "stopped", recovery's "is the runner still
+//! alive"), and nothing is ever signalled on it: the signalling helpers need `Alive`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,7 +28,59 @@ pub struct ProcId {
     pub start: String,
 }
 
-/// The live process's identity; `None` if it is gone or a zombie (`procs.process_start_time`).
+/// Whether a recorded process is still the one recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// Its pid is in the table with its recorded start time, and not a zombie.
+    Alive,
+    /// No process was recorded, or its pid is not in the table, or has another start time
+    /// (reused), or is a zombie.
+    Gone,
+    /// The table cannot say: its record of the pid could not be read, or the table does not
+    /// read this process back as itself. Treated as alive wherever being wrong is unsafe, and
+    /// never signalled.
+    Unknown,
+}
+
+/// Whether the process `pid` is alive with start time `start`, gone, or not to be told
+/// (`presence_with`, over the process table).
+pub fn presence(pid: Option<i32>, start: Option<&str>) -> Presence {
+    presence_with(pid, start, getpid().as_raw_pid(), &sys::proc_lookup)
+}
+
+/// `presence`, with this process's pid `me` and the table's answers from `lookup`, in this
+/// order:
+/// 1. A missing pid, or one of 0 or less, or a missing or empty start is `Gone`: nothing was
+///    recorded, so there is no process to be unsure of (`procs.same_process`'s false).
+/// 2. When `lookup(me)` is not `Found` with pid `me`, the table cannot be trusted: `Unknown`,
+///    whatever the pid.
+/// 3. `lookup(pid)`: `Found` with start time `start`, and not a zombie, is `Alive`; `Found`
+///    otherwise (another start time: the pid was reused; or a zombie), or `Missing`, is
+///    `Gone`; `Unreadable` is `Unknown`.
+fn presence_with(
+    pid: Option<i32>,
+    start: Option<&str>,
+    me: i32,
+    lookup: &dyn Fn(i32) -> sys::Lookup,
+) -> Presence {
+    let (Some(pid), Some(start)) = (pid, start) else {
+        return Presence::Gone;
+    };
+    if pid <= 0 || start.is_empty() {
+        return Presence::Gone;
+    }
+    if !matches!(lookup(me), sys::Lookup::Found(info) if info.pid == me) {
+        return Presence::Unknown;
+    }
+    match lookup(pid) {
+        sys::Lookup::Found(info) if !info.zombie && info.start == start => Presence::Alive,
+        sys::Lookup::Found(_) | sys::Lookup::Missing => Presence::Gone,
+        sys::Lookup::Unreadable => Presence::Unknown,
+    }
+}
+
+/// The live process's identity; `None` if it is gone or a zombie, or the table cannot say
+/// (`procs.process_start_time`).
 pub fn identify(pid: i32) -> Option<ProcId> {
     let info = sys::proc_info(pid).filter(|i| !i.zombie)?;
     Some(ProcId {
@@ -31,22 +89,20 @@ pub fn identify(pid: i32) -> Option<ProcId> {
     })
 }
 
-/// True when `pid` is alive (not a zombie) and still has start time `start`
-/// (`procs.same_process`: a missing or zero pid, or a missing or empty start, is false).
+/// True when `pid` is alive (not a zombie) and still has start time `start`: `presence` is
+/// `Alive` (`procs.same_process`: a missing or zero pid, or a missing or empty start, is
+/// false). A table that cannot say is false here too, so a caller that signals on it signals
+/// nothing; a caller deciding whether a process is gone asks `presence`.
 pub fn same_process(pid: Option<i32>, start: Option<&str>) -> bool {
-    match (pid, start) {
-        (Some(pid), Some(start)) if pid != 0 && !start.is_empty() => {
-            identify(pid).is_some_and(|id| id.start == start)
-        }
-        _ => false,
-    }
+    presence(pid, start) == Presence::Alive
 }
 
-/// Every live process below `root` in the ppid tree, not `root` itself (`procs.descendants`).
-/// Zombies are left out, though the walk still goes below them.
-pub fn descendants(root: i32) -> Vec<ProcInfo> {
+/// Every live process below `root` in the ppid tree, not `root` itself (`procs.descendants`);
+/// `None` when the table cannot be read. Zombies are left out, though the walk still goes
+/// below them.
+pub fn descendants(root: i32) -> Option<Vec<ProcInfo>> {
     let mut children: HashMap<i32, Vec<ProcInfo>> = HashMap::new();
-    for p in sys::all_procs().unwrap_or_default() {
+    for p in sys::all_procs()? {
         if p.pid != p.ppid {
             children.entry(p.ppid).or_default().push(p);
         }
@@ -62,7 +118,7 @@ pub fn descendants(root: i32) -> Vec<ProcInfo> {
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// A start time of one of the two forms `ProcInfo::start` takes, as numbers to compare.
@@ -256,6 +312,12 @@ pub(crate) mod tests {
         out
     }
 
+    /// `descendants(root)`, from a table that reads.
+    #[track_caller]
+    fn walk(root: i32) -> Vec<ProcInfo> {
+        descendants(root).expect("the process table reads")
+    }
+
     /// Polls `cond` for up to five seconds.
     fn eventually(mut cond: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -411,7 +473,7 @@ pub(crate) mod tests {
         let child = sleeper(true);
         let info = sys::proc_info(child.pid()).unwrap();
         assert_eq!((info.ppid, info.pgid), (me(), child.pid()));
-        assert!(pids(&descendants(me())).contains(&child.pid()));
+        assert!(pids(&walk(me())).contains(&child.pid()));
         assert!(pids(&sys::all_procs().unwrap()).contains(&child.pid()));
     }
 
@@ -430,7 +492,7 @@ pub(crate) mod tests {
         assert!(eventually(|| !same_process(Some(pid), Some(&start))));
         child.0.wait().unwrap();
         assert_eq!(identify(pid), None);
-        assert!(!pids(&descendants(me())).contains(&pid));
+        assert!(!pids(&walk(me())).contains(&pid));
     }
 
     // test_ps_fallback_parses_lstart_with_spaces is not ported (S2-R19): it tests the
@@ -487,6 +549,140 @@ pub(crate) mod tests {
     fn missing_pid() {
         assert_eq!(sys::proc_info(0), None);
         assert_eq!(sys::proc_info((1 << 22) + 12345), None);
+    }
+
+    // ----------------------------------------------------------------------
+    // Three answers: alive, gone, unknown
+
+    /// This process's pid in a made-up table.
+    const ME: i32 = 100;
+
+    /// A made-up table entry: `pid` with start time `start`, a zombie or not.
+    fn found(pid: i32, start: &str, zombie: bool) -> sys::Lookup {
+        sys::Lookup::Found(ProcInfo {
+            pid,
+            ppid: 1,
+            pgid: pid,
+            start: start.into(),
+            zombie,
+            uid: 0,
+        })
+    }
+
+    /// A made-up table: each pid's answer, and `Missing` for any other. This process (`ME`)
+    /// reads back as itself unless `entries` says otherwise.
+    fn made_up_table(entries: &[(i32, sys::Lookup)]) -> impl Fn(i32) -> sys::Lookup + use<> {
+        let mut answers: HashMap<i32, sys::Lookup> = HashMap::from([(ME, found(ME, "me", false))]);
+        answers.extend(entries.iter().cloned());
+        move |pid| answers.get(&pid).cloned().unwrap_or(sys::Lookup::Missing)
+    }
+
+    /// The table most of these tests ask: pid 7 alive with start `s7`, pid 8 a zombie with
+    /// start `s8`, pid 9 unreadable, and no other.
+    fn sample_table() -> impl Fn(i32) -> sys::Lookup {
+        made_up_table(&[
+            (7, found(7, "s7", false)),
+            (8, found(8, "s8", true)),
+            (9, sys::Lookup::Unreadable),
+        ])
+    }
+
+    #[test]
+    fn presence_is_alive_only_with_the_recorded_start() {
+        let table = sample_table();
+        let ask = |pid: i32, start: &str| presence_with(Some(pid), Some(start), ME, &table);
+        assert_eq!(ask(7, "s7"), Presence::Alive);
+        assert_eq!(ask(ME, "me"), Presence::Alive);
+        // Another start time: the pid is another process's now.
+        assert_eq!(ask(7, "s7x"), Presence::Gone);
+        assert_eq!(ask(7, "s"), Presence::Gone);
+        // A zombie, even with its start time; and a pid not in the table.
+        assert_eq!(ask(8, "s8"), Presence::Gone);
+        assert_eq!(ask(4242, "s7"), Presence::Gone);
+    }
+
+    #[test]
+    fn presence_without_a_pid_or_a_start_is_gone() {
+        let table = sample_table();
+        assert_eq!(
+            presence_with(Some(7), Some("s7"), ME, &table),
+            Presence::Alive,
+            "the control"
+        );
+        for (pid, start) in [
+            (None, Some("s7")),
+            (Some(0), Some("s7")),
+            (Some(-1), Some("s7")),
+            (Some(7), None),
+            (Some(7), Some("")),
+            (None, None),
+        ] {
+            assert_eq!(
+                presence_with(pid, start, ME, &table),
+                Presence::Gone,
+                "{pid:?} {start:?}"
+            );
+        }
+        // Nothing recorded is gone whatever the table says, one that cannot read this process
+        // included: there is no process to be unsure of.
+        let blind = made_up_table(&[(ME, sys::Lookup::Unreadable)]);
+        for (pid, start) in [
+            (None, Some("s7")),
+            (Some(0), Some("s7")),
+            (Some(7), Some("")),
+        ] {
+            assert_eq!(
+                presence_with(pid, start, ME, &blind),
+                Presence::Gone,
+                "{pid:?} {start:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_record_is_unknown() {
+        let table = sample_table();
+        assert_eq!(
+            presence_with(Some(9), Some("s9"), ME, &table),
+            Presence::Unknown
+        );
+        assert_eq!(
+            presence_with(Some(9), Some("s7"), ME, &table),
+            Presence::Unknown
+        );
+    }
+
+    #[test]
+    fn a_table_that_does_not_read_this_process_back_is_unknown_for_every_pid() {
+        let me_as = |answer: sys::Lookup| {
+            made_up_table(&[
+                (ME, answer),
+                (7, found(7, "s7", false)),
+                (8, found(8, "s8", true)),
+                (9, sys::Lookup::Unreadable),
+            ])
+        };
+        for (what, answer) in [
+            ("missing", sys::Lookup::Missing),
+            ("unreadable", sys::Lookup::Unreadable),
+            ("another pid's record", found(ME + 1, "me", false)),
+        ] {
+            let table = me_as(answer);
+            for (pid, start) in [
+                (7, "s7"),
+                (7, "s7x"),
+                (8, "s8"),
+                (9, "s9"),
+                (4242, "s"),
+                (ME, "me"),
+            ] {
+                assert_eq!(
+                    presence_with(Some(pid), Some(start), ME, &table),
+                    Presence::Unknown,
+                    "this process {what}: pid {pid} {start:?}"
+                );
+            }
+        }
     }
 
     // ----------------------------------------------------------------------
@@ -613,17 +809,106 @@ pub(crate) mod tests {
         );
         assert_eq!(identify(pid), None);
         assert!(!same_process(Some(pid), Some(&start)));
-        assert!(!pids(&descendants(me())).contains(&pid));
+        assert!(!pids(&walk(me())).contains(&pid));
         let owner = ProcId { pid, start };
         assert!(!signal_group_if_same(&owner, pid, Signal::TERM));
         child.0.wait().unwrap();
         assert_eq!(sys::proc_info(pid), None);
     }
 
+    /// Set in `main_thread_ends_alone_child`'s process only; unset in an ordinary run.
+    #[cfg(target_os = "linux")]
+    const MAIN_ENDS: &str = "LEADHAND_PROCS_TEST_MAIN_THREAD_ENDS";
+
+    /// Not a test of its own: the child `a_zombie_leader_with_a_live_thread_is_alive` starts
+    /// (this test binary, running this test alone). Its main thread ends alone, so its leader
+    /// is a zombie; it says so, and this thread, the one left, sleeps until its stdin closes,
+    /// then ends the process. Does nothing in an ordinary run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn main_thread_ends_alone_child() {
+        if std::env::var_os(MAIN_ENDS).is_none() {
+            return;
+        }
+        if let Err(e) = sys::end_main_thread_alone() {
+            println!("\nfailed: {e}");
+            std::process::exit(1);
+        }
+        // On a line of its own: libtest has printed `test <name> ... ` without a newline.
+        println!("\nmain thread ended");
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+        std::process::exit(0);
+    }
+
+    /// A process whose leader has exited while another thread of it sleeps (a program whose
+    /// main thread ended with `pthread_exit`) reads `Z` in `/proc/<pid>/stat`, but it still
+    /// runs, and holds its files and locks: alive, and identified.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_leader_with_a_live_thread_is_alive() {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "procs::tests::main_thread_ends_alone_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(MAIN_ENDS, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut kid = Kid(cmd.spawn().expect("spawn the test binary"));
+        let pid = kid.pid();
+        let start = identify(pid).expect("the child is alive").start;
+        // Its lines, read in the background: a child stuck with its main thread gone fails
+        // this test after 30 s (the child is killed when `kid` drops) instead of hanging it.
+        let out = BufReader::new(kid.0.stdout.take().unwrap());
+        let (lines, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                if lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match said.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) if line.trim() == "main thread ended" => break,
+                Ok(line) if line.starts_with("failed: ") => {
+                    panic!("{line}\n{}", ending_of(&mut kid))
+                }
+                Ok(_) => {}
+                Err(e) => panic!(
+                    "no word from the child ({e}) within 30 s\n{}",
+                    ending_of(&mut kid)
+                ),
+            }
+        }
+        // The scene: the leader reads as a zombie, and another thread of the process lives.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let state = stat[stat.rfind(')').unwrap() + 2..]
+            .split_whitespace()
+            .next();
+        assert_eq!(state, Some("Z"), "{stat}");
+        assert!(kid.0.try_wait().unwrap().is_none(), "the child exited");
+        assert_eq!(presence(Some(pid), Some(&start)), Presence::Alive);
+        assert_eq!(
+            identify(pid),
+            Some(ProcId {
+                pid,
+                start: start.clone()
+            })
+        );
+        assert!(same_process(Some(pid), Some(&start)));
+        assert!(walk(me()).iter().any(|p| p.pid == pid && !p.zombie));
+        drop(kid.0.stdin.take());
+    }
+
     #[test]
     fn descendants_found_across_groups() {
         let (child, stdin, grandchild) = parent_of_detached_sleeper(None);
-        let infos = descendants(me());
+        let infos = walk(me());
         let child_info = infos
             .iter()
             .find(|p| p.pid == child.pid())
@@ -637,12 +922,12 @@ pub(crate) mod tests {
             (grand_info.ppid, grand_info.pgid),
             (child.pid(), grandchild)
         );
-        assert_eq!(pids(&descendants(child.pid())), vec![grandchild]);
-        assert_eq!(descendants(grandchild), vec![]);
+        assert_eq!(pids(&walk(child.pid())), vec![grandchild]);
+        assert_eq!(walk(grandchild), vec![]);
         drop(stdin);
         let mut child = child;
         assert!(child.0.wait().unwrap().success());
-        assert!(!pids(&descendants(me())).contains(&grandchild));
+        assert!(!pids(&walk(me())).contains(&grandchild));
     }
 
     #[test]

@@ -502,6 +502,7 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_CLOCK_OFFSET` | Seconds added to the engine's clock, `testing::now`. That is the clock for dispatch deadlines (`next`'s `deadline`, `worker_started.deadline`), deadline checks and `timer`. It does not move `ts` stamps, file times, the runner's limits or the heartbeat. |
 | `LEADHAND_TEST_CLI` | The path the binary names itself by, everywhere (see "Conventions"). |
 | `LEADHAND_TEST_FOREGROUND_WAIT` | Seconds, read as a float, that replace `FOREGROUND_WAIT` (540 s) as how long `dispatch` waits in the foreground before exit 75. It does not change the runner's limits, the heartbeat or `LEADHAND_MINUTE_SECONDS`. |
+| `LEADHAND_TEST_PROC_TABLE` | `unreadable`: the process table cannot be read. Every lookup of a process, and every read of the whole table, fails; whether a recorded process is still running is then unknown (docs/compatibility.md, "liveness has three answers"). |
 
 **The crash protocol.** A testing build must honour it in every process: the CLI and the
 detached runners alike. The contract suite's crash matrix depends on that. At each crash point

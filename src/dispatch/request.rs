@@ -144,10 +144,22 @@ impl StoppedProc {
         })
     }
 
+    /// Whether the recorded process is alive with its recorded start time, gone, or one the
+    /// process table cannot tell about (`procs::presence`).
+    pub fn presence(&self) -> crate::procs::Presence {
+        crate::procs::presence(Some(self.pid), self.start.as_deref())
+    }
+
     /// Whether the recorded process is alive with its recorded start time
-    /// (`procs.same_process`).
+    /// (`procs.same_process`): `presence` is `Alive`.
     pub fn alive(&self) -> bool {
-        crate::procs::same_process(Some(self.pid), self.start.as_deref())
+        self.presence() == crate::procs::Presence::Alive
+    }
+
+    /// Whether the recorded process may still be there: alive, or the process table cannot
+    /// tell. What a stop or a look must not count as gone.
+    pub fn not_gone(&self) -> bool {
+        self.presence() != crate::procs::Presence::Gone
     }
 }
 

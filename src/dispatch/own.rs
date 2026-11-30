@@ -7,8 +7,11 @@
 //! folder's `owner.lock`, held only for that step, never while waiting for a runner to finish.
 //! A runner holds `runner.lock` for its whole life: a held lock means a live runner, whatever
 //! its recorded pid says. A runner is judged gone only from its lock and the start times
-//! recorded for it; a process that cannot be looked up counts as gone there, as in the Python,
-//! but never while it holds `runner.lock`.
+//! recorded for it; a process that is not in the table counts as gone there, as in the Python,
+//! but never while it holds `runner.lock`. One the process table cannot tell about
+//! (`Presence::Unknown`) is never gone: a spawned runner is still starting, a recorded process
+//! keeps a dispatch orphaned, never dead, and a stop never confirms it stopped. It is never a
+//! signal target either (`runner_target`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
@@ -132,13 +135,14 @@ fn runner_locked(wd: &Path) -> Result<bool> {
 // Who is alive
 
 /// `_live`: the record's process (`proc_record`), while its pid still has the recorded start
-/// time.
+/// time: a signal target.
 fn live(rec: Option<StoppedProc>) -> Option<ProcId> {
     rec.filter(StoppedProc::alive).and_then(|rec| rec.id())
 }
 
-/// `_starting_runner`: a spawned runner that has not written `runner.json` yet, alive, and
-/// when it was spawned (`spawn.json`'s `at`, 0 when it names none).
+/// `_starting_runner`: a spawned runner that has not written `runner.json` yet, alive or one
+/// the process table cannot tell about, and when it was spawned (`spawn.json`'s `at`, 0 when
+/// it names none).
 fn starting_runner(wd: &Path) -> Result<Option<(ProcId, f64)>> {
     if wd.join(RUNNER).exists() {
         return Ok(None);
@@ -146,7 +150,8 @@ fn starting_runner(wd: &Path) -> Result<Option<(ProcId, f64)>> {
     let Some(spawn) = read_json_object(&wd.join(SPAWN))? else {
         return Ok(None);
     };
-    let Some(id) = live(proc_record_in(&spawn)) else {
+    let starting = proc_record_in(&spawn).filter(StoppedProc::not_gone);
+    let Some(id) = starting.and_then(|rec| rec.id()) else {
         return Ok(None);
     };
     let at = field::<f64>(&spawn, "at").unwrap_or(0.0);
@@ -199,7 +204,7 @@ pub enum OwnerState {
     Running,
     /// A live runner whose heartbeat is old: `dispatch` looks again before calling it hung.
     Stale,
-    /// The runner is gone and a recorded process is alive.
+    /// The runner is gone and a recorded process is alive, or the table cannot tell.
     Orphaned,
     /// The runner and every recorded process are gone.
     Dead,
@@ -714,27 +719,112 @@ mod tests {
         }
     }
 
-    /// Not a test of its own: `sweeper_parent_child`'s child (this test binary again). It makes
-    /// the call `SWEEP_CALL` names on the worker folder `SWEEP_WD`, and prints its answer.
-    /// Does nothing in an ordinary run.
+    /// Not a test of its own: `sweeper_parent_child`'s child (this test binary again), and
+    /// `answer_blind`'s. It makes the call `SWEEP_CALL` names on the worker folder `SWEEP_WD`,
+    /// and prints its answer. Does nothing in an ordinary run.
     #[test]
     fn sweeping_child() {
         let Some(wd) = std::env::var_os(SWEEP_WD) else {
             return;
         };
         let wd = Path::new(&wd);
+        let stop = |timeout| {
+            let left = super::stop_strays(wd, timeout);
+            format!(
+                "{:?}",
+                left.map(|l| l.iter().map(|p| p.pid).collect::<Vec<_>>())
+            )
+        };
         let answer = match std::env::var(SWEEP_CALL).as_deref() {
             Ok("owner_state") => format!("{:?}", owner_state(wd, None)),
-            Ok("stop_strays") => {
-                let left = super::stop_strays(wd, Duration::from_secs(15));
-                format!(
-                    "{:?}",
-                    left.map(|l| l.iter().map(|p| p.pid).collect::<Vec<_>>())
-                )
-            }
+            Ok("runner_state") => format!("{:?}", super::runner_state(wd, None)),
+            Ok("runner_alive") => format!("{:?}", super::runner_alive(wd)),
+            Ok("stop_strays") => stop(Duration::from_secs(15)),
+            Ok("stop_strays_briefly") => stop(Duration::from_millis(500)),
             call => format!("no such call {call:?}"),
         };
         println!("\nanswer {answer}");
+    }
+
+    /// `sweeping_child`'s answer to `call` on `wd`, in a child whose process table cannot be
+    /// read (the testing build's `LEADHAND_TEST_PROC_TABLE=unreadable`).
+    #[cfg(feature = "testing")]
+    fn answer_blind(wd: &Path, call: &str) -> String {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "dispatch::own::tests::sweeping_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_remove(SWEEP_PARENT)
+            .env(SWEEP_WD, wd)
+            .env(SWEEP_CALL, call)
+            .env("LEADHAND_TESTING", "1")
+            .env("LEADHAND_TEST_PROC_TABLE", "unreadable")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .find_map(|l| l.strip_prefix("answer "))
+            .unwrap_or_else(|| panic!("no answer: {text}{}", String::from_utf8_lossy(&out.stderr)))
+            .to_string()
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_look_or_a_stop_that_cannot_read_the_table_counts_nothing_gone() {
+        // A runner that is gone (no runner.lock here) and what it left: Codex and a tool.
+        let (_tmp, wd) = worker_dir();
+        let mut codex = sleeper();
+        let mut tool = sleeper();
+        let record = format!(
+            "{{\"runner\": {{\"pid\": 1, \"pgid\": 1, \"start\": \"gone\"}}, \"codex\": {}}}",
+            codex.record()
+        );
+        fs::write(wd.join(RUNNER), record).unwrap();
+        let procs = format!("{{\"descendants\": [{}]}}", tool.record());
+        fs::write(wd.join(PROCS), procs).unwrap();
+        // The control: with the table readable, both are alive.
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Orphaned);
+        // A table that cannot be read cannot tell they are gone: never dead, and a stop never
+        // confirms them stopped, nor signals them.
+        assert_eq!(answer_blind(&wd, "owner_state"), "Ok(Orphaned)");
+        assert_eq!(answer_blind(&wd, "runner_state"), "Ok(Orphaned)");
+        assert_eq!(
+            answer_blind(&wd, "stop_strays_briefly"),
+            format!("Ok([{}, {}])", codex.pid(), tool.pid())
+        );
+        assert!(
+            codex.running() && tool.running(),
+            "a process the table could not read was signalled"
+        );
+        // Both gone: dead to a table that reads, still not to one that cannot.
+        codex.kill();
+        tool.kill();
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Dead);
+        assert_eq!(answer_blind(&wd, "owner_state"), "Ok(Orphaned)");
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_spawned_runner_the_table_cannot_tell_about_is_starting() {
+        // Only spawn.json names the runner (it has not written runner.json yet), here a
+        // process long gone.
+        let (_tmp, wd) = worker_dir();
+        let spawn = format!(
+            "{{\"pid\": 1, \"start\": \"gone\", \"at\": {}}}",
+            wall_now()
+        );
+        fs::write(wd.join(SPAWN), spawn).unwrap();
+        // The control: with the table readable, it is gone, and nothing else was recorded.
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::None);
+        assert!(!super::runner_alive(&wd).unwrap());
+        // A table that cannot be read cannot tell: the runner is still starting.
+        assert_eq!(answer_blind(&wd, "owner_state"), "Ok(Running)");
+        assert_eq!(answer_blind(&wd, "runner_state"), "Ok(Running)");
+        assert_eq!(answer_blind(&wd, "runner_alive"), "Ok(true)");
     }
 
     /// A process carrying `tag` (`sweeper_parent_child`, in a session of its own) whose child

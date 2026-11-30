@@ -4,7 +4,10 @@
 //! (`stop`).
 //!
 //! Each process is recorded as (pid, pgid, start time), and counts as the one recorded only
-//! while its pid still has that start time; a zombie counts as gone. With a dispatch tag, a
+//! while its pid still has that start time; a zombie counts as gone. One the process table
+//! cannot tell about (`Presence::Unknown`) is never counted gone, so a stop is never confirmed
+//! while it is there, and never signalled; nor is a stop confirmed while the last walk of
+//! Codex's tree could not read the table (`blind`). With a dispatch tag, a
 //! snapshot also sweeps up every process of this user carrying it, so a process that left
 //! Codex's tree before a snapshot saw it is stopped too (M4); but never one that started
 //! before the runner whose tag it is, nor one on a protected parent chain: the sweeping
@@ -26,7 +29,7 @@ use super::request::StoppedProc;
 use super::runner::{Action, Event, Ladder, Liveness, Runner, Sig};
 use super::{CANCEL, PROCS, RUNNER, TAG_VAR, field, proc_record, read_json_object};
 use crate::error::Result;
-use crate::procs::{self, ProcId, ProcInfo};
+use crate::procs::{self, Presence, ProcId, ProcInfo};
 use crate::store::write_json_atomic;
 use crate::wire::{PyMap, PyStr};
 
@@ -93,6 +96,10 @@ pub struct Tracker {
     /// The pids the last tag sweep matched and left out (`screen`), sorted: `procs.json`'s
     /// `tag_refused`.
     refused: Vec<i32>,
+    /// Whether the last walk of Codex's tree could not read the process table: what it would
+    /// have recorded is not known, so nothing counts as stopped (`liveness`, `alive`) until a
+    /// later snapshot reads the table again (a walk, or once Codex is gone, a read alone).
+    blind: bool,
 }
 
 impl Tracker {
@@ -118,6 +125,7 @@ impl Tracker {
             floor: None,
             runner: false,
             refused: Vec::new(),
+            blind: false,
         }
     }
 
@@ -184,13 +192,25 @@ impl Tracker {
         self.exit
     }
 
+    /// Whether Codex is alive: what a signal to it and a walk of its tree need.
     pub fn codex_alive(&mut self) -> bool {
+        self.codex_presence() == Presence::Alive
+    }
+
+    /// Whether Codex is alive, gone, or one the process table cannot tell about.
+    fn codex_presence(&mut self) -> Presence {
         if self.child.is_some() {
             // Our own unreaped child: its pid (and group) cannot be reused until we reap it,
             // so it is identified even when its start time could not be read.
-            return self.exited().is_none();
+            return if self.exited().is_none() {
+                Presence::Alive
+            } else {
+                Presence::Gone
+            };
         }
-        self.codex.as_ref().is_some_and(StoppedProc::alive)
+        self.codex
+            .as_ref()
+            .map_or(Presence::Gone, StoppedProc::presence)
     }
 
     /// The identity a target is signalled under: a recorded process's own record; Codex,
@@ -252,19 +272,33 @@ impl Tracker {
     }
 
     /// Records Codex's live descendants, and with `tagged` every live process carrying the
-    /// tag; drops the recorded processes that are gone; writes `procs.json` when it changed.
+    /// tag; drops the recorded processes that are gone (never one the table cannot tell
+    /// about); writes `procs.json` when it changed. A walk of Codex's tree that cannot read the
+    /// table records nothing and leaves the tracker `blind`.
     pub fn snapshot(&mut self, tagged: bool) {
-        if self.codex_alive()
-            && let Some(pid) = self.codex.as_ref().map(|c| c.pid)
-        {
-            for p in procs::descendants(pid) {
-                self.add(record_of(&p));
+        if let Some(pid) = self.codex.as_ref().map(|c| c.pid) {
+            if self.codex_alive() {
+                match procs::descendants(pid) {
+                    Some(found) => {
+                        self.blind = false;
+                        for p in found {
+                            self.add(record_of(&p));
+                        }
+                    }
+                    None => self.blind = true,
+                }
+            } else if self.blind {
+                // Codex is gone, and with it the tree a walk follows; its pid may be another
+                // process's now, so nothing found under it is recorded. A table that reads
+                // again is all a later look can learn: what the failed walk missed has left
+                // the tree, and only the tag sweep can find it now.
+                self.blind = procs::descendants(pid).is_none();
             }
         }
         if tagged {
             self.find_tagged();
         }
-        self.live.retain(StoppedProc::alive);
+        self.live.retain(StoppedProc::not_gone);
         let mut descendants = self.live.clone();
         descendants.sort_by_key(|p| p.pid);
         let current = ProcsFile {
@@ -279,19 +313,29 @@ impl Tracker {
         }
     }
 
+    /// Whether Codex is alive (it alone gets SIGINT), and whether anything is not yet known to
+    /// be gone: Codex or a recorded process alive or one the table cannot tell about, or a
+    /// tracker `blind` since its last walk. The stop ladder counts everything stopped only when
+    /// `any` is false.
     pub fn liveness(&mut self) -> Liveness {
-        let codex = self.codex_alive();
-        let any = codex || self.live.iter().any(StoppedProc::alive);
-        Liveness { codex, any }
+        let codex = self.codex_presence();
+        let any =
+            codex != Presence::Gone || self.blind || self.live.iter().any(StoppedProc::not_gone);
+        Liveness {
+            codex: codex == Presence::Alive,
+            any,
+        }
     }
 
-    /// What is still alive: Codex, then the recorded processes.
+    /// What is not yet known to be gone, empty only once everything is: Codex (alive, one the
+    /// table cannot tell about, or the root of a tree a `blind` tracker could not walk), then
+    /// the recorded processes alive or not to be told.
     pub fn alive(&mut self) -> Vec<StoppedProc> {
         let mut out: Vec<StoppedProc> = Vec::new();
-        if self.codex_alive() {
+        if self.codex_presence() != Presence::Gone || self.blind {
             out.extend(self.codex.clone());
         }
-        out.extend(self.live.iter().filter(|r| r.alive()).cloned());
+        out.extend(self.live.iter().filter(|r| r.not_gone()).cloned());
         out
     }
 
@@ -673,6 +717,80 @@ mod tests {
         );
         assert_eq!(left, []);
         assert!(tracker.0.exited().is_some());
+    }
+
+    /// Codex as our own child (`sleep 30`), snapshotted, then gone; and what a stop with a
+    /// short deadline leaves: the pids, and Codex's.
+    #[cfg(feature = "testing")]
+    fn walk_then_stop() -> (Vec<i32>, i32) {
+        let tmp = tempfile::tempdir().unwrap();
+        let child = sleeper(None);
+        let pid = pid_of(&child);
+        let record = StoppedProc {
+            pid,
+            pgid: Some(pid),
+            start: None,
+        };
+        let mut tracker = Reaped(Tracker::new(tmp.path(), Some(record), Some(child), None));
+        tracker.0.snapshot(false);
+        // Codex exits: our own child, reaped, which needs no process table.
+        if let Some(child) = &mut tracker.0.child {
+            child.kill().unwrap();
+        }
+        assert!(tracker.0.wait().is_some());
+        let left = stop(
+            &mut tracker.0,
+            Some(Instant::now() + Duration::from_millis(300)),
+        );
+        (left.iter().map(|p| p.pid).collect(), pid)
+    }
+
+    /// Set in `blind_walk_child`'s process only; unset in an ordinary run.
+    #[cfg(feature = "testing")]
+    const BLIND_WALK: &str = "LEADHAND_TRACKER_TEST_BLIND_WALK";
+
+    /// Not a test of its own: the child `a_walk_that_cannot_read_the_table_is_never_stopped`
+    /// starts (this test binary, running this test alone), with the process table unreadable.
+    /// It prints `walk_then_stop`'s answer. Does nothing in an ordinary run.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn blind_walk_child() {
+        if std::env::var_os(BLIND_WALK).is_none() {
+            return;
+        }
+        let (left, codex) = walk_then_stop();
+        println!("\nleft {left:?} codex {codex}");
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_walk_that_cannot_read_the_table_is_never_stopped() {
+        // The control: with the table readable, Codex gone and nothing else recorded, the stop
+        // is confirmed.
+        assert_eq!(walk_then_stop().0, Vec::<i32>::new());
+        // A snapshot whose walk of Codex's tree cannot read the table (the testing build's
+        // LEADHAND_TEST_PROC_TABLE=unreadable) does not know what Codex started: nothing
+        // counts as stopped, and the stop names Codex.
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "dispatch::tracker::tests::blind_walk_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(BLIND_WALK, "1")
+            .env("LEADHAND_TESTING", "1")
+            .env("LEADHAND_TEST_PROC_TABLE", "unreadable")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("left "))
+            .unwrap_or_else(|| panic!("no answer: {text}{}", String::from_utf8_lossy(&out.stderr)));
+        let (left, codex) = line.split_once(" codex ").unwrap();
+        assert_eq!(left, format!("[{codex}]"), "{text}");
     }
 
     /// Set in `tool_parent_child`'s process only; unset in an ordinary run.

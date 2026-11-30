@@ -291,7 +291,7 @@ impl Sig {
 }
 
 /// What the recorded set looks like now: whether Codex is alive, and whether anything
-/// recorded is (Codex included).
+/// recorded (Codex included) is not yet known to be gone (`Tracker::liveness`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Liveness {
     pub codex: bool,

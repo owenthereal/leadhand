@@ -695,6 +695,50 @@ mod ownership {
         assert_eq!(w.starts().len(), 1);
     }
 
+    /// A relaunch is refused, and changes nothing, while the process table cannot tell
+    /// whether the recorded supervisor still runs (the testing build's
+    /// LEADHAND_TEST_PROC_TABLE=unreadable): whether it is in fact alive or long gone.
+    #[test]
+    fn test_a_supervisor_the_process_table_cannot_tell_about_blocks_takeover() {
+        let mut w = World::new();
+        fs::write(&w.paths.lock, "").unwrap(); // stale: nobody holds the flock
+        let env = w.env.clone();
+        let live = w.popen(&os_vec(&["sleep", "60"]), &env);
+        let live_start = wait_for("the live process", None, || started_by(live.pid(), now()));
+        let gone = w.popen(&os_vec(&["true"]), &env);
+        gone.wait(WAIT);
+        let unreadable = || RunOpts {
+            env: &[("LEADHAND_TEST_PROC_TABLE", "unreadable")],
+            ..RunOpts::default()
+        };
+        w.progress();
+        for (pid, start) in [(live.pid(), live_start.as_str()), (gone.pid(), "long gone")] {
+            w.write_holder(&Json::object([
+                ("run_id", Json::from(w.run_id.as_str())),
+                ("launcher_pid", Json::from(1)),
+                ("supervisor_pid", Json::from(pid)),
+                ("supervisor_start", Json::from(start)),
+                ("started_at", Json::from("2026-11-10T00:00:00.000Z")),
+            ]));
+            let before = snapshot(&w.run_dir);
+            let r = w.run_with(&[], unreadable());
+            assert_eq!(r.code, 3, "{r}");
+            let refusal = format!(
+                "cannot tell whether supervisor pid {pid} is still running (run {})\n",
+                w.run_id
+            );
+            assert!(r.stderr_text().contains(&refusal), "{r}");
+            assert!(!r.stderr_text().contains("Run already in progress"), "{r}");
+            assert_eq!(snapshot(&w.run_dir), before);
+            assert!(w.starts().is_empty());
+        }
+        // The control: with the table readable, the recorded supervisor is gone, and the
+        // launch goes ahead.
+        let r = w.run(&[]);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), 1);
+    }
+
     #[test]
     fn test_resumed_appended_only_after_acquire() {
         // While another process holds run.lock the launch is refused and appends nothing;

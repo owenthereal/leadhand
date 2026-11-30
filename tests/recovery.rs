@@ -752,6 +752,54 @@ mod codex {
         assert_eq!(codex_starts(&w), started_once(&did));
     }
 
+    /// A runner the process table cannot tell about (the testing build's
+    /// LEADHAND_TEST_PROC_TABLE=unreadable) counts as alive: one just spawned, which only
+    /// spawn.json names (here a process long gone), is waited for on the relaunch, never
+    /// cancelled or dispatched again.
+    #[test]
+    fn test_a_runner_the_process_table_cannot_tell_about_is_waited_for() {
+        let mut w = started_codex_world();
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        w.launch(&a);
+        let folder = wd(&w, &did);
+        fs::create_dir_all(&folder).unwrap();
+        let at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let spawn = Json::object([
+            ("pid", 1.into()),
+            ("start", "long gone".into()),
+            ("at", at.into()),
+        ]);
+        fs::write(folder.join("spawn.json"), json::dumps(&spawn)).unwrap();
+        resume(&mut w);
+        let unreadable = CliOpts {
+            env: vec![("LEADHAND_TEST_PROC_TABLE".into(), "unreadable".into())],
+            ..CliOpts::default()
+        };
+        let r = w.cli_with(&os_args!["next", run_dir(&w)], unreadable);
+        assert_eq!(r.code, 0, "{r}");
+        let nxt = r.json();
+        assert_json_eq!(
+            pick(&nxt, &["action", "dispatch_id"]),
+            ja!["wait", did.as_str()]
+        );
+        let rec = one(w.events("reconciled"));
+        assert!(
+            json_in(
+                "card 1's Codex worker is still running; waiting for it",
+                &rec["found"]
+            ),
+            "{rec}"
+        );
+        assert_eq!(w.events("dispatch_requested").len(), 1);
+        for name in ["cancel", "result.json", "request.json"] {
+            assert!(!folder.join(name).exists(), "{name} was written");
+        }
+    }
+
     /// The session died once the proxy's runner had finished, before `record result`: the
     /// relaunch records the runner's result and charges the proxy's session, as `record result`
     /// would have.

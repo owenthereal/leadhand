@@ -115,7 +115,8 @@ Codex workers and the runner:
   each Codex worker to a detached runner. The runner writes `runner.json` (runner pid, pgid
   and process start time; Codex pid and pgid) before starting Codex and `result.json` when
   Codex exits. Restart treats the runner as alive only if its pid exists and its start time
-  matches; `result.json` means finished; neither means interrupted.
+  matches, or the process table cannot tell (below); `result.json` means finished; neither
+  means interrupted.
 - Codex starts each tool command and each helper process (MCP server processes, its
   code-mode host) in its own process group, as a direct child of Codex; their children stay
   in those groups. Signalling Codex's process group does not reach them. On SIGINT Codex
@@ -128,7 +129,43 @@ Codex workers and the runner:
   by the walk. The ladder is SIGINT to Codex's group, up to 5 s, SIGTERM to Codex's group
   and to each recorded descendant's group (never the runner's own), 5 s, then SIGKILL to
   whatever remains. Stopped means Codex has been reaped and no recorded (pid, start time) is
-  still alive.
+  still alive or unknown to the process table, and the table could be read at the last look
+  at Codex's tree.
+- Decision (liveness has three answers, Plan 2's 1.10): a recorded (pid, start time) is
+  alive, gone, or unknown.
+  - Gone: nothing was recorded (no pid, or no start time), or the pid is not in the table, or
+    has another start time (it was reused), or is a zombie. A zombie is a process every
+    thread of which has exited. On Linux `/proc/<pid>/stat` shows only the thread-group
+    leader's state, and a leader that has exited reads `Z` while another thread of the process
+    still runs and holds its files and locks (the inherited-lock flake of PR #13): so a leader
+    in `Z` or `X` counts as a zombie only when `/proc/<pid>/task` lists no other thread in
+    another state. Before this, any `Z` leader counted as gone.
+  - Unknown: the table cannot say. Its record of the pid fails to read for a reason other
+    than "no such process" (on Linux anything but `ENOENT` or `ESRCH` on `/proc/<pid>/stat`, or
+    a task folder that cannot be listed; on macOS a `sysctl` that fails, where an empty answer
+    is "no such process"), or does not parse; or the table does not read this process back as
+    itself. A Linux table with any process it cannot read is unreadable as a whole, so the
+    descendant walk and the tag sweep never skip a process they cannot see. So on a system
+    that mounts `/proc` with `hidepid=1`, which lists other users' processes but refuses to
+    read them, the table never reads; `hidepid=2` hides them instead, which is fine. (From the
+    kernel's documentation; not observed.)
+  - Unknown is treated as alive wherever being wrong is unsafe, and nothing is signalled on
+    it:
+
+    | Decision | On unknown |
+    |---|---|
+    | A launch (`run`) | Refused, exit 3: `cannot tell whether supervisor pid <N> is still running (run <id>)` |
+    | The run-anchor check (a dispatch command without `$LEADHAND_RUN_DIR`) | Refused: `refused: cannot tell whether supervisor pid <N> is still running (run <id>)` |
+    | The stop ladder's "stopped" (the runner's stop, a cancel, the stop of strays after a relaunch) | Not stopped: a recorded process the table cannot tell about stays a target, and a walk of Codex's tree that cannot read the table leaves the stop unconfirmed until a later look reads the table. A stop with a deadline then fails naming what is left; the runner's own stop goes on trying |
+    | Recovery's "is the runner still alive" (`dispatch`, `next` after a relaunch, `record result`) | Alive: a spawned runner not yet in `runner.json` is still starting, and is waited for; a recorded process keeps the dispatch orphaned, never dead, so it is cancelled (and the cancel fails) rather than dispatched again |
+    | Sending a signal | Not sent: the signalling helpers need the recorded process alive |
+
+    The testing build's `LEADHAND_TEST_PROC_TABLE=unreadable` makes every lookup and table read
+    fail, for the tests of these rows; a release build ignores it.
+  - Not changed: a start time that could not be read when a process was recorded is written as
+    `null`, and a record without a start time is gone. The tag sweep, when the table cannot be
+    read, finds nothing (`tag_unreadable: "unsupported"`) and does not by itself keep a stop
+    unconfirmed.
 - Decision (containment after Codex exits, M4): a descendant that leaves Codex's tree (a
   double fork into a new session) between two snapshots is not found by the walk. The runner
   therefore sets `LEADHAND_DISPATCH_TAG=<run id>:<dispatch id>:<generation>` in Codex's
@@ -321,8 +358,9 @@ exclusion), so any Claude worker of the session can run it too. What the CLI che
   `dispatch` starts), the run directory must be that one, and `$LEADHAND_RUN_ID`, when set, its
   run ID. Set but empty, it is refused. Without it (direct use from an operator's terminal), the run directory must hold a
   `run.json` with a run ID, and no live supervisor may own it: `holder.json`, when present,
-  must name the same run ID and a supervisor that is no longer running (pid and start time),
-  because that supervisor's own commands carry the variable. Either way the run directory may
+  must name the same run ID and a supervisor that is no longer running (pid and start time;
+  one the process table cannot tell about counts as running), because that supervisor's own
+  commands carry the variable. Either way the run directory may
   not lie inside its own workspace or repository; the worker's `--cwd` must be the run's
   workspace or its evidence base worktree; the brief and report must resolve under
   `<cwd>/.leadhand/`; a worker folder must resolve to `<run>/workers/<dispatch id>` (no

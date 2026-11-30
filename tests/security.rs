@@ -471,6 +471,41 @@ mod h2_confined_dispatch {
     }
 
     #[test]
+    fn test_without_the_session_variable_a_run_whose_supervisor_cannot_be_told_is_refused() {
+        // The process table cannot tell (the testing build's
+        // LEADHAND_TEST_PROC_TABLE=unreadable) whether the supervisor holder.json names still
+        // runs: refused as for a live one, whether it is alive or long gone.
+        let mut s = Anchored::new();
+        let rec = s.decoy();
+        for start in [rec["start"].clone(), Json::from("long gone")] {
+            let holder = Json::object([
+                ("run_id", s.w.run_id.as_str().into()),
+                ("supervisor_pid", rec["pid"].clone()),
+                ("supervisor_start", start),
+            ]);
+            write_text(&s.run_dir.join("holder.json"), json::dumps(&holder));
+            let args = s.dispatch_args(DispatchArgs::default());
+            let env = s
+                .env(Session::Unset)
+                .with("LEADHAND_TEST_PROC_TABLE", "unreadable");
+            let r = cli_with(&os_refs(&args), &env, &s.tmp, None, Duration::from_secs(60));
+            let refusal = format!(
+                "refused: cannot tell whether supervisor pid {} is still running (run {})",
+                rec["pid"], s.w.run_id
+            );
+            assert!(r.stderr_text().contains(&refusal), "{r}");
+            assert_refused!(r);
+            assert!(!s.run_dir.join("workers/d1/request.json").exists());
+            assert_nothing_ran!(s);
+        }
+        // The control: with the table readable, the supervisor recorded with another start
+        // time is gone, and the dispatch runs.
+        let r = s.dispatch(DispatchArgs::default(), Session::Unset);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(s.starts().len(), 1);
+    }
+
+    #[test]
     fn test_an_empty_session_variable_is_refused_not_read_as_unset() {
         // An emptied anchor is a worker clearing it, never an operator's terminal.
         let mut s = Anchored::new();

@@ -14,7 +14,7 @@ use std::ptr;
 
 use libc::{CTL_KERN, KERN_ARGMAX, KERN_PROC, KERN_PROC_ALL, KERN_PROC_PID, KERN_PROCARGS2, c_int};
 
-use super::ProcInfo;
+use super::{Lookup, ProcInfo};
 
 // `struct kinfo_proc` (<sys/sysctl.h>: `struct extern_proc kp_proc` from <sys/proc.h>, then
 // `struct eproc kp_eproc`). The size and offsets are the Python `procs` module's, and match
@@ -120,14 +120,20 @@ fn kinfo(raw: &[u8], off: usize) -> ProcInfo {
     }
 }
 
-/// `procs._darwin_pid`: `None` when the pid does not exist or `sysctl` fails (the Python then
-/// tries `ps`, which Rust never runs).
-pub(super) fn proc_info(pid: i32) -> Option<ProcInfo> {
-    let raw = fetch(
+/// `procs._darwin_pid`, with its two kinds of no answer told apart: `Missing` when the kernel
+/// gives an empty answer (no such pid), `Unreadable` when `sysctl` fails (the Python then tries
+/// `ps`, which Rust never runs) or the answer is not one record of this pid.
+pub(super) fn proc_lookup(pid: i32) -> Lookup {
+    let Some(raw) = fetch(
         &mut [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid],
         Some(KINFO_SIZE),
-    )?;
-    parse_record(pid, &raw)
+    ) else {
+        return Lookup::Unreadable;
+    };
+    if raw.is_empty() {
+        return Lookup::Missing;
+    }
+    parse_record(pid, &raw).map_or(Lookup::Unreadable, Lookup::Found)
 }
 
 /// The `KERN_PROC_PID` answer `raw` for `pid`, read as `procs._darwin_pid` reads it: `None`

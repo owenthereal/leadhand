@@ -15,7 +15,9 @@
 //!   installed and restored with `sigaction(2)`, so the previous dispositions come back as the
 //!   Python restores its handlers; it sends with rustix's `kill_process` and keeps `errno` for
 //!   the code it interrupts;
-//! - the local date a new run directory is named for (`local_date`, `localtime_r(3)`).
+//! - the local date a new run directory is named for (`local_date`, `localtime_r(3)`);
+//! - in Linux test builds only, a main thread that ends alone (`end_main_thread_alone`), for
+//!   the test of a zombie leader with a live thread.
 //!
 //! The safe layer over the process table is `crate::procs`.
 
@@ -31,10 +33,15 @@ use libc::c_int;
 use rustix::io::{Errno, FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::process::{Pid, Signal};
 
-#[cfg(target_os = "linux")]
+// Compiled in every test build too, so its `/proc` reader's tests run on macOS against a
+// made-up `/proc`; only Linux uses it.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use linux::end_main_thread_alone;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -51,26 +58,58 @@ pub struct ProcInfo {
     /// macOS, `"ticks:<field 22 of /proc/<pid>/stat>"` on Linux. A process's identity is still
     /// decided by equality alone; `procs::started_before` orders two starts of one format.
     pub start: String,
-    /// Exited and not yet reaped: it cannot run or write anything, so it counts as gone.
+    /// Exited and not yet reaped, every thread of it: it cannot run or hold anything, so it
+    /// counts as gone. On Linux that is a leader in state `Z` or `X` with no other thread
+    /// of the process in another state: a leader that has exited while another thread still
+    /// runs (and holds the process's files and locks) is no zombie.
     pub zombie: bool,
     /// The real user on macOS (`kp_eproc.e_pcred.p_ruid`); the owner of `/proc/<pid>` on
     /// Linux.
     pub uid: u32,
 }
 
-/// The process's entry, or `None` if there is none (`procs.process_info`). A zombie is
-/// returned, marked.
-pub fn proc_info(pid: i32) -> Option<ProcInfo> {
+/// What looking a process up in the table found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// Its entry; a zombie is returned, marked.
+    Found(ProcInfo),
+    /// No such process: on Linux, `ENOENT` or `ESRCH` reading `/proc/<pid>/stat`; on macOS,
+    /// an empty answer.
+    Missing,
+    /// The table could not say: any other failure, or a record that does not parse.
+    Unreadable,
+}
+
+/// The process's entry, no such process, or a table that cannot say. A pid of 0 or less is
+/// no process. With the `testing` build's `LEADHAND_TEST_PROC_TABLE=unreadable`, every lookup
+/// of a pid is `Unreadable`.
+pub fn proc_lookup(pid: i32) -> Lookup {
     if pid <= 0 {
-        None
+        Lookup::Missing
+    } else if crate::testing::proc_table_unreadable() {
+        Lookup::Unreadable
     } else {
-        platform::proc_info(pid)
+        platform::proc_lookup(pid)
     }
 }
 
-/// The whole process table, zombies included; `None` when it cannot be read.
+/// The process's entry, or `None` if there is none or the table cannot say
+/// (`procs.process_info`). A zombie is returned, marked.
+pub fn proc_info(pid: i32) -> Option<ProcInfo> {
+    match proc_lookup(pid) {
+        Lookup::Found(info) => Some(info),
+        Lookup::Missing | Lookup::Unreadable => None,
+    }
+}
+
+/// The whole process table, zombies included; `None` when it cannot be read (with the
+/// `testing` build's `LEADHAND_TEST_PROC_TABLE=unreadable`, always).
 pub fn all_procs() -> Option<Vec<ProcInfo>> {
-    platform::all_procs()
+    if crate::testing::proc_table_unreadable() {
+        None
+    } else {
+        platform::all_procs()
+    }
 }
 
 /// Whether the process's initial environment holds `entry` (`NAME=value`, matched whole);
@@ -762,6 +801,21 @@ pub(crate) mod tests {
             ..CloseCase::default()
         });
         assert_eq!(report, format!("var=false {l}=true"));
+    }
+
+    #[test]
+    fn a_lookup_tells_a_missing_process_from_a_found_one() {
+        let me = getpid().as_raw_pid();
+        let kid = sleeper(false);
+        for pid in [me, kid.pid()] {
+            match proc_lookup(pid) {
+                Lookup::Found(info) => assert_eq!((info.pid, info.zombie), (pid, false)),
+                other => panic!("pid {pid}: {other:?}"),
+            }
+        }
+        for pid in [0, -1, (1 << 22) + 12345] {
+            assert_eq!(proc_lookup(pid), Lookup::Missing, "pid {pid}");
+        }
     }
 
     #[test]

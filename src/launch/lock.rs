@@ -3,9 +3,10 @@
 //!
 //! A launch is refused while another process holds the flock, and while `holder.json` names
 //! a supervisor whose pid still has its recorded start time, even if that supervisor no
-//! longer holds the flock. `holder.json` is checked before `run.lock` is opened (so a refusal
-//! creates nothing) and again once the flock is held (the authoritative check). The flock is
-//! the Python's, on the same file, so a Rust and a Python launcher exclude each other.
+//! longer holds the flock, or one the process table cannot tell about (`Presence::Unknown`).
+//! `holder.json` is checked before `run.lock` is opened (so a refusal creates nothing) and
+//! again once the flock is held (the authoritative check). The flock is the Python's, on the
+//! same file, so a Rust and a Python launcher exclude each other.
 
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -19,7 +20,7 @@ use serde_json::value::RawValue;
 use crate::dispatch::caller::py_str_of;
 use crate::dispatch::{field, open_lock_file, read_json_object, truthy};
 use crate::error::{Error, Result};
-use crate::procs;
+use crate::procs::{self, Presence};
 use crate::state::{RunPaths, utc_now};
 use crate::store::write_json_atomic;
 use crate::wire::{PyMap, PyStr};
@@ -41,35 +42,49 @@ pub fn read_holder(paths: &RunPaths) -> Result<Holder> {
     Ok(read_json_object(&paths.holder)?.unwrap_or_default())
 }
 
-/// Whether `holder` names a supervisor that is still alive (`_supervisor_alive`): an integer
-/// `supervisor_pid` (not a boolean) and a string `supervisor_start` that the pid still has.
-pub fn supervisor_alive(holder: &Holder) -> bool {
+/// Whether `holder` names a supervisor that is still alive (`_supervisor_alive`), gone, or one
+/// the process table cannot tell about: an integer `supervisor_pid` (not a boolean) and a
+/// string `supervisor_start`, as `procs::presence` judges them. Without either it names no
+/// supervisor: `Gone`.
+pub fn supervisor_presence(holder: &Holder) -> Presence {
     let pid = field::<i64>(holder, "supervisor_pid").and_then(|p| i32::try_from(p).ok());
     let start = field::<String>(holder, "supervisor_start");
-    pid.is_some() && start.is_some() && procs::same_process(pid, start.as_deref())
+    procs::presence(pid, start.as_deref())
 }
 
-/// The refusal (`OwnershipError`): who holds the run, as `holder.json` names it.
-pub fn ownership_message(holder: &Holder, run_id: &PyStr, supervisor_alive: bool) -> String {
+/// The refusal (`OwnershipError`): who holds the run, as `holder.json` names it, by what the
+/// process table says of its supervisor (`supervisor_presence`).
+pub fn ownership_message(holder: &Holder, run_id: &PyStr, supervisor: Presence) -> String {
     let get = |key: &str| holder.get(&PyStr::from(key)).filter(|raw| truthy(raw));
     let run = get("run_id").map_or_else(|| run_id.lossy().into_owned(), |raw| py_str_of(raw));
     let pid = get("supervisor_pid").map(|raw| py_str_of(raw));
-    if supervisor_alive {
-        let pid = pid
+    let named = || {
+        pid.clone()
             .or_else(|| get("launcher_pid").map(|raw| py_str_of(raw)))
-            .unwrap_or_else(|| "unknown".into());
-        let since = get("started_at").map_or_else(|| "unknown".into(), |raw| py_str_of(raw));
-        format!("Run already in progress: supervisor pid {pid} since {since} (run {run})")
-    } else if let Some(pid) = pid {
-        format!(
-            "Run already in progress: lock held by another process (supervisor pid {pid} \
-             recorded, not running) (run {run})"
-        )
-    } else {
-        format!(
-            "Run already in progress: lock held by another process (no supervisor recorded) \
-             (run {run})"
-        )
+            .unwrap_or_else(|| "unknown".into())
+    };
+    match supervisor {
+        Presence::Alive => {
+            let since = get("started_at").map_or_else(|| "unknown".into(), |raw| py_str_of(raw));
+            format!(
+                "Run already in progress: supervisor pid {} since {since} (run {run})",
+                named()
+            )
+        }
+        Presence::Unknown => format!(
+            "cannot tell whether supervisor pid {} is still running (run {run})",
+            named()
+        ),
+        Presence::Gone => match pid {
+            Some(pid) => format!(
+                "Run already in progress: lock held by another process (supervisor pid {pid} \
+                 recorded, not running) (run {run})"
+            ),
+            None => format!(
+                "Run already in progress: lock held by another process (no supervisor \
+                 recorded) (run {run})"
+            ),
+        },
     }
 }
 
@@ -88,14 +103,17 @@ struct HolderRecord<'a> {
 
 impl RunLock {
     /// Locks `run.lock` (`RunLock.acquire`), or refuses with exit 3 (`Error::refused`) when
-    /// someone else owns the run; the refusal's message is printed as it is, with no
-    /// `error:` in front.
+    /// someone else owns the run, or may: a supervisor the process table cannot tell about
+    /// counts as running. The refusal's message is printed as it is, with no `error:` in
+    /// front.
     pub fn acquire(paths: &RunPaths, run_id: &PyStr) -> Result<RunLock> {
-        let refuse =
-            |holder: &Holder, alive: bool| Error::refused(ownership_message(holder, run_id, alive));
+        let refuse = |holder: &Holder, supervisor: Presence| {
+            Error::refused(ownership_message(holder, run_id, supervisor))
+        };
         let holder = read_holder(paths)?;
-        if supervisor_alive(&holder) {
-            return Err(refuse(&holder, true));
+        let supervisor = supervisor_presence(&holder);
+        if supervisor != Presence::Gone {
+            return Err(refuse(&holder, supervisor));
         }
         let file = open_lock_file(&paths.lock)?;
         match flock(&file, FlockOperation::NonBlockingLockExclusive) {
@@ -104,7 +122,7 @@ impl RunLock {
             Err(Errno::WOULDBLOCK | Errno::ACCESS) => {
                 drop(file);
                 let holder = read_holder(paths)?;
-                return Err(refuse(&holder, supervisor_alive(&holder)));
+                return Err(refuse(&holder, supervisor_presence(&holder)));
             }
             Err(e) => return Err(Error::io(&paths.lock, e.into())),
         }
@@ -114,9 +132,10 @@ impl RunLock {
             run_id: run_id.clone(),
         };
         let holder = read_holder(paths)?;
-        if supervisor_alive(&holder) {
+        let supervisor = supervisor_presence(&holder);
+        if supervisor != Presence::Gone {
             lock.release();
-            return Err(refuse(&holder, true));
+            return Err(refuse(&holder, supervisor));
         }
         Ok(lock)
     }
@@ -177,22 +196,26 @@ mod tests {
             r#"{"run_id": "r1", "supervisor_pid": 42, "started_at": "2026-11-10T00:00:00.000Z"}"#,
         );
         assert_eq!(
-            ownership_message(&h, &id, true),
+            ownership_message(&h, &id, Presence::Alive),
             "Run already in progress: supervisor pid 42 since 2026-11-10T00:00:00.000Z (run r1)"
         );
         assert_eq!(
-            ownership_message(&h, &id, false),
+            ownership_message(&h, &id, Presence::Gone),
             "Run already in progress: lock held by another process (supervisor pid 42 recorded, \
              not running) (run r1)"
         );
+        assert_eq!(
+            ownership_message(&h, &id, Presence::Unknown),
+            "cannot tell whether supervisor pid 42 is still running (run r1)"
+        );
         let empty = Holder::default();
         assert_eq!(
-            ownership_message(&empty, &id, false),
+            ownership_message(&empty, &id, Presence::Gone),
             "Run already in progress: lock held by another process (no supervisor recorded) \
              (run abc123)"
         );
         assert_eq!(
-            ownership_message(&holder(r#"{"launcher_pid": 7}"#), &id, true),
+            ownership_message(&holder(r#"{"launcher_pid": 7}"#), &id, Presence::Alive),
             "Run already in progress: supervisor pid 7 since unknown (run abc123)"
         );
     }
@@ -201,21 +224,27 @@ mod tests {
     fn a_recorded_supervisor_is_alive_only_with_its_start_time() {
         let me = rustix::process::getpid().as_raw_pid();
         let start = procs::identify(me).unwrap().start;
-        let alive = |json: String| supervisor_alive(&holder(&json));
-        assert!(alive(format!(
-            r#"{{"supervisor_pid": {me}, "supervisor_start": "{start}"}}"#
-        )));
-        assert!(!alive(format!(
-            r#"{{"supervisor_pid": {me}, "supervisor_start": "other"}}"#
-        )));
-        // Not an integer, or no start string: not alive (a bool is not a pid).
-        assert!(!alive(format!(
-            r#"{{"supervisor_pid": "{me}", "supervisor_start": "{start}"}}"#
-        )));
-        assert!(!alive(format!(
-            r#"{{"supervisor_pid": true, "supervisor_start": "{start}"}}"#
-        )));
-        assert!(!alive(format!(r#"{{"supervisor_pid": {me}}}"#)));
+        let presence = |json: String| supervisor_presence(&holder(&json));
+        assert_eq!(
+            presence(format!(
+                r#"{{"supervisor_pid": {me}, "supervisor_start": "{start}"}}"#
+            )),
+            Presence::Alive
+        );
+        assert_eq!(
+            presence(format!(
+                r#"{{"supervisor_pid": {me}, "supervisor_start": "other"}}"#
+            )),
+            Presence::Gone
+        );
+        // Not an integer, or no start string: no supervisor (a bool is not a pid).
+        for json in [
+            format!(r#"{{"supervisor_pid": "{me}", "supervisor_start": "{start}"}}"#),
+            format!(r#"{{"supervisor_pid": true, "supervisor_start": "{start}"}}"#),
+            format!(r#"{{"supervisor_pid": {me}}}"#),
+        ] {
+            assert_eq!(presence(json.clone()), Presence::Gone, "{json}");
+        }
     }
 
     #[test]
