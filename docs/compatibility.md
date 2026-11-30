@@ -128,27 +128,38 @@ Codex workers and the runner:
   escalation, because orphans are reparented to init and can no longer be found
   by the walk. The ladder is SIGINT to Codex's group, up to 5 s, SIGTERM to Codex's group
   and to each recorded descendant's group (never the runner's own), 5 s, then SIGKILL to
-  whatever remains. Stopped means Codex has been reaped and no recorded (pid, start time) is
-  still alive or unknown to the process table, and the table could be read at the last look
-  at Codex's tree.
+  whatever remains. Stopped means Codex has been reaped, no recorded (pid, start time) is
+  still alive or unknown to the process table, the last tag sweep could read the table (and
+  the protected parent chains, when it found something only they could clear), and, if a walk
+  of Codex's tree could not read the table, a later look has read it: a later walk, or once
+  Codex is gone, a read of the table alone.
 - Decision (liveness has three answers, Plan 2's 1.10): a recorded (pid, start time) is
   alive, gone, or unknown.
-  - Gone: nothing was recorded (no pid, or no start time), or the pid is not in the table, or
-    has another start time (it was reused), or is a zombie. A zombie is a process every
-    thread of which has exited. On Linux `/proc/<pid>/stat` shows only the thread-group
-    leader's state, and a leader that has exited reads `Z` while another thread of the process
-    still runs and holds its files and locks (the inherited-lock flake of PR #13): so a leader
-    in `Z` or `X` counts as a zombie only when `/proc/<pid>/task` lists no other thread in
-    another state. Before this, any `Z` leader counted as gone.
+  - Gone: no pid was recorded; or the table reads leadhand's own process back as itself and
+    no start time was recorded, or the pid is not in the table, or has another start time
+    (it was reused), or is a zombie. A zombie is a process every thread of which has exited.
+    On Linux `/proc/<pid>/stat` shows only the thread-group leader's state, and a leader that
+    has exited reads `Z` while another thread of the process still runs and holds its files
+    and locks (the inherited-lock flake of PR #13): so a leader in `Z` or `X` counts as a
+    zombie only when `/proc/<pid>/task` lists no other thread in another state, and `stat` is
+    read again after that listing, since the pid can be reaped and reused meanwhile. Before
+    this, any `Z` leader counted as gone.
   - Unknown: the table cannot say. Its record of the pid fails to read for a reason other
     than "no such process" (on Linux anything but `ENOENT` or `ESRCH` on `/proc/<pid>/stat`, or
     a task folder that cannot be listed; on macOS a `sysctl` that fails, where an empty answer
     is "no such process"), or does not parse; or the table does not read this process back as
-    itself. A Linux table with any process it cannot read is unreadable as a whole, so the
-    descendant walk and the tag sweep never skip a process they cannot see. So on a system
-    that mounts `/proc` with `hidepid=1`, which lists other users' processes but refuses to
-    read them, the table never reads; `hidepid=2` hides them instead, which is fine. (From the
-    kernel's documentation; not observed.)
+    itself (on Linux that includes `/proc/self` naming another pid or none, as in a `/proc` of
+    another pid namespace). A record with a pid and no start time is unknown too when the table
+    does not read this process back. A Linux table with any process it cannot read is
+    unreadable as a whole, so the descendant walk and the tag sweep never skip a process they
+    cannot see. A parent chain (the protected chains of the tag sweep) with a link the table
+    cannot read is unknown, never cut short there.
+  - **Not supported: a `/proc` mounted with `hidepid`**, any setting that hides other users'
+    processes or refuses to read them. With `hidepid=1` other users' processes are listed but
+    cannot be read, so the table never reads and no stop is ever confirmed; with `hidepid=2`
+    (`invisible`) they are hidden, so a walk or a sweep cannot see a worker's process running
+    as another user, and the table can't be trusted to be whole either. (From the kernel's
+    documentation; not observed.)
   - Unknown is treated as alive wherever being wrong is unsafe, and nothing is signalled on
     it:
 
@@ -156,16 +167,18 @@ Codex workers and the runner:
     |---|---|
     | A launch (`run`) | Refused, exit 3: `cannot tell whether supervisor pid <N> is still running (run <id>)` |
     | The run-anchor check (a dispatch command without `$LEADHAND_RUN_DIR`) | Refused: `refused: cannot tell whether supervisor pid <N> is still running (run <id>)` |
-    | The stop ladder's "stopped" (the runner's stop, a cancel, the stop of strays after a relaunch) | Not stopped: a recorded process the table cannot tell about stays a target, and a walk of Codex's tree that cannot read the table leaves the stop unconfirmed until a later look reads the table. A stop with a deadline then fails naming what is left; the runner's own stop goes on trying |
-    | Recovery's "is the runner still alive" (`dispatch`, `next` after a relaunch, `record result`) | Alive: a spawned runner not yet in `runner.json` is still starting, and is waited for; a recorded process keeps the dispatch orphaned, never dead, so it is cancelled (and the cancel fails) rather than dispatched again |
-    | Sending a signal | Not sent: the signalling helpers need the recorded process alive |
+    | The stop ladder's "stopped" (the runner's stop, a cancel, the stop of strays after a relaunch) | Not stopped: a recorded process the table cannot tell about stays a target; a walk of Codex's tree, or a tag sweep, that cannot read the table leaves the stop unconfirmed until a later look reads it; a sweep whose protected chains cannot be read adds nothing they would have had to clear, and leaves the stop unconfirmed too. A stop with a deadline then fails, naming what is left or, with nothing to name, that the table could not be read. The runner's own stop has no deadline, so with a table that stays unreadable it never ends (the runner's missing deadline is an open follow-up) |
+    | Recovery's "is the runner still alive" (`dispatch`, `next` after a relaunch, `record result`) | Alive: a spawned runner not yet in `runner.json` is still starting, and is waited for; a recorded process, or a stop that could not be confirmed, keeps the dispatch orphaned, never dead, so it is cancelled (and the cancel fails) rather than dispatched again |
+    | Sending a signal | Not sent: the signalling helpers need the recorded process alive by a table that reads leadhand's own process back as itself |
+    | Recording a process leadhand just started (the runner in `spawn.json`, Codex in `runner.json`) | When its start time can't be read, it is stopped again through leadhand's own handle on it and not recorded: `dispatch` fails naming the reason, and a runner's Codex ends as one that could not start (blocked by its environment, the reason in `codex.stderr`) |
 
     The testing build's `LEADHAND_TEST_PROC_TABLE=unreadable` makes every lookup and table read
     fail, for the tests of these rows; a release build ignores it.
-  - Not changed: a start time that could not be read when a process was recorded is written as
-    `null`, and a record without a start time is gone. The tag sweep, when the table cannot be
-    read, finds nothing (`tag_unreadable: "unsupported"`) and does not by itself keep a stop
-    unconfirmed.
+  - Not changed yet: `holder.json`'s supervisor (Plan 2's next task) and the runner's own
+    record in `runner.json` are still written with a `null` start when it can't be read. A
+    runner is judged alive by its `runner.lock`, not by that record; one recorded without a
+    start is never signalled, and its sweeps have no floor. The tag sweep that the
+    environment reader's failed self-check skips does not hold back a stop (PR #14's rule).
 - Decision (containment after Codex exits, M4): a descendant that leaves Codex's tree (a
   double fork into a new session) between two snapshots is not found by the walk. The runner
   therefore sets `LEADHAND_DISPATCH_TAG=<run id>:<dispatch id>:<generation>` in Codex's

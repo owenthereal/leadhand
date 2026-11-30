@@ -7,7 +7,8 @@
 //! while its pid still has that start time; a zombie counts as gone. One the process table
 //! cannot tell about (`Presence::Unknown`) is never counted gone, so a stop is never confirmed
 //! while it is there, and never signalled; nor is a stop confirmed while the last walk of
-//! Codex's tree could not read the table (`blind`). With a dispatch tag, a
+//! Codex's tree could not read the table (`blind`), or the last tag sweep could not read it or
+//! the protected chains it needed (`unswept`; together, `unconfirmed`). With a dispatch tag, a
 //! snapshot also sweeps up every process of this user carrying it, so a process that left
 //! Codex's tree before a snapshot saw it is stopped too (M4); but never one that started
 //! before the runner whose tag it is, nor one on a protected parent chain: the sweeping
@@ -29,7 +30,7 @@ use super::request::StoppedProc;
 use super::runner::{Action, Event, Ladder, Liveness, Runner, Sig};
 use super::{CANCEL, PROCS, RUNNER, TAG_VAR, field, proc_record, read_json_object};
 use crate::error::Result;
-use crate::procs::{self, Presence, ProcId, ProcInfo};
+use crate::procs::{self, NoSweep, Presence, ProcId, ProcInfo};
 use crate::store::write_json_atomic;
 use crate::wire::{PyMap, PyStr};
 
@@ -100,6 +101,11 @@ pub struct Tracker {
     /// have recorded is not known, so nothing counts as stopped (`liveness`, `alive`) until a
     /// later snapshot reads the table again (a walk, or once Codex is gone, a read alone).
     blind: bool,
+    /// Whether the last tag sweep could not read the process table, or could not read the
+    /// protected chains it needed to clear what it found (`screen_with`): what carries the tag
+    /// is not known to be stopped. Each sweep sets it afresh. A sweep the environment reader's
+    /// failed self-check skips does not set it (PR #14's rule).
+    unswept: bool,
 }
 
 impl Tracker {
@@ -126,6 +132,7 @@ impl Tracker {
             runner: false,
             refused: Vec::new(),
             blind: false,
+            unswept: false,
         }
     }
 
@@ -247,11 +254,12 @@ impl Tracker {
             return;
         };
         match procs::tagged(&format!("{TAG_VAR}={tag}")) {
-            None => {
+            Err(why) => {
                 self.unreadable = Unreadable::Unsupported;
                 self.refused = Vec::new();
+                self.unswept = why == NoSweep::Table;
             }
-            Some((found, unreadable)) => {
+            Ok((found, unreadable)) => {
                 self.unreadable = Unreadable::Pids(unreadable);
                 // D2's chains, read at the sweep: this process's parent, its parent, and so on;
                 // and in the runner, the process that asked for a cancel, with its own.
@@ -259,16 +267,29 @@ impl Tracker {
                 if self.runner
                     && let Some(pid) = requester(&self.wd)
                 {
-                    protected.push(pid);
-                    protected.extend(procs::ancestors(pid));
+                    protected = protected.and_then(|mut chain| {
+                        chain.push(pid);
+                        chain.extend(procs::ancestors(pid)?);
+                        Some(chain)
+                    });
                 }
-                let (added, refused) = screen(found, self.floor.as_deref(), &protected);
+                let (added, refused, unknown) =
+                    screen_with(found, self.floor.as_deref(), protected.as_deref());
                 self.refused = refused;
+                self.unswept = unknown;
                 for p in &added {
                     self.add(record_of(p));
                 }
             }
         }
+    }
+
+    /// Whether nothing can be confirmed stopped for want of the process table: the last walk
+    /// of Codex's tree could not read it (`blind`), or the last tag sweep could not read it,
+    /// or could not read a protected chain it needed. A stop that ends with this true has not
+    /// stopped anything it can name, but is not done either.
+    pub fn unconfirmed(&self) -> bool {
+        self.blind || self.unswept
     }
 
     /// Records Codex's live descendants, and with `tagged` every live process carrying the
@@ -315,12 +336,13 @@ impl Tracker {
 
     /// Whether Codex is alive (it alone gets SIGINT), and whether anything is not yet known to
     /// be gone: Codex or a recorded process alive or one the table cannot tell about, or a
-    /// tracker `blind` since its last walk. The stop ladder counts everything stopped only when
-    /// `any` is false.
+    /// tracker that cannot confirm a stop for want of the table (`unconfirmed`). The stop
+    /// ladder counts everything stopped only when `any` is false.
     pub fn liveness(&mut self) -> Liveness {
         let codex = self.codex_presence();
-        let any =
-            codex != Presence::Gone || self.blind || self.live.iter().any(StoppedProc::not_gone);
+        let any = codex != Presence::Gone
+            || self.unconfirmed()
+            || self.live.iter().any(StoppedProc::not_gone);
         Liveness {
             codex: codex == Presence::Alive,
             any,
@@ -467,13 +489,42 @@ fn screen(
     floor: Option<&str>,
     protected: &[i32],
 ) -> (Vec<ProcInfo>, Vec<i32>) {
-    let (refused, added): (Vec<ProcInfo>, Vec<ProcInfo>) = found.into_iter().partition(|p| {
-        floor.is_some_and(|floor| procs::started_before(&p.start, floor) == Some(true))
-            || protected.contains(&p.pid)
-    });
+    let (refused, added): (Vec<ProcInfo>, Vec<ProcInfo>) = found
+        .into_iter()
+        .partition(|p| before_floor(p, floor) || protected.contains(&p.pid));
     let mut refused: Vec<i32> = refused.iter().map(|p| p.pid).collect();
     refused.sort_unstable();
     (added, refused)
+}
+
+/// D1: whether `p` started strictly before `floor` (`screen`).
+fn before_floor(p: &ProcInfo, floor: Option<&str>) -> bool {
+    floor.is_some_and(|floor| procs::started_before(&p.start, floor) == Some(true))
+}
+
+/// `screen`, with the protected chains `None` when they could not be read (`procs::ancestors`,
+/// ruling S1-R22): the processes it adds, the pids it leaves out, and whether the chains were
+/// needed and unknown. Unknown chains are treated as holding every match: a match D1 does not
+/// leave out on its own is left out too (never signalled), and the sweep says it could not
+/// decide it, so a stop is not confirmed while it may still be running. What `screen` refuses
+/// is still refused.
+fn screen_with(
+    found: Vec<ProcInfo>,
+    floor: Option<&str>,
+    protected: Option<&[i32]>,
+) -> (Vec<ProcInfo>, Vec<i32>, bool) {
+    match protected {
+        Some(protected) => {
+            let (added, refused) = screen(found, floor, protected);
+            (added, refused, false)
+        }
+        None => {
+            let undecided = found.iter().any(|p| !before_floor(p, floor));
+            let everyone: Vec<i32> = found.iter().map(|p| p.pid).collect();
+            let (added, refused) = screen(found, floor, &everyone);
+            (added, refused, undecided)
+        }
+    }
 }
 
 /// D1's floor for a dispatch whose runner is gone: `runner.json`'s `runner.start`, when
@@ -629,7 +680,9 @@ pub(crate) fn carry_out(
 
 /// The stop ladder, run to its end (`_Tracker.stop`): what is still alive, empty once
 /// everything is confirmed gone. With a deadline it gives up there; without one it sends
-/// SIGKILL again until everything is gone.
+/// SIGKILL again until everything is gone. A tracker that is `unconfirmed` when the deadline
+/// passes may have nothing to name: the list is then empty though nothing was confirmed, so a
+/// caller asks `unconfirmed` too.
 pub fn stop(tracker: &mut Tracker, deadline: Option<Instant>) -> Vec<StoppedProc> {
     let mut ladder = Ladder::new(deadline);
     let mut next = ladder.start(Instant::now());
@@ -745,21 +798,103 @@ mod tests {
         (left.iter().map(|p| p.pid).collect(), pid)
     }
 
-    /// Set in `blind_walk_child`'s process only; unset in an ordinary run.
+    /// Set in `blind_walk_child`'s process only: `walk` or `sweep`; unset in an ordinary run.
     #[cfg(feature = "testing")]
     const BLIND_WALK: &str = "LEADHAND_TRACKER_TEST_BLIND_WALK";
 
     /// Not a test of its own: the child `a_walk_that_cannot_read_the_table_is_never_stopped`
-    /// starts (this test binary, running this test alone), with the process table unreadable.
-    /// It prints `walk_then_stop`'s answer. Does nothing in an ordinary run.
+    /// and `a_sweep_that_cannot_read_the_table_is_never_stopped` start (this test binary,
+    /// running this test alone), with the process table unreadable. With `walk` it prints
+    /// `walk_then_stop`'s answer; with `sweep`, what a stop with a short deadline leaves of a
+    /// tracker with a dispatch tag and nothing recorded, and whether it is unconfirmed. Does
+    /// nothing in an ordinary run.
     #[cfg(feature = "testing")]
     #[test]
     fn blind_walk_child() {
-        if std::env::var_os(BLIND_WALK).is_none() {
-            return;
+        match std::env::var(BLIND_WALK).as_deref() {
+            Ok("walk") => {
+                let (left, codex) = walk_then_stop();
+                println!("\nleft {left:?} codex {codex}");
+            }
+            Ok("sweep") => {
+                let tmp = tempfile::tempdir().unwrap();
+                let tag = format!("tracker-blind-{}:d1:1", std::process::id());
+                let mut tracker = Tracker::new(tmp.path(), None, None, Some(tag));
+                let left = stop(
+                    &mut tracker,
+                    Some(Instant::now() + Duration::from_millis(300)),
+                );
+                let left: Vec<i32> = left.iter().map(|p| p.pid).collect();
+                println!("\nleft {left:?} unconfirmed {}", tracker.unconfirmed());
+            }
+            _ => {}
         }
-        let (left, codex) = walk_then_stop();
-        println!("\nleft {left:?} codex {codex}");
+    }
+
+    /// `blind_walk_child`'s line for `what`, run with the process table unreadable (the
+    /// testing build's LEADHAND_TEST_PROC_TABLE=unreadable): what follows `left `.
+    #[cfg(feature = "testing")]
+    fn blind_child(what: &str) -> String {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "dispatch::tracker::tests::blind_walk_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(BLIND_WALK, what)
+            .env("LEADHAND_TESTING", "1")
+            .env("LEADHAND_TEST_PROC_TABLE", "unreadable")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .find_map(|l| l.strip_prefix("left "))
+            .unwrap_or_else(|| panic!("no answer: {text}{}", String::from_utf8_lossy(&out.stderr)))
+            .to_string()
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_sweep_that_cannot_read_the_table_is_never_stopped() {
+        // The control: with the table readable, a tracker with a tag and nothing recorded,
+        // and nothing carrying the tag, is stopped at once.
+        let tmp = tempfile::tempdir().unwrap();
+        let tag = format!("tracker-control-{}:d1:1", std::process::id());
+        let mut tracker = Tracker::new(tmp.path(), None, None, Some(tag));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(stop(&mut tracker, Some(deadline)), []);
+        assert!(!tracker.unconfirmed());
+        // A sweep that cannot read the table (the testing build's
+        // LEADHAND_TEST_PROC_TABLE=unreadable) does not know what carries the tag: nothing is
+        // confirmed stopped, though no process can be named.
+        assert_eq!(blind_child("sweep"), "[] unconfirmed true");
+    }
+
+    #[test]
+    fn a_blind_tracker_whose_codex_is_gone_is_stopped_once_the_table_reads_again() {
+        // A walk of Codex's tree could not read the table (`blind`), then Codex exited and was
+        // reaped. With the table readable now, a later snapshot reads it and clears `blind`:
+        // the stop is confirmed, nothing of what the failed walk missed being findable by a walk
+        // any more.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut child = sleeper(None);
+        let pid = pid_of(&child);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let record = StoppedProc {
+            pid,
+            pgid: Some(pid),
+            start: Some("gone".into()),
+        };
+        let mut tracker = Tracker::new(tmp.path(), Some(record), None, None);
+        tracker.blind = true;
+        assert!(tracker.unconfirmed() && tracker.liveness().any, "the scene");
+        tracker.snapshot(false);
+        assert!(!tracker.unconfirmed());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(stop(&mut tracker, Some(deadline)), []);
     }
 
     #[cfg(feature = "testing")]
@@ -771,26 +906,9 @@ mod tests {
         // A snapshot whose walk of Codex's tree cannot read the table (the testing build's
         // LEADHAND_TEST_PROC_TABLE=unreadable) does not know what Codex started: nothing
         // counts as stopped, and the stop names Codex.
-        let out = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "dispatch::tracker::tests::blind_walk_child",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(BLIND_WALK, "1")
-            .env("LEADHAND_TESTING", "1")
-            .env("LEADHAND_TEST_PROC_TABLE", "unreadable")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        let line = text
-            .lines()
-            .find_map(|l| l.strip_prefix("left "))
-            .unwrap_or_else(|| panic!("no answer: {text}{}", String::from_utf8_lossy(&out.stderr)));
+        let line = blind_child("walk");
         let (left, codex) = line.split_once(" codex ").unwrap();
-        assert_eq!(left, format!("[{codex}]"), "{text}");
+        assert_eq!(left, format!("[{codex}]"), "{line}");
     }
 
     /// Set in `tool_parent_child`'s process only; unset in an ordinary run.
@@ -990,6 +1108,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sweep_whose_protected_chains_cannot_be_read_adds_nothing_they_would_clear() {
+        // Pid 30 started before the floor (D1 leaves it out on its own); 50 after it, so only
+        // the chains could clear it.
+        let sweep = [
+            found(30, "1700000000.000001"),
+            found(50, "1700000000.000009"),
+        ];
+        let floor = Some("1700000000.000003");
+        let pids = |procs: &[ProcInfo]| procs.iter().map(|p| p.pid).collect::<Vec<i32>>();
+        // The control: chains that read, and nothing in them.
+        let (added, refused, unknown) = screen_with(sweep.to_vec(), floor, Some(&[]));
+        assert_eq!(
+            (pids(&added), refused, unknown),
+            (vec![50], vec![30], false)
+        );
+        // Chains that cannot be read: nothing is added that they would have had to clear, and
+        // the sweep says it needed them.
+        let (added, refused, unknown) = screen_with(sweep.to_vec(), floor, None);
+        assert_eq!(
+            (pids(&added), refused, unknown),
+            (vec![], vec![30, 50], true)
+        );
+        // When D1 leaves out everything found, or nothing is found, the chains are not needed.
+        let (added, refused, unknown) = screen_with(sweep[..1].to_vec(), floor, None);
+        assert_eq!((pids(&added), refused, unknown), (vec![], vec![30], false));
+        let (added, refused, unknown) = screen_with(Vec::new(), floor, None);
+        assert_eq!((pids(&added), refused, unknown), (vec![], vec![], false));
+        // With no floor, every match needs the chains.
+        let (added, refused, unknown) = screen_with(sweep.to_vec(), None, None);
+        assert_eq!(
+            (pids(&added), refused, unknown),
+            (vec![], vec![30, 50], true)
+        );
+    }
+
     /// A process-table entry for `screen`: only its pid and start time matter there.
     fn found(pid: i32, start: &str) -> ProcInfo {
         ProcInfo {
@@ -1086,7 +1240,7 @@ mod tests {
         fs::remove_file(&cancel).unwrap();
         fs::create_dir(&cancel).unwrap();
         assert_eq!(requester(wd), None, "a folder where the file would be");
-        assert!(procs::ancestors(gone).is_empty(), "a gone pid's chain");
+        assert_eq!(procs::ancestors(gone), Some(vec![]), "a gone pid's chain");
     }
 
     /// A process whose environment a sweep reads, carrying `tag`: this test binary as

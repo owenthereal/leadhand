@@ -264,11 +264,20 @@ pub fn owner_state(wd: &Path, owner: Option<&OwnerLock>) -> Result<OwnerState> {
         Some(owner) => tracker.record_refusals(owner),
         None => record_refusals_unlocked(wd, &tracker),
     }
-    Ok(if tracker.alive().is_empty() {
+    Ok(if tracker.alive().is_empty() && !tracker.unconfirmed() {
         OwnerState::Dead
     } else {
         OwnerState::Orphaned
     })
+}
+
+/// What a stop says when it could not confirm anything stopped and has no process to name:
+/// the tag sweep, or a walk of Codex's tree, could not read the process table.
+pub(crate) fn unconfirmed_stop(wd: &Path) -> Error {
+    Error::msg(format!(
+        "nothing {} left can be confirmed stopped: the process table could not be read",
+        py_name(wd).to_string_lossy()
+    ))
 }
 
 /// A dispatch's runner, for recovery after a relaunch (`runner_state`).
@@ -305,6 +314,7 @@ impl RunnerState {
 /// stops its own. Its first tag sweep only looks, and records what it refused as
 /// `owner_state`'s does, under `owner.lock` taken for the record alone: so a sweep that
 /// refuses everything it finds leaves its record too. The lock is released before the stop.
+/// An error when the stop ends `unconfirmed` with no process to name (`unconfirmed_stop`).
 pub fn stop_strays(worker_dir: &Path, timeout: Duration) -> Result<Vec<StoppedProc>> {
     let wd = worker_dir;
     if !wd.join(RUNNER).exists() || runner_alive_in(wd)? {
@@ -313,11 +323,15 @@ pub fn stop_strays(worker_dir: &Path, timeout: Duration) -> Result<Vec<StoppedPr
     let mut tracker = Tracker::load(wd)?;
     tracker.find_tagged();
     record_refusals_unlocked(wd, &tracker);
-    if tracker.alive().is_empty() {
+    if tracker.alive().is_empty() && !tracker.unconfirmed() {
         return Ok(Vec::new());
     }
     let deadline = Instant::now() + timeout;
-    Ok(super::tracker::stop(&mut tracker, Some(deadline)))
+    let left = super::tracker::stop(&mut tracker, Some(deadline));
+    if left.is_empty() && tracker.unconfirmed() {
+        return Err(unconfirmed_stop(wd));
+    }
+    Ok(left)
 }
 
 /// `runner_state`: a live runner whose heartbeat is stale is looked at again for `recheck`
@@ -409,7 +423,8 @@ pub fn spawn_runner(wd: &Path) -> Result<Child> {
     spawn_detached(wd, cmd)
 }
 
-/// `cmd` started as the runner is, and recorded in `spawn.json`.
+/// `cmd` started as the runner is, and recorded in `spawn.json`; an error, the process stopped
+/// and nothing recorded, when its start time cannot be read.
 fn spawn_detached(wd: &Path, mut cmd: Command) -> Result<Child> {
     crate::sys::keep_inherited_fds_from_children()
         .map_err(|e| Error::msg(format!("cannot list this process's descriptors: {e}")))?;
@@ -428,11 +443,23 @@ fn spawn_detached(wd: &Path, mut cmd: Command) -> Result<Child> {
         .stderr(err);
     detach_session(&mut cmd);
     let program = PathBuf::from(cmd.get_program());
-    let child = cmd.spawn().map_err(|e| Error::io(&program, e))?;
+    let mut child = cmd.spawn().map_err(|e| Error::io(&program, e))?;
     let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
+    // Our own unreaped child is in the table (a zombie at least), so no entry means the table
+    // cannot be read. A record without a start would later read as gone (ruling S1-R20): stop
+    // it through the handle instead, whose pid cannot have been reused, and say why.
+    let Some(info) = crate::sys::proc_info(pid) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::msg(format!(
+            "cannot record {} (pid {pid}), which was stopped: the process table could not be \
+             read, so its start time is not known",
+            program.display()
+        )));
+    };
     let record = SpawnRecord {
         pid,
-        start: crate::sys::proc_info(pid).map(|info| info.start),
+        start: Some(info.start),
         at: wall_now(),
     };
     write_json_atomic(&wd.join(SPAWN), &record)?;
@@ -728,12 +755,9 @@ mod tests {
             return;
         };
         let wd = Path::new(&wd);
-        let stop = |timeout| {
-            let left = super::stop_strays(wd, timeout);
-            format!(
-                "{:?}",
-                left.map(|l| l.iter().map(|p| p.pid).collect::<Vec<_>>())
-            )
+        let stop = |timeout| match super::stop_strays(wd, timeout) {
+            Ok(left) => format!("Ok({:?})", left.iter().map(|p| p.pid).collect::<Vec<_>>()),
+            Err(e) => format!("Err({})", e.message),
         };
         let answer = match std::env::var(SWEEP_CALL).as_deref() {
             Ok("owner_state") => format!("{:?}", owner_state(wd, None)),
@@ -741,6 +765,25 @@ mod tests {
             Ok("runner_alive") => format!("{:?}", super::runner_alive(wd)),
             Ok("stop_strays") => stop(Duration::from_secs(15)),
             Ok("stop_strays_briefly") => stop(Duration::from_millis(500)),
+            Ok("cancel_briefly") => {
+                match super::super::cancel::cancel(wd, Duration::from_millis(500)) {
+                    Ok(result) => format!("Ok({})", result.exit_reason.as_str()),
+                    Err(e) => format!("Err({})", e.message),
+                }
+            }
+            Ok("spawn_sleeper") => {
+                let mut cmd = Command::new("sleep");
+                cmd.arg("30");
+                match spawn_detached(wd, cmd) {
+                    Ok(mut child) => {
+                        let pid = child.id();
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        format!("Ok(pid {pid})")
+                    }
+                    Err(e) => format!("Err({})", e.message),
+                }
+            }
             call => format!("no such call {call:?}"),
         };
         println!("\nanswer {answer}");
@@ -825,6 +868,94 @@ mod tests {
         assert_eq!(answer_blind(&wd, "owner_state"), "Ok(Running)");
         assert_eq!(answer_blind(&wd, "runner_state"), "Ok(Running)");
         assert_eq!(answer_blind(&wd, "runner_alive"), "Ok(true)");
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_sweep_that_cannot_read_the_table_leaves_a_dispatch_neither_dead_nor_stopped() {
+        // A runner that is gone (no runner.lock here) with a dispatch tag and nothing recorded:
+        // only the tag sweep could find what it left.
+        let (tmp, wd) = worker_dir();
+        let tag = guard_tag("blind-sweep");
+        let record = format!(
+            "{{\"runner\": {{\"pid\": 1, \"pgid\": 1, \"start\": \"gone\"}}, \"codex\": null, \
+             \"tag\": \"{tag}\"}}"
+        );
+        fs::write(wd.join(RUNNER), record).unwrap();
+        let run = tmp.path().join("run dir");
+        fs::create_dir(&run).unwrap();
+        fs::write(run.join("run.json"), "{\"run_id\": \"r1\"}").unwrap();
+        let req = crate::dispatch::DispatchRequest {
+            model: "gpt-6-luna".into(),
+            effort: "low".into(),
+            role: "implementer".into(),
+            brief: tmp.path().join("brief.md"),
+            report: tmp.path().join("report.md"),
+            cwd: tmp.path().to_path_buf(),
+            run_dir: run,
+            card: Some(1),
+            attempt: 1,
+            dispatch_id: "d1".into(),
+            steps: 50,
+            minutes: 5,
+            network: false,
+            writable_dirs: vec![],
+            resume: None,
+            kind: None,
+            branch: None,
+        };
+        write_json_atomic(&wd.join("request.json"), &req).unwrap();
+        // The control: with the table readable, nothing carries the tag, so it is dead.
+        assert_eq!(owner_state(&wd, None).unwrap(), OwnerState::Dead);
+        // A sweep that cannot read the table does not know what carries the tag: the dispatch
+        // is not dead (so never replaced unstopped), and neither the stop of strays nor a cancel
+        // confirms anything stopped, nor finalizes.
+        assert_eq!(answer_blind(&wd, "owner_state"), "Ok(Orphaned)");
+        let unconfirmed = "the process table could not be read";
+        let strays = answer_blind(&wd, "stop_strays_briefly");
+        assert!(
+            strays.starts_with("Err(") && strays.contains(unconfirmed),
+            "{strays}"
+        );
+        let cancelled = answer_blind(&wd, "cancel_briefly");
+        assert!(
+            cancelled.starts_with("Err(") && cancelled.contains(unconfirmed),
+            "{cancelled}"
+        );
+        assert!(!wd.join(RESULT).exists(), "a result was written");
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_runner_whose_start_cannot_be_read_is_stopped_and_not_recorded() {
+        // The process `spawn_detached` starts (here `sleep 30`), when the table cannot be read
+        // just after: no spawn.json naming it without a start, the process stopped through the
+        // handle `spawn_detached` holds, and the error names why.
+        let (_tmp, wd) = worker_dir();
+        let answer = answer_blind(&wd, "spawn_sleeper");
+        assert!(
+            answer.starts_with("Err(") && answer.contains("the process table could not be read"),
+            "{answer}"
+        );
+        assert!(!wd.join(SPAWN).exists(), "spawn.json was written");
+        let pid: i32 = answer
+            .split("pid ")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or_else(|| panic!("no pid in {answer}"));
+        assert_eq!(crate::sys::proc_lookup(pid), crate::sys::Lookup::Missing);
+        // The control: with the table readable, it is recorded with its start.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let mut child = spawn_detached(&wd, cmd).unwrap();
+        let spawn = read_json_object(&wd.join(SPAWN)).unwrap().unwrap();
+        assert!(
+            field::<String>(&spawn, "start").is_some_and(|s| !s.is_empty()),
+            "{spawn:?}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// A process carrying `tag` (`sweeper_parent_child`, in a session of its own) whose child

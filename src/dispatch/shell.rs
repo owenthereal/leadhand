@@ -330,7 +330,8 @@ enum Launch {
     Started(Child),
     /// A cancel arrived first; nothing was started.
     Cancelled,
-    /// The program could not be started (or its output files opened): what, and why.
+    /// The program could not be started (or its output files opened, or its start time read,
+    /// and it was stopped again): what, and why.
     CannotStart(PathBuf, Error),
 }
 
@@ -390,7 +391,7 @@ fn launch(
         .stdout(out)
         .stderr(err);
     detach_session(&mut cmd);
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
             abort(record)?;
@@ -399,11 +400,25 @@ fn launch(
         }
     };
     let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
-    let info = crate::sys::proc_info(pid);
+    // Codex is our own unreaped child, so it is in the table (a zombie at least): no entry
+    // means the table cannot be read. A record without a start would later read as gone, and
+    // a Codex still running would be left out of the stop (ruling S1-R20): stop it through the
+    // handle instead, whose pid cannot have been reused, and abandon the launch, as for a
+    // Codex that could not be started.
+    let Some(info) = crate::sys::proc_info(pid) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        abort(record)?;
+        let e = Error::msg(format!(
+            "the process table could not be read, so its start time is not known; it (pid \
+             {pid}) was stopped"
+        ));
+        return Ok(Launch::CannotStart(program, e));
+    };
     record.codex = Some(StoppedProc {
         pid,
-        pgid: Some(info.as_ref().map_or(pid, |i| i.pgid)),
-        start: info.map(|i| i.start),
+        pgid: Some(info.pgid),
+        start: Some(info.start),
     });
     write_json_atomic(&runner_json, record)?;
     crash_point("after_worker_launch");
@@ -889,6 +904,161 @@ mod tests {
         let launching = saved["launching"].as_object().expect("the launch intent");
         assert_eq!(launching["aborted"], serde_json::Value::Bool(true));
         assert!(launching["at"].is_string());
+    }
+
+    /// The worker folder `launch_child` launches in; unset in an ordinary run.
+    #[cfg(feature = "testing")]
+    const LAUNCH_WD: &str = "LEADHAND_TEST_LAUNCH_WD";
+
+    /// Not a test of its own: the child `a_codex_whose_start_cannot_be_read_is_stopped_and_not_
+    /// recorded` starts (this test binary, running this test alone), with the process table
+    /// unreadable. It launches `sleep 30` as Codex in the worker folder `LAUNCH_WD` names and
+    /// prints how the launch went (stopping the program, should it have been left running).
+    /// Does nothing in an ordinary run.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn launch_child() {
+        let Some(wd) = std::env::var_os(LAUNCH_WD) else {
+            return;
+        };
+        let wd = PathBuf::from(wd);
+        let mut record = RunnerRecord {
+            runner: own_record(),
+            codex: None,
+            generation: 1,
+            tag: "r1:d1:1".into(),
+            started_wall: wall_now(),
+            started_at: utc_now(),
+            launching: None,
+        };
+        let prepared = Prepared {
+            argv: Ok(vec!["sleep".into(), "30".into()]),
+            env: std::env::vars_os().collect(),
+            prompt: Vec::new(),
+        };
+        let answer = match launch(&wd, &mut record, &prepared, &wd, &|| false) {
+            Ok(Launch::Started(mut child)) => {
+                let pid = child.id();
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("started pid {pid}")
+            }
+            Ok(Launch::Cancelled) => "cancelled".into(),
+            Ok(Launch::CannotStart(program, e)) => {
+                format!("cannot start {}: {}", program.display(), e.message)
+            }
+            Err(e) => format!("error: {}", e.message),
+        };
+        println!("\nanswer {answer}");
+    }
+
+    /// The pid a message names as `pid <n>`.
+    #[cfg(feature = "testing")]
+    fn pid_named(text: &str) -> i32 {
+        text.split("pid ")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or_else(|| panic!("no pid in {text:?}"))
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_codex_whose_start_cannot_be_read_is_stopped_and_not_recorded() {
+        // Codex (here `sleep 30`) started, and the table cannot be read just after: no record of
+        // it without a start time, the program stopped through the handle the launch holds,
+        // the launch abandoned, and the reason named.
+        let w = World::new();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "dispatch::shell::tests::launch_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(LAUNCH_WD, &w.wd)
+            .env("LEADHAND_TESTING", "1")
+            .env("LEADHAND_TEST_PROC_TABLE", "unreadable")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let answer = text
+            .lines()
+            .find_map(|l| l.strip_prefix("answer "))
+            .unwrap_or_else(|| panic!("no answer: {text}{}", String::from_utf8_lossy(&out.stderr)));
+        assert!(
+            answer.starts_with("cannot start sleep: ")
+                && answer.contains("the process table could not be read"),
+            "{answer}"
+        );
+        let saved: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&fs::read(w.wd.join(RUNNER)).unwrap()).unwrap();
+        assert_eq!(saved["codex"], serde_json::Value::Null, "{saved:?}");
+        assert_eq!(saved["launching"]["aborted"], serde_json::Value::Bool(true));
+        assert_eq!(
+            crate::sys::proc_lookup(pid_named(answer)),
+            crate::sys::Lookup::Missing
+        );
+        // The control: with the table readable, Codex is recorded with its start time.
+        let mut record = RunnerRecord {
+            runner: own_record(),
+            codex: None,
+            generation: 1,
+            tag: "r1:d1:1".into(),
+            started_wall: wall_now(),
+            started_at: utc_now(),
+            launching: None,
+        };
+        let prepared = Prepared {
+            argv: Ok(vec!["sleep".into(), "30".into()]),
+            env: std::env::vars_os().collect(),
+            prompt: Vec::new(),
+        };
+        let Launch::Started(mut child) =
+            launch(&w.wd, &mut record, &prepared, &w.ws, &|| false).unwrap()
+        else {
+            panic!("not started")
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            record
+                .codex
+                .and_then(|c| c.start)
+                .is_some_and(|s| !s.is_empty()),
+            "Codex recorded without a start"
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_runner_that_cannot_read_codexs_start_is_blocked_by_its_environment() {
+        // The whole runner, with the table unreadable: Codex is started and stopped again,
+        // never recorded, and the result is the blocked-environment one of a Codex that could
+        // not start, naming why in codex.stderr.
+        let w = World::new();
+        w.write_request(&w.request());
+        let mut env = w.env("ready");
+        env.push(("LEADHAND_TEST_PROC_TABLE".into(), "unreadable".into()));
+        let out = rust_runner(&w.wd, &env);
+        assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
+        let result = w.result().expect("a result");
+        assert_eq!(
+            (result.status, result.blocked_by, result.exit_reason),
+            (Status::Blocked, BlockedBy::Environment, ExitReason::Error)
+        );
+        let stderr = fs::read_to_string(w.wd.join(STDERR)).unwrap();
+        assert!(
+            stderr.contains("cannot start")
+                && stderr.contains("the process table could not be read"),
+            "{stderr}"
+        );
+        assert_eq!(recorded(&w.wd, "codex"), None);
+        assert_eq!(
+            crate::sys::proc_lookup(pid_named(&stderr)),
+            crate::sys::Lookup::Missing
+        );
     }
 
     /// The worker folder `runner_child` runs the runner in.

@@ -21,9 +21,28 @@ use super::{Lookup, ProcInfo};
 /// The real `/proc`.
 const PROC: &str = "/proc";
 
-/// `procs._proc_stat`, with its two kinds of no answer told apart: see `lookup_in`.
+/// `procs._proc_stat`, with its two kinds of no answer told apart: see `lookup_under`.
 pub(super) fn proc_lookup(pid: i32) -> Lookup {
-    lookup_in(Path::new(PROC), pid)
+    lookup_under(Path::new(PROC), pid, rustix::process::getpid().as_raw_pid())
+}
+
+/// `lookup_in`, for a process whose own pid is `me`: its own record only while `<root>/self`
+/// is a link naming `me`. A `/proc` of another pid namespace holds a `<me>` that is another
+/// process, and its `self` names another pid or none: this process is then `Unreadable`,
+/// and `procs`'s self-check makes every answer unknown.
+fn lookup_under(root: &Path, pid: i32, me: i32) -> Lookup {
+    if pid == me && !self_names(root, me) {
+        return Lookup::Unreadable;
+    }
+    lookup_in(root, pid)
+}
+
+/// Whether `<root>/self` is a link whose target is `me`'s pid, as `/proc/self`'s is.
+fn self_names(root: &Path, me: i32) -> bool {
+    fs::read_link(root.join("self"))
+        .ok()
+        .and_then(|target| target.to_str()?.parse::<i32>().ok())
+        == Some(me)
 }
 
 /// Whether a read failed because the process (or the thread) is not there: `ENOENT`, or
@@ -39,29 +58,63 @@ fn not_there(e: &io::Error) -> bool {
 /// in another state (`threads_in`); a task folder that is not there means the process was
 /// reaped meanwhile (`Missing`), and one that cannot be read makes the lookup `Unreadable`.
 fn lookup_in(root: &Path, pid: i32) -> Lookup {
+    lookup_seamed(root, pid, &|| {})
+}
+
+/// How many times a lookup reads a pid that keeps being reused between its reads before it
+/// gives up (`Unreadable`).
+const REREADS: usize = 3;
+
+/// `lookup_in`, calling `between` between the task folder's listing and the second read of
+/// `stat` (a seam for the tests). A zombie leader's pid can be reaped and reused while its
+/// task folder is listed, so `stat` is read again after the listing: when it names another
+/// start, the pid is another process's now, and that process is read afresh; when it is not
+/// there, `Missing`. What the listing said is used only for the start both reads agree on.
+fn lookup_seamed(root: &Path, pid: i32, between: &dyn Fn()) -> Lookup {
     let dir = root.join(pid.to_string());
-    let raw = match fs::read(dir.join("stat")) {
+    let read = || match fs::read(dir.join("stat")) {
+        Ok(raw) => Ok(raw),
+        Err(e) if not_there(&e) => Err(Lookup::Missing),
+        Err(_) => Err(Lookup::Unreadable),
+    };
+    let mut raw = match read() {
         Ok(raw) => raw,
-        Err(e) if not_there(&e) => return Lookup::Missing,
-        Err(_) => return Lookup::Unreadable,
+        Err(answer) => return answer,
     };
-    let uid = match fs::metadata(&dir) {
-        Ok(meta) => meta.uid(),
-        Err(e) if not_there(&e) => return Lookup::Missing,
-        Err(_) => return Lookup::Unreadable,
-    };
-    let Some(mut info) = parse_stat(pid, &raw, uid) else {
-        return Lookup::Unreadable;
-    };
-    if info.zombie {
-        match threads_in(&dir.join("task"), pid) {
+    for _ in 0..REREADS {
+        let uid = match fs::metadata(&dir) {
+            Ok(meta) => meta.uid(),
+            Err(e) if not_there(&e) => return Lookup::Missing,
+            Err(_) => return Lookup::Unreadable,
+        };
+        let Some(mut info) = parse_stat(pid, &raw, uid) else {
+            return Lookup::Unreadable;
+        };
+        if !info.zombie {
+            return Lookup::Found(info);
+        }
+        let threads = threads_in(&dir.join("task"), pid);
+        between();
+        let again = match read() {
+            Ok(again) => again,
+            Err(answer) => return answer,
+        };
+        let Some(now) = parse_stat(pid, &again, uid) else {
+            return Lookup::Unreadable;
+        };
+        if now.start != info.start {
+            raw = again;
+            continue;
+        }
+        match threads {
             Threads::Live => info.zombie = false,
             Threads::NoneLive => {}
             Threads::Reaped => return Lookup::Missing,
             Threads::Unreadable => return Lookup::Unreadable,
         }
+        return Lookup::Found(info);
     }
-    Lookup::Found(info)
+    Lookup::Unreadable
 }
 
 /// What the `task` folder of a process whose leader has exited holds.
@@ -337,6 +390,14 @@ mod tests {
             raw
         }
 
+        /// `line`, with start time `ticks:<ticks>`.
+        fn line_started(pid: i32, state: char, ticks: u64) -> Vec<u8> {
+            String::from_utf8(Self::line(pid, state))
+                .unwrap()
+                .replace(" 98765 ", &format!(" {ticks} "))
+                .into_bytes()
+        }
+
         /// `<root>/<pid>/stat` holding `raw`.
         fn stat(&self, pid: i32, raw: &[u8]) {
             let dir = self.root().join(pid.to_string());
@@ -438,6 +499,122 @@ mod tests {
         assert_eq!(p.lookup(20), Lookup::Missing, "no pid folder");
         fs::create_dir(p.root().join("21")).unwrap();
         assert_eq!(p.lookup(21), Lookup::Missing, "no stat");
+    }
+
+    #[test]
+    fn this_process_is_read_only_while_self_names_it() {
+        use crate::procs::{Presence, presence_with};
+
+        let p = FakeProc::new();
+        let me = 40;
+        p.stat(me, &FakeProc::line(me, 'S'));
+        p.stat(7, &FakeProc::line(7, 'S'));
+        let link = p.root().join("self");
+        let ask = |pid: i32, start: &str| {
+            presence_with(Some(pid), Some(start), me, &|q| {
+                lookup_under(p.root(), q, me)
+            })
+        };
+        // The control: `self` names this process.
+        std::os::unix::fs::symlink("40", &link).unwrap();
+        assert!(
+            matches!(lookup_under(p.root(), me, me), Lookup::Found(ref info) if info.pid == me),
+            "{:?}",
+            lookup_under(p.root(), me, me)
+        );
+        assert_eq!(ask(7, "ticks:98765"), Presence::Alive);
+        assert_eq!(ask(7, "ticks:1"), Presence::Gone);
+        // A `self` naming another pid (a `/proc` of another pid namespace), none, or one that is
+        // no link: this process is not read back as itself, so every answer is unknown.
+        let unlink = || match fs::symlink_metadata(&link) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir(&link).unwrap(),
+            Ok(_) => fs::remove_file(&link).unwrap(),
+            Err(_) => {}
+        };
+        type Make<'a> = &'a dyn Fn(&Path);
+        let selves: [(&str, Make); 4] = [
+            ("another pid", &|l| {
+                std::os::unix::fs::symlink("41", l).unwrap()
+            }),
+            ("missing", &|_| {}),
+            ("a file", &|l| fs::write(l, "40").unwrap()),
+            ("a folder", &|l| fs::create_dir(l).unwrap()),
+        ];
+        for (what, make) in selves {
+            unlink();
+            make(&link);
+            assert_eq!(lookup_under(p.root(), me, me), Lookup::Unreadable, "{what}");
+            for (pid, start) in [
+                (7, "ticks:98765"),
+                (7, "ticks:1"),
+                (me, "ticks:98765"),
+                (4242, "ticks:98765"),
+            ] {
+                assert_eq!(
+                    ask(pid, start),
+                    Presence::Unknown,
+                    "self {what}: {pid} {start}"
+                );
+            }
+            // Any other pid is read as before.
+            assert!(
+                matches!(lookup_under(p.root(), 7, me), Lookup::Found(_)),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pid_reused_between_the_reads_is_read_as_the_new_process() {
+        let p = FakeProc::new();
+        // Pid 10's leader has exited, a second thread runs. Between the task folder's listing
+        // and the second read of its stat, it is reaped and the pid reused by a process that
+        // started later: the lookup is that process's, never the first identity alive.
+        p.process(10, 'Z', &[(11, 'S')]);
+        let once = std::cell::Cell::new(false);
+        let reused = || {
+            if !once.replace(true) {
+                p.stat(10, &FakeProc::line_started(10, 'S', 55555));
+            }
+        };
+        match lookup_seamed(p.root(), 10, &reused) {
+            Lookup::Found(info) => {
+                assert_eq!((info.start.as_str(), info.zombie), ("ticks:55555", false));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Reused by another exited leader, alone: that one's answer, a zombie.
+        p.process(12, 'Z', &[(13, 'S')]);
+        let once = std::cell::Cell::new(false);
+        let reused_dead = || {
+            if !once.replace(true) {
+                fs::remove_dir_all(p.root().join("12/task/13")).unwrap();
+                p.stat(12, &FakeProc::line_started(12, 'Z', 55555));
+            }
+        };
+        match lookup_seamed(p.root(), 12, &reused_dead) {
+            Lookup::Found(info) => {
+                assert_eq!((info.start.as_str(), info.zombie), ("ticks:55555", true));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Gone between the reads, or its stat no longer readable.
+        p.process(20, 'Z', &[(21, 'S')]);
+        let gone = || {
+            let _ = fs::remove_dir_all(p.root().join("20"));
+        };
+        assert_eq!(lookup_seamed(p.root(), 20, &gone), Lookup::Missing);
+        p.process(22, 'Z', &[(23, 'S')]);
+        let cut = || p.stat(22, b"22 (worker) Z 1");
+        assert_eq!(lookup_seamed(p.root(), 22, &cut), Lookup::Unreadable);
+        // The control: nothing changes between the reads.
+        p.process(24, 'Z', &[(25, 'S')]);
+        match lookup_seamed(p.root(), 24, &|| {}) {
+            Lookup::Found(info) => {
+                assert_eq!((info.start.as_str(), info.zombie), ("ticks:98765", false));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

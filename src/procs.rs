@@ -49,34 +49,55 @@ pub fn presence(pid: Option<i32>, start: Option<&str>) -> Presence {
 }
 
 /// `presence`, with this process's pid `me` and the table's answers from `lookup`, in this
-/// order:
-/// 1. A missing pid, or one of 0 or less, or a missing or empty start is `Gone`: nothing was
-///    recorded, so there is no process to be unsure of (`procs.same_process`'s false).
-/// 2. When `lookup(me)` is not `Found` with pid `me`, the table cannot be trusted: `Unknown`,
-///    whatever the pid.
-/// 3. `lookup(pid)`: `Found` with start time `start`, and not a zombie, is `Alive`; `Found`
+/// order (ruling S1-R23):
+/// 1. A missing pid, or one of 0 or less, is `Gone`, whatever the table says: there is no
+///    process it could name.
+/// 2. When the table does not read this process back as itself (`reads_me`), it cannot be
+///    trusted: `Unknown`, whatever else was recorded.
+/// 3. A missing or empty start is `Gone` (`procs.same_process`'s false).
+/// 4. `lookup(pid)`: `Found` with start time `start`, and not a zombie, is `Alive`; `Found`
 ///    otherwise (another start time: the pid was reused; or a zombie), or `Missing`, is
 ///    `Gone`; `Unreadable` is `Unknown`.
-fn presence_with(
+pub(crate) fn presence_with(
     pid: Option<i32>,
     start: Option<&str>,
     me: i32,
     lookup: &dyn Fn(i32) -> sys::Lookup,
 ) -> Presence {
-    let (Some(pid), Some(start)) = (pid, start) else {
-        return Presence::Gone;
+    judged(pid, start, me, lookup).0
+}
+
+/// `presence_with`, and the table's entry for the pid when it is `Alive`: what a signal is
+/// decided on.
+fn judged(
+    pid: Option<i32>,
+    start: Option<&str>,
+    me: i32,
+    lookup: &dyn Fn(i32) -> sys::Lookup,
+) -> (Presence, Option<ProcInfo>) {
+    let Some(pid) = pid.filter(|&pid| pid > 0) else {
+        return (Presence::Gone, None);
     };
-    if pid <= 0 || start.is_empty() {
-        return Presence::Gone;
+    if !reads_me(me, lookup) {
+        return (Presence::Unknown, None);
     }
-    if !matches!(lookup(me), sys::Lookup::Found(info) if info.pid == me) {
-        return Presence::Unknown;
-    }
+    let Some(start) = start.filter(|start| !start.is_empty()) else {
+        return (Presence::Gone, None);
+    };
     match lookup(pid) {
-        sys::Lookup::Found(info) if !info.zombie && info.start == start => Presence::Alive,
-        sys::Lookup::Found(_) | sys::Lookup::Missing => Presence::Gone,
-        sys::Lookup::Unreadable => Presence::Unknown,
+        sys::Lookup::Found(info) if !info.zombie && info.start == start => {
+            (Presence::Alive, Some(info))
+        }
+        sys::Lookup::Found(_) | sys::Lookup::Missing => (Presence::Gone, None),
+        sys::Lookup::Unreadable => (Presence::Unknown, None),
     }
+}
+
+/// Whether the table reads this process (pid `me`) back as itself: `Found` with pid `me`. On
+/// Linux the lookup of `me` is `Unreadable` unless `/proc/self` names `me` too
+/// (`sys::linux`), so a `/proc` of another pid namespace fails here.
+fn reads_me(me: i32, lookup: &dyn Fn(i32) -> sys::Lookup) -> bool {
+    matches!(lookup(me), sys::Lookup::Found(info) if info.pid == me)
 }
 
 /// The live process's identity; `None` if it is gone or a zombie, or the table cannot say
@@ -168,28 +189,58 @@ pub fn started_before(a: &str, b: &str) -> Option<bool> {
 }
 
 /// `pid`'s parent, its parent, and so on, nearest first, read from the process table; `pid`
-/// itself is left out. The walk ends as `ancestors_with` describes; here a pid has no parent
-/// when the table has no entry for it. A zombie still has an entry, so it is walked through:
-/// its parent is the live process that will reap it. The table is read one step at a time, so
-/// a process that leaves the table mid-walk ends the chain there, and a pid reused mid-walk
-/// can bend it.
-pub fn ancestors(pid: i32) -> Vec<i32> {
-    ancestors_with(pid, |p| sys::proc_info(p).map(|i| i.ppid))
+/// itself is left out. `None` when the chain cannot be told: a link the table cannot read, or
+/// a table that does not read this process back as itself (`ancestors_in`). The walk ends as
+/// `ancestors_with` describes; here a pid has no parent when the table has no such process. A
+/// zombie still has an entry, so it is walked through: its parent is the live process that
+/// will reap it. The table is read one step at a time, so a process that leaves the table
+/// mid-walk ends the chain there, and a pid reused mid-walk can bend it.
+pub fn ancestors(pid: i32) -> Option<Vec<i32>> {
+    ancestors_in(pid, getpid().as_raw_pid(), &sys::proc_lookup)
 }
 
-/// `ancestors`, with each process's parent from `parent_of` (`None`: no such process). The
-/// walk starts at `pid` and adds each parent in turn. It ends without adding the parent when
-/// `parent_of` gives `None`, when the parent is 0 (or less: no process), or when the parent is
-/// `pid` or already in the chain (a cycle, or a process its own parent); and it ends just after
-/// adding pid 1, whose parent is never asked. Pid 1 and a pid of 0 or less have no chain, and
-/// `parent_of` is not asked about them. Each round adds a pid not yet in the chain, so the walk
-/// always ends.
-fn ancestors_with(pid: i32, parent_of: impl Fn(i32) -> Option<i32>) -> Vec<i32> {
+/// `ancestors`, with this process's pid `me` and the table's answers from `lookup`: `None`
+/// when the table does not read this process back as itself (`reads_me`), or a link is
+/// `Unreadable`. Pid 1 and a pid of 0 or less have no chain, whatever the table says.
+fn ancestors_in(pid: i32, me: i32, lookup: &dyn Fn(i32) -> sys::Lookup) -> Option<Vec<i32>> {
+    if pid <= 1 {
+        return Some(Vec::new());
+    }
+    if !reads_me(me, lookup) {
+        return None;
+    }
+    ancestors_with(pid, |p| match lookup(p) {
+        sys::Lookup::Found(info) => Parent::Of(info.ppid),
+        sys::Lookup::Missing => Parent::NoProcess,
+        sys::Lookup::Unreadable => Parent::Unknown,
+    })
+}
+
+/// What the table says of a process's parent, for `ancestors_with`.
+enum Parent {
+    /// The process's parent pid.
+    Of(i32),
+    /// There is no such process: the chain ends.
+    NoProcess,
+    /// The table cannot say: the chain cannot be told.
+    Unknown,
+}
+
+/// `ancestors`, with each process's parent from `parent_of`. The walk starts at `pid` and adds
+/// each parent in turn. It ends without adding the parent when `parent_of` says there is no
+/// such process, when the parent is 0 (or less: no process), or when the parent is `pid` or
+/// already in the chain (a cycle, or a process its own parent); and it ends just after adding
+/// pid 1, whose parent is never asked. It is `None` as soon as `parent_of` cannot say. Pid 1
+/// and a pid of 0 or less have no chain, and `parent_of` is not asked about them. Each round
+/// adds a pid not yet in the chain, so the walk always ends.
+fn ancestors_with(pid: i32, parent_of: impl Fn(i32) -> Parent) -> Option<Vec<i32>> {
     let mut chain = Vec::new();
     let mut current = pid;
     while current > 1 {
-        let Some(parent) = parent_of(current) else {
-            break;
+        let parent = match parent_of(current) {
+            Parent::Of(parent) => parent,
+            Parent::NoProcess => break,
+            Parent::Unknown => return None,
         };
         if parent <= 0 || parent == pid || chain.contains(&parent) {
             break;
@@ -197,7 +248,7 @@ fn ancestors_with(pid: i32, parent_of: impl Fn(i32) -> Option<i32>) -> Vec<i32> 
         chain.push(parent);
         current = parent;
     }
-    chain
+    Some(chain)
 }
 
 /// An entry no environment can hold: an environment is a run of NUL-terminated entries, so a
@@ -228,23 +279,33 @@ fn note_failed_self_check(
 static SAID_FAILED_SELF_CHECK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Why a tag sweep did not run (`tagged`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoSweep {
+    /// The environment reader failed its self-check: its answers cannot be trusted.
+    Environments,
+    /// The process table could not be read: what carries the tag is not known.
+    Table,
+}
+
 /// This user's live processes whose initial environment holds `entry` (`NAME=value`), and
 /// the pids of this user's live processes whose environment could not be read; never the
-/// calling process (`procs.tagged_processes`). `None` when the process table cannot be read,
-/// or when the environment reader finds `IMPOSSIBLE_ENTRY` in this process's environment: its
-/// answers cannot be trusted then, and a stop that swept on them could signal anything. That
-/// failure is said once per process on stderr (`note_failed_self_check`).
-pub fn tagged(entry: &str) -> Option<(Vec<ProcInfo>, Vec<i32>)> {
+/// calling process (`procs.tagged_processes`). No sweep (`NoSweep`) when the environment
+/// reader finds `IMPOSSIBLE_ENTRY` in this process's environment (its answers cannot be
+/// trusted then, and a stop that swept on them could signal anything; that failure is said
+/// once per process on stderr, `note_failed_self_check`), or when the process table cannot be
+/// read.
+pub fn tagged(entry: &str) -> Result<(Vec<ProcInfo>, Vec<i32>), NoSweep> {
     let (me, uid) = (getpid().as_raw_pid(), getuid().as_raw());
     if note_failed_self_check(
         sys::env_has(me, IMPOSSIBLE_ENTRY),
         &mut std::io::stderr(),
         &SAID_FAILED_SELF_CHECK,
     ) {
-        return None;
+        return Err(NoSweep::Environments);
     }
     let (mut found, mut unreadable) = (Vec::new(), Vec::new());
-    for info in sys::all_procs()? {
+    for info in sys::all_procs().ok_or(NoSweep::Table)? {
         if info.zombie || info.pid == 0 || info.pid == me || info.uid != uid {
             continue;
         }
@@ -259,7 +320,7 @@ pub fn tagged(entry: &str) -> Option<(Vec<ProcInfo>, Vec<i32>)> {
             }
         }
     }
-    Some((found, unreadable))
+    Ok((found, unreadable))
 }
 
 /// Sends `sig` to process group `pgid` only while `owner`, its recorded leader, is alive with
@@ -267,26 +328,51 @@ pub fn tagged(entry: &str) -> Option<(Vec<ProcInfo>, Vec<i32>)> {
 /// id cannot have been reused. Never this process's own group, nor 0 or 1. True when the
 /// signal was sent.
 pub fn signal_group_if_same(owner: &ProcId, pgid: i32, sig: Signal) -> bool {
-    if pgid <= 1 || pgid == getpgrp().as_raw_pid() {
-        return false;
+    let target = group_target(
+        owner,
+        pgid,
+        getpid().as_raw_pid(),
+        getpgrp().as_raw_pid(),
+        &sys::proc_lookup,
+    );
+    target.is_some_and(|group| kill_process_group(group, sig).is_ok())
+}
+
+/// The group `signal_group_if_same` signals, with this process's pid `me` and group
+/// `own_group`, and the table's answers from `lookup`: only when the owner is `Alive` by the
+/// checked answer (`judged`, the table reading this process back as itself included) and its
+/// entry is in group `pgid`.
+fn group_target(
+    owner: &ProcId,
+    pgid: i32,
+    me: i32,
+    own_group: i32,
+    lookup: &dyn Fn(i32) -> sys::Lookup,
+) -> Option<Pid> {
+    if pgid <= 1 || pgid == own_group {
+        return None;
     }
-    let Some(info) = sys::proc_info(owner.pid) else {
-        return false;
-    };
-    if info.zombie || info.start != owner.start || info.pgid != pgid {
-        return false;
+    match judged(Some(owner.pid), Some(&owner.start), me, lookup) {
+        (Presence::Alive, Some(info)) if info.pgid == pgid => Pid::from_raw(pgid),
+        _ => None,
     }
-    Pid::from_raw(pgid).is_some_and(|group| kill_process_group(group, sig).is_ok())
 }
 
 /// Sends `sig` to the process `id` names only while it is alive with its recorded start time
 /// (`_Tracker.signal`'s per-process step, for a recorded process whose group was not
 /// signalled). Never this process. True when the signal was sent.
 pub fn signal_if_same(id: &ProcId, sig: Signal) -> bool {
-    if id.pid == getpid().as_raw_pid() || !same_process(Some(id.pid), Some(&id.start)) {
-        return false;
+    let target = signal_target(id, getpid().as_raw_pid(), &sys::proc_lookup);
+    target.is_some_and(|pid| rustix::process::kill_process(pid, sig).is_ok())
+}
+
+/// The process `signal_if_same` signals, with this process's pid `me` and the table's answers
+/// from `lookup`.
+fn signal_target(id: &ProcId, me: i32, lookup: &dyn Fn(i32) -> sys::Lookup) -> Option<Pid> {
+    if id.pid == me || presence_with(Some(id.pid), Some(&id.start), me, lookup) != Presence::Alive {
+        return None;
     }
-    Pid::from_raw(id.pid).is_some_and(|pid| rustix::process::kill_process(pid, sig).is_ok())
+    Pid::from_raw(id.pid)
 }
 
 #[cfg(test)]
@@ -623,20 +709,95 @@ pub(crate) mod tests {
                 "{pid:?} {start:?}"
             );
         }
-        // Nothing recorded is gone whatever the table says, one that cannot read this process
-        // included: there is no process to be unsure of.
-        let blind = made_up_table(&[(ME, sys::Lookup::Unreadable)]);
-        for (pid, start) in [
-            (None, Some("s7")),
-            (Some(0), Some("s7")),
-            (Some(7), Some("")),
+        // A table that does not read this process back (ruling S1-R23): a record with no pid
+        // is gone whatever the table says, since there is no process it could name; one with
+        // a pid and no start is not to be told.
+        for me_as in [
+            sys::Lookup::Unreadable,
+            sys::Lookup::Missing,
+            found(ME + 1, "me", false),
         ] {
+            let blind = made_up_table(&[(ME, me_as.clone())]);
+            for (pid, start, want) in [
+                (None, Some("s7"), Presence::Gone),
+                (None, None, Presence::Gone),
+                (Some(0), Some("s7"), Presence::Gone),
+                (Some(-1), Some("s7"), Presence::Gone),
+                (Some(7), Some(""), Presence::Unknown),
+                (Some(7), None, Presence::Unknown),
+            ] {
+                assert_eq!(
+                    presence_with(pid, start, ME, &blind),
+                    want,
+                    "this process {me_as:?}: {pid:?} {start:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_signalled_when_the_table_does_not_read_this_process_back() {
+        // Pid 7 leads group 7 with start s7, in a table whose other answers are right.
+        let owner = ProcId {
+            pid: 7,
+            start: "s7".into(),
+        };
+        let with_me =
+            |me_as: sys::Lookup| made_up_table(&[(ME, me_as), (7, found(7, "s7", false))]);
+        let good = with_me(found(ME, "me", false));
+        let own_group = 99;
+        assert_eq!(
+            group_target(&owner, 7, ME, own_group, &good),
+            Pid::from_raw(7),
+            "the control: the group"
+        );
+        assert_eq!(
+            signal_target(&owner, ME, &good),
+            Pid::from_raw(7),
+            "the control: the process"
+        );
+        for (what, me_as) in [
+            ("missing", sys::Lookup::Missing),
+            ("unreadable", sys::Lookup::Unreadable),
+            ("another pid's record", found(ME + 1, "me", false)),
+        ] {
+            let table = with_me(me_as);
             assert_eq!(
-                presence_with(pid, start, ME, &blind),
-                Presence::Gone,
-                "{pid:?} {start:?}"
+                group_target(&owner, 7, ME, own_group, &table),
+                None,
+                "this process {what}: the group"
+            );
+            assert_eq!(
+                signal_target(&owner, ME, &table),
+                None,
+                "this process {what}: the process"
             );
         }
+        // And, the table reading as itself, what was refused before still is: another start,
+        // another group, a zombie, an unreadable owner, this process's own group or process,
+        // and groups 0 and 1.
+        let stale = ProcId {
+            pid: 7,
+            start: "s7x".into(),
+        };
+        assert_eq!(group_target(&stale, 7, ME, own_group, &good), None);
+        assert_eq!(signal_target(&stale, ME, &good), None);
+        assert_eq!(group_target(&owner, 8, ME, own_group, &good), None);
+        let zombie = made_up_table(&[(7, found(7, "s7", true))]);
+        assert_eq!(group_target(&owner, 7, ME, own_group, &zombie), None);
+        assert_eq!(signal_target(&owner, ME, &zombie), None);
+        let unreadable = made_up_table(&[(7, sys::Lookup::Unreadable)]);
+        assert_eq!(group_target(&owner, 7, ME, own_group, &unreadable), None);
+        assert_eq!(signal_target(&owner, ME, &unreadable), None);
+        assert_eq!(group_target(&owner, 7, ME, 7, &good), None);
+        for pgid in [0, 1] {
+            assert_eq!(group_target(&owner, pgid, ME, own_group, &good), None);
+        }
+        let me = ProcId {
+            pid: ME,
+            start: "me".into(),
+        };
+        assert_eq!(signal_target(&me, ME, &good), None);
     }
 
     #[test]
@@ -1133,22 +1294,101 @@ pub(crate) mod tests {
         }
     }
 
-    /// A process table as a parent lookup: each `(pid, ppid)` pair, and no entry for any other
-    /// pid.
-    fn table(pairs: &[(i32, i32)]) -> impl Fn(i32) -> Option<i32> {
+    /// A process table as a parent lookup: each `(pid, ppid)` pair, and no such process for any
+    /// other pid.
+    fn table(pairs: &[(i32, i32)]) -> impl Fn(i32) -> Parent + use<> {
+        unreadable_at(pairs, &[])
+    }
+
+    /// `table`, and the pids `unknown` whose entry cannot be read.
+    fn unreadable_at(pairs: &[(i32, i32)], unknown: &[i32]) -> impl Fn(i32) -> Parent + use<> {
         let parents: HashMap<i32, i32> = pairs.iter().copied().collect();
-        move |pid| parents.get(&pid).copied()
+        let unknown = unknown.to_vec();
+        move |pid| match parents.get(&pid) {
+            Some(&ppid) => Parent::Of(ppid),
+            None if unknown.contains(&pid) => Parent::Unknown,
+            None => Parent::NoProcess,
+        }
+    }
+
+    /// `ancestors_with`'s chain, from a lookup that can say every link.
+    #[track_caller]
+    fn walked(pid: i32, parent_of: impl Fn(i32) -> Parent) -> Vec<i32> {
+        ancestors_with(pid, parent_of).expect("every link can be read")
+    }
+
+    #[test]
+    fn ancestors_with_is_unknown_at_a_link_the_table_cannot_read() {
+        // The control: with every link read, a chain.
+        assert_eq!(
+            ancestors_with(7, unreadable_at(&[(7, 3), (3, 4), (4, 1)], &[])),
+            Some(vec![3, 4, 1])
+        );
+        // A link that cannot be read anywhere on the way makes the chain unknown: it is not cut
+        // short there, as a missing one is.
+        for unknown in [7, 3, 4] {
+            let mut pairs = vec![(7, 3), (3, 4), (4, 1)];
+            pairs.retain(|(pid, _)| *pid != unknown);
+            assert_eq!(
+                ancestors_with(7, unreadable_at(&pairs, &[unknown])),
+                None,
+                "pid {unknown} unreadable"
+            );
+        }
+        // Nothing is asked past a link that ends the chain, nor of pid 1.
+        assert_eq!(
+            ancestors_with(7, unreadable_at(&[(7, 3), (3, 0)], &[0])),
+            Some(vec![3])
+        );
+        assert_eq!(
+            ancestors_with(7, unreadable_at(&[(7, 1)], &[1])),
+            Some(vec![1])
+        );
+    }
+
+    #[test]
+    fn ancestors_are_unknown_when_the_table_does_not_read_this_process_back() {
+        let chain = |me_as: sys::Lookup| {
+            let table =
+                made_up_table(&[(ME, me_as), (7, with_parent(7, 3)), (3, with_parent(3, 1))]);
+            ancestors_in(7, ME, &table)
+        };
+        assert_eq!(chain(with_parent(ME, 1)), Some(vec![3, 1]), "the control");
+        for (what, me_as) in [
+            ("missing", sys::Lookup::Missing),
+            ("unreadable", sys::Lookup::Unreadable),
+            ("another pid's record", with_parent(ME + 1, 1)),
+        ] {
+            assert_eq!(chain(me_as), None, "this process {what}");
+        }
+        // Pid 1 and a pid of 0 or less have no chain, whatever the table says.
+        let blind = made_up_table(&[(ME, sys::Lookup::Unreadable)]);
+        for pid in [1, 0, -3] {
+            assert_eq!(ancestors_in(pid, ME, &blind), Some(vec![]), "pid {pid}");
+        }
+    }
+
+    /// A made-up table entry: `pid`, its parent `ppid`.
+    fn with_parent(pid: i32, ppid: i32) -> sys::Lookup {
+        sys::Lookup::Found(ProcInfo {
+            pid,
+            ppid,
+            pgid: pid,
+            start: format!("s{pid}"),
+            zombie: false,
+            uid: 0,
+        })
     }
 
     #[test]
     fn ancestors_with_walks_up_to_pid_1() {
-        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 1), (1, 0)])), [3, 1]);
+        assert_eq!(walked(7, table(&[(7, 3), (3, 1), (1, 0)])), [3, 1]);
         // Pid 1 ends the chain once added, whatever the lookup gives as its parent.
-        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 1), (1, 5)])), [3, 1]);
-        assert_eq!(ancestors_with(7, table(&[(7, 1), (1, 7)])), [1]);
+        assert_eq!(walked(7, table(&[(7, 3), (3, 1), (1, 5)])), [3, 1]);
+        assert_eq!(walked(7, table(&[(7, 1), (1, 7)])), [1]);
         // Nearest first.
         assert_eq!(
-            ancestors_with(9, table(&[(9, 8), (8, 4), (4, 2), (2, 1)])),
+            walked(9, table(&[(9, 8), (8, 4), (4, 2), (2, 1)])),
             [8, 4, 2, 1]
         );
     }
@@ -1156,42 +1396,42 @@ pub(crate) mod tests {
     #[test]
     fn ancestors_with_ends_at_a_pid_already_in_the_chain() {
         // A parent cycle ends the walk.
-        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 7)])), [3]);
-        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 4), (4, 3)])), [3, 4]);
+        assert_eq!(walked(7, table(&[(7, 3), (3, 7)])), [3]);
+        assert_eq!(walked(7, table(&[(7, 3), (3, 4), (4, 3)])), [3, 4]);
         assert_eq!(
-            ancestors_with(7, table(&[(7, 3), (3, 4), (4, 5), (5, 3)])),
+            walked(7, table(&[(7, 3), (3, 4), (4, 5), (5, 3)])),
             [3, 4, 5]
         );
         // A process its own parent.
-        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 3)])), [3]);
-        assert_eq!(ancestors_with(7, table(&[(7, 7)])), Vec::<i32>::new());
+        assert_eq!(walked(7, table(&[(7, 3), (3, 3)])), [3]);
+        assert_eq!(walked(7, table(&[(7, 7)])), Vec::<i32>::new());
     }
 
     #[test]
     fn ancestors_with_ends_where_there_is_no_parent() {
         // A missing parent ends the walk, after the last pid that has one.
-        assert_eq!(ancestors_with(7, table(&[(7, 3)])), [3]);
-        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 4)])), [3, 4]);
-        assert_eq!(ancestors_with(7, table(&[])), Vec::<i32>::new());
+        assert_eq!(walked(7, table(&[(7, 3)])), [3]);
+        assert_eq!(walked(7, table(&[(7, 3), (3, 4)])), [3, 4]);
+        assert_eq!(walked(7, table(&[])), Vec::<i32>::new());
         // A parent of 0 (the kernel), or one that cannot be a pid, ends it without being added.
-        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, 0)])), [3]);
-        assert_eq!(ancestors_with(7, table(&[(7, 0)])), Vec::<i32>::new());
-        assert_eq!(ancestors_with(7, table(&[(7, 3), (3, -1)])), [3]);
-        assert_eq!(ancestors_with(7, table(&[(7, -1)])), Vec::<i32>::new());
+        assert_eq!(walked(7, table(&[(7, 3), (3, 0)])), [3]);
+        assert_eq!(walked(7, table(&[(7, 0)])), Vec::<i32>::new());
+        assert_eq!(walked(7, table(&[(7, 3), (3, -1)])), [3]);
+        assert_eq!(walked(7, table(&[(7, -1)])), Vec::<i32>::new());
         // Pid 1, and a pid of 0 or less, have no chain, whatever the lookup gives.
         let everyone = table(&[(1, 5), (0, 5), (-3, 5), (5, 6)]);
-        assert_eq!(ancestors_with(1, &everyone), Vec::<i32>::new());
-        assert_eq!(ancestors_with(0, &everyone), Vec::<i32>::new());
-        assert_eq!(ancestors_with(-3, &everyone), Vec::<i32>::new());
+        assert_eq!(walked(1, &everyone), Vec::<i32>::new());
+        assert_eq!(walked(0, &everyone), Vec::<i32>::new());
+        assert_eq!(walked(-3, &everyone), Vec::<i32>::new());
     }
 
     #[test]
     fn ancestors_of_this_process_begin_with_its_parent() {
-        let chain = ancestors(me());
+        let chain = ancestors(me()).expect("the table reads");
         assert_eq!(chain.first(), Some(&Pid::as_raw(getppid())));
         assert!(!chain.contains(&me()));
-        assert_eq!(ancestors(0), Vec::<i32>::new());
-        assert_eq!(ancestors((1 << 22) + 12345), Vec::<i32>::new());
+        assert_eq!(ancestors(0), Some(vec![]));
+        assert_eq!(ancestors((1 << 22) + 12345), Some(vec![]));
     }
 
     #[test]
@@ -1204,7 +1444,10 @@ pub(crate) mod tests {
             "killed and not reaped: in the table as a zombie"
         );
         // Its parent, this process, will reap it: a real ancestor still.
-        assert_eq!(ancestors(pid).first(), Some(&me()));
+        assert_eq!(
+            ancestors(pid).expect("the table reads").first(),
+            Some(&me())
+        );
         child.0.wait().unwrap();
     }
 }

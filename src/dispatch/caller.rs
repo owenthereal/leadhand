@@ -259,12 +259,15 @@ fn check_holder(real: &Path, shown_run: &Path, run_id: &PyStr) -> Result<()> {
     // `isinstance(pid, int) and not isinstance(pid, bool)`: an integer literal.
     let pid = field("supervisor_pid").and_then(|raw| serde_json::from_str::<i64>(raw.get()).ok());
     let start = text_field(&holder, "supervisor_start");
-    if let (Some(pid), Some(start)) = (pid, start) {
-        // `procs.process_info` knows no pid below 1, and no start that is not text.
-        let supervisor = match (i32::try_from(pid), std::str::from_utf8(start.as_wtf8())) {
-            (Ok(pid), Ok(start)) if pid > 0 => procs::presence(Some(pid), Some(start)),
-            _ => Presence::Gone,
-        };
+    if let Some(pid) = pid {
+        // `procs.process_info` knows no pid below 1 (`presence` reads one as no pid), and no
+        // start that is not text (read as none). A pid recorded without a start is gone only
+        // when the table can be trusted (ruling S1-R23).
+        let start = start
+            .as_ref()
+            .and_then(|start| std::str::from_utf8(start.as_wtf8()).ok());
+        let supervisor =
+            i32::try_from(pid).map_or(Presence::Gone, |pid| procs::presence(Some(pid), start));
         match supervisor {
             Presence::Alive => {
                 return Err(refuse(format!(

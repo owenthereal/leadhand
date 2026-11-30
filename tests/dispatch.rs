@@ -670,6 +670,33 @@ mod runner_lifecycle {
     }
 
     #[test]
+    fn test_a_runner_whose_start_cannot_be_read_is_stopped_and_the_dispatch_fails() {
+        // The process table cannot be read (the testing build's
+        // LEADHAND_TEST_PROC_TABLE=unreadable) just after `dispatch` starts its runner: the
+        // runner is stopped again, spawn.json never names it without a start, no Codex starts,
+        // and the error says why (ruling S1-R20).
+        let mut w = World::new();
+        w.scenario("ready", &[]);
+        w.env.set("LEADHAND_TEST_PROC_TABLE", "unreadable");
+        let r = w.dispatch("d1");
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text()
+                .contains("which was stopped: the process table could not be read"),
+            "{r}"
+        );
+        let wd = w.wd("d1");
+        assert!(!wd.join("spawn.json").exists());
+        assert!(!wd.join("result.json").exists());
+        let lock = wd.join("runner.lock");
+        assert!(
+            !lock.exists() || common::lockable(&lock),
+            "a runner holds runner.lock"
+        );
+        assert!(w.records("start").is_empty(), "a Codex started");
+    }
+
+    #[test]
     fn test_second_dispatch_attaches_to_live_runner() {
         let mut w = World::new();
         w.scenario("ready", &[("delay", "2")]);

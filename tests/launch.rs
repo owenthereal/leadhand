@@ -712,12 +712,18 @@ mod ownership {
             ..RunOpts::default()
         };
         w.progress();
-        for (pid, start) in [(live.pid(), live_start.as_str()), (gone.pid(), "long gone")] {
+        // Recorded with no start time (ruling S1-R23) is not to be told either.
+        for (pid, start) in [
+            (live.pid(), Some(live_start.as_str())),
+            (gone.pid(), Some("long gone")),
+            (gone.pid(), None),
+        ] {
+            let start = start.map_or(Json::Null, Json::from);
             w.write_holder(&Json::object([
                 ("run_id", Json::from(w.run_id.as_str())),
                 ("launcher_pid", Json::from(1)),
                 ("supervisor_pid", Json::from(pid)),
-                ("supervisor_start", Json::from(start)),
+                ("supervisor_start", start),
                 ("started_at", Json::from("2026-11-10T00:00:00.000Z")),
             ]));
             let before = snapshot(&w.run_dir);

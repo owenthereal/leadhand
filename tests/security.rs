@@ -474,15 +474,22 @@ mod h2_confined_dispatch {
     fn test_without_the_session_variable_a_run_whose_supervisor_cannot_be_told_is_refused() {
         // The process table cannot tell (the testing build's
         // LEADHAND_TEST_PROC_TABLE=unreadable) whether the supervisor holder.json names still
-        // runs: refused as for a live one, whether it is alive or long gone.
+        // runs: refused as for a live one, whether it is alive or long gone, or was recorded
+        // with no start time (ruling S1-R23).
         let mut s = Anchored::new();
         let rec = s.decoy();
-        for start in [rec["start"].clone(), Json::from("long gone")] {
-            let holder = Json::object([
+        for start in [
+            Some(rec["start"].clone()),
+            Some(Json::from("long gone")),
+            None,
+        ] {
+            let mut holder = Json::object([
                 ("run_id", s.w.run_id.as_str().into()),
                 ("supervisor_pid", rec["pid"].clone()),
-                ("supervisor_start", start),
             ]);
+            if let (Json::Obj(members), Some(start)) = (&mut holder, start) {
+                members.push((b"supervisor_start".to_vec(), start));
+            }
             write_text(&s.run_dir.join("holder.json"), json::dumps(&holder));
             let args = s.dispatch_args(DispatchArgs::default());
             let env = s
@@ -498,8 +505,8 @@ mod h2_confined_dispatch {
             assert!(!s.run_dir.join("workers/d1/request.json").exists());
             assert_nothing_ran!(s);
         }
-        // The control: with the table readable, the supervisor recorded with another start
-        // time is gone, and the dispatch runs.
+        // The control: with the table readable, the supervisor recorded with no start time is
+        // gone, and the dispatch runs.
         let r = s.dispatch(DispatchArgs::default(), Session::Unset);
         assert_eq!(r.code, 0, "{r}");
         assert_eq!(s.starts().len(), 1);
