@@ -320,7 +320,9 @@ extern "C" fn end_this_thread(_sig: libc::c_int) {
 }
 
 /// The number of threads in this process, from the `Threads:` line of `/proc/self/status`;
-/// `None` when it cannot be read.
+/// `None` when it cannot be read. Test code only: nothing in leadhand counts its threads
+/// since the start-up close of an inherited run lock went (Plan 2, 1.10).
+#[cfg(test)]
 pub(super) fn thread_count() -> Option<usize> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
     status

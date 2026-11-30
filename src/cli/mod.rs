@@ -312,8 +312,9 @@ pub struct Caller {
 
 /// The caller, from `LEADHAND_RUN_DIR` and `LEADHAND_RUN_ID`. A `LEADHAND_RUN_DIR` that is
 /// set but empty (or only whitespace) is a cleared anchor, never an operator's terminal
-/// (which has none at all), and is refused. Only the handlers that check the run anchor fail
-/// on that refusal (`dispatch`, `stop-dispatch`, `dispatch-runner`); `main` keeps it for them.
+/// (which has none at all), and is refused: by `main` for every command but `version` and
+/// `dispatch-runner` (`recorded_caller`), and by `dispatch-runner`'s run-anchor check, for
+/// which `main` keeps it.
 pub fn resolve_caller() -> Result<Caller> {
     resolve_caller_in(&|name| std::env::var_os(name))
 }
@@ -336,14 +337,9 @@ pub(crate) fn resolve_caller_in(env: &dyn Fn(&str) -> Option<OsString>) -> Resul
 // --------------------------------------------------------------------------
 // Running a command
 
-/// Parses the command line, resolves the caller, runs the command and prints its error.
+/// Parses the command line, resolves the caller, checks it (`recorded_caller`), runs the
+/// command and prints its error.
 pub fn main() -> ExitCode {
-    // First, as every Python command does (R41a): drop the run.lock descriptor a supervisor's
-    // Bash command inherited, so a long-lived command never keeps the run locked.
-    let lock = std::env::var_os("LEADHAND_RUN_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| PathBuf::from(dir).join("run.lock"));
-    crate::sys::close_inherited_fd(lock.as_deref());
     let (command, _) = match parse(std::env::args_os()) {
         Ok(parsed) => parsed,
         Err(e) => {
@@ -353,10 +349,28 @@ pub fn main() -> ExitCode {
         }
     };
     let caller = resolve_caller();
-    match run(command, &caller) {
+    match recorded_caller(&command, &caller).and_then(|()| run(command, &caller)) {
         Ok(code) => code,
         Err(e) => report(&e, &mut std::io::stdout(), &mut std::io::stderr().lock()),
     }
+}
+
+/// What every command checks before it does anything (spec 1.6, "The session must be the
+/// recorded one"): a caller with a run directory is a command of that run's supervisor
+/// session, and acts only when it is a command of the session the launcher recorded
+/// (`launch::lock::recorded_session`); a run directory set but empty is a cleared anchor, and
+/// refused. `version` is exempt, and so is `dispatch-runner`, which is detached from the
+/// session and proves its start another way.
+fn recorded_caller(command: &Command, caller: &Result<Caller>) -> Result<()> {
+    if matches!(command, Command::Version | Command::DispatchRunner { .. }) {
+        return Ok(());
+    }
+    let caller = caller.as_ref().map_err(Clone::clone)?;
+    if let Some(dir) = &caller.run_dir {
+        let me = rustix::process::getpid().as_raw_pid();
+        crate::launch::lock::recorded_session(&crate::state::run_paths(dir), me)?;
+    }
+    Ok(())
 }
 
 /// The parsed command and its name as typed (the subcommand clap matched).

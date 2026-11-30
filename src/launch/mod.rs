@@ -8,11 +8,13 @@
 //! append `resumed`, and only when the run has events beyond `run_started`.
 //!
 //! The supervisor, `claude` (`argv`: contract item 11), runs in the run's workspace with
-//! `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR`, `LEADHAND_CLI` and `LEADHAND_LOCK_FD` set, and is
-//! the only process that inherits the lock's descriptor (spec, bug class 6): the flag is
-//! cleared in its pre-exec step alone, and, as Python's `Popen(close_fds=True)`, nothing else
-//! the launcher inherited reaches it or the keep-awake process beside it (`awake`). SIGINT
-//! and SIGTERM are forwarded to it while it runs; the lock is released once it has exited.
+//! `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and `LEADHAND_CLI` set. The launcher holds the lock
+//! for its own lifetime and passes its descriptor to nobody (spec 1.10), and, as Python's
+//! `Popen(close_fds=True)`, nothing the launcher inherited reaches `claude` or the keep-awake
+//! process beside it (`awake`). Once `claude` has started, `holder.json` records it with this
+//! launch's nonce, which is what a command of its session must find (`lock::recorded_session`):
+//! a `claude` that cannot be recorded is stopped and the launch fails. SIGINT and SIGTERM are
+//! forwarded to it while it runs; the lock is released once it has exited.
 //!
 //! In-place runs are refused (deliberate change 1): the checkout claim the Python takes for
 //! one is gone, so a run whose workspace is the repository's checkout does not launch. Nor
@@ -29,7 +31,6 @@ pub mod lock;
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -331,27 +332,14 @@ pub fn run(run_dir: &Path, plugin_dir: Option<&Path>, print_mode: bool) -> Resul
         }
         Err(e) => return Err(e),
     };
-    let mut supervisor_alive = false;
-    let launched = launch_owned(
-        &root,
-        &paths,
-        &meta,
-        &lock,
-        plugin_dir,
-        print_mode,
-        &mut supervisor_alive,
-    );
-    if supervisor_alive {
-        // Never unlock under a live supervisor: it keeps its inherited copy.
-        lock.detach();
-    } else {
-        lock.release();
-    }
+    let launched = launch_owned(&root, &paths, &meta, &lock, plugin_dir, print_mode);
+    // The flock is the launcher's alone, so it goes whatever became of the supervisor: while
+    // one still runs, holder.json, which names it, is what keeps the run its (spec 1.10).
+    lock.release();
     launched
 }
 
-/// `run`, from the checks on: the caller holds the run lock, and releases it afterwards
-/// unless `supervisor_alive` is left true (an error while the supervisor still runs).
+/// `run`, from the checks on: the caller holds the run lock, and releases it afterwards.
 fn launch_owned(
     root: &Path,
     paths: &RunPaths,
@@ -359,7 +347,6 @@ fn launch_owned(
     lock: &RunLock,
     plugin_dir: Option<&Path>,
     print_mode: bool,
-    supervisor_alive: &mut bool,
 ) -> Result<u8> {
     let cli = testing::self_path();
     if let Some(o) = ended(&read_events(paths)?)
@@ -425,13 +412,11 @@ fn launch_owned(
         .env("LEADHAND_RUN_ID", meta.run_id.to_os()?)
         .env("LEADHAND_RUN_DIR", root)
         .env("LEADHAND_CLI", &cli)
-        .env(sys::LOCK_FD_VAR, lock.fd().as_raw_fd().to_string())
         .env_remove(CHECKOUT_FD_ENV);
-    sys::pass_fd_to_child(&mut cmd, lock.fd());
 
     warn(&cli)?;
     std::io::stdout().flush()?;
-    supervise(lock, cmd, plugin.as_deref(), supervisor_alive)
+    supervise(lock, cmd, plugin.as_deref())
 }
 
 /// Prints a refusal `workspace::fix_refusal` made, and gives exit 1.
@@ -483,20 +468,16 @@ fn warn(cli: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Starts the supervisor holding the lock's descriptor, forwards SIGINT and SIGTERM to it,
-/// and waits for it (`_supervise`). Returns only once it has exited, with its exit code;
-/// `supervisor_alive` is true while it runs, so an error then leaves the lock held.
-fn supervise(
-    lock: &RunLock,
-    cmd: Command,
-    plugin_dir: Option<&Path>,
-    supervisor_alive: &mut bool,
-) -> Result<u8> {
-    supervise_with(lock, cmd, plugin_dir, supervisor_alive, &|_| {})
+/// Starts the supervisor, records it in `holder.json`, forwards SIGINT and SIGTERM to it, and
+/// waits for it (`_supervise`). Returns only once it has exited, with its exit code. One it
+/// cannot record is stopped at once, and that is the error.
+fn supervise(lock: &RunLock, cmd: Command, plugin_dir: Option<&Path>) -> Result<u8> {
+    supervise_with(lock, cmd, plugin_dir, &mut false, &|_| {})
 }
 
-/// `supervise`, calling `after_exit` once the supervisor has exited and been reaped, while
-/// the forwarding is still installed (where the Python's test runs its handler).
+/// `supervise`, with `supervisor_alive` true from the supervisor's start until it has been
+/// reaped, calling `after_exit` once it has exited and been reaped, while the forwarding is
+/// still installed (where the Python's test runs its handler).
 fn supervise_with(
     lock: &RunLock,
     mut cmd: Command,
@@ -509,8 +490,8 @@ fn supervise_with(
     if let Some(sig) = fwd.pending().first() {
         return Ok(signal_code(sig.as_raw()));
     }
-    // `close_fds=True`: nothing this process inherited reaches the supervisor or keep-awake;
-    // the lock's descriptor is passed to the supervisor alone.
+    // `close_fds=True`: nothing this process inherited reaches the supervisor or keep-awake,
+    // and the lock's descriptor, close-on-exec as every file Rust opens, reaches neither.
     sys::keep_inherited_fds_from_children()
         .map_err(|e| Error::msg(format!("cannot list this process's descriptors: {e}")))?;
     let mut child = match cmd.spawn() {
@@ -530,10 +511,18 @@ fn supervise_with(
         let _ = kill_process(pid, sig);
     }
     if let Err(e) = lock.record_supervisor(pid.as_raw_pid(), plugin_dir) {
-        eprintln!(
-            "warning: could not write {}: {e}",
+        // A session holder.json does not name can do nothing, and would not hold back a
+        // relaunch (spec 1.10): stop it, through the handle, whose pid cannot have been reused.
+        let _ = child.kill();
+        if wait_forwarding(&fwd, &mut child, &|_| {}).is_ok() {
+            *supervisor_alive = false;
+        }
+        return Err(Error::msg(format!(
+            "cannot record {} (pid {}) in {}, which was stopped: {e}",
+            Path::new(cmd.get_program()).display(),
+            pid.as_raw_pid(),
             lock.holder_path().display()
-        );
+        )));
     }
     let keep_awake = awake::start(pid.as_raw_pid());
     let status = wait_forwarding(&fwd, &mut child, after_exit);

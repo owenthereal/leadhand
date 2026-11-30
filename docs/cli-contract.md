@@ -200,8 +200,8 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `untracked-at-start.json` | `start` | JSON: `{paths}`, the run worktree's untracked files when the run started. They are never swept or committed (R48'). |
 | `report.md` | the end of the run, and `report` | Markdown. |
 | `handoff.md` | a blocked end (pause and others) | Markdown. |
-| `run.lock` | `run` | A lock file, held for the supervisor's life (see "Locks"). |
-| `holder.json` | `run` | JSON: `run_id`, `launcher_pid`, `launcher_start`, `supervisor_pid`, `supervisor_start`, `started_at`, and `plugin_dir` when given. The two `*_start` fields use the process start-time format. |
+| `run.lock` | `run` | A lock file, held by the launcher for its own life (see "Locks"). |
+| `holder.json` | `run` | JSON: `run_id`, `launcher_pid`, `launcher_start`, `supervisor_pid`, `supervisor_start`, `started_at`, `launch` (the launch's nonce: 32 hex digits, new at each launch), and `plugin_dir` when given. The two `*_start` fields use the process start-time format; `supervisor_start` is never null. |
 | `pause`, `cancel` | `pause`, `cancel` | Flag files, JSON `{requested_at, by_pid}`. Their existence is the request. |
 | `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. Run-level dispatches use `cards/run/<dispatch id>/`. |
 | `workers/<dispatch id>/` | `dispatch` and the runner | The Codex worker folder. See item 5. |
@@ -249,7 +249,7 @@ Configuration sources, merged in this order: the preset, the user file, then the
 | `cancel` | `stop-dispatch`, `next`, `dispatch` | JSON `{requested_at, by_pid, token, deadline_wall}`. Its existence is the request. `by_pid` also decides whose parent chain a live runner's tag sweep protects: that process's, the process included. It has no start time, so a reused pid protects another process's chain. |
 | `stopping.json` | runner | JSON `{reason, at}`: the runner's acknowledgement. `reason` is a stop reason or `finished`. |
 | `result.json` | runner (written last) | JSON. See below. |
-| `owner.lock`, `runner.lock`, `finalize.lock` | `dispatch`, `stop-dispatch` and the runner | Lock files (see "Locks"). |
+| `owner.lock`, `runner.lock`, `finalize.lock` | `dispatch`, `stop-dispatch`, `next` and `record` (recovery, and the cancels they make), and the runner | Lock files (see "Locks"). |
 | `runner.out`, `runner.err` | runner | The runner's own output. |
 | `gh-config/` | runner | The empty `GH_CONFIG_DIR` the worker gets. |
 | `superseded/<n>/` | `dispatch` | The generation files (`spawn.json`, `runner.json`, `heartbeat`, `procs.json`, `stream.jsonl`, `codex.stderr`, `last-message.md`, `reply.raw.md`, `cancel`, `stopping.json`, `result.json`, `commit.json`, `runner.out` and `runner.err`) of generation `n`, which was cancelled and replaced. |
@@ -447,7 +447,6 @@ Set by leadhand:
 | Variable | Set for | Value |
 |---|---|---|
 | `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR`, `LEADHAND_CLI` | the supervisor (`run`) | The run ID, the run directory and the binary's own path. |
-| `LEADHAND_LOCK_FD` | the supervisor (`run`) | The descriptor of the inherited `run.lock`. |
 | `LEADHAND_RUN_ID` | Codex | The run ID. |
 | `LEADHAND_DISPATCH_TAG` | Codex and its tool shells | `<run id>:<dispatch id>:<generation>`, which finds processes that left Codex's tree. |
 | The blocking set | Codex | `GIT_SSH_COMMAND=false`, `GIT_TERMINAL_PROMPT=0`, `GH_CONFIG_DIR=<worker>/gh-config`. The parent's `GIT_CONFIG_KEY_<i>`/`GIT_CONFIG_VALUE_<i>` entries are kept in order, then `credential.helper` reset to empty is appended, and `GIT_CONFIG_COUNT` is raised by one. `GIT_CONFIG_PARAMETERS` gets the parent's entries plus `'core.askPass='`. |
@@ -464,8 +463,8 @@ Read by leadhand:
 | `CODEX_HOME` | usage | Codex sessions: `$CODEX_HOME/sessions`, else `~/.codex/sessions`. |
 | `CLAUDE_CONFIG_DIR` | usage | Claude transcripts: `$CLAUDE_CONFIG_DIR/projects`. A relative value makes `record result` fail with `error: transcript path must be absolute: …` (S1-R13). |
 | `CLAUDE_CODE_SESSION_ID` | `next`, `record` | The supervisor's session, recorded in run.json and charged. |
+| `LEADHAND_RUN_DIR` | every command but `version` and `dispatch-runner`, first | Whether the caller is a command of the session the launcher recorded. See "Locks". |
 | `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` | `dispatch`, `stop-dispatch`, `dispatch-runner` | The run anchor (H2, M1). See below. |
-| `LEADHAND_LOCK_FD` | every command, at start | See "Locks". |
 | `PATH` | `run`, `dispatch`, `route` | `claude`, `codex` (always found on `PATH`, never named by request.json, R49), the keep-awake tool, and installed-vendor detection. |
 
 **The run anchor.** The dispatch commands act only on an anchored run:
@@ -564,13 +563,17 @@ claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor
 - **The settings overlay** is `{"sandbox": {"excludedCommands": ["<cli> *"]}}`.
 - **The first message** is `Run the leadhand deck in <run>. leadhand CLI: <cli>. First invoke
   the Skill tool with leadhand:run, then follow it.`
-- **The environment** is the launcher's, plus `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR`,
-  `LEADHAND_CLI` and `LEADHAND_LOCK_FD`.
+- **The environment** is the launcher's, plus `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and
+  `LEADHAND_CLI`. No descriptor the launcher holds or inherited reaches `claude`, the run
+  lock's included.
 - **`claude`** is found on `PATH`. Its absence is `error: claude not found on PATH`.
 - **Refusals.** A run that has ended (other than blocked) is refused with exit 1. So is a CLI
   or `--plugin-dir` inside the workspace (L6), and a sparse checkout.
 - **`resumed`.** `run` appends it only when the run has events beyond `run_started`.
-- **holder.json** names the supervisor once it has started.
+- **holder.json** names the supervisor once it has started, with the launch's nonce. When it
+  can't be written, or the supervisor's start time can't be read from the process table,
+  the launcher stops the `claude` it started (through its own handle on it) and exits 1:
+  `error: cannot record claude (pid <N>) in <run>/holder.json, which was stopped: <cause>`.
 - **Keep-awake.** A keep-awake tool, found through `PATH`, runs beside the supervisor:
   - macOS: `caffeinate -i -w <supervisor pid>`;
   - Linux with `systemd-inhibit`: `systemd-inhibit --what=idle --why=leadhand run tail
@@ -585,7 +588,7 @@ existed a Rust process and a Python process excluded each other.
 | File | Mode | Held |
 |---|---|---|
 | `<run>/state.lock` | exclusive, blocking | Around every JSONL append and tail repair, every read, and every read-compute-append sequence. It is re-entrant within a process. |
-| `<run>/run.lock` | exclusive, non-blocking | By `run`, for the supervisor's whole life. See below. |
+| `<run>/run.lock` | exclusive, non-blocking | By `run`, the launcher, for its own life. See below. |
 | `<docs_dir>/runs.md.lock` | exclusive, blocking | Around the read-modify-replace of `runs.md`. |
 | `workers/<id>/owner.lock` | exclusive, non-blocking with retries | Around each ownership decision (inspect, cancel, supersede, spawn), each cancel, and each look's record of what its tag sweep left out (`procs.json`'s `tag_refused`). Never while waiting for a runner. Recovery (its look at a runner, and its stop of strays) takes it for that record alone and waits for it at most 2 s; if it is still busy then, the look records nothing. |
 | `workers/<id>/runner.lock` | exclusive, non-blocking (2 s of retries) | By a runner for its whole life. A held lock means a live runner, whatever its recorded pid says. Others probe it with a non-blocking lock and unlock at once. |
@@ -594,19 +597,36 @@ existed a Rust process and a Python process excluded each other.
 
 **How `run.lock` is held:**
 
-- `run` refuses while holder.json names a supervisor whose pid and start time still match,
-  before and after taking the lock.
-- The locked descriptor is passed to `claude` (`sys::pass_fd_to_child`), and its number goes in
-  `LEADHAND_LOCK_FD`.
-- The launcher never unlocks while the supervisor lives.
+- The launcher (`run`) holds the flock for its own life and passes its descriptor to nobody:
+  not `claude`, not the keep-awake tool. It always unlocks before it exits, whether or not
+  the supervisor still runs; a launcher that is killed loses it with its descriptor.
+- `run` refuses while holder.json names a supervisor whose pid and start time still match
+  (or one the process table cannot tell about), before and after taking the lock. So a
+  supervisor that outlives a killed launcher still keeps the run.
+- holder.json's `launch` is a nonce the launcher makes at each launch (16 random bytes, as
+  32 lowercase hex digits) and writes with the supervisor's pid and start time.
 
-**What every command does first** (`sys::close_inherited_fd`):
+**What every command checks first** (`launch::lock::recorded_session`): a command whose
+`LEADHAND_RUN_DIR` is set, a command of a supervisor's session, acts only for the session
+the launcher recorded for that run. `version` is exempt, and so is `dispatch-runner`, which
+is detached from the session. Before it does anything else:
 
-- It removes `LEADHAND_LOCK_FD` from its environment, so no child, and no worker, ever
-  inherits it.
-- It closes that descriptor when it is open and is the same file (device and inode) as
-  `$LEADHAND_RUN_DIR/run.lock`. It never unlocks it, so the supervisor's lock stays held.
-- It never touches any other descriptor.
+- holder.json in `$LEADHAND_RUN_DIR` must name a supervisor that is alive with its recorded
+  start time and is one of the command's ancestors, and must hold a launch nonce. A `claude`
+  started by hand, one the launcher never recorded, or one an earlier launch recorded gets
+  nothing: `error: refused: this session is not the one the launcher recorded for this run;
+  start the run with the leadhand launch command`, exit 1. A holder.json that can't be read
+  is an error too.
+- When the process table cannot tell whether that supervisor runs, or cannot tell the
+  command's chain of ancestors, it refuses: `error: refused: cannot tell whether supervisor
+  pid <N> is still running (run <id>)`.
+- A `LEADHAND_RUN_DIR` set but empty is refused: `error: refused: $LEADHAND_RUN_DIR is set
+  but empty`.
+
+Who takes the other locks: `state.lock`, every command that reads or writes the run's state;
+`runs.md.lock`, the end of a run (`next`); `owner.lock` and `finalize.lock`, `dispatch`,
+`stop-dispatch`, `next` and `record` (recovery, and the cancels they make) and the runner;
+`runner.lock`, the runner, which the others only probe.
 
 The in-place checkout claim (a lock on the checkout folder, with `LEADHAND_CHECKOUT_FD`) goes
 with in-place runs (deliberate change 1).

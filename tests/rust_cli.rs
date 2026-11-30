@@ -775,11 +775,11 @@ mod release_build_dispatch {
 }
 
 mod release_build_commands {
-    //! Review focus 4 for `record`, `run` and `pause` (deliberate change 5): each, run by the
-    //! release build with LEADHAND_TESTING=1 and one hook it reads in a testing build, gives
-    //! the unhooked result. Each case's control runs the same command through LEADHAND_BIN
-    //! (the testing build), which honours the hook. `start` reads no hook, so its test only
-    //! shows that a release `start` runs with every hook variable set.
+    //! Review focus 4 for `record`, `run`, `pause` and a session's `status` (deliberate change
+    //! 5): each, run by the release build with LEADHAND_TESTING=1 and one hook it reads in a
+    //! testing build, gives the unhooked result. Each case's control runs the same command
+    //! through LEADHAND_BIN (the testing build), which honours the hook. `start` reads no
+    //! hook, so its test only shows that a release `start` runs with every hook variable set.
     use std::ffi::OsStr;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -954,6 +954,64 @@ mod release_build_commands {
             "the testing build did not honour LEADHAND_TEST_PROC_TABLE: {r}"
         );
         assert!(w.starts().is_empty());
+    }
+
+    #[test]
+    fn test_release_launch_and_session_check_ignore_the_proc_table_hook() {
+        // A launch reads its supervisor's start time from the process table to record it, and
+        // a command of a recorded session reads the table to place itself under that
+        // supervisor. The release build reads the table; the testing build, told it cannot be
+        // read (LEADHAND_TEST_PROC_TABLE=unreadable), stops the `claude` it cannot record, and
+        // refuses the command it cannot place.
+        require_release_bin();
+        let hook = ("LEADHAND_TEST_PROC_TABLE", "unreadable");
+        let mut w = launch_world::World::new();
+        let env = w.env.with(hook.0, hook.1);
+        assert_eq!(env.get("LEADHAND_TESTING"), Some(OsStr::new("1")));
+        let r = run_release(
+            &os_args!["run", w.run_dir],
+            &env,
+            &w.elsewhere,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            r.code, 0,
+            "the release build honoured LEADHAND_TEST_PROC_TABLE: {r}"
+        );
+        let holder = w.holder();
+        assert_eq!(holder["supervisor_pid"], i64::from(w.starts()[0].pid));
+        assert!(holder["supervisor_start"].as_str().is_some(), "{holder}");
+        fs::remove_file(&w.paths.holder).unwrap(); // its supervisor is one the hook can't tell
+        let r = w.run_with(
+            &[],
+            RunOpts {
+                env: &[hook],
+                ..RunOpts::default()
+            },
+        );
+        assert_eq!(
+            r.code, 1,
+            "the testing build did not honour LEADHAND_TEST_PROC_TABLE: {r}"
+        );
+        assert!(!w.paths.holder.exists(), "{}", w.holder());
+
+        let session = w.sup.as_session();
+        let env = session.env().with(hook.0, hook.1);
+        let args = os_args!["status", w.run_dir];
+        let r = run_release(&args, &env, &w.tmp, TIMEOUT);
+        assert_eq!(
+            r.code, 0,
+            "the release build honoured LEADHAND_TEST_PROC_TABLE: {r}"
+        );
+        let r = cli(&args, &env, &w.tmp);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text().contains(&format!(
+                "refused: cannot tell whether supervisor pid {} is still running",
+                std::process::id()
+            )),
+            "the testing build did not honour LEADHAND_TEST_PROC_TABLE: {r}"
+        );
     }
 
     #[test]

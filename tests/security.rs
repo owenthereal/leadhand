@@ -7,8 +7,10 @@
 //! fakes first on PATH and no LEADHAND_TEST_CODEX_BIN, so the `codex` found on PATH is the
 //! fake; a second repository, the victim, is what a forged request aims at. `dispatch`,
 //! `stop-dispatch` and `dispatch-runner` run with $LEADHAND_RUN_DIR set (a command of the
-//! supervisor's session), unset (an operator's terminal) or emptied, as each test says. A
-//! refusal is a non-zero exit other than 75 with `refused` on stderr.
+//! supervisor's session), unset (an operator's terminal) or emptied, as each test says; a
+//! command of the session is one of a session the launcher recorded, with the test process as
+//! its supervisor (`common::session`). A refusal is a non-zero exit other than 75 with
+//! `refused` on stderr.
 //!
 //! What a refusal must leave alone is judged from outside the binary: the fake Codex's own log
 //! (whether any Codex started), the victim repository's HEAD and status, a decoy process of the
@@ -109,7 +111,8 @@ impl Default for DispatchArgs<'_> {
 
 /// A run `start` made, the dispatch commands on it, and a second repository (the victim) a
 /// worker must never reach. `cli` runs a command as the CLI found on PATH would with the fake
-/// `codex` first on PATH and no test override of the Codex binary.
+/// `codex` first on PATH and no test override of the Codex binary. A command of the
+/// supervisor's session (`Session::Set`) is one of `session`, which `in_session` records.
 struct Anchored {
     w: World,
     run_dir: PathBuf,
@@ -119,9 +122,19 @@ struct Anchored {
     branch: String,
     victim: PathBuf,
     victim_head: String,
+    session: Option<common::session::Session>,
 }
 
 impl Anchored {
+    /// `new`, with the run's supervisor session recorded (`FakeSupervisor::as_session`), for
+    /// a test that runs commands as that session's (`Session::Set`).
+    #[track_caller]
+    fn in_session() -> Anchored {
+        let mut s = Anchored::new();
+        s.session = Some(s.w.sup.as_session());
+        s
+    }
+
     #[track_caller]
     fn new() -> Anchored {
         let mut w = World::new();
@@ -144,9 +157,11 @@ impl Anchored {
             branch,
             victim,
             victim_head,
+            session: None,
         }
     }
 
+    #[track_caller]
     fn env(&self, session: Session) -> Env {
         let mut e = self
             .w
@@ -155,7 +170,14 @@ impl Anchored {
             .without("LEADHAND_TEST_CODEX_BIN");
         match session {
             Session::Set => {
-                e.set("LEADHAND_RUN_DIR", &self.run_dir);
+                // The run variables a command of the recorded session carries.
+                let recorded = self
+                    .session
+                    .as_ref()
+                    .expect("a test acting as the session makes its run with Anchored::in_session");
+                for name in ["LEADHAND_RUN_DIR", "LEADHAND_RUN_ID"] {
+                    e.set(name, recorded.env().get(name).unwrap());
+                }
             }
             Session::Unset => {
                 e.remove("LEADHAND_RUN_DIR");
@@ -390,7 +412,7 @@ mod h1_forged_codex_binary {
 
     #[test]
     fn test_request_json_carries_no_executable() {
-        let s = Anchored::new();
+        let s = Anchored::in_session();
         s.dispatch(DispatchArgs::default(), Session::Set).ok();
         let request = read_json(&s.run_dir.join("workers/d1/request.json"));
         assert!(request.get("codex_bin").is_none(), "{request}");
@@ -404,7 +426,7 @@ mod h2_confined_dispatch {
 
     #[test]
     fn test_cwd_in_another_repository_is_refused() {
-        let s = Anchored::new();
+        let s = Anchored::in_session();
         let victim = s.victim.clone();
         assert_refused!(s.dispatch(
             DispatchArgs {
@@ -419,7 +441,7 @@ mod h2_confined_dispatch {
 
     #[test]
     fn test_run_dir_other_than_the_sessions_is_refused() {
-        let s = Anchored::new();
+        let s = Anchored::in_session();
         let forged = s.ws.join(".leadhand/fake");
         mkdir_new(&forged);
         let meta = Json::object([
@@ -567,7 +589,7 @@ mod h2_confined_dispatch {
 
     #[test]
     fn test_brief_or_report_outside_the_workspace_scratch_dir_is_refused() {
-        let s = Anchored::new();
+        let s = Anchored::in_session();
         let outside = s.tmp.join("evil brief.md");
         write_text(&outside, "# Brief\n");
         assert_refused!(s.dispatch(
@@ -590,7 +612,7 @@ mod h2_confined_dispatch {
 
     #[test]
     fn test_the_sessions_run_in_its_workspace_is_accepted() {
-        let s = Anchored::new();
+        let s = Anchored::in_session();
         let r = s.dispatch(DispatchArgs::default(), Session::Set);
         assert_eq!(r.code, 0, "{r}");
         assert_eq!(s.starts().len(), 1);
@@ -598,7 +620,7 @@ mod h2_confined_dispatch {
 
     #[test]
     fn test_the_runs_evidence_base_worktree_is_accepted_as_cwd() {
-        let s = Anchored::new();
+        let s = Anchored::in_session();
         let mut name = s.ws.file_name().unwrap().to_os_string();
         name.push("--base");
         let base = s.repo.join(".worktrees").join(name);
@@ -632,7 +654,7 @@ mod m1_confined_stop {
 
     #[test]
     fn test_stop_dispatch_refuses_a_forged_folder_outside_the_run() {
-        let mut s = Anchored::new();
+        let mut s = Anchored::in_session();
         let fk = s.ws.join(".leadhand/fk");
         let (_, rec) = s.forged_folder(&fk, "y");
         for session in [Session::Set, Session::Unset] {
@@ -643,7 +665,7 @@ mod m1_confined_stop {
 
     #[test]
     fn test_stop_dispatch_refuses_a_dispatch_id_that_leaves_the_workers_folder() {
-        let mut s = Anchored::new();
+        let mut s = Anchored::in_session();
         let fk = s.ws.join(".leadhand/fk");
         let (wd, rec) = s.forged_folder(&fk, "y");
         let workers = s.run_dir.join("workers");
@@ -658,7 +680,7 @@ mod m1_confined_stop {
 
     #[test]
     fn test_stop_dispatch_refuses_a_worker_folder_that_is_a_symlink_out_of_the_run() {
-        let mut s = Anchored::new();
+        let mut s = Anchored::in_session();
         let fk = s.ws.join(".leadhand/fk");
         let (wd, rec) = s.forged_folder(&fk, "y");
         let workers = s.run_dir.join("workers");
@@ -674,7 +696,7 @@ mod m1_confined_stop {
     #[test]
     fn test_stop_dispatch_refuses_a_request_for_another_repository() {
         // A worker folder inside the run whose request.json was forged to name the victim.
-        let mut s = Anchored::new();
+        let mut s = Anchored::in_session();
         let root = s.run_dir.clone();
         let (_, rec) = s.forged_folder(&root, "y");
         assert_refused!(s.cli(
@@ -726,7 +748,7 @@ mod m1_confined_stop {
 
     #[test]
     fn test_runner_refuses_a_folder_outside_the_run() {
-        let mut s = Anchored::new();
+        let mut s = Anchored::in_session();
         let fk = s.ws.join(".leadhand/fk");
         let (wd, _) = s.forged_folder(&fk, "y");
         fs::remove_file(wd.join("runner.json")).expect("removing runner.json");
@@ -740,7 +762,7 @@ mod m1_confined_stop {
 
     #[test]
     fn test_runner_refuses_a_request_for_another_repository() {
-        let mut s = Anchored::new();
+        let mut s = Anchored::in_session();
         let root = s.run_dir.clone();
         let (wd, _) = s.forged_folder(&root, "y");
         fs::remove_file(wd.join("runner.json")).expect("removing runner.json");

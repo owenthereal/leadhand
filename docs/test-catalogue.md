@@ -240,7 +240,7 @@ row names exists.
 | test_launch::OwnershipTests::test_refused_launch_changes_nothing | launch::ownership::test_refused_launch_changes_nothing |
 | test_launch::OwnershipTests::test_cli_run_refusal_exits_3 | launch::ownership::test_cli_run_refusal_exits_3 |
 | test_launch::OwnershipTests::test_lock_held_by_supervisor_after_launcher_killed | launch::ownership::test_lock_held_by_supervisor_after_launcher_killed |
-| test_launch::OwnershipTests::test_lock_fd_alone_blocks_takeover | launch::ownership::test_lock_fd_alone_blocks_takeover |
+| test_launch::OwnershipTests::test_lock_fd_alone_blocks_takeover | launch::ownership::test_a_relaunch_is_refused_while_the_recorded_supervisor_outlives_a_killed_launcher; launch::recorded_session::test_a_cli_call_from_a_session_an_earlier_launch_recorded_is_refused |
 | test_launch::OwnershipTests::test_recorded_live_supervisor_blocks_takeover | launch::ownership::test_recorded_live_supervisor_blocks_takeover |
 | test_launch::OwnershipTests::test_resumed_appended_only_after_acquire | launch::ownership::test_resumed_appended_only_after_acquire |
 | test_launch::OwnershipTests::test_first_launch_of_a_fresh_run_appends_no_resumed | launch::ownership::test_first_launch_of_a_fresh_run_appends_no_resumed |
@@ -251,9 +251,9 @@ row names exists.
 | test_launch::FollowUpTests::test_signal_after_child_exit_is_not_forwarded | internal: Rust unit test (launch) |
 | test_launch::FollowUpTests::test_launch_line_defaults_to_recorded_plugin_dir | launch::launch_line::test_launch_line_defaults_to_recorded_plugin_dir |
 | test_launch::FollowUpTests::test_busy_lock_with_dead_recorded_supervisor_says_not_running | launch::ownership::test_busy_lock_with_dead_recorded_supervisor_says_not_running |
-| test_launch::InheritedLockTests::test_relaunch_succeeds_while_a_cli_child_of_the_killed_supervisor_runs | launch::inherited_lock::test_relaunch_succeeds_while_a_cli_child_of_the_killed_supervisor_runs; launch::lock_fd_environment::test_a_worker_never_inherits_lead_hand_lock_fd |
-| test_launch::InheritedLockTests::test_cli_closes_inherited_run_lock_fd | launch::inherited_lock::test_cli_closes_inherited_run_lock_fd; launch::lock_fd_environment::test_a_worker_never_inherits_lead_hand_lock_fd |
-| test_launch::InheritedLockTests::test_cli_leaves_an_unrelated_fd_open | launch::inherited_lock::test_cli_leaves_an_unrelated_fd_open; launch::lock_fd_environment::test_a_worker_never_inherits_lead_hand_lock_fd |
+| test_launch::InheritedLockTests::test_relaunch_succeeds_while_a_cli_child_of_the_killed_supervisor_runs | launch::ownership::test_a_relaunch_is_refused_while_the_recorded_supervisor_outlives_a_killed_launcher; rust_launch::descriptors::test_claude_gets_no_descriptor_on_run_lock |
+| test_launch::InheritedLockTests::test_cli_closes_inherited_run_lock_fd | rust_launch::descriptors::test_claude_gets_no_descriptor_on_run_lock |
+| test_launch::InheritedLockTests::test_cli_leaves_an_unrelated_fd_open | rust_launch::descriptors::test_claude_gets_no_descriptor_on_run_lock |
 | test_launch::InPlaceCheckoutTests::test_in_place_launch_is_refused_while_another_in_place_run_is_supervised | dropped with in-place mode |
 | test_launch::InPlaceCheckoutTests::test_in_place_launch_ignores_dead_supervisors_and_worktree_runs | dropped with in-place mode |
 | test_launch::InPlaceCheckoutTests::test_worktree_launch_is_not_held_back_by_an_in_place_run | launch::ownership::test_another_runs_live_supervisor_does_not_hold_back_a_launch |

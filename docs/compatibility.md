@@ -170,14 +170,15 @@ Codex workers and the runner:
     | The stop ladder's "stopped" (the runner's stop, a cancel, the stop of strays after a relaunch) | Not stopped: a recorded process the table cannot tell about stays a target; a walk of Codex's tree, or a tag sweep, that cannot read the table leaves the stop unconfirmed until a later look reads it; a sweep whose protected chains cannot be read adds nothing they would have had to clear, and leaves the stop unconfirmed too. A stop with a deadline then fails, naming what is left or, with nothing to name, that the table could not be read. The runner's own stop has no deadline, so with a table that stays unreadable it never ends (the runner's missing deadline is an open follow-up) |
     | Recovery's "is the runner still alive" (`dispatch`, `next` after a relaunch, `record result`) | Alive: a spawned runner not yet in `runner.json` is still starting, and is waited for; a recorded process, or a stop that could not be confirmed, keeps the dispatch orphaned, never dead, so it is cancelled (and the cancel fails) rather than dispatched again |
     | Sending a signal | Not sent: the signalling helpers need the recorded process alive by a table that reads leadhand's own process back as itself |
-    | Recording a process leadhand just started (the runner in `spawn.json`, Codex in `runner.json`) | When its start time can't be read, it is stopped again through leadhand's own handle on it and not recorded: `dispatch` fails naming the reason, and a runner's Codex ends as one that could not start (blocked by its environment, the reason in `codex.stderr`) |
+    | Recording a process leadhand just started (the runner in `spawn.json`, Codex in `runner.json`, the supervisor in `holder.json`) | When its start time can't be read, it is stopped again through leadhand's own handle on it and not recorded: `dispatch` fails naming the reason, a runner's Codex ends as one that could not start (blocked by its environment, the reason in `codex.stderr`), and `run` stops the `claude` it started and exits 1 |
+    | A command of a supervisor's session (`$LEADHAND_RUN_DIR` set) | Refused: `refused: cannot tell whether supervisor pid <N> is still running (run <id>)`, for a supervisor the table cannot tell about or a chain of the command's ancestors it cannot read |
 
     The testing build's `LEADHAND_TEST_PROC_TABLE=unreadable` makes every lookup and table read
     fail, for the tests of these rows; a release build ignores it.
-  - Not changed yet: `holder.json`'s supervisor (Plan 2's next task) and the runner's own
-    record in `runner.json` are still written with a `null` start when it can't be read. A
-    runner is judged alive by its `runner.lock`, not by that record; one recorded without a
-    start is never signalled, and its sweeps have no floor. The tag sweep that the
+  - Not changed yet: the runner's own record in `runner.json` is still written with a
+    `null` start when it can't be read. A runner is judged alive by its `runner.lock`, not
+    by that record; one recorded without a start is never signalled, and its sweeps have no
+    floor. The tag sweep that the
     environment reader's failed self-check skips does not hold back a stop (PR #14's rule).
 - Decision (containment after Codex exits, M4): a descendant that leaves Codex's tree (a
   double fork into a new session) between two snapshots is not found by the walk. The runner
@@ -454,12 +455,18 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
 - Run forgery (M6): a worker can run any other CLI step for its own run (`record`, `next`,
   `unpark`, `pause`, `cancel`) and so pass its own gates, and `start --repo` reaches any
   repository the operator owns.
-- The run lock (L3): every command of the session inherits the `run.lock` descriptor, and
-  unlocking it drops the lock; a relaunch is still refused while the supervisor lives. In the
-  Python reference, an in-place run's checkout claim (a lock on the checkout's directory that
-  kept `start` and `run` of any other in-place run of the repository out while its supervisor
-  lived) was inherited the same way, and unlocking it let an in-place run from another runs
-  folder in. The claim went with in-place runs (deliberate change 1).
+- The run lock (L3, closed in Plan 2's 1.10): until then every command of the session
+  inherited the `run.lock` descriptor, and any of them could unlock it. Now the launcher
+  keeps the lock for its own life and passes it to nobody, so a worker has nothing to unlock;
+  a relaunch is refused while `holder.json` names a live supervisor, which outlives a killed
+  launcher. In its place, every command that carries `$LEADHAND_RUN_DIR` (but `version` and
+  the detached `dispatch-runner`) acts only when `holder.json` names a live supervisor that is
+  one of its ancestors: a `claude` the launcher did not record, or an earlier launch's, gets
+  nothing. In the Python reference, an in-place run's checkout claim (a lock on the
+  checkout's directory that kept `start` and `run` of any other in-place run of the
+  repository out while its supervisor lived) was inherited the same way, and unlocking it let
+  an in-place run from another runs folder in. The claim went with in-place runs (deliberate
+  change 1).
 - Test hooks (L4, closed): in the Python reference, `LEADHAND_TESTING=1` turned on test-only
   behaviour (crash points, a fake Codex binary through `LEADHAND_TEST_CODEX_BIN`) that an
   environment-prefixed command could reach if the exclusion matched it. Closed by deliberate

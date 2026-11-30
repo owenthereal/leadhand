@@ -5,10 +5,11 @@
 //!   `kp_proc.p_starttime` as `"<sec>.<usec:06>"`.
 //! - `KERN_PROCARGS2` gives a process's initial argv and environment.
 //!
-//! The `unsafe` blocks are the `sysctl(3)` call, whose output is parsed from bytes, and the
-//! `proc_pidinfo` thread count `close_inherited_fd` relies on.
+//! The `unsafe` blocks are the `sysctl(3)` call, whose output is parsed from bytes, and, in
+//! test builds only, the `proc_pidinfo` thread count.
 
 use std::io;
+#[cfg(test)]
 use std::mem::{self, MaybeUninit};
 use std::ptr;
 
@@ -189,7 +190,9 @@ fn environment(raw: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 /// The number of threads in this process, from `proc_pidinfo(PROC_PIDTASKINFO)`
-/// (<libproc.h>); `None` when it cannot be read.
+/// (<libproc.h>); `None` when it cannot be read. Test code only: nothing in leadhand counts
+/// its threads since the start-up close of an inherited run lock went (Plan 2, 1.10).
+#[cfg(test)]
 pub(super) fn thread_count() -> Option<usize> {
     let mut info = MaybeUninit::<libc::proc_taskinfo>::zeroed();
     let size = c_int::try_from(mem::size_of::<libc::proc_taskinfo>()).ok()?;

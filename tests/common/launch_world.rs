@@ -25,17 +25,14 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
-use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, kill_process};
 
 use super::dispatch_world::{at, wait_for_with};
@@ -162,9 +159,9 @@ pub const LOGGING_TOOL: &str = concat!(
     "sleep 60 &\nwait\n",
 );
 
-/// A fake `claude` that logs its descriptors, its LEADHAND_LOCK_FD and its pid, then waits
-/// (at most 15 s) for the keep-awake tool's line, so the tool runs while the supervisor does
-/// (`contract_rust_launch.FD_CLAUDE`).
+/// A fake `claude` that logs its descriptors, its LEADHAND_LOCK_FD (null when unset: the
+/// launcher no longer sets it) and its pid, then waits (at most 15 s) for the keep-awake
+/// tool's line, so the tool runs while the supervisor does (`contract_rust_launch.FD_CLAUDE`).
 pub const FD_CLAUDE: &str = concat!(
     "#!/bin/sh\n",
     sh_json!(),
@@ -256,81 +253,10 @@ pub fn path_without_self(path: &OsStr) -> OsString {
     OsString::from_vec(kept.join(&b':'))
 }
 
-/// Writes all of `data` to `fd` in non-blocking chunks of 64 KiB, polled as `wait_for` polls
-/// (failing at once if `proc` exits, or after `WAIT` if a reader stays alive but stops
-/// reading), instead of blocking the test. `fd` is left blocking again (`write_big`).
-#[track_caller]
-pub fn write_big(fd: &mut (impl Write + AsFd), data: &[u8], proc: &Proc, what: &str) {
-    let flags = fcntl_getfl(fd.as_fd()).expect("reading the descriptor's flags");
-    fcntl_setfl(fd.as_fd(), flags | OFlags::NONBLOCK).expect("making the descriptor non-blocking");
-    let mut rest = data;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        wait_for(what, Some(proc), || {
-            match fd.write(&rest[..rest.len().min(1 << 16)]) {
-                Ok(n) => rest = &rest[n..],
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) => panic!("writing to the command: {e}"),
-            }
-            rest.is_empty().then_some(())
-        })
-    }));
-    fcntl_setfl(fd.as_fd(), flags).expect("making the descriptor blocking again");
-    if let Err(payload) = result {
-        std::panic::resume_unwind(payload);
-    }
-}
-
-/// `argv` started with `file` inherited at `PASSED_FD`, carried on stdin, whose place
-/// /dev/null then takes (see the module docs).
-pub fn passing_on_stdin(argv: &[OsString], file: File) -> Command {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(format!("exec {PASSED_FD}<&0 0</dev/null; exec \"$@\""))
-        .arg("sh")
-        .args(argv)
-        .stdin(Stdio::from(file));
-    cmd
-}
-
-/// `argv` run to its end with `file` inherited at `PASSED_FD`, stdin /dev/null, both outputs
-/// collected (`subprocess.run(argv, pass_fds=(fd,), stdin=DEVNULL, capture_output=True,
-/// timeout=...)`); panics, as TimeoutExpired fails the test, when it runs past `timeout`.
-#[track_caller]
-pub fn run_passing(argv: &[OsString], file: File, env: &Env, cwd: &Path, timeout: Duration) -> Out {
-    let mut cmd = passing_on_stdin(argv, file);
-    let child = cmd
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env.vars())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .unwrap_or_else(|e| panic!("could not start {argv:?}: {e}"));
-    drop(cmd); // the test's copy of the passed file
-    let p = Proc::new(child);
-    match p.communicate(timeout) {
-        Some((stdout, stderr)) => Out {
-            argv: argv.to_vec(),
-            code: p.returncode().unwrap(),
-            stdout,
-            stderr,
-        },
-        None => {
-            if let Some(group) = Pid::from_raw(p.pid()) {
-                let _ = rustix::process::kill_process_group(group, Signal::KILL);
-            }
-            p.wait();
-            panic!("{argv:?} timed out after {} s", timeout.as_secs_f64());
-        }
-    }
-}
-
 /// A background command (Python's `Popen` with its output in files).
 pub struct Bg {
     pub proc: Proc,
     pub argv: Vec<OsString>,
-    pub stdin: Option<ChildStdin>,
     out: PathBuf,
     err: PathBuf,
 }
@@ -553,19 +479,13 @@ impl World {
     /// orphaned child that inherits them never blocks a pipe); dropping the world kills it.
     #[track_caller]
     pub fn popen(&mut self, argv: &[OsString], env: &Env) -> Bg {
-        self.popen_with(argv, env, None, false)
+        self.popen_with(argv, env, None)
     }
 
     /// `popen` with `pass` inherited at `PASSED_FD` (carried on stdout, whose file /bin/sh
-    /// then opens itself) and stdin a pipe when `stdin_pipe` (else /dev/null).
+    /// then opens itself).
     #[track_caller]
-    pub fn popen_with(
-        &mut self,
-        argv: &[OsString],
-        env: &Env,
-        pass: Option<File>,
-        stdin_pipe: bool,
-    ) -> Bg {
+    pub fn popen_with(&mut self, argv: &[OsString], env: &Env, pass: Option<File>) -> Bg {
         self.outputs += 1;
         let out = self.tmp.join(format!("background {} out", self.outputs));
         let err = self.tmp.join(format!("background {} err", self.outputs));
@@ -590,30 +510,23 @@ impl World {
         cmd.current_dir(&self.elsewhere)
             .env_clear()
             .envs(env.vars())
-            .stdin(if stdin_pipe {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(Stdio::null())
             .stderr(err_file)
             .process_group(0);
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .unwrap_or_else(|e| panic!("could not start {argv:?}: {e}"));
         drop(cmd); // the test's copy of a passed file
-        let stdin = child.stdin.take();
         let proc = Proc::new(child);
         self.background.push(Bg {
             proc: proc.clone(),
             argv: argv.to_vec(),
-            stdin: None,
             out: out.clone(),
             err: err.clone(),
         });
         Bg {
             proc,
             argv: argv.to_vec(),
-            stdin,
             out,
             err,
         }
