@@ -697,6 +697,26 @@ mod runner_lifecycle {
     }
 
     #[test]
+    fn test_a_runner_that_cannot_become_a_subreaper_says_so_and_finishes() {
+        // Spec 1.11: the runner becomes a child subreaper before it starts Codex; a failure
+        // (the testing build's LEADHAND_TEST_SUBREAPER=fails, on macOS too) is said in the
+        // runner's log, `runner.err`, and the dispatch goes on to its result.
+        let mut w = World::new();
+        w.scenario("ready", &[]);
+        w.env.set("LEADHAND_TEST_SUBREAPER", "fails");
+        let r = w.dispatch("d1");
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.result("d1")["status"], "READY");
+        assert_eq!(w.records("start").len(), 1, "Codex did not start once");
+        let log = fs::read_to_string(w.wd("d1").join("runner.err")).unwrap_or_default();
+        assert!(
+            log.contains("leadhand: cannot become a child subreaper (")
+                && log.contains("LEADHAND_TEST_SUBREAPER=fails"),
+            "runner.err: {log:?}"
+        );
+    }
+
+    #[test]
     fn test_second_dispatch_attaches_to_live_runner() {
         let mut w = World::new();
         w.scenario("ready", &[("delay", "2")]);

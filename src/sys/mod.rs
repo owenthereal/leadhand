@@ -129,8 +129,11 @@ pub fn session_procs(sid: i32) -> Option<Vec<ProcInfo>> {
 
 /// Makes this process a child subreaper (Linux's `PR_SET_CHILD_SUBREAPER`): a process below it
 /// whose parent exits is re-parented to it, not to init. Nothing on macOS, which has no such
-/// thing.
+/// thing. With the `testing` build's `LEADHAND_TEST_SUBREAPER=fails`, an error on both.
 pub fn become_subreaper() -> io::Result<()> {
+    if crate::testing::subreaper_fails() {
+        return Err(io::Error::other("refused (LEADHAND_TEST_SUBREAPER=fails)"));
+    }
     platform::become_subreaper()
 }
 

@@ -248,12 +248,15 @@ Codex workers and the runner:
   `tag_refused`). Codex itself and what is recorded already are not screened again.
   - Linux: the runner makes itself a child subreaper (`prctl(PR_SET_CHILD_SUBREAPER)`) before
     it starts Codex, so a process whose parent exits below it is re-parented to the runner,
-    not to init, whatever its environment or session; and every snapshot of the runner also
-    walks the runner's own tree, leaving out the runner and Codex. A failure to become one is
-    a line in `runner.err` and nothing more. The runner does not reap the orphans it adopts:
-    each that exits stays a zombie until the runner exits, which no stop minds (a zombie
-    counts as gone), while a wait on any child could take Codex's own exit status, which the
-    runner needs (ruling S1-R31).
+    not to init, whatever its environment or session. A failure to become one is a line in
+    `runner.err` and nothing more. The runner does not reap the orphans it adopts: each that
+    exits stays a zombie until the runner exits, which no stop minds (a zombie counts as
+    gone), while a wait on any child could take Codex's own exit status, which the runner
+    needs (ruling S1-R31).
+  - Both systems: every snapshot of the runner also walks the runner's own tree, leaving out
+    the runner and Codex. On Linux that finds what the subreaper re-parents. On macOS, which
+    has no subreaper, an orphan goes to `launchd`, so this walk finds nothing that the walk of
+    Codex's tree does not, and costs one more read of the process table per snapshot.
   - Both systems: a session sweep. Codex leads a session of its own, numbered with its pid.
     Every snapshot (while the runner watches, and in every stop) also takes the live processes
     of that session, while Codex is alive and after it exits, so a shell that left the tree but
@@ -271,8 +274,14 @@ Codex workers and the runner:
     gives it to no other process or session while any process is in Codex's, but can once none
     is. So the runner always sweeps it (Codex is its own child); a tracker loaded later (a
     cancel, or the stop of strays after a relaunch) sweeps it only after seeing Codex alive,
-    or when the session holds a process it recorded (alive, by pid and start time); and once a
-    look finds no live process in it, it is never swept again (ruling S1-R30).
+    or when the session holds a process it recorded (alive, by pid and start time); and once
+    two looks in a row find no live process in it, it is never swept again (rulings S1-R30,
+    S1-R32: one empty listing alone may have missed a child its last process started while
+    the listing was read). One window is left (ruling S1-R33): once Codex has been reaped
+    (the runner reaps it when it first sees the exit), the session is known to be Codex's
+    only from one look to the next, so a session that empties between two snapshots, and
+    whose number is handed to a new session leader within that interval, would be swept.
+    That needs the pids to wrap around within the interval.
   - A session listing that cannot be read, or chains these finds need and cannot be read,
     keeps a stop from being confirmed, as for the tag sweep. So does a table that does not
     read leadhand's own process back, for all three finders (the walk, the tag sweep and the
@@ -473,9 +482,12 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   worker's behalf (`launchd`, `systemd`, a daemon it asks to), which is in none of Codex's
   tree, session or environment. And a dispatch whose runner died, and whose Codex then
   exited before anything looked, leaves the rest of Codex's session to nobody (ruling
-  S1-R30). A tagged process, or one the session sweep or the walk below the runner finds, can
-  also outlive "stopped" when the sweep's refusals leave it out (`tag_refused`): one that
-  started before the runner and later `exec`s with the tag; one that started after a
+  S1-R30); the other way round, after Codex has been reaped a session that empties between
+  two snapshots, and whose number goes to a new session leader within that interval, would
+  be swept, which needs the pids to wrap around within the interval (ruling S1-R33). A tagged
+  process, or one the session sweep or the walk below the runner finds, can also outlive
+  "stopped" when the sweep's refusals leave it out (`tag_refused`): one that started before
+  the runner and later `exec`s with the tag; one that started after a
   backwards step of the wall clock on macOS, whose start times are
   wall-clock times; a tagged shell above the process that asked for the stop, when it left
   Codex's tree before any snapshot recorded it; and, since the `cancel` file's `by_pid` has

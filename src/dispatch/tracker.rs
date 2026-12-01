@@ -130,7 +130,11 @@ pub struct Tracker {
 impl Tracker {
     /// A tracker for Codex (`codex`, our own unreaped child when `child` is given), with the
     /// dispatch tag the sweep looks for. Codex's session is followed from the start when Codex
-    /// is our own child: its number cannot be another session's before we reap it.
+    /// is our own child: its number cannot be another session's while Codex is unreaped. But
+    /// `exited` reaps Codex the first time it sees the exit, and from then on the session is
+    /// known to be Codex's only from one listing to the next (`Session`): one that empties
+    /// between two snapshots, and whose number goes to a new session leader within that
+    /// interval, would be swept (ruling S1-R33).
     pub fn new(
         wd: &Path,
         codex: Option<StoppedProc>,
@@ -210,7 +214,8 @@ impl Tracker {
         self
     }
 
-    /// Codex's exit status, once our child has exited (it is reaped then).
+    /// Codex's exit status, once our child has exited (it is reaped then, and its pid no longer
+    /// holds its session's number: `new`).
     pub fn exited(&mut self) -> Option<ExitStatus> {
         if self.exit.is_none()
             && let Some(child) = &mut self.child
@@ -681,19 +686,27 @@ fn screen_with(
 /// What a tracker knows of Codex's session. Codex leads a session of its own, numbered with
 /// its pid, which the system gives no other process or session while any process (a zombie
 /// included) is in Codex's; once none is, the number can be another session's. So the session
-/// is swept only while it is known to be Codex's (`follow`).
+/// is swept only while it is known to be Codex's (`follow`). That knowledge carries from one
+/// listing to the next, so between two snapshots it rests on the system not handing the
+/// number to a new session leader within the interval (ruling S1-R33): that would need the
+/// pids to wrap around in that time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Session {
     /// Not known to be Codex's: a tracker that has not seen Codex alive, nor a process it
     /// recorded in the session.
     Unknown,
     /// Codex's: Codex was alive (or our own unreaped child) at a look of this tracker, or the
-    /// session held a process this tracker recorded, and every listing of it since held a live
-    /// process.
+    /// session held a process this tracker recorded, and no two listings of it in a row since
+    /// held no live process.
     Followed,
-    /// A listing held no live process: the session can never have one again (a process enters
-    /// a session only by being started in it), and its number may be another's. Never swept
-    /// again.
+    /// The last listing held no live process, the session being Codex's before it
+    /// (`followed`) or not known to be. A listing is not read in one instant, so its last live
+    /// process may have started a child and exited while it was read: one more empty listing
+    /// in a row makes it over; one that holds a process goes on as before (ruling S1-R32).
+    Emptied { followed: bool },
+    /// Two listings in a row held no live process: the session can never have one again (a
+    /// process enters a session only by being started in it), and its number may be
+    /// another's. Never swept again.
     Over,
 }
 
@@ -702,8 +715,10 @@ enum Session {
 /// read): the session as now known, and whether the listing is Codex's session to sweep.
 ///
 /// - Over stays over, and nothing is swept.
-/// - No listing: nothing is swept; Codex alive makes it Codex's.
-/// - A listing with no live process: over.
+/// - No listing: nothing is swept; Codex alive makes it Codex's. It breaks a run of empty
+///   listings: the next empty one is the first again.
+/// - A listing with no live process: emptied, nothing swept; over when the one before was
+///   empty too.
 /// - Codex alive: Codex's (its own number, held while it lives).
 /// - Codex not alive: Codex's while it was followed; and when it was not, once it holds a
 ///   process this tracker recorded (`recorded`, by pid and start). A process is in a session
@@ -717,15 +732,29 @@ fn follow(
     listing: Option<&[ProcInfo]>,
     recorded: &dyn Fn(&ProcInfo) -> bool,
 ) -> (Session, bool) {
-    if was == Session::Over {
-        return (Session::Over, false);
-    }
-    let known = if codex_alive { Session::Followed } else { was };
+    let (known, emptied) = match was {
+        Session::Over => return (Session::Over, false),
+        Session::Emptied { followed: true } => (Session::Followed, true),
+        Session::Emptied { followed: false } => (Session::Unknown, true),
+        known => (known, false),
+    };
+    let known = if codex_alive {
+        Session::Followed
+    } else {
+        known
+    };
     let Some(listing) = listing else {
         return (known, false);
     };
     if listing.is_empty() {
-        return (Session::Over, false);
+        let now = if emptied {
+            Session::Over
+        } else {
+            Session::Emptied {
+                followed: known == Session::Followed,
+            }
+        };
+        return (now, false);
     }
     if known == Session::Followed || listing.iter().any(recorded) {
         (Session::Followed, true)
@@ -1615,11 +1644,14 @@ mod tests {
             follow(Unknown, false, Some(&two), &recorded),
             (Followed, true)
         );
-        // No live process in it: over for good, never swept again, whatever it holds later.
+        // No live process in it in two listings in a row (ruling S1-R32): over for good, never
+        // swept again, whatever it holds later. One such listing alone sweeps nothing.
         for was in [Unknown, Followed] {
             for alive in [false, true] {
+                let (once, swept) = follow(was, alive, Some(&[]), &recorded);
+                assert!(!swept && once != Over, "{was:?} {alive}: {once:?}");
                 assert_eq!(
-                    follow(was, alive, Some(&[]), &recorded),
+                    follow(once, alive, Some(&[]), &recorded),
                     (Over, false),
                     "{was:?} {alive}"
                 );
@@ -1642,6 +1674,34 @@ mod tests {
                 "{was:?} {alive}"
             );
         }
+    }
+
+    #[test]
+    fn a_session_is_over_only_after_two_empty_listings_in_a_row() {
+        use Session::{Followed, Over, Unknown};
+        // A listing is not read in one instant: the session's last live process can start a
+        // child and exit while it is read, so that neither shows. The next listing shows the
+        // child: the session is not over after the first, and the child is swept.
+        let child = [found(52, "1700000000.000052")];
+        let none = |_: &ProcInfo| false;
+        let (once, swept) = follow(Followed, false, Some(&[]), &none);
+        assert!(!swept, "an empty listing swept something");
+        assert_ne!(once, Over, "over after one empty listing");
+        assert_eq!(follow(once, false, Some(&child), &none), (Followed, true));
+        // The control: two empty listings in a row make it over, for good.
+        let (once, _) = follow(Followed, false, Some(&[]), &none);
+        assert_eq!(follow(once, false, Some(&[]), &none), (Over, false));
+        assert_eq!(follow(Over, false, Some(&child), &none), (Over, false));
+        // A session not known to be Codex's stays not known after one empty listing.
+        let (once, _) = follow(Unknown, false, Some(&[]), &none);
+        assert_eq!(follow(once, false, Some(&child), &none), (Unknown, false));
+        // A listing that cannot be read between two empty ones breaks the run: they are not
+        // in a row.
+        let (once, _) = follow(Followed, false, Some(&[]), &none);
+        let (unread, _) = follow(once, false, None, &none);
+        let (again, _) = follow(unread, false, Some(&[]), &none);
+        assert_ne!(again, Over, "over across a listing that could not be read");
+        assert_eq!(follow(again, false, Some(&child), &none), (Followed, true));
     }
 
     /// Set in `session_scene_child`'s process only: `codex` or `parent`; unset in an ordinary
