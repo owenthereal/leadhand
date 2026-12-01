@@ -25,6 +25,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -33,6 +35,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, kill_process};
 
 use super::dispatch_world::{at, wait_for_with};
@@ -251,6 +254,30 @@ pub fn path_without_self(path: &OsStr) -> OsString {
         })
         .collect();
     OsString::from_vec(kept.join(&b':'))
+}
+
+/// Writes all of `data` to `fd` in non-blocking chunks of 64 KiB, polled as `wait_for` polls
+/// (failing at once if `proc` exits, or after `WAIT` if a reader stays alive but stops
+/// reading), instead of blocking the test. `fd` is left blocking again (`write_big`).
+#[track_caller]
+pub fn write_big(fd: &mut (impl Write + AsFd), data: &[u8], proc: &Proc, what: &str) {
+    let flags = fcntl_getfl(fd.as_fd()).expect("reading the descriptor's flags");
+    fcntl_setfl(fd.as_fd(), flags | OFlags::NONBLOCK).expect("making the descriptor non-blocking");
+    let mut rest = data;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for(what, Some(proc), || {
+            match fd.write(&rest[..rest.len().min(1 << 16)]) {
+                Ok(n) => rest = &rest[n..],
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("writing to the command: {e}"),
+            }
+            rest.is_empty().then_some(())
+        })
+    }));
+    fcntl_setfl(fd.as_fd(), flags).expect("making the descriptor blocking again");
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 /// A background command (Python's `Popen` with its output in files).
@@ -667,8 +694,8 @@ impl World {
     /// Waits (at most `WAIT`, then fails naming the pid) until nothing of the process `rec`
     /// names is left: it is gone or a zombie (`alive` false), and so is every thread of it
     /// (`thread_left`). A process whose main thread has exited reads as a zombie while another
-    /// of its threads still runs and keeps its descriptors open, an inherited run.lock's
-    /// among them.
+    /// of its threads still runs and keeps its descriptors open: a pipe's or a FIFO's end, or
+    /// any file it locked.
     #[track_caller]
     pub fn wait_gone(&self, rec: &Start) {
         wait_for(

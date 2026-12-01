@@ -634,6 +634,42 @@ mod ownership {
         assert_eq!(w.starts().len(), 2);
     }
 
+    /// A `claude` the launcher started but never recorded does not hold back a relaunch
+    /// (spec 1.10: the launcher killed just after `claude` starts, before holder.json names
+    /// it). Here the launcher is killed and holder.json is left naming an earlier launch's
+    /// supervisor, which is gone: the unrecorded `claude` holds nothing of the run, so a
+    /// relaunch owns it while that `claude` still runs.
+    #[test]
+    fn test_a_session_the_launcher_never_recorded_does_not_block_a_relaunch() {
+        let mut w = World::new();
+        let env = w.env.clone();
+        let earlier = w.popen(&os_vec(&["true"]), &env);
+        earlier.wait(WAIT);
+        let launcher = w.launcher_with(None, "60", &[]);
+        let sup = w.wait_supervisor(1, Some(&launcher.proc));
+        launcher.proc.kill();
+        launcher.wait(WAIT);
+        w.write_holder(&Json::object([
+            ("run_id", Json::from(w.run_id.as_str())),
+            ("launcher_pid", Json::from(earlier.pid())),
+            ("supervisor_pid", Json::from(earlier.pid())),
+            ("supervisor_start", Json::from("long gone")),
+            ("started_at", Json::from("2026-11-10T00:00:00.000Z")),
+            ("launch", Json::from("0123456789abcdef0123456789abcdef")),
+        ]));
+        assert!(World::alive(&sup), "fake supervisor died early");
+        let r = w.run(&[]);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), 2);
+        assert!(
+            World::alive(&sup),
+            "the relaunch stopped the unrecorded supervisor"
+        );
+        kill_process(Pid::from_raw(sup.pid).unwrap(), Signal::KILL)
+            .expect("the unrecorded supervisor exited before the test killed it");
+        w.wait_gone(&sup);
+    }
+
     /// A launch that cannot write holder.json (here: a read-only run folder) stops the
     /// `claude` it started and exits 1 naming why: a session it did not record could do
     /// nothing, and would not hold back a relaunch.
@@ -741,6 +777,9 @@ mod ownership {
         w.finish(&first, WAIT);
     }
 
+    /// A second launch stays out while the supervisor outlives its killed launcher. The flock
+    /// went with the launcher, and no descriptor of it was inherited: holder.json, which names
+    /// the live supervisor, is what keeps the second launch out (spec 1.10).
     #[test]
     fn test_lock_held_by_supervisor_after_launcher_killed() {
         let _serial = common::serial(); // group: the 3 s supervisor outliving its launcher
@@ -1115,6 +1154,143 @@ mod recorded_session {
             );
         }
         assert_eq!(snapshot(&w.run_dir), before);
+    }
+}
+
+// --------------------------------------------------------------------------
+// A long-lived CLI command of the recorded session, and the run lock
+
+mod session_cli_child {
+    use super::*;
+    use common::launch_world::{wait_for, write_big};
+    use common::{lockable, started_by};
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::fs::File;
+    use std::path::PathBuf;
+
+    /// Far more than a pipe holds: writing it all means it was read.
+    fn big() -> Vec<u8> {
+        vec![b'x'; 1 << 20]
+    }
+
+    /// A dispatch of the world's run, recorded as started.
+    #[track_caller]
+    fn started_dispatch(w: &World) -> (PathBuf, String) {
+        let run_dir = w.run_dir.clone();
+        let did = w.progress();
+        w.sup
+            .cli(&os_args![
+                "record",
+                run_dir,
+                "started",
+                "--dispatch",
+                did,
+                "--worker",
+                "fake-agent"
+            ])
+            .ok();
+        (run_dir, did)
+    }
+
+    /// Opens `fifo` for writing once a reader has it open (polled while `proc` runs) and
+    /// writes BIG into it; returns the open writer. Once the write returns, the reader has
+    /// read most of it, so it is past its startup; it then waits for the rest.
+    #[track_caller]
+    fn feed(fifo: &Path, proc: &common::supervisor::Proc) -> File {
+        use rustix::fs::{Mode, OFlags};
+        let fd = wait_for("the CLI child to open its stdin", Some(proc), || {
+            match rustix::fs::open(
+                fifo,
+                OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => Some(fd),
+                Err(rustix::io::Errno::NXIO) => None, // no reader yet
+                Err(e) => panic!("opening {}: {e}", fifo.display()),
+            }
+        });
+        let mut writer = File::from(fd);
+        write_big(
+            &mut writer,
+            &big(),
+            proc,
+            "the CLI child to read its reply from the FIFO",
+        );
+        writer
+    }
+
+    /// Covers limit L3: a long-lived CLI command of the session the launcher recorded keeps
+    /// nothing of the run's lock, so while the launcher and the supervisor live a relaunch is
+    /// refused, and once both are gone a relaunch goes ahead though the command still runs
+    /// (spec 1.10). It is also a command started under a supervisor the launcher recorded,
+    /// with the launcher's LEADHAND_RUN_DIR, which the session check lets through (spec 1.6).
+    #[test]
+    fn test_relaunch_succeeds_while_a_cli_child_of_the_killed_supervisor_runs() {
+        let mut w = World::new();
+        let (run_dir, did) = started_dispatch(&w);
+        let fifo = w.tmp.join("reply fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+        // The supervisor's long-lived CLI command (`record ... --reply -`, reading its reply
+        // from a pipe the test writes), started the way Claude Code starts a Bash command:
+        // inheriting every descriptor. It waits (at most 15 s) until holder.json exists, as a
+        // real session's first command comes seconds after `claude` starts: a command run
+        // before the launcher has recorded its supervisor is refused.
+        let spawn = common::json::dumps(&Json::from(
+            &[
+                "/bin/sh",
+                "-c",
+                "i=0; while [ ! -e \"$2/holder.json\" ] && [ \"$i\" -lt 750 ]; do sleep 0.02; i=$((i + 1)); done; \
+                 exec \"$1\" record \"$2\" result --dispatch \"$3\" --worker fake-agent --reply - < \"$4\"",
+                "sh",
+                path_str(&common::bin()),
+                path_str(&run_dir),
+                did.as_str(),
+                path_str(&fifo),
+            ][..],
+        ));
+        let launcher = w.launcher_with(None, "60", &[("FAKE_CLAUDE_SPAWN", &spawn)]);
+        let sup = w.wait_supervisor(1, Some(&launcher.proc));
+        let rec = wait_for("the CLI child to run", None, || {
+            w.records()
+                .into_iter()
+                .find(|r| r.get("spawned").is_some_and(common::supervisor::truthy))
+        });
+        let child_pid = rec["spawned"].as_i64().unwrap() as i32;
+        let child = common::launch_world::Start {
+            rec: Json::Null,
+            pid: child_pid,
+            start: started_by(child_pid, rec["time"].as_f64().unwrap()),
+        };
+        assert!(child.start.is_some(), "the CLI child exited at once");
+        let writer = feed(&fifo, &launcher.proc);
+        // The CLI child is past its startup, and so past the session check. It holds no
+        // descriptor on run.lock: the launcher holds the flock, and holder.json names the
+        // live supervisor, so while they live a second launch is refused.
+        assert!(World::alive(&sup) && World::alive(&child) && launcher.proc.poll().is_none());
+        assert!(
+            !lockable(&w.paths.lock),
+            "a CLI child unlocked the live supervisor's run.lock"
+        );
+        let r = w.run(&[]);
+        assert_eq!(r.code, 3, "{r}");
+        assert_eq!(w.starts().len(), 1);
+        launcher.proc.kill();
+        launcher.wait(WAIT);
+        kill_process(Pid::from_raw(sup.pid).unwrap(), Signal::KILL)
+            .expect("the supervisor exited before the test killed it");
+        w.wait_gone(&sup);
+        // The supervisor is gone; its CLI child is not, and does not keep the run locked.
+        assert!(World::alive(&child), "the CLI child exited early");
+        assert!(lockable(&w.paths.lock), "the CLI child kept the run locked");
+        let r = w.run(&[]);
+        assert_eq!(r.code, 0, "{r}");
+        assert!(World::alive(&child));
+        drop(writer); // EOF: the CLI child records the result and exits
+        w.wait_gone(&child);
     }
 }
 

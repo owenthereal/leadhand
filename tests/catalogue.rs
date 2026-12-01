@@ -26,8 +26,9 @@ use common::plugin::root;
 use common::rust_src::test_names;
 
 /// The dispositions that name no Rust test.
-const FIXED: [&str; 2] = [
+const FIXED: [&str; 3] = [
     "dropped with in-place mode",
+    "dropped with the inherited run lock (Plan 2, 1.10)",
     "plugin file check (plugin_files)",
 ];
 
