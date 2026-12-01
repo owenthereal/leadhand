@@ -11,7 +11,8 @@
 //! `cancel` file, `cancelled()`); so an exit that came first is seen first.
 //!
 //! At its start the runner sets SIGHUP to ignored and keeps every inherited descriptor from
-//! its children, as the Python's `SIG_IGN` and `Popen(close_fds=True)` do.
+//! its children, as the Python's `SIG_IGN` and `Popen(close_fds=True)` do; before it starts
+//! Codex it becomes a child subreaper on Linux (spec 1.11).
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -176,6 +177,15 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
         }
     };
     record_untracked(wd, &req)?;
+    // Spec 1.11: on Linux, a process that leaves Codex's tree (its parent exits) is then
+    // re-parented to this runner, not to init, and the tracker's walk below the runner finds
+    // it. A failure only narrows what a stop can find; it is said in `runner.err`.
+    if let Err(e) = crate::sys::become_subreaper() {
+        eprintln!(
+            "leadhand: cannot become a child subreaper ({e}); a process that leaves Codex's \
+             tree is found only by the session and tag sweeps"
+        );
+    }
     let mut child = match launch(wd, &mut record, &prepared, &req.cwd, &cancelled)? {
         Launch::Started(child) => child,
         Launch::Cancelled => return without_codex(Some(StopReason::Cancelled)),
@@ -194,7 +204,8 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
         });
     }
     let mut tracker = Tracker::new(wd, record.codex.clone(), Some(child), Some(tag))
-        .for_runner(record.runner.start.clone());
+        .for_runner(record.runner.start.clone())
+        .walking_from(getpid().as_raw_pid());
     let (finish, fault) = watch(wd, &req, &mut tracker, &term, signals, exits)?;
     // `proc.wait()`: Codex is reaped once everything is gone.
     let codex_exit = finish
@@ -847,6 +858,8 @@ mod tests {
         how: Option<String>,
         #[serde(default)]
         escaped_pid: Option<i32>,
+        #[serde(default)]
+        orphan_pid: Option<i32>,
     }
 
     fn json_path(p: &Path) -> String {
@@ -1733,6 +1746,75 @@ mod tests {
             crate::procs::identify(pid),
             None,
             "the escaped writer outlived the dispatch"
+        );
+    }
+
+    /// The runner on a scenario whose Codex leaves behind the fake's orphan (in Codex's
+    /// session with `session` `codex`, in one of its own with `new`), then finishes READY; and
+    /// the orphan's pid, as the fake logged it. The orphan has an empty environment, so no tag
+    /// sweep finds it, and its parent exits at once, so it leaves Codex's tree before any
+    /// snapshot. If the runner leaves it running, it is killed when the test ends.
+    #[cfg(feature = "testing")]
+    fn run_with_orphan(session: &str) -> (World, Output, Option<i32>, Option<KillOnDrop>) {
+        let w = World::new();
+        w.write_request(&w.request());
+        let scenario = w.root.join("orphan.jsonl");
+        let orphan = json_path(&w.root.join("orphan"));
+        let text = format!(
+            "{{\"type\": \"thread.started\", \"thread_id\": \"{{thread}}\"}}\n\
+             {{\"action\": \"orphan\", \"path\": {orphan}, \"session\": \"{session}\"}}\n\
+             {{\"action\": \"last_message\", \"text\": \"Status: READY\\nCommits: none\\nTests: \
+             pass\\nReport: report.md\\n\"}}\n\
+             {{\"type\": \"turn.completed\", \"usage\": {{\"input_tokens\": 1200, \
+             \"cached_input_tokens\": 200, \"cache_write_input_tokens\": 0, \"output_tokens\": 50, \
+             \"reasoning_output_tokens\": 10}}}}\n"
+        );
+        fs::write(&scenario, text).unwrap();
+        let out = rust_runner(&w.wd, &w.env_with(&scenario));
+        let pid = w
+            .records()
+            .into_iter()
+            .find(|r| r.event == "orphan")
+            .and_then(|r| r.orphan_pid);
+        let guard = pid.and_then(crate::procs::identify).map(KillOnDrop);
+        (w, out, pid, guard)
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_process_that_leaves_the_tree_but_stays_in_codexs_session_is_stopped() {
+        // M4 (1.11): only the session sweep finds the orphan (on Linux, the walk below the
+        // runner too), after Codex has exited as before; it is stopped, and recorded, before
+        // the result is written.
+        let (w, out, orphan, _guard) = run_with_orphan("codex");
+        assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
+        let pid = orphan.expect("the fake logged its orphan");
+        let r = w.result().unwrap();
+        assert_eq!(r.status, Status::Ready);
+        assert!(r.stopped.iter().any(|p| p.pid == pid), "{:?}", r.stopped);
+        assert_eq!(
+            crate::procs::identify(pid),
+            None,
+            "the orphan outlived the dispatch"
+        );
+    }
+
+    #[cfg(all(feature = "testing", target_os = "linux"))]
+    #[test]
+    fn a_process_that_starts_its_own_session_is_stopped_on_linux() {
+        // M4 (1.11), Linux: the orphan leaves Codex's session as well as its tree, so neither
+        // the tag sweep nor the session sweep finds it. The runner is a child subreaper, so the
+        // orphan is re-parented to it, and the walk below the runner finds it.
+        let (w, out, orphan, _guard) = run_with_orphan("new");
+        assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
+        let pid = orphan.expect("the fake logged its orphan");
+        let r = w.result().unwrap();
+        assert_eq!(r.status, Status::Ready);
+        assert!(r.stopped.iter().any(|p| p.pid == pid), "{:?}", r.stopped);
+        assert_eq!(
+            crate::procs::identify(pid),
+            None,
+            "the orphan outlived the dispatch"
         );
     }
 

@@ -8,12 +8,16 @@
 //! cannot tell about (`Presence::Unknown`) is never counted gone, so a stop is never confirmed
 //! while it is there, and never signalled; nor is a stop confirmed while the last walk of
 //! Codex's tree could not read the table (`blind`), or the last tag sweep could not read it or
-//! the protected chains it needed (`unswept`; together, `unconfirmed`). With a dispatch tag, a
-//! snapshot also sweeps up every process of this user carrying it, so a process that left
-//! Codex's tree before a snapshot saw it is stopped too (M4); but never one that started
-//! before the runner whose tag it is, nor one on a protected parent chain: the sweeping
-//! process's, and in the runner, that of the process that asked for a cancel (`screen`,
-//! `requester`). `procs.json` names those instead.
+//! the protected chains it needed (`unswept`), or the last session sweep could not read it
+//! (`escapes_unread`; together, `unconfirmed`). With a dispatch tag, a snapshot also sweeps up
+//! every process of this user carrying it, so a process that left Codex's tree before a
+//! snapshot saw it is stopped too (M4); but never one that started before the runner whose tag
+//! it is, nor one on a protected parent chain: the sweeping process's, and in the runner, that
+//! of the process that asked for a cancel (`screen`, `requester`). `procs.json` names those
+//! instead. Two more finders go through the same refusals (spec 1.11): every snapshot sweeps
+//! Codex's session while it is known to be Codex's (`follow`), so a process that left the tree
+//! but not the session is found where its environment cannot be read; and the runner's walks
+//! its own tree (`walking_from`), where Linux re-parents what leaves Codex's.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -106,17 +110,38 @@ pub struct Tracker {
     /// is not known to be stopped. Each sweep sets it afresh. A sweep the environment reader's
     /// failed self-check skips does not set it (PR #14's rule).
     unswept: bool,
+    /// The runner's own pid, in the runner's tracker (`walking_from`): every snapshot also
+    /// walks the runner's tree, where a process that leaves Codex's is re-parented on Linux
+    /// (the runner is a child subreaper), leaving out the runner and Codex.
+    root: Option<i32>,
+    /// What this tracker knows of Codex's session (`follow`).
+    session: Session,
+    /// The pids the last snapshot's escape finders (the session sweep, and the walk of the
+    /// runner's tree) found outside what was recorded and left out (`screen_with`), sorted:
+    /// with the tag sweep's, `procs.json`'s `tag_refused`.
+    escapes_refused: Vec<i32>,
+    /// Whether the last snapshot's session sweep could not read the process table, or the
+    /// escape finders could not read the protected chains they needed: what is left in Codex's
+    /// session, or what left its tree, is not known to be stopped. Each snapshot sets it
+    /// afresh.
+    escapes_unread: bool,
 }
 
 impl Tracker {
     /// A tracker for Codex (`codex`, our own unreaped child when `child` is given), with the
-    /// dispatch tag the sweep looks for.
+    /// dispatch tag the sweep looks for. Codex's session is followed from the start when Codex
+    /// is our own child: its number cannot be another session's before we reap it.
     pub fn new(
         wd: &Path,
         codex: Option<StoppedProc>,
         child: Option<Child>,
         tag: Option<String>,
     ) -> Tracker {
+        let session = if child.is_some() {
+            Session::Followed
+        } else {
+            Session::Unknown
+        };
         Tracker {
             wd: wd.to_path_buf(),
             codex,
@@ -133,6 +158,10 @@ impl Tracker {
             refused: Vec::new(),
             blind: false,
             unswept: false,
+            root: None,
+            session,
+            escapes_refused: Vec::new(),
+            escapes_unread: false,
         }
     }
 
@@ -169,6 +198,15 @@ impl Tracker {
     pub fn for_runner(mut self, floor: Option<String>) -> Tracker {
         self.floor = floor;
         self.runner = true;
+        self
+    }
+
+    /// This tracker walking the tree below `root`, the runner's own pid, at every snapshot
+    /// (`run_runner`, after `sys::become_subreaper`): what it finds there besides Codex and
+    /// what was recorded goes through the sweep's refusals. Never this process in a test that
+    /// runs others: its tree is theirs too.
+    pub fn walking_from(mut self, root: i32) -> Tracker {
+        self.root = Some(root);
         self
     }
 
@@ -261,18 +299,7 @@ impl Tracker {
             }
             Ok((found, unreadable)) => {
                 self.unreadable = Unreadable::Pids(unreadable);
-                // D2's chains, read at the sweep: this process's parent, its parent, and so on;
-                // and in the runner, the process that asked for a cancel, with its own.
-                let mut protected = procs::ancestors(getpid().as_raw_pid());
-                if self.runner
-                    && let Some(pid) = requester(&self.wd)
-                {
-                    protected = protected.and_then(|mut chain| {
-                        chain.push(pid);
-                        chain.extend(procs::ancestors(pid)?);
-                        Some(chain)
-                    });
-                }
+                let protected = self.protected();
                 let (added, refused, unknown) =
                     screen_with(found, self.floor.as_deref(), protected.as_deref());
                 self.refused = refused;
@@ -284,38 +311,161 @@ impl Tracker {
         }
     }
 
+    /// D2's chains, read now: this process's parent, its parent, and so on; and in the runner,
+    /// the process that asked for a cancel, with its own. `None` when one cannot be read.
+    fn protected(&self) -> Option<Vec<i32>> {
+        let mut protected = procs::ancestors(getpid().as_raw_pid());
+        if self.runner
+            && let Some(pid) = requester(&self.wd)
+        {
+            protected = protected.and_then(|mut chain| {
+                chain.push(pid);
+                chain.extend(procs::ancestors(pid)?);
+                Some(chain)
+            });
+        }
+        protected
+    }
+
+    /// Whether `p` is Codex, by its record: the same pid, and the same start when one was
+    /// recorded.
+    fn is_codex(&self, p: &ProcInfo) -> bool {
+        self.codex
+            .as_ref()
+            .is_some_and(|c| c.pid == p.pid && c.start.as_ref().is_none_or(|s| *s == p.start))
+    }
+
+    /// Whether `p` is a process recorded here and not yet seen gone: the same pid and start.
+    fn is_recorded(&self, p: &ProcInfo) -> bool {
+        self.live
+            .iter()
+            .any(|r| r.pid == p.pid && r.start.as_deref() == Some(p.start.as_str()))
+    }
+
+    /// The session sweep: the live processes of Codex's session, whose number is Codex's pid,
+    /// while it is known to be Codex's (`follow`); Codex itself among them while it lives.
+    /// Nothing once the session is over. A listing that cannot be read sets `escapes_unread`.
+    fn sweep_session(&mut self, codex_alive: bool) -> Vec<ProcInfo> {
+        let Some(sid) = self.codex.as_ref().map(|c| c.pid) else {
+            return Vec::new();
+        };
+        if self.session == Session::Over {
+            return Vec::new();
+        }
+        let listing = procs::in_session(sid);
+        let (now, sweep) = follow(self.session, codex_alive, listing.as_deref(), &|p| {
+            self.is_recorded(p)
+        });
+        self.session = now;
+        match listing {
+            None => {
+                self.escapes_unread = true;
+                Vec::new()
+            }
+            Some(found) if sweep => found,
+            Some(_) => Vec::new(),
+        }
+    }
+
+    /// Adds what the escape finders found, but Codex and what is recorded already (a target
+    /// already), through the sweep's refusals (`screen_with`, as `find_tagged`): what they leave
+    /// out is `escapes_refused`; protected chains they needed and could not read set
+    /// `escapes_unread`.
+    fn add_escapes(&mut self, found: Vec<ProcInfo>) {
+        let mut candidates: Vec<ProcInfo> = Vec::new();
+        for p in found {
+            let twice = candidates
+                .iter()
+                .any(|c| c.pid == p.pid && c.start == p.start);
+            if !twice && !self.is_codex(&p) && !self.is_recorded(&p) {
+                candidates.push(p);
+            }
+        }
+        self.escapes_refused = Vec::new();
+        if candidates.is_empty() {
+            return;
+        }
+        let protected = self.protected();
+        let (added, refused, unknown) =
+            screen_with(candidates, self.floor.as_deref(), protected.as_deref());
+        self.escapes_refused = refused;
+        self.escapes_unread |= unknown;
+        for p in &added {
+            self.add(record_of(p));
+        }
+    }
+
+    /// The pids the last tag sweep and the last snapshot's escape finders left out, sorted,
+    /// each once: `procs.json`'s `tag_refused`.
+    fn all_refused(&self) -> Vec<i32> {
+        let mut all: Vec<i32> = self
+            .refused
+            .iter()
+            .chain(&self.escapes_refused)
+            .copied()
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
     /// Whether nothing can be confirmed stopped for want of the process table: the last walk
-    /// of Codex's tree could not read it (`blind`), or the last tag sweep could not read it,
-    /// or could not read a protected chain it needed. A stop that ends with this true has not
-    /// stopped anything it can name, but is not done either.
+    /// could not read it (`blind`), or the last tag sweep could not read it, or could not read
+    /// a protected chain it needed (`unswept`), or the last session sweep could not read it, or
+    /// the escape finders a chain they needed (`escapes_unread`). A stop that ends with this
+    /// true has not stopped anything it can name, but is not done either.
     pub fn unconfirmed(&self) -> bool {
-        self.blind || self.unswept
+        self.blind || self.unswept || self.escapes_unread
     }
 
     /// Records Codex's live descendants, and with `tagged` every live process carrying the
-    /// tag; drops the recorded processes that are gone (never one the table cannot tell
-    /// about); writes `procs.json` when it changed. A walk of Codex's tree that cannot read the
-    /// table records nothing and leaves the tracker `blind`.
+    /// tag; also, through the sweep's refusals, every live process of Codex's session while it
+    /// is known to be Codex's (`follow`), and in the runner every live process below it
+    /// (`walking_from`); drops the recorded processes that are gone (never one the table cannot
+    /// tell about); writes `procs.json` when it changed. A walk that cannot read the table
+    /// leaves the tracker `blind`, a session sweep that cannot read it `escapes_unread`; either
+    /// records nothing.
     pub fn snapshot(&mut self, tagged: bool) {
+        let codex_alive = self.codex.is_some() && self.codex_alive();
+        // Whether a walk of this snapshot could not read the table, when one was made.
+        let mut walked = None;
         if let Some(pid) = self.codex.as_ref().map(|c| c.pid) {
-            if self.codex_alive() {
+            if codex_alive {
                 match procs::descendants(pid) {
                     Some(found) => {
-                        self.blind = false;
+                        walked = Some(false);
                         for p in found {
                             self.add(record_of(&p));
                         }
                     }
-                    None => self.blind = true,
+                    None => walked = Some(true),
                 }
-            } else if self.blind {
+            } else if self.blind && self.root.is_none() {
                 // Codex is gone, and with it the tree a walk follows; its pid may be another
                 // process's now, so nothing found under it is recorded. A table that reads
                 // again is all a later look can learn: what the failed walk missed has left
-                // the tree, and only the tag sweep can find it now.
-                self.blind = procs::descendants(pid).is_none();
+                // the tree, and only the sweeps can find it now.
+                walked = Some(procs::descendants(pid).is_none());
             }
         }
+        // What may have escaped Codex's tree, found by the two finders below: through the
+        // sweep's refusals, as a tagged process is.
+        let mut escapes: Vec<ProcInfo> = Vec::new();
+        if let Some(root) = self.root {
+            match procs::descendants(root) {
+                Some(found) => {
+                    walked.get_or_insert(false);
+                    escapes.extend(found);
+                }
+                None => walked = Some(true),
+            }
+        }
+        if let Some(blind) = walked {
+            self.blind = blind;
+        }
+        self.escapes_unread = false;
+        escapes.extend(self.sweep_session(codex_alive));
+        self.add_escapes(escapes);
         if tagged {
             self.find_tagged();
         }
@@ -325,7 +475,7 @@ impl Tracker {
         let current = ProcsFile {
             descendants,
             tag_unreadable: self.unreadable.clone(),
-            tag_refused: self.refused.clone(),
+            tag_refused: self.all_refused(),
         };
         if self.saved.as_ref() != Some(&current) {
             // As the Python: a snapshot that cannot be written is not a failure.
@@ -442,10 +592,10 @@ impl Tracker {
             && self.with_refusals().is_some()
     }
 
-    /// `procs.json` as it is now, with `tag_refused` the last sweep's refusals (removed when
-    /// there are none), when that changes it; `None` when the file holds them already or
-    /// cannot be read. A missing file, or one that is no JSON object, is
-    /// `{"descendants": []}`: what `load` makes of it.
+    /// `procs.json` as it is now, with `tag_refused` the last sweeps' refusals (`all_refused`:
+    /// a look makes only a tag sweep), removed when there are none, when that changes it;
+    /// `None` when the file holds them already or cannot be read. A missing file, or one that
+    /// is no JSON object, is `{"descendants": []}`: what `load` makes of it.
     fn with_refusals(&self) -> Option<PyMap<Box<RawValue>>> {
         let mut procs = match read_json_object(&self.wd.join(PROCS)).ok()? {
             Some(procs) => procs,
@@ -457,7 +607,8 @@ impl Tracker {
         let key = PyStr::from(TAG_REFUSED);
         let at = procs.0.iter().position(|(k, _)| *k == key);
         let held = at.map(|at| serde_json::from_str::<Vec<i32>>(procs.0[at].1.get()).ok());
-        let want = (!self.refused.is_empty()).then_some(&self.refused);
+        let refused = self.all_refused();
+        let want = (!refused.is_empty()).then_some(&refused);
         if held.as_ref().map(Option::as_ref) == want.map(Some) {
             return None;
         }
@@ -524,6 +675,62 @@ fn screen_with(
             let (added, refused) = screen(found, floor, &everyone);
             (added, refused, undecided)
         }
+    }
+}
+
+/// What a tracker knows of Codex's session. Codex leads a session of its own, numbered with
+/// its pid, which the system gives no other process or session while any process (a zombie
+/// included) is in Codex's; once none is, the number can be another session's. So the session
+/// is swept only while it is known to be Codex's (`follow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Session {
+    /// Not known to be Codex's: a tracker that has not seen Codex alive, nor a process it
+    /// recorded in the session.
+    Unknown,
+    /// Codex's: Codex was alive (or our own unreaped child) at a look of this tracker, or the
+    /// session held a process this tracker recorded, and every listing of it since held a live
+    /// process.
+    Followed,
+    /// A listing held no live process: the session can never have one again (a process enters
+    /// a session only by being started in it), and its number may be another's. Never swept
+    /// again.
+    Over,
+}
+
+/// What a snapshot makes of Codex's session, from what was known of it (`was`), whether Codex
+/// is alive, and the session's live processes (`listing`, `None` when the table could not be
+/// read): the session as now known, and whether the listing is Codex's session to sweep.
+///
+/// - Over stays over, and nothing is swept.
+/// - No listing: nothing is swept; Codex alive makes it Codex's.
+/// - A listing with no live process: over.
+/// - Codex alive: Codex's (its own number, held while it lives).
+/// - Codex not alive: Codex's while it was followed; and when it was not, once it holds a
+///   process this tracker recorded (`recorded`, by pid and start). A process is in a session
+///   only if it was started in it, by a process of it, or made it: so every process of a
+///   session descends from the one that made it, and a session holding a recorded process (one
+///   of the dispatch's) is Codex's, or one a process of the dispatch made. Otherwise it stays
+///   unknown, and nothing is swept: its number may be another session's now.
+fn follow(
+    was: Session,
+    codex_alive: bool,
+    listing: Option<&[ProcInfo]>,
+    recorded: &dyn Fn(&ProcInfo) -> bool,
+) -> (Session, bool) {
+    if was == Session::Over {
+        return (Session::Over, false);
+    }
+    let known = if codex_alive { Session::Followed } else { was };
+    let Some(listing) = listing else {
+        return (known, false);
+    };
+    if listing.is_empty() {
+        return (Session::Over, false);
+    }
+    if known == Session::Followed || listing.iter().any(recorded) {
+        (Session::Followed, true)
+    } else {
+        (Session::Unknown, false)
     }
 }
 
@@ -827,8 +1034,54 @@ mod tests {
                 let left: Vec<i32> = left.iter().map(|p| p.pid).collect();
                 println!("\nleft {left:?} unconfirmed {}", tracker.unconfirmed());
             }
+            Ok("session") => {
+                let (left, unconfirmed) = exited_codex_then_stop();
+                println!("\nleft {left:?} unconfirmed {unconfirmed}");
+            }
             _ => {}
         }
+    }
+
+    /// Codex as our own child, in a session of its own (this test binary, ending at once:
+    /// its stdin is empty), reaped; no tag, and nothing else recorded. What a stop with a
+    /// short deadline leaves, and whether it is unconfirmed.
+    #[cfg(feature = "testing")]
+    fn exited_codex_then_stop() -> (Vec<i32>, bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["procs::tests::waiting_child", "--exact", "--test-threads=1"])
+            .env(procs::tests::WAITING, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        detach_session(&mut cmd);
+        let child = cmd.spawn().unwrap();
+        let pid = pid_of(&child);
+        let record = StoppedProc {
+            pid,
+            pgid: Some(pid),
+            start: procs::identify(pid).map(|id| id.start),
+        };
+        let mut tracker = Reaped(Tracker::new(tmp.path(), Some(record), Some(child), None));
+        assert!(tracker.0.wait().is_some());
+        let left = stop(
+            &mut tracker.0,
+            Some(Instant::now() + Duration::from_millis(300)),
+        );
+        let left: Vec<i32> = left.iter().map(|p| p.pid).collect();
+        (left, tracker.0.unconfirmed())
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_session_sweep_that_cannot_read_the_table_is_never_stopped() {
+        // The control: with the table readable, Codex gone and its session empty, nothing
+        // recorded and no tag, the stop is confirmed.
+        assert_eq!(exited_codex_then_stop(), (vec![], false));
+        // A session sweep that cannot read the table (the testing build's
+        // LEADHAND_TEST_PROC_TABLE=unreadable) does not know what is left in Codex's session:
+        // nothing is confirmed stopped, though no process can be named.
+        assert_eq!(blind_child("session"), "[] unconfirmed true");
     }
 
     /// `blind_walk_child`'s line for `what`, run with the process table unreadable (the
@@ -1329,5 +1582,322 @@ mod tests {
             refusals.push(tracker.refused.clone());
         }
         assert_eq!(refusals, [vec![], vec![pid], vec![]]);
+    }
+
+    #[test]
+    fn a_session_is_swept_only_while_it_is_known_to_be_codexs() {
+        use Session::{Followed, Over, Unknown};
+        let member = found(50, "1700000000.000050");
+        let kept = found(51, "1700000000.000051");
+        let recorded = |p: &ProcInfo| p.pid == 51;
+        let one = [member.clone()];
+        let two = [member, kept];
+        // Codex alive: the session is Codex's, whatever this tracker knew of it.
+        for was in [Unknown, Followed] {
+            assert_eq!(
+                follow(was, true, Some(&one), &recorded),
+                (Followed, true),
+                "{was:?}"
+            );
+        }
+        // Codex gone: swept while this tracker has followed it ...
+        assert_eq!(
+            follow(Followed, false, Some(&one), &recorded),
+            (Followed, true)
+        );
+        // ... and never by one that has not (its number may be another session's now),
+        // unless the session holds a process this tracker recorded.
+        assert_eq!(
+            follow(Unknown, false, Some(&one), &recorded),
+            (Unknown, false)
+        );
+        assert_eq!(
+            follow(Unknown, false, Some(&two), &recorded),
+            (Followed, true)
+        );
+        // No live process in it: over for good, never swept again, whatever it holds later.
+        for was in [Unknown, Followed] {
+            for alive in [false, true] {
+                assert_eq!(
+                    follow(was, alive, Some(&[]), &recorded),
+                    (Over, false),
+                    "{was:?} {alive}"
+                );
+            }
+        }
+        for alive in [false, true] {
+            assert_eq!(follow(Over, alive, Some(&two), &recorded), (Over, false));
+        }
+        // A listing that could not be read sweeps nothing, and leaves what was known (with
+        // Codex alive: Codex's).
+        for (was, alive, now) in [
+            (Unknown, false, Unknown),
+            (Followed, false, Followed),
+            (Unknown, true, Followed),
+            (Over, true, Over),
+        ] {
+            assert_eq!(
+                follow(was, alive, None, &recorded),
+                (now, false),
+                "{was:?} {alive}"
+            );
+        }
+    }
+
+    /// Set in `session_scene_child`'s process only: `codex` or `parent`; unset in an ordinary
+    /// run.
+    const SESSION_SCENE: &str = "LEADHAND_TRACKER_TEST_SESSION_SCENE";
+
+    /// The pause between two spawns whose start times must differ: Linux's start times are
+    /// 10 ms clock ticks, so two processes spawned in turn can share one.
+    const SPAWN_PAUSE: Duration = Duration::from_millis(50);
+
+    /// This test binary as `procs::tests::waiting_child`, waiting for the stdin it inherits to
+    /// close: in a process group of its own, or with `detach` in a session of its own.
+    fn waiting_command(detach: bool) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["procs::tests::waiting_child", "--exact", "--test-threads=1"])
+            .env(procs::tests::WAITING, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if detach {
+            detach_session(&mut cmd);
+        } else {
+            cmd.process_group(0);
+        }
+        cmd
+    }
+
+    /// Not a test of its own: the stand-in Codex `session_scene` starts, and one process of its
+    /// scene (this test binary, running this test alone). As `codex`, it starts three
+    /// processes in its own session, each in a process group of its own and waiting for the
+    /// stdin they share with it to close: `early`; after a pause, `parent`, which is this test
+    /// again as `parent` and starts the canceller in a session of its own; and `late`. It
+    /// prints their pids and waits for its stdin to close. Does nothing in an ordinary run.
+    // The scene's processes are left behind on purpose, never waited for: they outlive it.
+    #[allow(clippy::zombie_processes)]
+    #[test]
+    fn session_scene_child() {
+        let spawn = |cmd: &mut Command| cmd.stdin(Stdio::inherit()).spawn().unwrap().id();
+        match std::env::var(SESSION_SCENE).as_deref() {
+            Ok("codex") => {
+                let early = spawn(&mut waiting_command(false));
+                thread::sleep(SPAWN_PAUSE);
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args([
+                    "dispatch::tracker::tests::session_scene_child",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(SESSION_SCENE, "parent")
+                .stderr(Stdio::null())
+                .process_group(0);
+                let parent = spawn(&mut cmd);
+                let late = spawn(&mut waiting_command(false));
+                // On a line of its own: libtest has printed `test <name> ... ` without a newline.
+                println!("\nmembers {early} {parent} {late}");
+            }
+            Ok("parent") => {
+                let canceller = spawn(&mut waiting_command(true));
+                println!("\ncanceller {canceller}");
+            }
+            _ => return,
+        }
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+    }
+
+    /// The scene of `session_scene_child`: its stand-in Codex's stdin (every process of the
+    /// scene waits for it to close), the pids of the processes in the stand-in's session and of
+    /// the canceller, and their identities and the stand-in's, read while they ran: each is
+    /// killed by its identity when the scene drops.
+    struct Scene {
+        _stdin: std::process::ChildStdin,
+        early: i32,
+        parent: i32,
+        late: i32,
+        canceller: i32,
+        ids: Vec<ProcId>,
+    }
+
+    impl Scene {
+        /// Whether `pid` is still the process the scene started.
+        fn alive(&self, pid: i32) -> bool {
+            self.ids
+                .iter()
+                .any(|id| id.pid == pid && procs::same_process(Some(pid), Some(&id.start)))
+        }
+    }
+
+    impl Drop for Scene {
+        fn drop(&mut self) {
+            for id in &self.ids {
+                procs::signal_if_same(id, Signal::KILL);
+            }
+        }
+    }
+
+    /// The stand-in Codex, our own child in a session of its own, once its scene is set.
+    fn session_scene() -> (Child, Scene) {
+        use std::io::BufRead;
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "dispatch::tracker::tests::session_scene_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(SESSION_SCENE, "codex")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        detach_session(&mut cmd);
+        let mut codex = cmd.spawn().unwrap();
+        let stdin = codex.stdin.take().unwrap();
+        let mut out = std::io::BufReader::new(codex.stdout.take().unwrap());
+        let (mut members, mut canceller) = (None, None);
+        while members.is_none() || canceller.is_none() {
+            let mut line = String::new();
+            if out.read_line(&mut line).unwrap() == 0 {
+                let _ = codex.kill();
+                let _ = codex.wait();
+                panic!("the scene ended before it was set");
+            }
+            let pids = |rest: &str| -> Vec<i32> {
+                rest.split_whitespace()
+                    .map(|pid| pid.parse().unwrap())
+                    .collect()
+            };
+            if let Some(rest) = line.trim().strip_prefix("members ") {
+                members = Some(pids(rest));
+            } else if let Some(rest) = line.trim().strip_prefix("canceller ") {
+                canceller = pids(rest).first().copied();
+            }
+        }
+        // The rest of what the scene prints, read in the background so no process of it
+        // blocks on a full pipe.
+        thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+        let members = members.unwrap();
+        let canceller = canceller.unwrap();
+        let ids = members
+            .iter()
+            .chain([&canceller, &pid_of(&codex)])
+            .map(|&pid| procs::identify(pid).expect("a process of the scene is alive"))
+            .collect();
+        let scene = Scene {
+            _stdin: stdin,
+            early: members[0],
+            parent: members[1],
+            late: members[2],
+            canceller,
+            ids,
+        };
+        (codex, scene)
+    }
+
+    /// `procs.json` in `wd`, as JSON.
+    fn procs_json(wd: &Path) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(wd.join(PROCS)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_session_sweep_refuses_what_the_tag_sweep_would() {
+        // M4 (1.11): what the session sweep finds goes through the tag sweep's refusals. In the
+        // stand-in Codex's session, once Codex has ended (they are re-parented away from it
+        // and stay in the session): `early`, which started before the runner's floor;
+        // `parent`, an ancestor of the process that asked for the cancel; and `late`, neither.
+        // Only `late` is stopped; the other two are left running and listed in `tag_refused`.
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let (codex, scene) = session_scene();
+        let codex_pid = pid_of(&codex);
+        let start = |pid: i32| procs::identify(pid).expect("the process is alive").start;
+        // The floor is `parent`'s start, which `early`'s is strictly before (a tie passes).
+        let floor = start(scene.parent);
+        assert_eq!(
+            procs::started_before(&start(scene.early), &floor),
+            Some(true),
+            "the scene: early did not start strictly before parent"
+        );
+        let cancel = format!("{{\"by_pid\": {}}}", scene.canceller);
+        fs::write(wd.join(CANCEL), cancel).unwrap();
+        let record = StoppedProc {
+            pid: codex_pid,
+            pgid: Some(codex_pid),
+            start: Some(start(codex_pid)),
+        };
+        let tracker = Tracker::new(wd, Some(record), Some(codex), None).for_runner(Some(floor));
+        let mut tracker = Reaped(tracker);
+        if let Some(child) = &mut tracker.0.child {
+            child.kill().unwrap();
+        }
+        assert!(tracker.0.wait().is_some());
+        let left = stop(
+            &mut tracker.0,
+            Some(Instant::now() + Duration::from_secs(15)),
+        );
+        let mut refused = vec![scene.early, scene.parent];
+        refused.sort_unstable();
+        let recorded = procs_json(wd);
+        assert_eq!(
+            recorded.get("tag_refused"),
+            Some(&serde_json::json!(refused)),
+            "{recorded}"
+        );
+        assert_eq!(left, []);
+        let stopped: Vec<i32> = tracker.0.stopped().iter().map(|p| p.pid).collect();
+        assert!(
+            stopped.contains(&scene.late)
+                && !stopped.contains(&scene.early)
+                && !stopped.contains(&scene.parent),
+            "{stopped:?}"
+        );
+        assert!(!scene.alive(scene.late), "late was not stopped");
+        assert!(scene.alive(scene.early), "early was stopped");
+        assert!(scene.alive(scene.parent), "parent was stopped");
+        assert!(scene.alive(scene.canceller), "the canceller was stopped");
+    }
+
+    #[test]
+    fn a_loaded_tracker_sweeps_a_session_only_once_it_is_known_to_be_codexs() {
+        // Codex's session is known by its number, Codex's pid, which another session can take
+        // once Codex's has no process left. A tracker loaded with Codex gone (here its record
+        // names the stand-in's pid with another start, as if the pid were another process's
+        // now) never sweeps a session it cannot tell is Codex's ...
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let (mut codex, scene) = session_scene();
+        let codex_pid = pid_of(&codex);
+        let runner = format!(
+            "{{\"runner\": {{\"pid\": 1, \"pgid\": 1, \"start\": \"gone\"}}, \"codex\": \
+             {{\"pid\": {codex_pid}, \"pgid\": {codex_pid}, \"start\": \"gone\"}}, \"tag\": null}}"
+        );
+        fs::write(wd.join(RUNNER), runner).unwrap();
+        let mut tracker = Tracker::load(wd).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        assert_eq!(stop(&mut tracker, Some(deadline)), []);
+        assert!(
+            codex.try_wait().unwrap().is_none(),
+            "the stand-in was stopped"
+        );
+        for pid in [scene.early, scene.parent, scene.late] {
+            assert!(scene.alive(pid), "{pid} was stopped");
+        }
+        // ... until the session holds a process this tracker recorded (here `late`, as an
+        // earlier stop left it in `procs.json`): the session is then Codex's, and swept.
+        let late = procs::identify(scene.late).unwrap();
+        let descendants = format!(
+            "{{\"descendants\": [{{\"pid\": {}, \"pgid\": {}, \"start\": \"{}\"}}]}}",
+            late.pid, late.pid, late.start
+        );
+        fs::write(wd.join(PROCS), descendants).unwrap();
+        let mut tracker = Tracker::load(wd).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        assert_eq!(stop(&mut tracker, Some(deadline)), []);
+        for pid in [scene.early, scene.parent, scene.late] {
+            assert!(!scene.alive(pid), "{pid} was not stopped");
+        }
+        assert!(codex.wait().is_ok_and(|status| !status.success()));
+        assert!(scene.alive(scene.canceller), "the canceller was stopped");
     }
 }

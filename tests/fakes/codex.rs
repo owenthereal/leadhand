@@ -21,6 +21,11 @@
 //!   {"action": "escaped_writer", "path": "rel", "interval": 0.05}
 //!         a double-forked writer in a new session (not a descendant of Codex once
 //!         started), appending to `path` for up to 60 s; its pid is logged ("escaped")
+//!   {"action": "orphan", "path": "rel", "session": "codex" | "new"}
+//!         a process with an empty environment, re-parented away from Codex at once (its
+//!         parent exits), in Codex's session and a process group of its own ("codex"), or in
+//!         a session of its own ("new"); it writes its pid to `<path>.pid` and lives for up
+//!         to 60 s; its pid is logged ("orphan")
 //!   {"action": "rollout", "fixture": "name.jsonl"}  copies a fixture into
 //!         $CODEX_HOME/sessions/2026/01/01/rollout-2026-01-01T00-00-00-<thread>.jsonl
 //!         (skipped when $FAKE_CODEX_NO_ROLLOUT=1)
@@ -33,7 +38,7 @@
 //!
 //! The escaped writer's double fork is two re-executions of this binary (no `fork`, no
 //! `pre_exec`): the first starts the second and exits at once; the second calls `setsid`
-//! and writes.
+//! and writes. The orphan's is the same, every stage with an empty environment.
 
 #[allow(dead_code)]
 #[path = "../common/json.rs"]
@@ -61,6 +66,9 @@ const DEFAULT_THREAD: &str = "0f0f0f0f-0000-4000-8000-00000000c0de";
 /// The first argument of the escaped writer's two re-executions.
 const ESCAPED_WRITER: &str = "--leadhand-fake-codex-escaped-writer";
 const ESCAPED_SESSION: &str = "--leadhand-fake-codex-escaped-session";
+/// The first argument of the orphan's two re-executions.
+const ORPHAN_PARENT: &str = "--leadhand-fake-codex-orphan-parent";
+const ORPHAN: &str = "--leadhand-fake-codex-orphan";
 
 /// Held while a log line is written, and by the SIGINT handler until it exits, so no line
 /// is cut short and none follows the exit line.
@@ -590,6 +598,42 @@ fn escaped_writer(path: &Json, interval: &Json) {
     ]);
 }
 
+fn orphan(path: &Json, session: &Json) {
+    let target = resolve(Path::new(&os_of(path, "orphan path")));
+    let pidfile = with_suffix(&target, ".pid");
+    let session = match session.as_str() {
+        Some(s @ ("codex" | "new")) => s,
+        _ => die(format_args!("orphan session: {}", py_repr(session))),
+    };
+    let exe = env::current_exe().unwrap_or_else(|e| die(format_args!("finding this binary: {e}")));
+    let status = Command::new(exe)
+        .arg(ORPHAN_PARENT)
+        .arg(&pidfile)
+        .arg(session)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap_or_else(|e| die(format_args!("starting the orphan: {e}")));
+    if !status.success() {
+        die(format_args!("the orphan's first stage exited {status}"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pidfile.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let text = fs::read_to_string(&pidfile)
+        .unwrap_or_else(|e| die(format_args!("reading {}: {e}", pidfile.display())));
+    let pid: i64 = text
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| die(format_args!("{}: {e}", pidfile.display())));
+    log(vec![
+        ("event", "orphan".into()),
+        ("orphan_pid", Json::from(pid)),
+    ]);
+}
+
 fn rollout(fixture: &Json, thread_id: &OsStr) {
     let Some(home) = env_set("CODEX_HOME") else {
         return;
@@ -696,6 +740,7 @@ fn run(argv: Vec<OsString>) -> i32 {
             ),
             "tool_child" => tool_child(field(&step, "seconds")),
             "escaped_writer" => escaped_writer(field(&step, "path"), field(&step, "interval")),
+            "orphan" => orphan(field(&step, "path"), field(&step, "session")),
             "rollout" => rollout(field(&step, "fixture"), &thread_id),
             "exit" => {
                 let code = field(&step, "code");
@@ -750,11 +795,53 @@ fn escaped_session(args: &[OsString]) -> ! {
     process::exit(0);
 }
 
+/// The orphan's first stage (`<pidfile> <session>`, an empty environment): start the orphan,
+/// in a process group of its own when it stays in Codex's session, and exit at once, so it is
+/// no descendant of Codex.
+fn orphan_first_stage(args: &[OsString]) -> ! {
+    let exe = env::current_exe().unwrap_or_else(|e| die(format_args!("finding this binary: {e}")));
+    let mut cmd = Command::new(exe);
+    cmd.arg(ORPHAN)
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    if args.get(1).is_some_and(|s| s == "codex") {
+        cmd.process_group(0);
+    }
+    if let Err(e) = cmd.spawn() {
+        die(format_args!("starting the orphan: {e}"));
+    }
+    process::exit(0);
+}
+
+/// The orphan itself: in a session of its own with `new`; its pid in `<pidfile>`, then 60 s
+/// asleep.
+fn orphan_itself(args: &[OsString]) -> ! {
+    let (Some(pidfile), Some(session)) = (args.first(), args.get(1)) else {
+        die("orphan: usage")
+    };
+    if session == "new"
+        && let Err(e) = setsid()
+    {
+        die(format_args!("orphan: setsid: {e}"));
+    }
+    let pidfile = PathBuf::from(pidfile);
+    let fail = |e: io::Error| -> ! { die(format_args!("orphan: {e}")) };
+    let tmp = with_suffix(&pidfile, ".tmp");
+    fs::write(&tmp, process::id().to_string()).unwrap_or_else(|e| fail(e));
+    fs::rename(&tmp, &pidfile).unwrap_or_else(|e| fail(e));
+    thread::sleep(Duration::from_secs(60));
+    process::exit(0);
+}
+
 fn main() {
     let argv: Vec<OsString> = env::args_os().skip(1).collect();
     match argv.first().map(|a| a.as_bytes()) {
         Some(a) if a == ESCAPED_WRITER.as_bytes() => escaped_first_stage(&argv[1..]),
         Some(a) if a == ESCAPED_SESSION.as_bytes() => escaped_session(&argv[1..]),
+        Some(a) if a == ORPHAN_PARENT.as_bytes() => orphan_first_stage(&argv[1..]),
+        Some(a) if a == ORPHAN.as_bytes() => orphan_itself(&argv[1..]),
         _ => process::exit(run(argv)),
     }
 }

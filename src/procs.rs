@@ -118,12 +118,53 @@ pub fn same_process(pid: Option<i32>, start: Option<&str>) -> bool {
     presence(pid, start) == Presence::Alive
 }
 
+/// What the finders (`descendants`, `tagged`, `in_session`) read: this process's pid, a lookup
+/// of one process, the whole table, and the listing of one session. `Source::live` is the
+/// process table; the tests make one up.
+struct Source<'a> {
+    me: i32,
+    lookup: &'a dyn Fn(i32) -> sys::Lookup,
+    all: &'a dyn Fn() -> Option<Vec<ProcInfo>>,
+    session: &'a dyn Fn(i32) -> Option<Vec<ProcInfo>>,
+}
+
+impl Source<'static> {
+    /// The process table (`crate::sys`), for this process.
+    fn live() -> Source<'static> {
+        Source {
+            me: getpid().as_raw_pid(),
+            lookup: &sys::proc_lookup,
+            all: &sys::all_procs,
+            session: &sys::session_procs,
+        }
+    }
+}
+
+impl Source<'_> {
+    /// Whether the table reads this process back as itself (`reads_me`): a table that answers,
+    /// but not about this process (a `/proc` of another pid namespace), is no table to a
+    /// finder, which then says it could not read one.
+    fn reads_me(&self) -> bool {
+        reads_me(self.me, self.lookup)
+    }
+
+    /// The whole table; `None` when it cannot be read, or does not read this process back.
+    fn table(&self) -> Option<Vec<ProcInfo>> {
+        if self.reads_me() { (self.all)() } else { None }
+    }
+}
+
 /// Every live process below `root` in the ppid tree, not `root` itself (`procs.descendants`);
-/// `None` when the table cannot be read. Zombies are left out, though the walk still goes
-/// below them.
+/// `None` when the table cannot be read or does not read this process back as itself.
+/// Zombies are left out, though the walk still goes below them.
 pub fn descendants(root: i32) -> Option<Vec<ProcInfo>> {
+    descendants_in(root, &Source::live())
+}
+
+/// `descendants`, from `source`.
+fn descendants_in(root: i32, source: &Source) -> Option<Vec<ProcInfo>> {
     let mut children: HashMap<i32, Vec<ProcInfo>> = HashMap::new();
-    for p in sys::all_procs()? {
+    for p in source.table()? {
         if p.pid != p.ppid {
             children.entry(p.ppid).or_default().push(p);
         }
@@ -284,43 +325,89 @@ static SAID_FAILED_SELF_CHECK: std::sync::atomic::AtomicBool =
 pub enum NoSweep {
     /// The environment reader failed its self-check: its answers cannot be trusted.
     Environments,
-    /// The process table could not be read: what carries the tag is not known.
+    /// The process table could not be read, or does not read this process back as itself:
+    /// what carries the tag is not known.
     Table,
 }
 
 /// This user's live processes whose initial environment holds `entry` (`NAME=value`), and
 /// the pids of this user's live processes whose environment could not be read; never the
-/// calling process (`procs.tagged_processes`). No sweep (`NoSweep`) when the environment
-/// reader finds `IMPOSSIBLE_ENTRY` in this process's environment (its answers cannot be
-/// trusted then, and a stop that swept on them could signal anything; that failure is said
-/// once per process on stderr, `note_failed_self_check`), or when the process table cannot be
-/// read.
+/// calling process (`procs.tagged_processes`). No sweep (`NoSweep`) when the process table
+/// cannot be read or does not read this process back (`Table`, whatever else is wrong: it is
+/// read first), or when the environment reader finds `IMPOSSIBLE_ENTRY` in this process's
+/// environment (`Environments`: its answers cannot be trusted then, and a stop that swept on
+/// them could signal anything; that failure is said once per process on stderr,
+/// `note_failed_self_check`).
 pub fn tagged(entry: &str) -> Result<(Vec<ProcInfo>, Vec<i32>), NoSweep> {
-    let (me, uid) = (getpid().as_raw_pid(), getuid().as_raw());
-    if note_failed_self_check(
-        sys::env_has(me, IMPOSSIBLE_ENTRY),
-        &mut std::io::stderr(),
-        &SAID_FAILED_SELF_CHECK,
-    ) {
+    tagged_in(
+        entry,
+        getuid().as_raw(),
+        &Source::live(),
+        &sys::env_has,
+        &|answer| note_failed_self_check(answer, &mut std::io::stderr(), &SAID_FAILED_SELF_CHECK),
+    )
+}
+
+/// `tagged`, for the user `uid`, from `source`, with the environment reader `env_has`, and
+/// `failed_check` deciding whether the reader's answer for `IMPOSSIBLE_ENTRY` in this
+/// process's environment is a failed self-check.
+fn tagged_in(
+    entry: &str,
+    uid: u32,
+    source: &Source,
+    env_has: &dyn Fn(i32, &[u8]) -> Option<bool>,
+    failed_check: &dyn Fn(Option<bool>) -> bool,
+) -> Result<(Vec<ProcInfo>, Vec<i32>), NoSweep> {
+    let me = source.me;
+    // The table first: when it cannot be read, what carries the tag is not known whatever the
+    // environment reader says, and a stop must not be confirmed (parked finding 1).
+    let table = source.table().ok_or(NoSweep::Table)?;
+    if failed_check(env_has(me, IMPOSSIBLE_ENTRY)) {
         return Err(NoSweep::Environments);
     }
     let (mut found, mut unreadable) = (Vec::new(), Vec::new());
-    for info in sys::all_procs().ok_or(NoSweep::Table)? {
+    for info in table {
         if info.zombie || info.pid == 0 || info.pid == me || info.uid != uid {
             continue;
         }
-        match sys::env_has(info.pid, entry.as_bytes()) {
+        match env_has(info.pid, entry.as_bytes()) {
             Some(true) => found.push(info),
             Some(false) => {}
             // Still there with the same start time: alive, and unreadable. Otherwise gone.
             None => {
-                if same_process(Some(info.pid), Some(&info.start)) {
+                let still = presence_with(Some(info.pid), Some(&info.start), me, source.lookup);
+                if still == Presence::Alive {
                     unreadable.push(info.pid);
                 }
             }
         }
     }
     Ok((found, unreadable))
+}
+
+/// Every live process in session `sid` (`sys::session_procs`, whose leader may have exited),
+/// never a zombie and never this process; `None` when the table cannot be read or does not
+/// read this process back as itself. Session 1 and a session of 0 or less are none Codex can
+/// lead (a detached child leads its own, with its own pid): empty, whatever the table says.
+pub fn in_session(sid: i32) -> Option<Vec<ProcInfo>> {
+    in_session_in(sid, &Source::live())
+}
+
+/// `in_session`, from `source`.
+fn in_session_in(sid: i32, source: &Source) -> Option<Vec<ProcInfo>> {
+    if sid <= 1 {
+        return Some(Vec::new());
+    }
+    if !source.reads_me() {
+        return None;
+    }
+    let members = (source.session)(sid)?;
+    Some(
+        members
+            .into_iter()
+            .filter(|p| !p.zombie && p.pid != source.me)
+            .collect(),
+    )
 }
 
 /// Sends `sig` to process group `pgid` only while `owner`, its recorded leader, is alive with
@@ -798,6 +885,154 @@ pub(crate) mod tests {
             start: "me".into(),
         };
         assert_eq!(signal_target(&me, ME, &good), None);
+    }
+
+    /// A made-up source for the finders: `lookup` for one process, `listing` as the whole table
+    /// (`None`: it cannot be read) and as every session's listing.
+    fn made_up_source<'a>(
+        lookup: &'a dyn Fn(i32) -> sys::Lookup,
+        listing: &'a dyn Fn() -> Option<Vec<ProcInfo>>,
+        session: &'a dyn Fn(i32) -> Option<Vec<ProcInfo>>,
+    ) -> Source<'a> {
+        Source {
+            me: ME,
+            lookup,
+            all: listing,
+            session,
+        }
+    }
+
+    /// A made-up table entry for a listing: `pid`, its parent `ppid`, a zombie or not.
+    fn listed(pid: i32, ppid: i32, zombie: bool) -> ProcInfo {
+        ProcInfo {
+            pid,
+            ppid,
+            pgid: pid,
+            start: format!("s{pid}"),
+            zombie,
+            uid: 0,
+        }
+    }
+
+    /// The environment reader's self-check, passed or failed, for `tagged_in`.
+    fn check_passes(_: Option<bool>) -> bool {
+        false
+    }
+    fn check_fails(_: Option<bool>) -> bool {
+        true
+    }
+
+    #[test]
+    fn a_sweep_that_cannot_read_the_table_is_not_stopped_whatever_the_environments_say() {
+        // Parked finding 1: with both the table and the environment reader's self-check
+        // failing, the sweep must say the table could not be read (the stop is then not
+        // confirmed), never only that the environments could not be trusted (which confirms a
+        // stop with nothing swept).
+        let lookup = made_up_table(&[]);
+        let no_table = || None;
+        let readable = || Some(vec![listed(ME, 1, false), listed(7, 1, false)]);
+        let no_session = |_: i32| None;
+        let env = |_: i32, _: &[u8]| Some(false);
+        let blind = made_up_source(&lookup, &no_table, &no_session);
+        assert_eq!(
+            tagged_in("A=1", 0, &blind, &env, &check_passes),
+            Err(NoSweep::Table),
+            "the control: the table alone"
+        );
+        let sighted = made_up_source(&lookup, &readable, &no_session);
+        assert_eq!(
+            tagged_in("A=1", 0, &sighted, &env, &check_fails),
+            Err(NoSweep::Environments),
+            "the control: the self-check alone"
+        );
+        assert_eq!(
+            tagged_in("A=1", 0, &blind, &env, &check_fails),
+            Err(NoSweep::Table),
+            "both"
+        );
+    }
+
+    #[test]
+    fn a_table_that_does_not_read_this_process_back_finds_nothing() {
+        // Parked finding 2: a table that answers, but not about this process (a `/proc` of
+        // another pid namespace), is no table to the three finders: each says it could not
+        // read it, so a stop that finds nothing there is not confirmed.
+        let listing = || {
+            Some(vec![
+                listed(ME, 1, false),
+                listed(7, 1, false),
+                listed(8, 7, false),
+                listed(9, 8, false),
+            ])
+        };
+        let session = |_: i32| Some(vec![listed(7, 1, false), listed(8, 7, false)]);
+        let env = |pid: i32, _: &[u8]| Some(pid == 8);
+        // What each finder makes of the table, this process read back as `me_as`: the walk
+        // below 7, the tag sweep, and session 7.
+        let finds = |me_as: sys::Lookup| {
+            let lookup = made_up_table(&[(ME, me_as)]);
+            let source = made_up_source(&lookup, &listing, &session);
+            (
+                descendants_in(7, &source).as_deref().map(pids),
+                tagged_in("A=1", 0, &source, &env, &check_passes).map(|(found, _)| pids(&found)),
+                in_session_in(7, &source).as_deref().map(pids),
+            )
+        };
+        assert_eq!(
+            finds(found(ME, "me", false)),
+            (Some(vec![8, 9]), Ok(vec![8]), Some(vec![7, 8])),
+            "the control: this process read back"
+        );
+        for (what, me_as) in [
+            ("missing", sys::Lookup::Missing),
+            ("unreadable", sys::Lookup::Unreadable),
+            ("another pid's record", found(ME + 1, "me", false)),
+        ] {
+            assert_eq!(
+                finds(me_as),
+                (None, Err(NoSweep::Table), None),
+                "this process {what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_sweep_lists_its_live_processes_but_this_one() {
+        // A session's live processes, as the platform lists them: never a zombie, never this
+        // process; the session asked for is the one listed.
+        let lookup = made_up_table(&[]);
+        let no_table = || None;
+        let asked = std::cell::Cell::new(0);
+        let session = |sid: i32| {
+            asked.set(sid);
+            Some(vec![
+                listed(30, 1, false),
+                listed(ME, 1, false),
+                listed(31, 30, true),
+                listed(32, 30, false),
+            ])
+        };
+        let source = made_up_source(&lookup, &no_table, &session);
+        assert_eq!(
+            in_session_in(30, &source).as_deref().map(pids),
+            Some(vec![30, 32])
+        );
+        assert_eq!(asked.get(), 30);
+        // A listing that cannot be read.
+        let unreadable = |_: i32| None;
+        let source = made_up_source(&lookup, &no_table, &unreadable);
+        assert_eq!(in_session_in(30, &source), None);
+        // Session 1 and a session of 0 or less are none Codex can lead: empty, whatever the
+        // table says, and never asked for.
+        asked.set(0);
+        let blind = made_up_table(&[(ME, sys::Lookup::Unreadable)]);
+        for sid in [1, 0, -3] {
+            for lookup in [&lookup, &blind] {
+                let source = made_up_source(lookup, &no_table, &session);
+                assert_eq!(in_session_in(sid, &source), Some(vec![]), "session {sid}");
+            }
+        }
+        assert_eq!(asked.get(), 0, "a session of 1 or less was listed");
     }
 
     #[test]

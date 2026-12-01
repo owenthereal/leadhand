@@ -2,7 +2,8 @@
 //! through ctypes (Claude Code's sandbox refuses `ps` but allows this).
 //!
 //! - `KERN_PROC_PID` / `KERN_PROC_ALL` give `struct kinfo_proc` records; the start time is
-//!   `kp_proc.p_starttime` as `"<sec>.<usec:06>"`.
+//!   `kp_proc.p_starttime` as `"<sec>.<usec:06>"`. A session's processes are the whole table's,
+//!   each asked `getsid(2)` (rustix; macOS has no `kern.proc.session`).
 //! - `KERN_PROCARGS2` gives a process's initial argv and environment.
 //!
 //! The `unsafe` blocks are the `sysctl(3)` call, whose output is parsed from bytes, and, in
@@ -154,6 +155,47 @@ pub(super) fn all_procs() -> Option<Vec<ProcInfo>> {
     Some(records.iter().map(|r| kinfo(r, 0)).collect())
 }
 
+/// Every process in session `sid`. macOS has no session listing (`kern.proc.session` is no
+/// sysctl node, unlike on the BSDs), so this is the whole table (`all_procs`), each process kept
+/// when `getsid(2)` says it is in `sid` (`members_of`). `getsid` reads the process's session
+/// ID, so a session whose leader has exited is listed too.
+pub(super) fn session_procs(sid: i32) -> Option<Vec<ProcInfo>> {
+    members_of(all_procs()?, sid, &|pid| {
+        let pid = rustix::process::Pid::from_raw(pid).ok_or(rustix::io::Errno::SRCH)?;
+        Ok(rustix::process::getsid(Some(pid))?.as_raw_pid())
+    })
+}
+
+/// The processes of `table` that `getsid` says are in session `sid`. One it says is not there
+/// (`ESRCH`: it has exited since the table was read, a zombie among them) is left out, and so
+/// is pid 0, the kernel, which `getsid` would read as the caller. Any other failure: `None`,
+/// the session cannot be told. A pid reused between the two reads can be kept with the
+/// earlier process's start, which then names no process: a signal needs the start too.
+fn members_of(
+    table: Vec<ProcInfo>,
+    sid: i32,
+    getsid: &dyn Fn(i32) -> rustix::io::Result<i32>,
+) -> Option<Vec<ProcInfo>> {
+    let mut members = Vec::new();
+    for info in table {
+        if info.pid <= 0 {
+            continue;
+        }
+        match getsid(info.pid) {
+            Ok(of) if of == sid => members.push(info),
+            Ok(_) => {}
+            Err(e) if e == rustix::io::Errno::SRCH => {}
+            Err(_) => return None,
+        }
+    }
+    Some(members)
+}
+
+/// macOS has no child subreaper: a process whose parent exits goes to `launchd`.
+pub(super) fn become_subreaper() -> io::Result<()> {
+    Ok(())
+}
+
 /// `procs._darwin_argmax`: `kern.argmax`, the size of `KERN_PROCARGS2`'s value at most.
 fn argmax() -> usize {
     fetch(&mut [CTL_KERN, KERN_ARGMAX], Some(4))
@@ -276,6 +318,40 @@ mod tests {
                 uid: 501
             }
         );
+    }
+
+    #[test]
+    fn a_session_is_what_getsid_says_of_each_process() {
+        let entry = |pid: i32| ProcInfo {
+            pid,
+            ppid: 1,
+            pgid: pid,
+            start: format!("{pid}.000000"),
+            zombie: false,
+            uid: 501,
+        };
+        let table = || vec![entry(0), entry(10), entry(11), entry(12), entry(13)];
+        let says = |pid: i32| match pid {
+            10 | 12 => Ok(50),
+            11 => Ok(60),
+            13 => Err(rustix::io::Errno::SRCH),
+            other => panic!("pid {other} was asked"),
+        };
+        let pids = |found: Option<Vec<ProcInfo>>| {
+            found.map(|found| found.iter().map(|p| p.pid).collect::<Vec<_>>())
+        };
+        assert_eq!(pids(members_of(table(), 50, &says)), Some(vec![10, 12]));
+        assert_eq!(pids(members_of(table(), 60, &says)), Some(vec![11]));
+        assert_eq!(pids(members_of(table(), 70, &says)), Some(vec![]));
+        // Any failure but "no such process": the session cannot be told.
+        let refused = |pid: i32| {
+            if pid == 12 {
+                Err(rustix::io::Errno::PERM)
+            } else {
+                says(pid)
+            }
+        };
+        assert_eq!(pids(members_of(table(), 50, &refused)), None);
     }
 
     #[test]

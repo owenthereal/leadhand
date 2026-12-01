@@ -111,6 +111,29 @@ pub fn all_procs() -> Option<Vec<ProcInfo>> {
     }
 }
 
+/// Every process in session `sid`, read as `all_procs` reads the table: on Linux the
+/// processes whose `/proc/<pid>/stat` has `sid` in field 6, zombies included; on macOS, which
+/// has no session listing, the table's processes that `getsid(2)` says are in `sid` (a zombie
+/// is not). A session whose leader has exited is listed all the same. `None` when the table
+/// cannot be read (with the `testing` build's `LEADHAND_TEST_PROC_TABLE=unreadable`, always);
+/// a session of 0 or less is none: empty.
+pub fn session_procs(sid: i32) -> Option<Vec<ProcInfo>> {
+    if sid <= 0 {
+        Some(Vec::new())
+    } else if crate::testing::proc_table_unreadable() {
+        None
+    } else {
+        platform::session_procs(sid)
+    }
+}
+
+/// Makes this process a child subreaper (Linux's `PR_SET_CHILD_SUBREAPER`): a process below it
+/// whose parent exits is re-parented to it, not to init. Nothing on macOS, which has no such
+/// thing.
+pub fn become_subreaper() -> io::Result<()> {
+    platform::become_subreaper()
+}
+
 /// Whether the process's initial environment holds `entry` (`NAME=value`, matched whole);
 /// `None` when the environment cannot be read (a process that is gone, or another user's).
 pub fn env_has(pid: i32, entry: &[u8]) -> Option<bool> {
@@ -533,6 +556,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_session_listing_holds_its_processes_and_fails_closed() {
+        let me = getpid().as_raw_pid();
+        let ours = getsid(None).unwrap().as_raw_pid();
+        let listed = session_procs(ours).expect("the table reads");
+        assert!(
+            listed.iter().any(|p| p.pid == me && !p.zombie),
+            "this process is not in its own session's listing: {listed:?}"
+        );
+        // A child in a session of its own (this test binary, waiting for its stdin to close)
+        // is listed there, alone, and not in ours.
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["sys::tests::start_child", "--exact", "--test-threads=1"])
+            .env(START_CHILD, "wait")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        detach_session(&mut cmd);
+        let kid = Kid(cmd.spawn().expect("spawn the test binary"));
+        let theirs = session_procs(kid.pid()).expect("the table reads");
+        assert_eq!(
+            theirs.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            [kid.pid()]
+        );
+        let listed = session_procs(ours).expect("the table reads");
+        assert!(!listed.iter().any(|p| p.pid == kid.pid()));
+        // A session that does not exist, and none at all.
+        assert_eq!(session_procs((1 << 22) + 12345), Some(vec![]));
+        assert_eq!(session_procs(0), Some(vec![]));
+        assert_eq!(session_procs(-1), Some(vec![]));
+        // A table that cannot be read (the testing build's hook, in a child: it is the
+        // whole process's) gives no listing at all.
+        #[cfg(feature = "testing")]
+        assert_eq!(
+            start_with(
+                "session",
+                &[
+                    ("LEADHAND_TESTING", "1"),
+                    ("LEADHAND_TEST_PROC_TABLE", "unreadable")
+                ]
+            ),
+            "None"
+        );
+    }
+
+    #[test]
     fn env_has_is_none_for_a_missing_process() {
         assert_eq!(env_has(0, b"A=1"), None);
         assert_eq!(env_has((1 << 22) + 12345, b"A=1"), None);
@@ -584,6 +651,14 @@ pub(crate) mod tests {
                 format!("{before} {after} {flagged}")
             }
             Some("forwarding") => forwarding_verdict(),
+            Some("session") => {
+                let sid = getsid(None).unwrap().as_raw_pid();
+                format!("{:?}", session_procs(sid).map(|found| found.len()))
+            }
+            Some("wait") => {
+                let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+                "waited".into()
+            }
             _ => "unknown".into(),
         };
         println!("verdict: {verdict}");
@@ -592,6 +667,11 @@ pub(crate) mod tests {
 
     /// `start_child`'s verdict on `what`.
     fn start(what: &str) -> String {
+        start_with(what, &[])
+    }
+
+    /// `start`, the child's environment also holding `vars`.
+    fn start_with(what: &str, vars: &[(&str, &str)]) -> String {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
                 "sys::tests::start_child",
@@ -600,6 +680,7 @@ pub(crate) mod tests {
                 "--nocapture",
             ])
             .env(START_CHILD, what)
+            .envs(vars.iter().copied())
             .stdin(Stdio::null())
             .output()
             .unwrap();

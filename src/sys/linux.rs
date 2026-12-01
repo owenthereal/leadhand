@@ -1,5 +1,6 @@
-//! Linux: the process table from `/proc`, read as the Python `procs` module reads it, and this
-//! process's thread count. No `unsafe` here, but in the test-only `end_main_thread_alone`.
+//! Linux: the process table from `/proc`, read as the Python `procs` module reads it, a
+//! session's processes (field 6 of each `stat`), the child-subreaper call, and this process's
+//! thread count. No `unsafe` here, but in the test-only `end_main_thread_alone`.
 //!
 //! The start time is field 22 of `/proc/<pid>/stat` (clock ticks since boot), written
 //! `"ticks:<n>"` as the Python writes it; the owner is the owner of `/proc/<pid>`, as
@@ -71,6 +72,13 @@ const REREADS: usize = 3;
 /// start, the pid is another process's now, and that process is read afresh; when it is not
 /// there, `Missing`. What the listing said is used only for the start both reads agree on.
 fn lookup_seamed(root: &Path, pid: i32, between: &dyn Fn()) -> Lookup {
+    read_seamed(root, pid, between).0
+}
+
+/// `lookup_seamed`, with the `stat` line a `Found` answer was read from (empty with any other
+/// answer), for the fields `ProcInfo` does not keep: the same read, so they are the same
+/// process's.
+fn read_seamed(root: &Path, pid: i32, between: &dyn Fn()) -> (Lookup, Vec<u8>) {
     let dir = root.join(pid.to_string());
     let read = || match fs::read(dir.join("stat")) {
         Ok(raw) => Ok(raw),
@@ -79,28 +87,28 @@ fn lookup_seamed(root: &Path, pid: i32, between: &dyn Fn()) -> Lookup {
     };
     let mut raw = match read() {
         Ok(raw) => raw,
-        Err(answer) => return answer,
+        Err(answer) => return (answer, Vec::new()),
     };
     for _ in 0..REREADS {
         let uid = match fs::metadata(&dir) {
             Ok(meta) => meta.uid(),
-            Err(e) if not_there(&e) => return Lookup::Missing,
-            Err(_) => return Lookup::Unreadable,
+            Err(e) if not_there(&e) => return (Lookup::Missing, Vec::new()),
+            Err(_) => return (Lookup::Unreadable, Vec::new()),
         };
         let Some(mut info) = parse_stat(pid, &raw, uid) else {
-            return Lookup::Unreadable;
+            return (Lookup::Unreadable, Vec::new());
         };
         if !info.zombie {
-            return Lookup::Found(info);
+            return (Lookup::Found(info), raw);
         }
         let threads = threads_in(&dir.join("task"), pid);
         between();
         let again = match read() {
             Ok(again) => again,
-            Err(answer) => return answer,
+            Err(answer) => return (answer, Vec::new()),
         };
         let Some(now) = parse_stat(pid, &again, uid) else {
-            return Lookup::Unreadable;
+            return (Lookup::Unreadable, Vec::new());
         };
         if now.start != info.start {
             raw = again;
@@ -109,12 +117,12 @@ fn lookup_seamed(root: &Path, pid: i32, between: &dyn Fn()) -> Lookup {
         match threads {
             Threads::Live => info.zombie = false,
             Threads::NoneLive => {}
-            Threads::Reaped => return Lookup::Missing,
-            Threads::Unreadable => return Lookup::Unreadable,
+            Threads::Reaped => return (Lookup::Missing, Vec::new()),
+            Threads::Unreadable => return (Lookup::Unreadable, Vec::new()),
         }
-        return Lookup::Found(info);
+        return (Lookup::Found(info), raw);
     }
-    Lookup::Unreadable
+    (Lookup::Unreadable, Vec::new())
 }
 
 /// What the `task` folder of a process whose leader has exited holds.
@@ -167,28 +175,40 @@ fn threads_in(task: &Path, pid: i32) -> Threads {
 }
 
 /// The fields of a `/proc/<pid>/stat` line, `zombie` from the state field alone (`Z` or `X`).
-/// The command name (field 2) may hold spaces and parentheses, so the fields are read after
-/// its last `)`.
 fn parse_stat(pid: i32, raw: &[u8], uid: u32) -> Option<ProcInfo> {
+    let rest = stat_fields(raw)?;
+    let state = rest[0];
+    Some(ProcInfo {
+        pid,
+        ppid: stat_number(rest[1])?,
+        pgid: stat_number(rest[2])?,
+        start: format!("ticks:{}", std::str::from_utf8(rest[19]).ok()?),
+        zombie: state == b"Z" || state == b"X",
+        uid,
+    })
+}
+
+/// The fields of a `/proc/<pid>/stat` line from field 3 (the state) on; `None` when there are
+/// fewer than 20 of them. The command name (field 2) may hold spaces and parentheses, so the
+/// fields are read after its last `)`.
+fn stat_fields(raw: &[u8]) -> Option<Vec<&[u8]>> {
     let close = raw.iter().rposition(|&b| b == b')')?;
     let rest: Vec<&[u8]> = raw
         .get(close + 2..)?
         .split(u8::is_ascii_whitespace)
         .filter(|f| !f.is_empty())
         .collect();
-    if rest.len() < 20 {
-        return None;
-    }
-    let number = |f: &[u8]| std::str::from_utf8(f).ok()?.parse::<i32>().ok();
-    let state = rest[0];
-    Some(ProcInfo {
-        pid,
-        ppid: number(rest[1])?,
-        pgid: number(rest[2])?,
-        start: format!("ticks:{}", std::str::from_utf8(rest[19]).ok()?),
-        zombie: state == b"Z" || state == b"X",
-        uid,
-    })
+    (rest.len() >= 20).then_some(rest)
+}
+
+/// A `stat` field that is a number.
+fn stat_number(field: &[u8]) -> Option<i32> {
+    std::str::from_utf8(field).ok()?.parse::<i32>().ok()
+}
+
+/// The session ID of a `/proc/<pid>/stat` line: field 6.
+fn stat_session(raw: &[u8]) -> Option<i32> {
+    stat_number(stat_fields(raw)?[3])
 }
 
 /// A `/proc/<pid>/stat` line, read as `procs._proc_stat` reads it; the owner, which the line
@@ -208,6 +228,23 @@ pub(super) fn all_procs() -> Option<Vec<ProcInfo>> {
 /// cannot be listed, or any process in it is `Unreadable`: a table with a process it cannot
 /// read could be missing the very process a walk or a sweep is looking for.
 fn all_procs_in(root: &Path) -> Option<Vec<ProcInfo>> {
+    listed_in(root, |_| Some(true))
+}
+
+/// Every process of session `sid` in `/proc`.
+pub(super) fn session_procs(sid: i32) -> Option<Vec<ProcInfo>> {
+    session_procs_in(Path::new(PROC), sid)
+}
+
+/// The processes of the folder `root` (laid out as `/proc`) whose `stat` line has `sid` in
+/// field 6, read as `all_procs_in` reads every process, and `None` when it would be.
+fn session_procs_in(root: &Path, sid: i32) -> Option<Vec<ProcInfo>> {
+    listed_in(root, |raw| Some(stat_session(raw)? == sid))
+}
+
+/// `all_procs_in`, keeping each process that `keep` says of the `stat` line it was read from;
+/// `None` too when `keep` cannot say.
+fn listed_in(root: &Path, keep: impl Fn(&[u8]) -> Option<bool>) -> Option<Vec<ProcInfo>> {
     let mut table = Vec::new();
     for entry in fs::read_dir(root).ok()? {
         let entry = entry.ok()?;
@@ -218,13 +255,25 @@ fn all_procs_in(root: &Path) -> Option<Vec<ProcInfo>> {
         else {
             continue;
         };
-        match lookup_in(root, pid) {
-            Lookup::Found(info) => table.push(info),
-            Lookup::Missing => {}
-            Lookup::Unreadable => return None,
+        match read_seamed(root, pid, &|| {}) {
+            (Lookup::Found(info), raw) => {
+                if keep(&raw)? {
+                    table.push(info);
+                }
+            }
+            (Lookup::Missing, _) => {}
+            (Lookup::Unreadable, _) => return None,
         }
     }
     Some(table)
+}
+
+/// Makes this process a child subreaper: `prctl(PR_SET_CHILD_SUBREAPER, …)` through rustix,
+/// which sets it for any non-zero value (this process's pid is one).
+#[cfg(target_os = "linux")]
+pub(super) fn become_subreaper() -> io::Result<()> {
+    rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
+    Ok(())
 }
 
 /// Whether `/proc/<pid>/environ` holds `entry`; `None` when it cannot be read.
@@ -397,6 +446,14 @@ mod tests {
             String::from_utf8(Self::line(pid, state))
                 .unwrap()
                 .replace(" 98765 ", &format!(" {ticks} "))
+                .into_bytes()
+        }
+
+        /// `raw`, a `line`, with session `sid` in field 6 (`line`'s is 1234).
+        fn in_session(raw: Vec<u8>, sid: i32) -> Vec<u8> {
+            String::from_utf8(raw)
+                .unwrap()
+                .replacen(" 1 1234 1234 ", &format!(" 1 1234 {sid} "), 1)
                 .into_bytes()
         }
 
@@ -636,6 +693,47 @@ mod tests {
         p.stat(15, b"15 (worker) S");
         assert_eq!(all_procs_in(p.root()), None, "an unreadable process");
         assert_eq!(all_procs_in(&p.root().join("none")), None, "no table");
+    }
+
+    #[test]
+    fn a_session_is_read_from_field_6_of_each_stat() {
+        let p = FakeProc::new();
+        let session = |pid: i32, state: char, sid: i32| {
+            p.stat(pid, &FakeProc::in_session(FakeProc::line(pid, state), sid));
+        };
+        session(10, 'S', 50);
+        session(12, 'S', 60);
+        // Exited leaders, read as every process is: one alone (a zombie), one whose second
+        // thread lives (no zombie).
+        p.process(11, 'Z', &[]);
+        session(11, 'Z', 50);
+        p.process(13, 'Z', &[(14, 'S')]);
+        session(13, 'Z', 50);
+        // Another session (`line`'s own), what is no process, and what exited meanwhile.
+        p.stat(15, &FakeProc::line(15, 'S'));
+        fs::create_dir(p.root().join("self")).unwrap();
+        fs::create_dir(p.root().join("16")).unwrap();
+        let members = |sid: i32| {
+            let mut found = session_procs_in(p.root(), sid).expect("a listing");
+            found.sort_by_key(|i| i.pid);
+            found.iter().map(|i| (i.pid, i.zombie)).collect::<Vec<_>>()
+        };
+        assert_eq!(members(50), [(10, false), (11, true), (13, false)]);
+        assert_eq!(members(60), [(12, false)]);
+        assert_eq!(members(1234), [(15, false)]);
+        assert_eq!(members(77), []);
+        // One process that cannot be read, in any session, and no session can be listed.
+        p.stat(17, b"17 (worker) S 1 17 77");
+        assert_eq!(
+            session_procs_in(p.root(), 50),
+            None,
+            "an unreadable process"
+        );
+        assert_eq!(
+            session_procs_in(&p.root().join("none"), 50),
+            None,
+            "no table"
+        );
     }
 
     #[cfg(target_os = "linux")]
