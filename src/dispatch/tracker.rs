@@ -10,7 +10,8 @@
 //! Codex's tree could not read the table (`blind`), or the last tag sweep could not read it or
 //! the protected chains it needed (`unswept`), or the last session sweep could not read it
 //! (`escapes_unread`), or the first empty listing of a followed session still needs a second
-//! (`Session::Emptied`; together, `unconfirmed`). With a dispatch tag, a snapshot also sweeps up
+//! (`Session::Emptied`), or an original's failed fresh proof is still pending
+//! (`session_unproved`; together, `unconfirmed`). With a dispatch tag, a snapshot also sweeps up
 //! every process of this user carrying it, so a process that left Codex's tree before a
 //! snapshot saw it is stopped too (M4); but never one that started before the runner whose tag
 //! it is, nor one on a protected parent chain: the sweeping process's, and in the runner, that
@@ -119,6 +120,10 @@ pub struct Tracker {
     root: Option<i32>,
     /// What this tracker knows of Codex's session (`follow`).
     session: Session,
+    /// An original matched a listing but could not be freshly proved in this session.
+    /// Even before a first successful proof, this stays unconfirmed until a fresh proof or
+    /// two consecutive empty listings. It never authorizes sweeping a listing.
+    session_unproved: bool,
     /// The pids the last snapshot's escape finders (the session sweep, and the walk of the
     /// runner's tree) found outside what was recorded and left out (`screen_with`), sorted:
     /// with the tag sweep's, `procs.json`'s `tag_refused`.
@@ -165,6 +170,7 @@ impl Tracker {
             unswept: false,
             root: None,
             session,
+            session_unproved: false,
             escapes_refused: Vec::new(),
             escapes_unread: false,
         }
@@ -376,22 +382,31 @@ impl Tracker {
     /// while it is known to be Codex's (`follow`); Codex itself among them while it lives.
     /// Nothing once the session is over. A listing that cannot be read sets `escapes_unread`.
     fn sweep_session(&mut self) -> Vec<ProcInfo> {
+        self.sweep_session_with(procs::in_session)
+    }
+
+    /// The session sweep with a completed listing from `list`; all ownership checks are the
+    /// production checks, even when a test supplies a synthetic listing.
+    fn sweep_session_with(
+        &mut self,
+        list: impl FnOnce(i32) -> Option<Vec<ProcInfo>>,
+    ) -> Vec<ProcInfo> {
         let Some(sid) = self.codex.as_ref().map(|c| c.pid) else {
             return Vec::new();
         };
         if self.session == Session::Over {
             return Vec::new();
         }
-        let listing = procs::in_session(sid);
+        let listing = list(sid);
         // Only an owned, unreaped Child pins the number. A loaded tracker's earlier
         // liveness lookup is not proof of membership in this completed listing.
         self.follow_session(listing, self.child.is_some(), |p| {
-            procs::presence(Some(p.pid), Some(&p.start))
+            procs::session_presence(p.pid, &p.start, sid)
         })
     }
 
-    /// Consumes one completed session listing; `current` rechecks an original identity
-    /// after the listing, when this tracker does not own the unreaped child.
+    /// Consumes one completed session listing; `current` rechecks an original's session
+    /// membership and then identity, when this tracker does not own the unreaped child.
     fn follow_session(
         &mut self,
         listing: Option<Vec<ProcInfo>>,
@@ -416,6 +431,8 @@ impl Tracker {
             }
         });
         self.session = now;
+        self.session_unproved =
+            !sweep && now != Session::Over && (self.session_unproved || unproved.get());
         match listing {
             None => {
                 self.escapes_unread = true;
@@ -479,12 +496,14 @@ impl Tracker {
     /// a protected chain it needed (`unswept`), or the last session sweep could not read it, or
     /// could not prove an original identity in it, or the escape finders a chain they needed
     /// (`escapes_unread`), or a followed session's first empty listing still needs confirmation
-    /// (`Session::Emptied`). A stop that ends with this
+    /// (`Session::Emptied`), or an original's failed fresh proof is still pending
+    /// (`session_unproved`). A stop that ends with this
     /// true has not stopped anything it can name, but is not done either.
     pub fn unconfirmed(&self) -> bool {
         self.blind
             || self.unswept
             || self.escapes_unread
+            || self.session_unproved
             || matches!(self.session, Session::Emptied { followed: true })
     }
 
@@ -1794,6 +1813,149 @@ mod tests {
             ),
             (Session::Followed, true)
         );
+    }
+
+    #[test]
+    fn a_loaded_session_requires_current_membership_after_listing() {
+        // Read only our own identity and session. A synthetic listing can contain a stale
+        // row for this still-live process, but it cannot authorize a different session.
+        let me = crate::sys::proc_info(getpid().as_raw_pid()).unwrap();
+        let sid = rustix::process::getsid(None).unwrap().as_raw_pid();
+        let other_sid = if sid == i32::MAX { sid - 1 } else { sid + 1 };
+        let stranger = found(52, "1700000000.000052");
+        for (expected_sid, swept) in [(sid, true), (other_sid, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let codex = found(expected_sid, "unmatched-original-leader");
+            let mut tracker = Tracker::new(tmp.path(), Some(record_of(&codex)), None, None);
+            tracker.add(record_of(&me));
+            let listing = vec![me.clone(), stranger.clone()];
+            let found = tracker.sweep_session_with(|asked| {
+                assert_eq!(asked, expected_sid);
+                Some(listing.clone())
+            });
+            assert_eq!(
+                !found.is_empty(),
+                swept,
+                "a still-live original outside the expected session authorized the listing"
+            );
+            assert_eq!(tracker.unconfirmed(), !swept);
+            if swept {
+                assert_eq!(found, listing);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_first_session_proof_remains_pending_until_two_empty_listings() {
+        let original = found(50, "1700000000.000050");
+        let stranger = found(52, "1700000000.000052");
+        for from_codex in [false, true] {
+            for presence in [Presence::Gone, Presence::Unknown] {
+                for intervening in [
+                    vec![Some(vec![stranger.clone()])],
+                    vec![None],
+                    vec![],
+                    vec![Some(vec![]), None],
+                    vec![Some(vec![]), Some(vec![stranger.clone()])],
+                ] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let codex = from_codex.then(|| record_of(&original));
+                    let mut tracker = Tracker::new(tmp.path(), codex, None, None);
+                    if !from_codex {
+                        tracker.add(record_of(&original));
+                    }
+                    assert!(
+                        tracker
+                            .follow_session(
+                                Some(vec![original.clone(), stranger.clone()]),
+                                false,
+                                |_| presence,
+                            )
+                            .is_empty()
+                    );
+                    assert!(tracker.unconfirmed());
+                    // All recorded identities are now gone. Only pending uncertainty can
+                    // keep a stop open; never look up or signal these synthetic pids.
+                    tracker.codex = None;
+                    tracker.live.clear();
+                    let seen = tracker.seen.clone();
+                    for listing in intervening.iter().cloned().chain([Some(vec![])]) {
+                        tracker.escapes_unread = false; // as at the next snapshot
+                        let found = tracker.follow_session(listing.clone(), false, |_| {
+                            panic!("no original identity remains in this listing")
+                        });
+                        assert!(found.is_empty());
+                        tracker.add_escapes(found);
+                        assert_eq!(tracker.seen, seen, "pending proof added a target");
+                        assert!(
+                            tracker.unconfirmed() && tracker.liveness().any,
+                            "pending proof was lost: {presence:?}, {intervening:?}, {listing:?}"
+                        );
+                        // Checks between snapshots must preserve the same uncertainty.
+                        assert!(tracker.liveness().any);
+                    }
+                    tracker.escapes_unread = false;
+                    assert!(
+                        tracker
+                            .follow_session(Some(vec![]), false, |_| {
+                                panic!("an empty listing has no identity to prove")
+                            })
+                            .is_empty()
+                    );
+                    assert!(!tracker.unconfirmed() && !tracker.liveness().any);
+                    assert_eq!(tracker.session, Session::Over);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pending_first_session_proof_can_be_resolved_by_a_fresh_original() {
+        let original = found(50, "1700000000.000050");
+        let stranger = found(52, "1700000000.000052");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tracker = Tracker::new(tmp.path(), Some(record_of(&original)), None, None);
+        let listing = vec![original.clone(), stranger.clone()];
+        assert!(
+            tracker
+                .follow_session(Some(listing.clone()), false, |_| Presence::Unknown)
+                .is_empty()
+        );
+        for next in [None, Some(vec![]), Some(vec![stranger])] {
+            tracker.escapes_unread = false;
+            assert!(
+                tracker
+                    .follow_session(next, false, |_| panic!("no original matches"))
+                    .is_empty()
+            );
+            assert!(tracker.unconfirmed());
+        }
+        tracker.escapes_unread = false;
+        assert_eq!(
+            tracker.follow_session(Some(listing.clone()), false, |_| Presence::Alive),
+            listing
+        );
+        assert!(!tracker.unconfirmed());
+    }
+
+    #[test]
+    fn a_listing_without_an_original_keeps_the_never_proven_session_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tracker = Tracker::new(tmp.path(), None, None, None);
+        for (listing, unconfirmed) in [
+            (None, true),
+            (Some(vec![found(52, "1700000000.000052")]), false),
+            (Some(vec![]), false),
+        ] {
+            tracker.escapes_unread = false;
+            assert!(
+                tracker
+                    .follow_session(listing, false, |_| panic!("no original matches"))
+                    .is_empty()
+            );
+            assert_eq!(tracker.unconfirmed(), unconfirmed);
+            assert_eq!(tracker.liveness().any, unconfirmed);
+        }
     }
 
     #[test]

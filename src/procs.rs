@@ -48,6 +48,42 @@ pub fn presence(pid: Option<i32>, start: Option<&str>) -> Presence {
     presence_with(pid, start, getpid().as_raw_pid(), &sys::proc_lookup)
 }
 
+/// Whether an original identity still belongs to the expected session after its listing.
+/// Read membership first, then revalidate pid/start: a reused pid cannot use its new
+/// session membership with the original identity's earlier liveness check.
+pub(crate) fn session_presence(pid: i32, start: &str, sid: i32) -> Presence {
+    session_presence_with(
+        pid,
+        start,
+        sid,
+        getpid().as_raw_pid(),
+        &sys::proc_lookup,
+        &|pid| rustix::process::getsid(Some(pid)),
+    )
+}
+
+fn session_presence_with(
+    pid: i32,
+    start: &str,
+    sid: i32,
+    me: i32,
+    lookup: &dyn Fn(i32) -> sys::Lookup,
+    session: &dyn Fn(Pid) -> rustix::io::Result<Pid>,
+) -> Presence {
+    if pid <= 0 || sid <= 1 {
+        return Presence::Gone;
+    }
+    let Some(pid) = Pid::from_raw(pid) else {
+        return Presence::Gone;
+    };
+    match session(pid) {
+        Ok(current) if current.as_raw_pid() == sid => {}
+        Ok(_) | Err(rustix::io::Errno::SRCH) => return Presence::Gone,
+        Err(_) => return Presence::Unknown,
+    }
+    presence_with(Some(pid.as_raw_pid()), Some(start), me, lookup)
+}
+
 /// `presence`, with this process's pid `me` and the table's answers from `lookup`, in this
 /// order (ruling S1-R23):
 /// 1. A missing pid, or one of 0 or less, is `Gone`, whatever the table says: there is no
@@ -758,6 +794,94 @@ pub(crate) mod tests {
             (8, found(8, "s8", true)),
             (9, sys::Lookup::Unreadable),
         ])
+    }
+
+    #[test]
+    fn session_presence_requires_current_membership_and_original_identity() {
+        use rustix::io::Errno;
+        let same = Ok(Pid::from_raw(70).unwrap());
+        for (session, info, want) in [
+            (same, found(7, "s7", false), Presence::Alive),
+            (
+                Ok(Pid::from_raw(71).unwrap()),
+                found(7, "s7", false),
+                Presence::Gone,
+            ),
+            (Err(Errno::SRCH), found(7, "s7", false), Presence::Gone),
+            (Err(Errno::ACCESS), found(7, "s7", false), Presence::Unknown),
+            (Err(Errno::INTR), found(7, "s7", false), Presence::Unknown),
+            (same, sys::Lookup::Missing, Presence::Gone),
+            (same, sys::Lookup::Unreadable, Presence::Unknown),
+            (same, found(7, "reused", false), Presence::Gone),
+            (same, found(7, "s7", true), Presence::Gone),
+        ] {
+            let lookup = made_up_table(&[(7, info.clone())]);
+            assert_eq!(
+                session_presence_with(7, "s7", 70, ME, &lookup, &|pid| {
+                    assert_eq!(pid.as_raw_pid(), 7);
+                    session
+                }),
+                want,
+                "{session:?}, {info:?}"
+            );
+        }
+        let blind = made_up_table(&[(ME, sys::Lookup::Unreadable), (7, found(7, "s7", false))]);
+        assert_eq!(
+            session_presence_with(7, "s7", 70, ME, &blind, &|_| same),
+            Presence::Unknown
+        );
+        for (pid, sid) in [(0, 70), (-1, 70), (7, 0), (7, -1), (7, 1)] {
+            assert_eq!(
+                session_presence_with(
+                    pid,
+                    "s7",
+                    sid,
+                    ME,
+                    &|_| panic!("invalid identity read"),
+                    &|_| panic!("invalid session read")
+                ),
+                Presence::Gone,
+            );
+        }
+    }
+
+    #[test]
+    fn session_presence_reads_membership_before_final_identity() {
+        use std::cell::{Cell, RefCell};
+        for reused in [false, true] {
+            let membership_read = Cell::new(false);
+            let calls = RefCell::new(Vec::new());
+            let answer = session_presence_with(
+                7,
+                "s7",
+                70,
+                ME,
+                &|pid| {
+                    assert!(membership_read.get(), "identity checked before membership");
+                    calls.borrow_mut().push(pid);
+                    match pid {
+                        ME => found(ME, "me", false),
+                        7 => found(7, if reused { "reused" } else { "s7" }, false),
+                        _ => panic!("unexpected lookup {pid}"),
+                    }
+                },
+                &|pid| {
+                    assert_eq!(pid.as_raw_pid(), 7);
+                    assert!(calls.borrow().is_empty());
+                    membership_read.set(true);
+                    Ok(Pid::from_raw(70).unwrap())
+                },
+            );
+            assert_eq!(
+                answer,
+                if reused {
+                    Presence::Gone
+                } else {
+                    Presence::Alive
+                }
+            );
+            assert_eq!(*calls.borrow(), [ME, 7]);
+        }
     }
 
     #[test]

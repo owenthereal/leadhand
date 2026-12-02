@@ -275,7 +275,8 @@ Codex workers and the runner:
     is. The runner observes Codex's exit without reaping it and keeps that owned pid reserved
     through cleanup. A tracker loaded later (a cancel, or the stop of strays after a relaunch)
     must prove each listing from Codex or another recorded process in that listing, matching
-    both pid and start time and rechecked alive after the listing. A previous proof alone
+    both pid and start time. After the listing, its current session membership is checked
+    before revalidating that identity as alive. A previous proof alone
     never authorizes a new listing, even if no empty interval was seen. Once
     two looks in a row find no live process in it, it is never swept again (rulings S1-R30,
     S1-R32: one empty listing alone may have missed a child its last process started while
@@ -283,8 +284,10 @@ Codex workers and the runner:
     observed exit status (ruling S1-R39, superseding S1-R33). A loaded tracker that loses
     proof of a previously followed nonempty session records no new targets and cannot
     confirm a stop until a later listing supplies proof or two empty listings finish it.
-    A recorded identity found in a listing but gone or unreadable at the subsequent check
-    also leaves that snapshot unconfirmed, even when it was the first listing.
+    A recorded identity found in a listing but gone, moved to another session, or unreadable
+    at the subsequent check leaves the stop unconfirmed, even on the first listing. That
+    uncertainty persists through unmatched, unreadable and first-empty listings until fresh
+    proof or two consecutive readable empty listings; it never authorizes new targets.
   - A session listing that cannot be read, or chains these finds need and cannot be read,
     keeps a stop from being confirmed, as for the tag sweep. So does a table that does not
     read leadhand's own process back, for all three finders (the walk, the tag sweep and the
