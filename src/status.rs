@@ -912,7 +912,9 @@ pub fn command(arg: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     if json {
         writeln!(out, "{}", wire::to_output(&s)?)?;
     } else {
-        out.write_all(render_status(&s).to_os_lossy().as_bytes())?;
+        out.write_all(&crate::display::shown_bytes(
+            render_status(&s).to_os_lossy().as_bytes(),
+        ))?;
         out.write_all(b"\n")?;
     }
     out.flush()?;

@@ -461,7 +461,10 @@ pub fn render_report(run_dir: &Path, sessions_dir: &Path) -> Result<PyStr> {
 pub fn write_report(run_dir: &Path, sessions_dir: &Path) -> Result<PathBuf> {
     let path = run_paths(run_dir).report;
     let text = render_report(run_dir, sessions_dir)?;
-    store::write_file_atomic(&path, text.to_os_lossy().as_bytes())?;
+    store::write_file_atomic(
+        &path,
+        &crate::display::shown_bytes(text.to_os_lossy().as_bytes()),
+    )?;
     Ok(path)
 }
 
