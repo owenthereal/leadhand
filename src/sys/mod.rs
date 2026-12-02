@@ -1,23 +1,19 @@
 #![allow(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
-//! The only module with `unsafe` code (spec, decision 5). It holds these things, each unsafe
-//! block with its safety argument and a test:
-//! - the process table: `sysctl` on macOS (`macos.rs`), `/proc` on Linux (`linux.rs`, no
-//!   `unsafe`); never `ps`;
-//! - the steps a child takes before `exec`: `setsid` (`detach_session`) and, in test builds
-//!   only, keeping one descriptor open across `exec` (`pass_fd_to_child`);
-//! - the dispatch runner's start: SIGHUP set to `SIG_IGN` with `signal(2)` (`ignore_sighup`,
-//!   ruling S2-R37), and every inherited descriptor kept from its children
-//!   (`keep_inherited_fds_from_children`, S2-R38);
-//! - the launcher's SIGINT and SIGTERM forwarding handler (`forward_signals`, ruling S2-R40):
-//!   installed and restored with `sigaction(2)`, so the previous dispositions come back as the
-//!   Python restores its handlers; it sends with rustix's `kill_process` and keeps `errno` for
-//!   the code it interrupts;
-//! - the local date a new run directory is named for (`local_date`, `localtime_r(3)`);
-//! - in Linux test builds only, a main thread that ends alone (`end_main_thread_alone`), for
-//!   the test of a zombie leader with a live thread.
+//! The only module with `unsafe` code (spec, decision 5). It holds:
+//! - the macOS process table and session listing (`sysctl`, `getsid`); Linux reads `/proc`
+//!   without `unsafe`; neither runs `ps`;
+//! - signal dispositions and forwarding: SIGHUP ignored, and SIGINT/SIGTERM handlers
+//!   installed and restored with `sigaction`, preserving the interrupted code's errno;
+//! - close-on-exec flags that keep inherited descriptors from children;
+//! - starting a child in a session of its own (`setsid` before `exec`);
+//! - the Linux subreaper call (`PR_SET_CHILD_SUBREAPER`);
+//! - local time (`tzset`, `localtime_r`).
 //!
-//! The safe layer over the process table is `crate::procs`.
+//! Test-only support also covers descriptor inheritance (`pass_fd_to_child`), macOS thread
+//! counting (`proc_pidinfo`), and the Linux zombie-leader fixture (`end_main_thread_alone`).
+//! Every unsafe block has its safety argument and a test. The safe layer over the process
+//! table is `crate::procs`.
 
 use std::io;
 use std::os::fd::RawFd;

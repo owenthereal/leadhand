@@ -19,6 +19,23 @@ number (`S1-R…`) is given. Paths are written generically: `<run>` is a run dir
 the run's worktree, `<repo>` the repository's top level, `<docs_dir>` the configured docs
 folder.
 
+## What `src/sys` holds
+
+`src/sys` is the only source module with `unsafe` code. Its scope is:
+
+- the macOS process table and session listing (`sysctl`, `getsid`); Linux reads `/proc`
+  without `unsafe`, and neither platform runs `ps`;
+- signal dispositions and forwarding: ignoring SIGHUP and installing and restoring the
+  SIGINT/SIGTERM handlers, preserving the interrupted code's errno;
+- close-on-exec flags that keep inherited descriptors from children;
+- starting a child in a session of its own (`setsid` before `exec`);
+- the Linux subreaper call (`PR_SET_CHILD_SUBREAPER`);
+- local time (`tzset`, `localtime_r`).
+
+The calls use `libc` or rustix. Test-only support also covers descriptor inheritance,
+macOS thread counting, and the Linux zombie-leader fixture. Every unsafe block has its
+safety argument and a test; `procs` is the safe layer over the process table.
+
 ## Conventions used throughout
 
 - **JSON files** (`run.json`, `config.json`, `holder.json`, the worker folder's `*.json`) are

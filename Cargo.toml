@@ -18,10 +18,11 @@ sha2 = "0.11.1"
 signal-hook = "0.4.6"
 toml = "1.2.1"
 
-# The macOS process-table calls; and, on both: the runner's SIGHUP set to SIG_IGN and the
-# close-on-exec marking of inherited descriptors (rulings S2-R37, S2-R38), and the launcher's
-# SIGINT/SIGTERM forwarding handler, installed and restored with sigaction, with the errno it
-# keeps (ruling S2-R40).
+# src/sys holds the macOS process table and session listing; signal dispositions and
+# forwarding; close-on-exec flags; starting a child in its own session; the Linux subreaper
+# call; and local time. libc supplies the calls that need it; the rest use rustix.
+# Test-only support also covers descriptor inheritance, macOS thread counting, and the
+# Linux zombie-leader fixture.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2.191"
 
