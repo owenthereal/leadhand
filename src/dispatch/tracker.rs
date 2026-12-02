@@ -1817,18 +1817,26 @@ mod tests {
 
     #[test]
     fn a_loaded_session_requires_current_membership_after_listing() {
-        // Read only our own identity and session. A synthetic listing can contain a stale
-        // row for this still-live process, but it cannot authorize a different session.
-        let me = crate::sys::proc_info(getpid().as_raw_pid()).unwrap();
-        let sid = rustix::process::getsid(None).unwrap().as_raw_pid();
+        // Use a child in its own session: the test runner's session may be protected. A
+        // stale row for this still-live original cannot authorize a different session.
+        let kid = waiting("tracker-session-membership");
+        let sid = pid_of(&kid.0);
+        assert!(sid > 1, "the test session must not be protected");
+        assert_eq!(
+            rustix::process::getsid(Some(Pid::from_child(&kid.0)))
+                .unwrap()
+                .as_raw_pid(),
+            sid
+        );
+        let original = crate::sys::proc_info(sid).unwrap();
         let other_sid = if sid == i32::MAX { sid - 1 } else { sid + 1 };
         let stranger = found(52, "1700000000.000052");
         for (expected_sid, swept) in [(sid, true), (other_sid, false)] {
             let tmp = tempfile::tempdir().unwrap();
             let codex = found(expected_sid, "unmatched-original-leader");
             let mut tracker = Tracker::new(tmp.path(), Some(record_of(&codex)), None, None);
-            tracker.add(record_of(&me));
-            let listing = vec![me.clone(), stranger.clone()];
+            tracker.add(record_of(&original));
+            let listing = vec![original.clone(), stranger.clone()];
             let found = tracker.sweep_session_with(|asked| {
                 assert_eq!(asked, expected_sid);
                 Some(listing.clone())
@@ -1836,7 +1844,7 @@ mod tests {
             assert_eq!(
                 !found.is_empty(),
                 swept,
-                "a still-live original outside the expected session authorized the listing"
+                "expected session {expected_sid}, original's current session {sid}"
             );
             assert_eq!(tracker.unconfirmed(), !swept);
             if swept {
