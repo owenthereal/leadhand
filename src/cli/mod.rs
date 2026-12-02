@@ -344,7 +344,13 @@ pub fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(e) => {
             // Help goes to stdout with exit 0; a usage error to stderr with exit 2.
-            let _ = e.print();
+            let text = e.to_string();
+            let text = crate::display::shown(&text);
+            if e.use_stderr() {
+                let _ = std::io::stderr().write_all(text.as_bytes());
+            } else {
+                let _ = std::io::stdout().write_all(text.as_bytes());
+            }
             return ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2));
         }
     };
@@ -454,7 +460,7 @@ fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
 /// on `err`, then the fixing command, if any, alone as the last line.
 fn report(e: &Error, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
     if e.exit == EXIT_STILL_RUNNING {
-        let _ = writeln!(out, "{}", e.message);
+        let _ = writeln!(out, "{}", crate::display::shown(&e.message));
         ExitCode::from(e.exit)
     } else {
         human::fail_with_fix(e.clone(), err)
@@ -494,7 +500,7 @@ fn check(deck_arg: &OsStr, repo_arg: &OsStr, json: bool) -> Result<ExitCode> {
     human::print_or_json(&check_text(&report), &report, json)?;
     if let (false, Some(fix)) = (json, &report.fix) {
         let mut err = std::io::stderr().lock();
-        writeln!(err, "{}", fix.shown())?;
+        writeln!(err, "{}", crate::display::shown(&fix.shown()))?;
         err.flush()?;
     }
     Ok(if report.ok {
@@ -551,7 +557,11 @@ fn check_report(found: std::result::Result<(usize, Vec<deck::Problem>), Failure>
 fn check_text(report: &CheckReport) -> String {
     let mut text = String::new();
     for p in &report.problems {
-        text += &format!("{}: {}\n", p.level, p.message.shown());
+        text += &format!(
+            "{}: {}\n",
+            p.level,
+            crate::display::shown(&p.message.shown())
+        );
     }
     if let (true, Some(cards)) = (report.ok, report.cards) {
         text += &format!("ok: {cards} cards\n");
@@ -621,7 +631,7 @@ fn route(args: RouteArgs) -> Result<ExitCode> {
         Ok(res) => res,
         Err(crate::route::RouteError::LadderExhausted(m)) => {
             let mut err = std::io::stderr().lock();
-            writeln!(err, "ladder exhausted: {m}")?;
+            writeln!(err, "ladder exhausted: {}", crate::display::shown(&m))?;
             err.flush()?;
             return Ok(ExitCode::FAILURE);
         }
@@ -634,7 +644,7 @@ fn route(args: RouteArgs) -> Result<ExitCode> {
         text.push('\n');
     }
     let mut out = std::io::stdout().lock();
-    out.write_all(text.as_bytes())?;
+    out.write_all(crate::display::shown(&text).as_bytes())?;
     out.flush()?;
     Ok(ExitCode::SUCCESS)
 }
@@ -1146,6 +1156,26 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    #[test]
+    fn display_check_lines_escape_deck_text() {
+        let report = check_report(Err(Failure::msg("deck \x1b[31m\u{202e}")));
+        crate::display::tests::assert_safe(check_text(&report).as_bytes());
+        let json = crate::wire::to_output(&report).unwrap();
+        assert!(json.contains(r"\u001b[31m\u202e"));
+    }
+
+    #[test]
+    fn display_still_running_line_escapes_worker_text() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let _ = report(
+            &Error::still_running("worker \x1b[31m\u{202e}"),
+            &mut out,
+            &mut err,
+        );
+        crate::display::tests::assert_safe(&out);
+        assert!(err.is_empty());
     }
 
     #[test]

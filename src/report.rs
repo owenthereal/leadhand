@@ -454,7 +454,7 @@ pub fn render_report(run_dir: &Path, sessions_dir: &Path) -> Result<PyStr> {
     }
     let mut text = text.strip_ascii(b"\n", false);
     text.push_str("\n");
-    Ok(text)
+    Ok(crate::display::shown_py(&text))
 }
 
 /// Writes `report.md` atomically and returns its path (`report.write_report`).
@@ -490,7 +490,7 @@ pub fn command(arg: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         };
         writeln!(out, "{}", wire::to_output(&written)?)?;
     } else {
-        out.write_all(path.as_os_str().as_bytes())?;
+        out.write_all(&crate::display::shown_bytes(path.as_os_str().as_bytes()))?;
         out.write_all(b"\n")?;
     }
     out.flush()?;
@@ -524,6 +524,13 @@ mod tests {
 
     fn texts(lines: Vec<PyStr>) -> Vec<String> {
         lines.iter().map(|l| l.lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn display_report_file_escapes_worker_text() {
+        let (dir, _) = snap_with(&[r#""kind":"ruling","card":1,"text":"worker \u001b[31m\u202e""#]);
+        let path = write_report(dir.path(), &dir.path().join("sessions")).unwrap();
+        crate::display::tests::assert_safe(&fs::read(path).unwrap());
     }
 
     #[test]

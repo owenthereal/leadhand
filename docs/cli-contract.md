@@ -98,6 +98,17 @@ Hidden forms that work today, and so are contract:
 
 ## 2. Output
 
+Text a person reads uses visible escapes for C0 controls except newline and tab
+(`\x00` through `\x1f`), DEL (`\x7f`), C1 controls (`\u{80}` through `\u{9f}`),
+and bidirectional overrides U+202A–U+202E and U+2066–U+2069 (`\u{202e}`, for example).
+Hex digits are lowercase. Printable text, newline, tab and carried lone surrogates stay
+unchanged. This covers status and check text, error lines and fixes, dispatch and
+stop-dispatch replies, generated report.md, handoff.md and runs.md, and other human text
+such as route reasons and launch diagnostics. Raw worker evidence and machine inputs keep
+their bytes. JSON uses its existing ASCII JSON escapes instead; re-emitted stored events
+also print only printable ASCII, preserving payload spellings, field order, duplicate keys
+and existing surrogate escapes while normalizing JSON whitespace.
+
 ### JSON that `next` and `record` print
 
 Both print one line of ASCII JSON on stdout and exit 0.

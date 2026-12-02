@@ -117,7 +117,7 @@ pub fn launch_line_command(
         };
         writeln!(out, "{}", wire::to_output(&value)?)?;
     } else {
-        out.write_all(line.as_bytes())?;
+        out.write_all(&crate::display::shown_bytes(line.as_bytes()))?;
         out.write_all(b"\n")?;
     }
     out.flush()?;
@@ -326,7 +326,7 @@ pub fn run(run_dir: &Path, plugin_dir: Option<&Path>, print_mode: bool) -> Resul
         Ok(lock) => lock,
         Err(e) if e.exit == EXIT_REFUSED => {
             let mut err = std::io::stderr().lock();
-            writeln!(err, "{}", e.message)?;
+            writeln!(err, "{}", crate::display::shown(&e.message))?;
             err.flush()?;
             return Ok(EXIT_REFUSED);
         }
@@ -422,7 +422,7 @@ fn launch_owned(
 /// Prints a refusal `workspace::fix_refusal` made, and gives exit 1.
 fn refuse(text: &[u8]) -> Result<u8> {
     let mut err = std::io::stderr().lock();
-    err.write_all(text)?;
+    err.write_all(&crate::display::shown_bytes(text))?;
     err.flush()?;
     Ok(1)
 }
@@ -463,7 +463,7 @@ fn warn(cli: &Path) -> Result<()> {
         text.extend_from_slice(SPACES_WARNING[1].as_bytes());
     }
     let mut err = std::io::stderr().lock();
-    err.write_all(&text)?;
+    err.write_all(&crate::display::shown_bytes(&text))?;
     err.flush()?;
     Ok(())
 }

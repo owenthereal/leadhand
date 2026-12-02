@@ -255,13 +255,13 @@ pub fn unpark_command(
     print_line(OsStr::new(&message), &report, json)
 }
 
-/// Prints `text` as one line, its bytes kept, or with `json`, `value` as one JSON object.
+/// Prints `text` as one line with visible control escapes, or `value` as ASCII JSON.
 fn print_line<T: Serialize>(text: &OsStr, value: &T, json: bool) -> Result<ExitCode> {
     let mut out = std::io::stdout().lock();
     if json {
         writeln!(out, "{}", wire::to_output(value)?)?;
     } else {
-        out.write_all(text.as_encoded_bytes())?;
+        out.write_all(&crate::display::shown_bytes(text.as_encoded_bytes()))?;
         out.write_all(b"\n")?;
     }
     out.flush()?;

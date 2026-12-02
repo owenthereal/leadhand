@@ -121,7 +121,10 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
     let signals = Signals::new([SIGTERM]).map_err(signal_error)?;
     let exits = Signals::new([SIGCHLD]).map_err(signal_error)?;
     let Some(lock) = take_runner_lock(wd)? else {
-        eprintln!("leadhand: another runner owns {}", wd.display());
+        eprintln!(
+            "leadhand: another runner owns {}",
+            crate::display::shown(&wd.display().to_string())
+        );
         return Ok(3);
     };
     // Held until this process exits, as the Python keeps its descriptor.

@@ -804,7 +804,7 @@ pub fn render_status(s: &Status) -> PyStr {
         }
         out.push(line);
     }
-    out
+    crate::display::shown_py(&out)
 }
 
 /// Rewrites `status.json` atomically (`status.write_status`). The Codex meter is read on the
@@ -856,7 +856,11 @@ fn checkpoint_to(run_dir: &Path, sessions_dir: &Path, warnings: &mut dyn Write) 
         return;
     }
     if let Err(e) = write_status(run_dir, sessions_dir) {
-        let _ = writeln!(warnings, "leadhand: could not write status.json: {e}");
+        let _ = writeln!(
+            warnings,
+            "leadhand: could not write status.json: {}",
+            crate::display::shown(&e.to_string())
+        );
     }
 }
 
@@ -937,6 +941,20 @@ mod tests {
             );
         }
         fs::write(root.join("events.jsonl"), text).unwrap();
+    }
+
+    #[test]
+    fn display_status_escapes_worker_and_deck_text() {
+        let dir = run_dir();
+        let mut s = build_status(
+            &load(dir.path()),
+            &dir.path().join("sessions"),
+            Some(Meter::default()),
+        )
+        .unwrap();
+        s.attention.push("worker \x1b[31m\u{202e}".into());
+        crate::display::tests::assert_safe(render_status(&s).to_os_lossy().as_bytes());
+        assert!(wire::to_output(&s).unwrap().contains(r"\u001b[31m\u202e"));
     }
 
     #[test]

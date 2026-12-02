@@ -489,7 +489,7 @@ pub enum RecordOutput {
     /// The event it appended.
     Event(Box<Event>),
     /// A repeated `started` for the same worker, or a `result` for a dispatch already
-    /// recorded: the event already there, exactly as it was read.
+    /// recorded: the event already there, with its raw payload kept.
     Existing(RawLine),
     /// A Codex dispatch whose runner is still running: nothing is recorded, and the `wait`
     /// lets `next` and the timer pick up its result when it lands.
@@ -501,7 +501,7 @@ impl RecordOutput {
     pub fn to_output(&self) -> Result<String> {
         match self {
             RecordOutput::Event(e) => wire::to_output(e),
-            RecordOutput::Existing(raw) => Ok(spaced(raw.get())),
+            RecordOutput::Existing(raw) => wire::raw_to_output(raw),
             RecordOutput::Action(a) => wire::to_output(a),
         }
     }
@@ -551,6 +551,43 @@ mod tests {
 
     /// The reference fixture of the tests here.
     const FIXTURE: &str = "engine.json";
+
+    #[test]
+    fn display_stored_event_normalizes_whitespace_without_changing_payloads() {
+        let input = "{\t\"kind\" : \"ruling\", \"text\":\"😀\",\"number\":1e-05,\"number\":2,\"surrogate\":\"\\ud800\",\"escape\":\"\\u202E\"}";
+        let raw = serde_json::value::RawValue::from_string(input.into()).unwrap();
+        let output = RecordOutput::Existing(raw).to_output().unwrap();
+        assert_eq!(
+            output,
+            r#"{"kind": "ruling", "text": "\ud83d\ude00", "number": 1e-05, "number": 2, "surrogate": "\ud800", "escape": "\u202E"}"#
+        );
+    }
+
+    #[test]
+    fn display_stored_event_ascii_compatibility() {
+        let input = r#"{"kind":"ruling","text":"a, b: \"c\" \\ x","n":1e-05,"surrogate":"\ud800"}"#;
+        let raw = serde_json::value::RawValue::from_string(input.into()).unwrap();
+        assert_eq!(
+            RecordOutput::Existing(raw).to_output().unwrap(),
+            spaced(input)
+        );
+    }
+
+    #[test]
+    fn display_stored_event_is_printable_ascii_json() {
+        let raw = serde_json::value::RawValue::from_string(
+            "{\"kind\":\"ruling\",\"text\":\"\\u001b\u{202e}✓\u{7f}\",\"nested\":[{\"é\":\"\u{85}\"}],\"surrogate\":\"\\ud800\",\"n\":1e-05,\"n\":2}".into()
+        ).unwrap();
+        let output = RecordOutput::Existing(raw).to_output().unwrap();
+        assert!(
+            output.bytes().all(|b| (0x20..0x7f).contains(&b)),
+            "{output:?}"
+        );
+        assert!(output.contains(r"\u001b\u202e\u2713\u007f"));
+        assert!(output.contains(r#""nested": [{"\u00e9": "\u0085"}]"#));
+        assert!(output.contains(r#""surrogate": "\ud800""#));
+        assert!(output.contains(r#""n": 1e-05, "n": 2"#));
+    }
 
     #[test]
     fn deadlines_are_written_and_read_as_the_python_does() {

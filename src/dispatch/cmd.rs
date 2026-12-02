@@ -404,8 +404,11 @@ fn reap(mine: &mut Option<Child>) {
 /// What `dispatch` and `stop-dispatch` print: the reply's first 15 lines (or its status, what
 /// blocked it and why it stopped, when it has none), then `session: <thread ID or none>`.
 pub fn reply_lines(result: &DispatchResult) -> Vec<String> {
-    let reply = result.reply.lossy();
-    let mut lines: Vec<String> = py_splitlines(py_strip(&reply))
+    reply_lines_from(result, &result.reply.lossy())
+}
+
+fn reply_lines_from(result: &DispatchResult, reply: &str) -> Vec<String> {
+    let mut lines: Vec<String> = py_splitlines(py_strip(reply))
         .into_iter()
         .map(|l| l.trim_end_matches(py_isspace).to_string())
         .collect();
@@ -422,14 +425,19 @@ pub fn reply_lines(result: &DispatchResult) -> Vec<String> {
 
 fn print_result(result: &DispatchResult) -> Result<ExitCode> {
     let mut out = std::io::stdout().lock();
+    print_result_to(result, &mut out)
+}
+
+fn print_result_to(result: &DispatchResult, out: &mut dyn Write) -> Result<ExitCode> {
     let session = result.session_id.as_deref().filter(|s| !s.is_empty());
     let mut text = String::new();
-    for line in reply_lines(result) {
+    let reply = result.reply.lossy();
+    for line in reply_lines_from(result, &crate::display::shown(&reply)) {
         text.push_str(&line);
         text.push('\n');
     }
     text.push_str(&format!("session: {}\n", session.unwrap_or("none")));
-    out.write_all(text.as_bytes())
+    out.write_all(crate::display::shown(&text).as_bytes())
         .and_then(|()| out.flush())
         .map_err(|e| Error::msg(e.to_string()))?;
     Ok(ExitCode::SUCCESS)
@@ -531,7 +539,11 @@ pub fn runner_command(worker_dir: &OsStr, caller: &Result<Caller>) -> Result<Exi
     let wd = match runner_worker(caller, Path::new(worker_dir)) {
         Ok((wd, _)) => wd,
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "leadhand: {}", e.message);
+            let _ = writeln!(
+                std::io::stderr(),
+                "leadhand: {}",
+                crate::display::shown(&e.message)
+            );
             return Ok(ExitCode::from(1));
         }
     };
@@ -542,6 +554,44 @@ pub fn runner_command(worker_dir: &OsStr, caller: &Result<Caller>) -> Result<Exi
 mod tests {
     use super::*;
     use crate::dispatch::{BlockedBy, Status};
+
+    #[test]
+    fn display_engine_reply_compatibility_keeps_worker_source_text() {
+        let reply = "reply \x1b[31m\u{202e}";
+        assert_eq!(reply_lines(&result(reply)), [reply]);
+    }
+
+    #[test]
+    fn display_dispatch_reply_writer_escapes_worker_text() {
+        let mut out = Vec::new();
+        let _ = print_result_to(&result("reply \x1b[31m\u{202e}"), &mut out).unwrap();
+        crate::display::tests::assert_safe(&out);
+    }
+
+    #[test]
+    fn display_stop_dispatch_reply_writer_escapes_session_text() {
+        let mut result = result("reply \x1b[31m\u{202e}");
+        result.session_id = Some("thread \x1b[31m\u{202e}".into());
+        let mut out = Vec::new();
+        let _ = print_result_to(&result, &mut out).unwrap();
+        crate::display::tests::assert_safe(&out);
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains(r"session: thread \x1b[31m\u{202e}")
+        );
+    }
+
+    #[test]
+    fn display_reply_controls_survive_line_splitting() {
+        let mut out = Vec::new();
+        let _ = print_result_to(&result("reply\r\u{85}\x1b\u{202e}"), &mut out).unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains(r"reply\x0d\u{85}\x1b\u{202e}")
+        );
+    }
 
     // CATALOG: test_test_hooks::ForegroundWait::test_default_is_540_seconds
     #[test]
