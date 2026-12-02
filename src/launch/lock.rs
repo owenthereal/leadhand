@@ -271,9 +271,17 @@ impl RunLock {
         &self.paths.holder
     }
 
-    /// Unlocks and closes (`release`). No other process holds the open file description, so
-    /// this is the launcher letting the run go, whether or not its supervisor still runs.
+    /// Unlocks and closes (`release`), whether or not its supervisor still runs.
+    /// Dropping the lock releases it as well.
     pub fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // A close-on-exec descriptor can still be duplicated briefly between fork and exec.
+        // Explicitly unlock so a duplicate cannot keep the run held.
         let _ = flock(&self.file, FlockOperation::Unlock);
     }
 }
@@ -363,6 +371,18 @@ mod tests {
         assert!(refused.message.contains(" since "), "{refused}");
         std::fs::remove_file(&paths.holder).unwrap();
         RunLock::acquire(&paths, &id).unwrap().release();
+    }
+
+    #[test]
+    fn dropping_the_lock_unlocks_its_open_file_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = run_paths(dir.path());
+        let lock = RunLock::acquire(&paths, &PyStr::from("abc123")).unwrap();
+        let duplicate = lock.file.try_clone().unwrap();
+        drop(lock);
+        let file = open_lock_file(&paths.lock).unwrap();
+        flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+        drop(duplicate);
     }
 
     /// 32 lowercase hex digits.
