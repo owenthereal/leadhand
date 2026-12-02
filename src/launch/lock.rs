@@ -5,6 +5,7 @@
 //! A launch is refused while another process holds the flock, and while `holder.json` names
 //! a supervisor whose pid still has its recorded start time, which outlives a launcher that
 //! was killed, or one the process table cannot tell about (`Presence::Unknown`).
+//! An existing malformed holder also refuses a launch; only an absent file is no record.
 //! `holder.json` is checked before `run.lock` is opened (so a refusal creates nothing) and
 //! again once the flock is held (the authoritative check). The flock is the Python's, on the
 //! same file, so a Rust and a Python launcher exclude each other.
@@ -47,6 +48,23 @@ pub struct RunLock {
 /// or not an object; any other I/O error is an error.
 pub fn read_holder(paths: &RunPaths) -> Result<Holder> {
     Ok(read_json_object(&paths.holder)?.unwrap_or_default())
+}
+
+/// The holder used to decide whether a new launch may acquire the run. An absent file is
+/// allowed; an existing file that is not a UTF-8 JSON object is a refusal, never absence.
+/// Descriptive callers retain `read_holder`'s historical fallback.
+fn read_holder_for_acquire(paths: &RunPaths) -> Result<Holder> {
+    let bytes = match std::fs::read(&paths.holder) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Holder::default()),
+        Err(e) => return Err(Error::io(&paths.holder, e)),
+    };
+    serde_json::from_slice(&bytes).map_err(|_| {
+        Error::refused(format!(
+            "cannot determine run ownership: {} is not a valid JSON object",
+            paths.holder.display()
+        ))
+    })
 }
 
 /// `holder`'s `supervisor_pid`, an integer (not a boolean) that is a pid.
@@ -177,11 +195,21 @@ impl RunLock {
     /// counts as running. The refusal's message is printed as it is, with no `error:` in
     /// front. The launch's nonce is made first, so a failure to make it changes nothing.
     pub fn acquire(paths: &RunPaths, run_id: &PyStr) -> Result<RunLock> {
+        Self::acquire_with(paths, run_id, || read_holder_for_acquire(paths))
+    }
+
+    /// Both ownership checks use the same reader, including the authoritative check with
+    /// the flock held. The reader is supplied so tests can change the file between them.
+    fn acquire_with(
+        paths: &RunPaths,
+        run_id: &PyStr,
+        mut read: impl FnMut() -> Result<Holder>,
+    ) -> Result<RunLock> {
         let refuse = |holder: &Holder, supervisor: Presence| {
             Error::refused(ownership_message(holder, run_id, supervisor))
         };
         let launch = random_hex(LAUNCH_BYTES)?;
-        let holder = read_holder(paths)?;
+        let holder = read()?;
         let supervisor = supervisor_presence(&holder);
         if supervisor != Presence::Gone {
             return Err(refuse(&holder, supervisor));
@@ -192,7 +220,7 @@ impl RunLock {
             // EAGAIN is EWOULDBLOCK on both platforms.
             Err(Errno::WOULDBLOCK | Errno::ACCESS) => {
                 drop(file);
-                let holder = read_holder(paths)?;
+                let holder = read()?;
                 return Err(refuse(&holder, supervisor_presence(&holder)));
             }
             Err(e) => return Err(Error::io(&paths.lock, e.into())),
@@ -203,7 +231,7 @@ impl RunLock {
             run_id: run_id.clone(),
             launch,
         };
-        let holder = read_holder(paths)?;
+        let holder = read()?;
         let supervisor = supervisor_presence(&holder);
         if supervisor != Presence::Gone {
             lock.release();
@@ -364,6 +392,31 @@ mod tests {
             launches.push(launch);
         }
         assert_ne!(launches[0], launches[1]);
+    }
+
+    #[test]
+    fn a_holder_corrupted_between_the_two_acquisition_checks_is_refused() {
+        for bytes in [b"{\"supervisor_pid\":".as_slice(), b"[]", b"\xff"] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = run_paths(dir.path());
+            std::fs::write(&paths.holder, "{}").unwrap();
+            let mut reads = 0;
+            let result = RunLock::acquire_with(&paths, &PyStr::from("r1"), || {
+                reads += 1;
+                if reads == 2 {
+                    std::fs::write(&paths.holder, bytes).unwrap();
+                }
+                read_holder_for_acquire(&paths)
+            });
+            let error = result.unwrap_err();
+            assert_eq!(error.exit, 3);
+            assert_eq!(reads, 2);
+            assert_eq!(std::fs::read(&paths.holder).unwrap(), bytes);
+            let file = open_lock_file(&paths.lock).unwrap();
+            flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+            // Public descriptive callers retain their historical empty-object fallback.
+            assert!(read_holder(&paths).unwrap().0.is_empty());
+        }
     }
 
     #[test]

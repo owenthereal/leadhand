@@ -272,16 +272,19 @@ Codex workers and the runner:
     under it.
   - The session's number is safe to sweep only while it is still Codex's session: the system
     gives it to no other process or session while any process is in Codex's, but can once none
-    is. So the runner always sweeps it (Codex is its own child); a tracker loaded later (a
-    cancel, or the stop of strays after a relaunch) sweeps it only after seeing Codex alive,
-    or when the session holds a process it recorded (alive, by pid and start time); and once
+    is. The runner observes Codex's exit without reaping it and keeps that owned pid reserved
+    through cleanup. A tracker loaded later (a cancel, or the stop of strays after a relaunch)
+    must prove each listing from Codex or another recorded process in that listing, matching
+    both pid and start time and rechecked alive after the listing. A previous proof alone
+    never authorizes a new listing, even if no empty interval was seen. Once
     two looks in a row find no live process in it, it is never swept again (rulings S1-R30,
     S1-R32: one empty listing alone may have missed a child its last process started while
-    the listing was read). One window is left (ruling S1-R33): once Codex has been reaped
-    (the runner reaps it when it first sees the exit), the session is known to be Codex's
-    only from one look to the next, so a session that empties between two snapshots, and
-    whose number is handed to a new session leader within that interval, would be swept.
-    That needs the pids to wrap around within the interval.
+    the listing was read). The runner reaps its child once cleanup ends, preserving the
+    observed exit status (ruling S1-R39, superseding S1-R33). A loaded tracker that loses
+    proof of a previously followed nonempty session records no new targets and cannot
+    confirm a stop until a later listing supplies proof or two empty listings finish it.
+    A recorded identity found in a listing but gone or unreadable at the subsequent check
+    also leaves that snapshot unconfirmed, even when it was the first listing.
   - A session listing that cannot be read, or chains these finds need and cannot be read,
     keeps a stop from being confirmed, as for the tag sweep. So does a table that does not
     read leadhand's own process back, for all three finders (the walk, the tag sweep and the
@@ -482,9 +485,8 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   worker's behalf (`launchd`, `systemd`, a daemon it asks to), which is in none of Codex's
   tree, session or environment. And a dispatch whose runner died, and whose Codex then
   exited before anything looked, leaves the rest of Codex's session to nobody (ruling
-  S1-R30); the other way round, after Codex has been reaped a session that empties between
-  two snapshots, and whose number goes to a new session leader within that interval, would
-  be swept, which needs the pids to wrap around within the interval (ruling S1-R33). A tagged
+  S1-R30). A loaded tracker also leaves newly discovered members alone whenever no original
+  recorded identity proves that listing is still Codex's session (S1-R39). A tagged
   process, or one the session sweep or the walk below the runner finds, can also outlive
   "stopped" when the sweep's refusals leave it out (`tag_refused`): one that started before
   the runner and later `exec`s with the tag; one that started after a

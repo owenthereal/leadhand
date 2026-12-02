@@ -210,10 +210,9 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
         .for_runner(record.runner.start.clone())
         .walking_from(getpid().as_raw_pid());
     let (finish, fault) = watch(wd, &req, &mut tracker, &term, signals, exits)?;
-    // `proc.wait()`: Codex is reaped once everything is gone.
-    let codex_exit = finish
-        .codex_exit
-        .or_else(|| tracker.wait().map(return_code));
+    // Release the owned pid only after cleanup, even when watch already observed the exit.
+    let reaped_exit = tracker.wait().map(return_code);
+    let codex_exit = finish.codex_exit.or(reaped_exit);
     let deadline = match finish.stopped_for {
         Some(StopReason::Cancelled) => cancel_deadline(wd)?,
         _ => None,
@@ -1095,6 +1094,20 @@ mod tests {
                 1
             }
         };
+        if code == 0
+            && let Some(codex) = recorded(Path::new(&wd), "codex")
+        {
+            // A completed runner has reaped even an exit already delivered to its state
+            // machine. Check before this fixture exits and its parent could reap for it.
+            use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+            assert!(matches!(
+                waitid(
+                    WaitId::Pid(Pid::from_raw(codex.pid).unwrap()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG
+                ),
+                Err(rustix::io::Errno::CHILD)
+            ));
+        }
         std::process::exit(code);
     }
 

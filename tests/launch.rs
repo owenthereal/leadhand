@@ -634,6 +634,31 @@ mod ownership {
         assert_eq!(w.starts().len(), 2);
     }
 
+    #[test]
+    fn test_a_corrupted_holder_refuses_relaunch_after_the_launcher_exits() {
+        let mut w = World::new();
+        let launcher = w.launcher_with(None, "60", &[]);
+        let sup = w.wait_supervisor(1, Some(&launcher.proc));
+        launcher.proc.kill();
+        launcher.wait(WAIT);
+        assert!(lockable(&w.paths.lock));
+        for bytes in [b"{\"supervisor_pid\":".as_slice(), b"[]", b"\xff"] {
+            std::fs::write(&w.paths.holder, bytes).unwrap();
+            let r = w.run(&[]);
+            assert_eq!(r.code, 3, "{r}");
+            assert!(r.stderr_text().contains("holder.json"), "{r}");
+            assert_eq!(std::fs::read(&w.paths.holder).unwrap(), bytes);
+            assert_eq!(w.starts().len(), 1);
+            assert!(World::alive(&sup), "the original supervisor died");
+        }
+        // Truly absent data keeps the existing unrecorded-session behavior.
+        std::fs::remove_file(&w.paths.holder).unwrap();
+        assert_eq!(w.run(&[]).code, 0);
+        assert!(World::alive(&sup));
+        kill_process(Pid::from_raw(sup.pid).unwrap(), Signal::TERM).unwrap();
+        w.wait_gone(&sup);
+    }
+
     /// A `claude` the launcher started but never recorded does not hold back a relaunch
     /// (spec 1.10: the launcher killed just after `claude` starts, before holder.json names
     /// it). Here the launcher is killed and holder.json is left naming an earlier launch's

@@ -126,8 +126,9 @@ impl ExitReason {
 /// A process as the worker folder records it (`runner.json`, `procs.json`) and `result.json`
 /// lists it. Codex's own record may have no start time (`null`) in a folder an older runner
 /// wrote, when it could not be read at launch; this runner stops a Codex whose start time it
-/// cannot read instead (`shell::launch`). A record with no start time is gone
-/// (`procs::presence`). Everything leadhand records has a group; a record read without one (a hand-written
+/// cannot read instead (`shell::launch`). A record with no start time is gone when the
+/// process-table self-check succeeds, and Unknown when it fails (`procs::presence`).
+/// Everything leadhand records has a group; a record read without one (a hand-written
 /// or foreign file) is still judged by its pid and start time, and its group is never signalled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoppedProc {

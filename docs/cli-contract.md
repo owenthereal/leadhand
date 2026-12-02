@@ -632,6 +632,9 @@ existed a Rust process and a Python process excluded each other.
 - `run` refuses while holder.json names a supervisor whose pid and start time still match
   (or one the process table cannot tell about), before and after taking the lock. So a
   supervisor that outlives a killed launcher still keeps the run.
+- Both checks also refuse an existing holder.json that is invalid UTF-8, invalid JSON or
+  not an object, preserving its bytes for diagnosis. A genuinely absent file, or a valid
+  older object naming no live supervisor, retains the existing relaunch behavior.
 - holder.json's `launch` is a nonce the launcher makes at each launch (16 random bytes, as
   32 lowercase hex digits) and writes with the supervisor's pid and start time.
 

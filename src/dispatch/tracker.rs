@@ -21,12 +21,14 @@
 //! its own tree (`walking_from`), where Linux re-parents what leaves Codex's.
 
 use std::collections::VecDeque;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
 use std::thread;
 use std::time::Instant;
 
-use rustix::process::getpid;
+use rustix::io::Errno;
+use rustix::process::{Pid, WaitId, WaitIdOptions, getpid, waitid};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 
@@ -121,21 +123,19 @@ pub struct Tracker {
     /// runner's tree) found outside what was recorded and left out (`screen_with`), sorted:
     /// with the tag sweep's, `procs.json`'s `tag_refused`.
     escapes_refused: Vec<i32>,
-    /// Whether the last snapshot's session sweep could not read the process table, or the
-    /// escape finders could not read the protected chains they needed: what is left in Codex's
-    /// session, or what left its tree, is not known to be stopped. Each snapshot sets it
-    /// afresh.
+    /// Whether the last snapshot's session sweep could not read the process table or prove
+    /// an original identity in it, or the escape finders could not read the protected
+    /// chains they needed: what is left in Codex's session, or what left its tree, is not
+    /// known to be stopped. Each snapshot sets it afresh.
     escapes_unread: bool,
 }
 
 impl Tracker {
     /// A tracker for Codex (`codex`, our own unreaped child when `child` is given), with the
     /// dispatch tag the sweep looks for. Codex's session is followed from the start when Codex
-    /// is our own child: its number cannot be another session's while Codex is unreaped. But
-    /// `exited` reaps Codex the first time it sees the exit, and from then on the session is
-    /// known to be Codex's only from one listing to the next (`Session`): one that empties
-    /// between two snapshots, and whose number goes to a new session leader within that
-    /// interval, would be swept (ruling S1-R33).
+    /// is our own child: its number cannot be another session's while Codex is unreaped.
+    /// `exited` observes without reaping; only `wait`, after cleanup, releases that identity.
+    /// A loaded tracker has no such reservation and must prove every listing afresh.
     pub fn new(
         wd: &Path,
         codex: Option<StoppedProc>,
@@ -215,14 +215,33 @@ impl Tracker {
         self
     }
 
-    /// Codex's exit status, once our child has exited (it is reaped then, and its pid no longer
-    /// holds its session's number: `new`).
+    /// Codex's exit status, without reaping our child: its pid holds the session number
+    /// through cleanup, even when exit observations repeat or the tracker is suspended.
     pub fn exited(&mut self) -> Option<ExitStatus> {
         if self.exit.is_none()
-            && let Some(child) = &mut self.child
+            && let Some(child) = &self.child
         {
             // An error polling our own child leaves it counted as running: never as gone.
-            self.exit = child.try_wait().ok().flatten();
+            let status = loop {
+                match waitid(
+                    WaitId::Pid(Pid::from_child(child)),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+                ) {
+                    Err(Errno::INTR) => continue,
+                    answer => break answer.ok().flatten(),
+                }
+            };
+            self.exit = status.and_then(|s| {
+                // Both supported systems encode an exit in the high byte, or a signal
+                // in the low bits with bit 7 indicating a core dump.
+                s.exit_status()
+                    .map(|code| ExitStatus::from_raw(code << 8))
+                    .or_else(|| {
+                        s.terminating_signal().map(|signal| {
+                            ExitStatus::from_raw(signal | if s.dumped() { 0x80 } else { 0 })
+                        })
+                    })
+            });
         }
         self.exit
     }
@@ -233,12 +252,14 @@ impl Tracker {
         (!std::mem::replace(&mut self.exit_seen, true)).then_some(status)
     }
 
-    /// Codex's exit status, waiting for it (`proc.wait()`).
+    /// Reaps Codex after cleanup, including an exit already observed with `exited`.
+    /// Subsequent calls return the same status without waiting on a released pid.
     pub fn wait(&mut self) -> Option<ExitStatus> {
-        if self.exit.is_none()
-            && let Some(child) = &mut self.child
+        if let Some(child) = &mut self.child
+            && let Ok(status) = child.wait()
         {
-            self.exit = child.wait().ok();
+            self.exit = Some(status);
+            self.child = None;
         }
         self.exit
     }
@@ -250,6 +271,9 @@ impl Tracker {
 
     /// Whether Codex is alive, gone, or one the process table cannot tell about.
     fn codex_presence(&mut self) -> Presence {
+        if self.exit.is_some() {
+            return Presence::Gone;
+        }
         if self.child.is_some() {
             // Our own unreaped child: its pid (and group) cannot be reused until we reap it,
             // so it is identified even when its start time could not be read.
@@ -351,7 +375,7 @@ impl Tracker {
     /// The session sweep: the live processes of Codex's session, whose number is Codex's pid,
     /// while it is known to be Codex's (`follow`); Codex itself among them while it lives.
     /// Nothing once the session is over. A listing that cannot be read sets `escapes_unread`.
-    fn sweep_session(&mut self, codex_alive: bool) -> Vec<ProcInfo> {
+    fn sweep_session(&mut self) -> Vec<ProcInfo> {
         let Some(sid) = self.codex.as_ref().map(|c| c.pid) else {
             return Vec::new();
         };
@@ -359,8 +383,37 @@ impl Tracker {
             return Vec::new();
         }
         let listing = procs::in_session(sid);
-        let (now, sweep) = follow(self.session, codex_alive, listing.as_deref(), &|p| {
-            self.is_recorded(p)
+        // Only an owned, unreaped Child pins the number. A loaded tracker's earlier
+        // liveness lookup is not proof of membership in this completed listing.
+        self.follow_session(listing, self.child.is_some(), |p| {
+            procs::presence(Some(p.pid), Some(&p.start))
+        })
+    }
+
+    /// Consumes one completed session listing; `current` rechecks an original identity
+    /// after the listing, when this tracker does not own the unreaped child.
+    fn follow_session(
+        &mut self,
+        listing: Option<Vec<ProcInfo>>,
+        identity_pinned: bool,
+        current: impl Fn(&ProcInfo) -> Presence,
+    ) -> Vec<ProcInfo> {
+        let unproved = std::cell::Cell::new(false);
+        let (now, sweep) = follow(self.session, identity_pinned, listing.as_deref(), &|p| {
+            let original_codex = self
+                .codex
+                .as_ref()
+                .is_some_and(|c| c.pid == p.pid && c.start.as_deref() == Some(p.start.as_str()));
+            if !original_codex && !self.is_recorded(p) {
+                return false;
+            }
+            match current(p) {
+                Presence::Alive => true,
+                Presence::Gone | Presence::Unknown => {
+                    unproved.set(true);
+                    false
+                }
+            }
         });
         self.session = now;
         match listing {
@@ -369,7 +422,13 @@ impl Tracker {
                 Vec::new()
             }
             Some(found) if sweep => found,
-            Some(_) => Vec::new(),
+            Some(found) => {
+                // A session we followed may have lost its last original member during
+                // enumeration. Neither that nor an unreadable proof confirms a stop.
+                self.escapes_unread |=
+                    !found.is_empty() && (now == Session::Followed || unproved.get());
+                Vec::new()
+            }
         }
     }
 
@@ -418,8 +477,9 @@ impl Tracker {
     /// Whether nothing can be confirmed stopped: the last walk could not read the process
     /// table (`blind`), or the last tag sweep could not read it, or could not read
     /// a protected chain it needed (`unswept`), or the last session sweep could not read it, or
-    /// the escape finders a chain they needed (`escapes_unread`), or a followed session's first
-    /// empty listing still needs confirmation (`Session::Emptied`). A stop that ends with this
+    /// could not prove an original identity in it, or the escape finders a chain they needed
+    /// (`escapes_unread`), or a followed session's first empty listing still needs confirmation
+    /// (`Session::Emptied`). A stop that ends with this
     /// true has not stopped anything it can name, but is not done either.
     pub fn unconfirmed(&self) -> bool {
         self.blind
@@ -474,7 +534,7 @@ impl Tracker {
             self.blind = blind;
         }
         self.escapes_unread = false;
-        escapes.extend(self.sweep_session(codex_alive));
+        escapes.extend(self.sweep_session());
         self.add_escapes(escapes);
         if tagged {
             self.find_tagged();
@@ -691,16 +751,15 @@ fn screen_with(
 /// What a tracker knows of Codex's session. Codex leads a session of its own, numbered with
 /// its pid, which the system gives no other process or session while any process (a zombie
 /// included) is in Codex's; once none is, the number can be another session's. So the session
-/// is swept only while it is known to be Codex's (`follow`). That knowledge carries from one
-/// listing to the next, so between two snapshots it rests on the system not handing the
-/// number to a new session leader within the interval (ruling S1-R33): that would need the
-/// pids to wrap around in that time.
+/// is swept only while it is known to be Codex's (`follow`). This state remembers which
+/// empty listings still need confirmation; it never authorizes a later nonempty listing
+/// on its own. That needs an owned unreaped child or an original identity in that listing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Session {
     /// Not known to be Codex's: a tracker that has not seen Codex alive, nor a process it
     /// recorded in the session.
     Unknown,
-    /// Codex's: Codex was alive (or our own unreaped child) at a look of this tracker, or the
+    /// Previously proved: Codex was our own unreaped child at a look of this tracker, or the
     /// session held a process this tracker recorded, and no two listings of it in a row since
     /// held no live process.
     Followed,
@@ -715,25 +774,26 @@ enum Session {
     Over,
 }
 
-/// What a snapshot makes of Codex's session, from what was known of it (`was`), whether Codex
-/// is alive, and the session's live processes (`listing`, `None` when the table could not be
-/// read): the session as now known, and whether the listing is Codex's session to sweep.
+/// What a snapshot makes of Codex's session, from what was known of it (`was`), whether its
+/// identity is pinned by our unreaped child, and its live processes (`listing`, `None` when
+/// the table could not be read): the session as now known, and whether it is safe to sweep.
 ///
 /// - Over stays over, and nothing is swept.
-/// - No listing: nothing is swept; Codex alive makes it Codex's. It breaks a run of empty
+/// - No listing: nothing is swept; a pinned identity makes it Codex's. It breaks a run of empty
 ///   listings: the next empty one is the first again.
 /// - A listing with no live process: emptied, nothing swept; over when the one before was
 ///   empty too.
-/// - Codex alive: Codex's (its own number, held while it lives).
-/// - Codex not alive: Codex's while it was followed; and when it was not, once it holds a
-///   process this tracker recorded (`recorded`, by pid and start). A process is in a session
-///   only if it was started in it, by a process of it, or made it: so every process of a
+/// - Pinned identity: Codex's (its own number, held until reaped).
+/// - Otherwise: swept only when this listing holds an original process this tracker
+///   recorded (`recorded`, by pid and start, rechecked after the listing). A process is in a
+///   session only if it was started in it, by a process of it, or made it: every process of a
 ///   session descends from the one that made it, and a session holding a recorded process (one
 ///   of the dispatch's) is Codex's, or one a process of the dispatch made. Otherwise it stays
-///   unknown, and nothing is swept: its number may be another session's now.
+///   unproven, and nothing is swept: its number may be another session's now. Prior knowledge
+///   remains only to keep a failed proof from confirming a previously followed session.
 fn follow(
     was: Session,
-    codex_alive: bool,
+    identity_pinned: bool,
     listing: Option<&[ProcInfo]>,
     recorded: &dyn Fn(&ProcInfo) -> bool,
 ) -> (Session, bool) {
@@ -743,7 +803,7 @@ fn follow(
         Session::Emptied { followed: false } => (Session::Unknown, true),
         known => (known, false),
     };
-    let known = if codex_alive {
+    let known = if identity_pinned {
         Session::Followed
     } else {
         known
@@ -761,10 +821,10 @@ fn follow(
         };
         return (now, false);
     }
-    if known == Session::Followed || listing.iter().any(recorded) {
+    if identity_pinned || listing.iter().any(recorded) {
         (Session::Followed, true)
     } else {
-        (Session::Unknown, false)
+        (known, false)
     }
 }
 
@@ -992,6 +1052,66 @@ mod tests {
         i32::try_from(child.id()).unwrap()
     }
 
+    #[test]
+    fn observing_an_owned_exit_keeps_its_pid_until_cleanup_reaps_it() {
+        for killed in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let child = if killed {
+                sleeper(None)
+            } else {
+                Command::new("sh").args(["-c", "exit 37"]).spawn().unwrap()
+            };
+            let pid = Pid::from_child(&child);
+            let mut tracker = Reaped(Tracker::new(tmp.path(), None, Some(child), None));
+            if killed {
+                assert_eq!(tracker.0.exited(), None);
+                tracker.0.child.as_mut().unwrap().kill().unwrap();
+            }
+            // Wait only for this test's child, without taking its exit from the tracker.
+            waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+            )
+            .unwrap();
+            let status = tracker.0.newly_exited().unwrap();
+            assert_eq!(status.code(), (!killed).then_some(37));
+            assert_eq!(status.signal(), killed.then_some(Signal::KILL.as_raw()));
+            assert_eq!(tracker.0.exited(), Some(status));
+            assert_eq!(tracker.0.newly_exited(), None);
+            assert!(!tracker.0.codex_alive());
+            assert!(
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT
+                )
+                .is_ok_and(|status| status.is_some()),
+                "observing the exit reaped the child and released its pid"
+            );
+            assert_eq!(tracker.0.wait(), Some(status));
+            assert!(matches!(
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+                ),
+                Err(rustix::io::Errno::CHILD)
+            ));
+            assert_eq!(tracker.0.wait(), Some(status));
+            assert_eq!(tracker.0.exited(), Some(status));
+            assert_eq!(tracker.0.newly_exited(), None);
+        }
+    }
+
+    /// Waits for this test's owned child to exit without releasing its identity before stop.
+    fn observe_exit(tracker: &mut Tracker) {
+        let pid = Pid::from_child(tracker.child.as_ref().unwrap());
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        assert!(tracker.exited().is_some());
+    }
+
     // CATALOG: test_dispatch::FixRoundTests::test_unknown_codex_start_time_still_enforced
     #[test]
     fn unknown_codex_start_time_still_enforced() {
@@ -1027,11 +1147,11 @@ mod tests {
         };
         let mut tracker = Reaped(Tracker::new(tmp.path(), Some(record), Some(child), None));
         tracker.0.snapshot(false);
-        // Codex exits: our own child, reaped, which needs no process table.
+        // Codex exits: our own unreaped child, which needs no process table.
         if let Some(child) = &mut tracker.0.child {
             child.kill().unwrap();
         }
-        assert!(tracker.0.wait().is_some());
+        observe_exit(&mut tracker.0);
         let left = stop(
             &mut tracker.0,
             Some(Instant::now() + Duration::from_millis(300)),
@@ -1097,7 +1217,7 @@ mod tests {
             start: procs::identify(pid).map(|id| id.start),
         };
         let mut tracker = Reaped(Tracker::new(tmp.path(), Some(record), Some(child), None));
-        assert!(tracker.0.wait().is_some());
+        observe_exit(&mut tracker.0);
         let left = stop(
             &mut tracker.0,
             Some(Instant::now() + Duration::from_millis(300)),
@@ -1619,6 +1739,107 @@ mod tests {
     }
 
     #[test]
+    fn an_unpinned_session_requires_a_current_original_member_at_every_listing() {
+        let original = found(50, "1700000000.000050");
+        let recorded = |p: &ProcInfo| p.pid == original.pid && p.start == original.start;
+        let new_member = found(52, "1700000000.000052");
+        let replacement_member = found(52, "1700000001.000052");
+        let (known, swept) = follow(
+            Session::Unknown,
+            false,
+            Some(&[original.clone(), new_member.clone()]),
+            &recorded,
+        );
+        assert_eq!((known, swept), (Session::Followed, true));
+        // No empty interval need have been observed. Both a replacement leader with the
+        // same pid and a replacement session whose leader exited must remain untouched.
+        for replacement in [
+            vec![found(50, "1700000001.000050"), replacement_member.clone()],
+            vec![replacement_member.clone()],
+        ] {
+            for was in [known, Session::Emptied { followed: true }] {
+                assert_eq!(
+                    follow(was, false, Some(&replacement), &recorded),
+                    (Session::Followed, false),
+                    "unproven replacement: {replacement:?}"
+                );
+                // The actual listing consumer must refuse too, including a previously
+                // discovered member whose pid was reused with the replacement leader's.
+                let tmp = tempfile::tempdir().unwrap();
+                let mut tracker = Tracker::new(tmp.path(), Some(record_of(&original)), None, None);
+                tracker.add(record_of(&new_member));
+                tracker.session = was;
+                assert!(
+                    tracker
+                        .follow_session(Some(replacement.clone()), false, |_| {
+                            panic!("no original identity matches this replacement listing")
+                        })
+                        .is_empty()
+                );
+                assert!(tracker.unconfirmed());
+                // No lookup or signal is sent to these synthetic pids. With all original
+                // records gone, uncertainty alone still prevents a completed stop.
+                tracker.codex = None;
+                tracker.live.clear();
+                assert!(tracker.liveness().any);
+            }
+        }
+        // The same pid with its original start in this listing proves new members too.
+        assert_eq!(
+            follow(
+                known,
+                false,
+                Some(&[original.clone(), new_member]),
+                &recorded
+            ),
+            (Session::Followed, true)
+        );
+    }
+
+    #[test]
+    fn a_loaded_session_rechecks_original_identities_after_its_listing() {
+        let original = found(50, "1700000000.000050");
+        let new_member = found(52, "1700000000.000052");
+        for from_codex in [false, true] {
+            for (was, presence) in [
+                (Session::Unknown, Presence::Gone),
+                (Session::Unknown, Presence::Unknown),
+                (Session::Followed, Presence::Gone),
+                (Session::Followed, Presence::Unknown),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let codex = from_codex.then(|| record_of(&original));
+                let mut tracker = Tracker::new(tmp.path(), codex, None, None);
+                if !from_codex {
+                    tracker.add(record_of(&original));
+                }
+                tracker.session = was;
+                let listing = vec![original.clone(), new_member.clone()];
+                let found = tracker.follow_session(Some(listing.clone()), false, |p| {
+                    assert_eq!(p.pid, original.pid);
+                    presence
+                });
+                assert!(
+                    found.is_empty(),
+                    "stale proof authorized the listing: {presence:?}"
+                );
+                assert!(
+                    tracker.unconfirmed(),
+                    "failed proof confirmed a stop: {was:?} {presence:?}"
+                );
+                tracker.escapes_unread = false;
+                let found =
+                    tracker.follow_session(Some(listing.clone()), false, |_| Presence::Alive);
+                assert_eq!(
+                    found, listing,
+                    "a fresh original member proves new members too"
+                );
+                assert!(!tracker.unconfirmed());
+            }
+        }
+    }
+
+    #[test]
     fn a_session_is_swept_only_while_it_is_known_to_be_codexs() {
         use Session::{Followed, Over, Unknown};
         let member = found(50, "1700000000.000050");
@@ -1626,7 +1847,7 @@ mod tests {
         let recorded = |p: &ProcInfo| p.pid == 51;
         let one = [member.clone()];
         let two = [member, kept];
-        // Codex alive: the session is Codex's, whatever this tracker knew of it.
+        // An owned unreaped child pins the session, even after its exit.
         for was in [Unknown, Followed] {
             assert_eq!(
                 follow(was, true, Some(&one), &recorded),
@@ -1634,13 +1855,13 @@ mod tests {
                 "{was:?}"
             );
         }
-        // Codex gone: swept while this tracker has followed it ...
+        // Codex exited but unreaped: the owned pid still authorizes the sweep.
         assert_eq!(
-            follow(Followed, false, Some(&one), &recorded),
+            follow(Followed, true, Some(&one), &recorded),
             (Followed, true)
         );
-        // ... and never by one that has not (its number may be another session's now),
-        // unless the session holds a process this tracker recorded.
+        // A loaded tracker has no pinned identity: the number may be another session's.
+        // It needs an original process in this listing.
         assert_eq!(
             follow(Unknown, false, Some(&one), &recorded),
             (Unknown, false)
@@ -1666,7 +1887,7 @@ mod tests {
             assert_eq!(follow(Over, alive, Some(&two), &recorded), (Over, false));
         }
         // A listing that could not be read sweeps nothing, and leaves what was known (with
-        // Codex alive: Codex's).
+        // an owned unreaped child: Codex's).
         for (was, alive, now) in [
             (Unknown, false, Unknown),
             (Followed, false, Followed),
@@ -1686,13 +1907,14 @@ mod tests {
         use Session::{Followed, Over, Unknown};
         // A listing is not read in one instant: the session's last live process can start a
         // child and exit while it is read, so that neither shows. The next listing shows the
-        // child: the session is not over after the first, and the child is swept.
+        // child: the session is not over after the first, and the owned unreaped Codex
+        // still pins its number, so the child is swept.
         let child = [found(52, "1700000000.000052")];
         let none = |_: &ProcInfo| false;
         let (once, swept) = follow(Followed, false, Some(&[]), &none);
         assert!(!swept, "an empty listing swept something");
         assert_ne!(once, Over, "over after one empty listing");
-        assert_eq!(follow(once, false, Some(&child), &none), (Followed, true));
+        assert_eq!(follow(once, true, Some(&child), &none), (Followed, true));
         // The control: two empty listings in a row make it over, for good.
         let (once, _) = follow(Followed, false, Some(&[]), &none);
         assert_eq!(follow(once, false, Some(&[]), &none), (Over, false));
@@ -1706,7 +1928,7 @@ mod tests {
         let (unread, _) = follow(once, false, None, &none);
         let (again, _) = follow(unread, false, Some(&[]), &none);
         assert_ne!(again, Over, "over across a listing that could not be read");
-        assert_eq!(follow(again, false, Some(&child), &none), (Followed, true));
+        assert_eq!(follow(again, true, Some(&child), &none), (Followed, true));
     }
 
     /// Answers the ladder's snapshot without reading processes or carrying out its signals.
@@ -1764,8 +1986,9 @@ mod tests {
             "the first empty listing ended the stop"
         );
 
+        // The owned runner still has its unreaped child: the session number is pinned.
         let member = [found(52, "1700000000.000052")];
-        let (session, sweep) = follow(tracker.session, false, Some(&member), &|_| false);
+        let (session, sweep) = follow(tracker.session, true, Some(&member), &|_| false);
         tracker.session = session;
         assert_eq!((session, sweep), (Session::Followed, true));
         // The next snapshot sweeps the member and reports it alive. Supply that liveness
@@ -2014,7 +2237,7 @@ mod tests {
         if let Some(child) = &mut tracker.0.child {
             child.kill().unwrap();
         }
-        assert!(tracker.0.wait().is_some());
+        observe_exit(&mut tracker.0);
         let left = stop(
             &mut tracker.0,
             Some(Instant::now() + Duration::from_secs(15)),
