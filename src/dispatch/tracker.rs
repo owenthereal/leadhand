@@ -9,7 +9,8 @@
 //! while it is there, and never signalled; nor is a stop confirmed while the last walk of
 //! Codex's tree could not read the table (`blind`), or the last tag sweep could not read it or
 //! the protected chains it needed (`unswept`), or the last session sweep could not read it
-//! (`escapes_unread`; together, `unconfirmed`). With a dispatch tag, a snapshot also sweeps up
+//! (`escapes_unread`), or the first empty listing of a followed session still needs a second
+//! (`Session::Emptied`; together, `unconfirmed`). With a dispatch tag, a snapshot also sweeps up
 //! every process of this user carrying it, so a process that left Codex's tree before a
 //! snapshot saw it is stopped too (M4); but never one that started before the runner whose tag
 //! it is, nor one on a protected parent chain: the sweeping process's, and in the runner, that
@@ -414,13 +415,17 @@ impl Tracker {
         all
     }
 
-    /// Whether nothing can be confirmed stopped for want of the process table: the last walk
-    /// could not read it (`blind`), or the last tag sweep could not read it, or could not read
+    /// Whether nothing can be confirmed stopped: the last walk could not read the process
+    /// table (`blind`), or the last tag sweep could not read it, or could not read
     /// a protected chain it needed (`unswept`), or the last session sweep could not read it, or
-    /// the escape finders a chain they needed (`escapes_unread`). A stop that ends with this
+    /// the escape finders a chain they needed (`escapes_unread`), or a followed session's first
+    /// empty listing still needs confirmation (`Session::Emptied`). A stop that ends with this
     /// true has not stopped anything it can name, but is not done either.
     pub fn unconfirmed(&self) -> bool {
-        self.blind || self.unswept || self.escapes_unread
+        self.blind
+            || self.unswept
+            || self.escapes_unread
+            || matches!(self.session, Session::Emptied { followed: true })
     }
 
     /// Records Codex's live descendants, and with `tagged` every live process carrying the
@@ -491,8 +496,8 @@ impl Tracker {
 
     /// Whether Codex is alive (it alone gets SIGINT), and whether anything is not yet known to
     /// be gone: Codex or a recorded process alive or one the table cannot tell about, or a
-    /// tracker that cannot confirm a stop for want of the table (`unconfirmed`). The stop
-    /// ladder counts everything stopped only when `any` is false.
+    /// tracker that cannot confirm a stop (`unconfirmed`). The stop ladder counts everything
+    /// stopped only when `any` is false.
     pub fn liveness(&mut self) -> Liveness {
         let codex = self.codex_presence();
         let any = codex != Presence::Gone
@@ -1702,6 +1707,124 @@ mod tests {
         let (again, _) = follow(unread, false, Some(&[]), &none);
         assert_ne!(again, Over, "over across a listing that could not be read");
         assert_eq!(follow(again, false, Some(&child), &none), (Followed, true));
+    }
+
+    /// Answers the ladder's snapshot without reading processes or carrying out its signals.
+    fn answer_snapshot(
+        ladder: &mut Ladder,
+        actions: &[Action],
+        procs: Liveness,
+        now: Instant,
+    ) -> Vec<Action> {
+        let [
+            Action::Snapshot {
+                tagged: true,
+                ask: Some(ask),
+            },
+        ] = actions
+        else {
+            panic!("expected one asked snapshot, got {actions:?}");
+        };
+        ladder.step(&Event::Procs(*ask, procs), now)
+    }
+
+    #[test]
+    fn a_stop_waits_for_two_empty_listings_of_a_followed_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tracker = Tracker::new(tmp.path(), None, None, None);
+        tracker.session = Session::Followed;
+        let now = Instant::now();
+        let mut ladder = Ladder::new(None);
+        let mut next = ladder.start(now);
+        // Set the session finder's result as a snapshot does. No Codex or recorded process
+        // remains, and all the other finders are clear: only the pending listing can keep
+        // this stop running. Liveness needs no process-table input in this scene.
+        for (empty, want) in [(1, None), (2, Some(true))] {
+            tracker.session = follow(tracker.session, false, Some(&[]), &|_| false).0;
+            next = answer_snapshot(&mut ladder, &next, tracker.liveness(), now);
+            assert_eq!(ladder.done(), want, "after empty listing {empty}");
+            assert_eq!(tracker.unconfirmed(), empty == 1);
+        }
+        assert!(next.is_empty());
+    }
+
+    #[test]
+    fn a_stop_keeps_following_a_member_after_the_first_empty_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tracker = Tracker::new(tmp.path(), None, None, None);
+        tracker.session = Session::Followed;
+        let now = Instant::now();
+        let mut ladder = Ladder::new(None);
+        let next = ladder.start(now);
+        tracker.session = follow(tracker.session, false, Some(&[]), &|_| false).0;
+        let next = answer_snapshot(&mut ladder, &next, tracker.liveness(), now);
+        assert_eq!(
+            ladder.done(),
+            None,
+            "the first empty listing ended the stop"
+        );
+
+        let member = [found(52, "1700000000.000052")];
+        let (session, sweep) = follow(tracker.session, false, Some(&member), &|_| false);
+        tracker.session = session;
+        assert_eq!((session, sweep), (Session::Followed, true));
+        // The next snapshot sweeps the member and reports it alive. Supply that liveness
+        // directly so this test never looks up or signals the made-up pid.
+        let next = answer_snapshot(
+            &mut ladder,
+            &next,
+            Liveness {
+                codex: false,
+                any: true,
+            },
+            now,
+        );
+        assert_eq!(next.first(), Some(&Action::SignalGroups(Sig::Term)));
+        assert_eq!(ladder.done(), None);
+        // The member disappears: a first empty listing after it is still unconfirmed,
+        // including checks between snapshots. Only the next empty snapshot ends the stop.
+        tracker.session = follow(tracker.session, false, Some(&[]), &|_| false).0;
+        let next = answer_snapshot(&mut ladder, &next[1..], tracker.liveness(), now);
+        assert!(next.is_empty());
+        assert!(tracker.unconfirmed() && tracker.liveness().any);
+        assert_eq!(ladder.done(), None);
+        let check_at = now + super::super::runner::WAIT_POLL;
+        let next = ladder.step(&Event::Tick, check_at);
+        let [Action::CheckAlive(ask)] = next.as_slice() else {
+            panic!("expected a check between snapshots, got {next:?}");
+        };
+        assert!(
+            ladder
+                .step(&Event::Procs(*ask, tracker.liveness()), check_at)
+                .is_empty()
+        );
+        assert_eq!(ladder.done(), None);
+        let later = now + super::super::runner::WAIT_SNAPSHOT;
+        let next = ladder.step(&Event::Tick, later);
+        tracker.session = follow(tracker.session, false, Some(&[]), &|_| false).0;
+        let next = answer_snapshot(&mut ladder, &next, tracker.liveness(), later);
+        assert!(next.is_empty());
+        assert_eq!(ladder.done(), Some(true));
+        assert!(!tracker.unconfirmed());
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_for_a_session_it_never_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (emptied, _) = follow(Session::Unknown, false, Some(&[]), &|_| false);
+        // No session record, and an empty session never proved to be Codex's: neither can
+        // justify sweeping a later member, so neither needs to delay this otherwise clear stop.
+        for session in [Session::Unknown, emptied] {
+            let mut tracker = Tracker::new(tmp.path(), None, None, None);
+            tracker.session = session;
+            let now = Instant::now();
+            let mut ladder = Ladder::new(None);
+            let next = ladder.start(now);
+            let next = answer_snapshot(&mut ladder, &next, tracker.liveness(), now);
+            assert!(next.is_empty(), "{session:?}: {next:?}");
+            assert_eq!(ladder.done(), Some(true), "{session:?}");
+            assert!(!tracker.unconfirmed(), "{session:?}");
+        }
     }
 
     /// Set in `session_scene_child`'s process only: `codex` or `parent`; unset in an ordinary
