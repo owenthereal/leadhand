@@ -13,14 +13,14 @@ use serde::Serialize;
 use crate::error::{Error, Result};
 use crate::wire;
 
-/// Prints `text` as it is, or with `json`, `value` as one JSON object on a line of its own
-/// (ASCII, as Python's `json.dumps` writes it).
+/// Prints `text` with visible control escapes, or with `json`, `value` as one JSON object
+/// on a line of its own (ASCII, as Python's `json.dumps` writes it).
 pub fn print_or_json<T: Serialize>(text: &str, value: &T, json: bool) -> Result<()> {
     let mut out = std::io::stdout().lock();
     if json {
         writeln!(out, "{}", wire::to_output(value)?)?;
     } else {
-        out.write_all(text.as_bytes())?;
+        out.write_all(crate::display::shown(text).as_bytes())?;
     }
     out.flush()?;
     Ok(())
@@ -33,15 +33,15 @@ pub fn fail_with_fix(e: Error, err: &mut dyn Write) -> ExitCode {
     ExitCode::from(e.exit)
 }
 
-/// `e` as the commands a person types print it: its printed text when it has one.
+/// `e` as the commands a person types print it, with visible control escapes.
 pub fn render_error(e: &Error, out: &mut dyn Write) -> std::io::Result<()> {
     if let Some(text) = &e.printed {
-        out.write_all(text)?;
+        out.write_all(&crate::display::shown_bytes(text))?;
         return out.flush();
     }
-    writeln!(out, "error: {}", e.message)?;
+    writeln!(out, "error: {}", crate::display::shown(&e.message))?;
     if let Some(fix) = &e.fix {
-        writeln!(out, "{fix}")?;
+        writeln!(out, "{}", crate::display::shown(fix))?;
     }
     out.flush()
 }
@@ -80,6 +80,25 @@ mod tests {
         let mut out = Vec::new();
         render_error(e, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn display_error_and_fix_escape_worker_text() {
+        let e = Error::msg("worker \x1b[31m\u{202e}")
+            .with_fix("leadhand check 'deck\x1b\u{202e}'".into());
+        let text = rendered(&e);
+        crate::display::tests::assert_safe(text.as_bytes());
+        assert!(text.contains(r"leadhand check 'deck\x1b\u{202e}'"));
+    }
+
+    #[test]
+    fn display_printed_error_escapes_controls_and_keeps_path_bytes() {
+        let mut raw = b"error: /r/\xff \x1b".to_vec();
+        raw.extend_from_slice("\u{202e}\n".as_bytes());
+        let mut out = Vec::new();
+        render_error(&Error::printed(raw), &mut out).unwrap();
+        crate::display::tests::assert_safe(&out);
+        assert!(out.contains(&0xff));
     }
 
     #[test]

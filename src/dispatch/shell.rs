@@ -11,7 +11,8 @@
 //! `cancel` file, `cancelled()`); so an exit that came first is seen first.
 //!
 //! At its start the runner sets SIGHUP to ignored and keeps every inherited descriptor from
-//! its children, as the Python's `SIG_IGN` and `Popen(close_fds=True)` do.
+//! its children, as the Python's `SIG_IGN` and `Popen(close_fds=True)` do; before it starts
+//! Codex it becomes a child subreaper on Linux (spec 1.11).
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -120,7 +121,10 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
     let signals = Signals::new([SIGTERM]).map_err(signal_error)?;
     let exits = Signals::new([SIGCHLD]).map_err(signal_error)?;
     let Some(lock) = take_runner_lock(wd)? else {
-        eprintln!("leadhand: another runner owns {}", wd.display());
+        eprintln!(
+            "leadhand: another runner owns {}",
+            crate::display::shown(&wd.display().to_string())
+        );
         return Ok(3);
     };
     // Held until this process exits, as the Python keeps its descriptor.
@@ -176,6 +180,15 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
         }
     };
     record_untracked(wd, &req)?;
+    // Spec 1.11: on Linux, a process that leaves Codex's tree (its parent exits) is then
+    // re-parented to this runner, not to init, and the tracker's walk below the runner finds
+    // it. A failure only narrows what a stop can find; it is said in `runner.err`.
+    if let Err(e) = crate::sys::become_subreaper() {
+        eprintln!(
+            "leadhand: cannot become a child subreaper ({e}); a process that leaves Codex's \
+             tree is found only by the session and tag sweeps"
+        );
+    }
     let mut child = match launch(wd, &mut record, &prepared, &req.cwd, &cancelled)? {
         Launch::Started(child) => child,
         Launch::Cancelled => return without_codex(Some(StopReason::Cancelled)),
@@ -194,12 +207,12 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
         });
     }
     let mut tracker = Tracker::new(wd, record.codex.clone(), Some(child), Some(tag))
-        .for_runner(record.runner.start.clone());
+        .for_runner(record.runner.start.clone())
+        .walking_from(getpid().as_raw_pid());
     let (finish, fault) = watch(wd, &req, &mut tracker, &term, signals, exits)?;
-    // `proc.wait()`: Codex is reaped once everything is gone.
-    let codex_exit = finish
-        .codex_exit
-        .or_else(|| tracker.wait().map(return_code));
+    // Release the owned pid only after cleanup, even when watch already observed the exit.
+    let reaped_exit = tracker.wait().map(return_code);
+    let codex_exit = finish.codex_exit.or(reaped_exit);
     let deadline = match finish.stopped_for {
         Some(StopReason::Cancelled) => cancel_deadline(wd)?,
         _ => None,
@@ -330,7 +343,8 @@ enum Launch {
     Started(Child),
     /// A cancel arrived first; nothing was started.
     Cancelled,
-    /// The program could not be started (or its output files opened): what, and why.
+    /// The program could not be started (or its output files opened, or its start time read,
+    /// and it was stopped again): what, and why.
     CannotStart(PathBuf, Error),
 }
 
@@ -390,7 +404,7 @@ fn launch(
         .stdout(out)
         .stderr(err);
     detach_session(&mut cmd);
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
             abort(record)?;
@@ -399,11 +413,25 @@ fn launch(
         }
     };
     let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
-    let info = crate::sys::proc_info(pid);
+    // Codex is our own unreaped child, so it is in the table (a zombie at least): no entry
+    // means the table cannot be read. A record without a start would later read as gone, and
+    // a Codex still running would be left out of the stop (ruling S1-R20): stop it through the
+    // handle instead, whose pid cannot have been reused, and abandon the launch, as for a
+    // Codex that could not be started.
+    let Some(info) = crate::sys::proc_info(pid) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        abort(record)?;
+        let e = Error::msg(format!(
+            "the process table could not be read, so its start time is not known; it (pid \
+             {pid}) was stopped"
+        ));
+        return Ok(Launch::CannotStart(program, e));
+    };
     record.codex = Some(StoppedProc {
         pid,
-        pgid: Some(info.as_ref().map_or(pid, |i| i.pgid)),
-        start: info.map(|i| i.start),
+        pgid: Some(info.pgid),
+        start: Some(info.start),
     });
     write_json_atomic(&runner_json, record)?;
     crash_point("after_worker_launch");
@@ -832,6 +860,8 @@ mod tests {
         how: Option<String>,
         #[serde(default)]
         escaped_pid: Option<i32>,
+        #[serde(default)]
+        orphan_pid: Option<i32>,
     }
 
     fn json_path(p: &Path) -> String {
@@ -891,6 +921,161 @@ mod tests {
         assert!(launching["at"].is_string());
     }
 
+    /// The worker folder `launch_child` launches in; unset in an ordinary run.
+    #[cfg(feature = "testing")]
+    const LAUNCH_WD: &str = "LEADHAND_TEST_LAUNCH_WD";
+
+    /// Not a test of its own: the child `a_codex_whose_start_cannot_be_read_is_stopped_and_not_
+    /// recorded` starts (this test binary, running this test alone), with the process table
+    /// unreadable. It launches `sleep 30` as Codex in the worker folder `LAUNCH_WD` names and
+    /// prints how the launch went (stopping the program, should it have been left running).
+    /// Does nothing in an ordinary run.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn launch_child() {
+        let Some(wd) = std::env::var_os(LAUNCH_WD) else {
+            return;
+        };
+        let wd = PathBuf::from(wd);
+        let mut record = RunnerRecord {
+            runner: own_record(),
+            codex: None,
+            generation: 1,
+            tag: "r1:d1:1".into(),
+            started_wall: wall_now(),
+            started_at: utc_now(),
+            launching: None,
+        };
+        let prepared = Prepared {
+            argv: Ok(vec!["sleep".into(), "30".into()]),
+            env: std::env::vars_os().collect(),
+            prompt: Vec::new(),
+        };
+        let answer = match launch(&wd, &mut record, &prepared, &wd, &|| false) {
+            Ok(Launch::Started(mut child)) => {
+                let pid = child.id();
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("started pid {pid}")
+            }
+            Ok(Launch::Cancelled) => "cancelled".into(),
+            Ok(Launch::CannotStart(program, e)) => {
+                format!("cannot start {}: {}", program.display(), e.message)
+            }
+            Err(e) => format!("error: {}", e.message),
+        };
+        println!("\nanswer {answer}");
+    }
+
+    /// The pid a message names as `pid <n>`.
+    #[cfg(feature = "testing")]
+    fn pid_named(text: &str) -> i32 {
+        text.split("pid ")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or_else(|| panic!("no pid in {text:?}"))
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_codex_whose_start_cannot_be_read_is_stopped_and_not_recorded() {
+        // Codex (here `sleep 30`) started, and the table cannot be read just after: no record of
+        // it without a start time, the program stopped through the handle the launch holds,
+        // the launch abandoned, and the reason named.
+        let w = World::new();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "dispatch::shell::tests::launch_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(LAUNCH_WD, &w.wd)
+            .env("LEADHAND_TESTING", "1")
+            .env("LEADHAND_TEST_PROC_TABLE", "unreadable")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let answer = text
+            .lines()
+            .find_map(|l| l.strip_prefix("answer "))
+            .unwrap_or_else(|| panic!("no answer: {text}{}", String::from_utf8_lossy(&out.stderr)));
+        assert!(
+            answer.starts_with("cannot start sleep: ")
+                && answer.contains("the process table could not be read"),
+            "{answer}"
+        );
+        let saved: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&fs::read(w.wd.join(RUNNER)).unwrap()).unwrap();
+        assert_eq!(saved["codex"], serde_json::Value::Null, "{saved:?}");
+        assert_eq!(saved["launching"]["aborted"], serde_json::Value::Bool(true));
+        assert_eq!(
+            crate::sys::proc_lookup(pid_named(answer)),
+            crate::sys::Lookup::Missing
+        );
+        // The control: with the table readable, Codex is recorded with its start time.
+        let mut record = RunnerRecord {
+            runner: own_record(),
+            codex: None,
+            generation: 1,
+            tag: "r1:d1:1".into(),
+            started_wall: wall_now(),
+            started_at: utc_now(),
+            launching: None,
+        };
+        let prepared = Prepared {
+            argv: Ok(vec!["sleep".into(), "30".into()]),
+            env: std::env::vars_os().collect(),
+            prompt: Vec::new(),
+        };
+        let Launch::Started(mut child) =
+            launch(&w.wd, &mut record, &prepared, &w.ws, &|| false).unwrap()
+        else {
+            panic!("not started")
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            record
+                .codex
+                .and_then(|c| c.start)
+                .is_some_and(|s| !s.is_empty()),
+            "Codex recorded without a start"
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_runner_that_cannot_read_codexs_start_is_blocked_by_its_environment() {
+        // The whole runner, with the table unreadable: Codex is started and stopped again,
+        // never recorded, and the result is the blocked-environment one of a Codex that could
+        // not start, naming why in codex.stderr.
+        let w = World::new();
+        w.write_request(&w.request());
+        let mut env = w.env("ready");
+        env.push(("LEADHAND_TEST_PROC_TABLE".into(), "unreadable".into()));
+        let out = rust_runner(&w.wd, &env);
+        assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
+        let result = w.result().expect("a result");
+        assert_eq!(
+            (result.status, result.blocked_by, result.exit_reason),
+            (Status::Blocked, BlockedBy::Environment, ExitReason::Error)
+        );
+        let stderr = fs::read_to_string(w.wd.join(STDERR)).unwrap();
+        assert!(
+            stderr.contains("cannot start")
+                && stderr.contains("the process table could not be read"),
+            "{stderr}"
+        );
+        assert_eq!(recorded(&w.wd, "codex"), None);
+        assert_eq!(
+            crate::sys::proc_lookup(pid_named(&stderr)),
+            crate::sys::Lookup::Missing
+        );
+    }
+
     /// The worker folder `runner_child` runs the runner in.
     const CHILD_WD: &str = "LEADHAND_TEST_RUNNER_WD";
 
@@ -909,6 +1094,20 @@ mod tests {
                 1
             }
         };
+        if code == 0
+            && let Some(codex) = recorded(Path::new(&wd), "codex")
+        {
+            // A completed runner has reaped even an exit already delivered to its state
+            // machine. Check before this fixture exits and its parent could reap for it.
+            use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+            assert!(matches!(
+                waitid(
+                    WaitId::Pid(Pid::from_raw(codex.pid).unwrap()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG
+                ),
+                Err(rustix::io::Errno::CHILD)
+            ));
+        }
         std::process::exit(code);
     }
 
@@ -1563,6 +1762,75 @@ mod tests {
             crate::procs::identify(pid),
             None,
             "the escaped writer outlived the dispatch"
+        );
+    }
+
+    /// The runner on a scenario whose Codex leaves behind the fake's orphan (in Codex's
+    /// session with `session` `codex`, in one of its own with `new`), then finishes READY; and
+    /// the orphan's pid, as the fake logged it. The orphan has an empty environment, so no tag
+    /// sweep finds it, and its parent exits at once, so it leaves Codex's tree before any
+    /// snapshot. If the runner leaves it running, it is killed when the test ends.
+    #[cfg(feature = "testing")]
+    fn run_with_orphan(session: &str) -> (World, Output, Option<i32>, Option<KillOnDrop>) {
+        let w = World::new();
+        w.write_request(&w.request());
+        let scenario = w.root.join("orphan.jsonl");
+        let orphan = json_path(&w.root.join("orphan"));
+        let text = format!(
+            "{{\"type\": \"thread.started\", \"thread_id\": \"{{thread}}\"}}\n\
+             {{\"action\": \"orphan\", \"path\": {orphan}, \"session\": \"{session}\"}}\n\
+             {{\"action\": \"last_message\", \"text\": \"Status: READY\\nCommits: none\\nTests: \
+             pass\\nReport: report.md\\n\"}}\n\
+             {{\"type\": \"turn.completed\", \"usage\": {{\"input_tokens\": 1200, \
+             \"cached_input_tokens\": 200, \"cache_write_input_tokens\": 0, \"output_tokens\": 50, \
+             \"reasoning_output_tokens\": 10}}}}\n"
+        );
+        fs::write(&scenario, text).unwrap();
+        let out = rust_runner(&w.wd, &w.env_with(&scenario));
+        let pid = w
+            .records()
+            .into_iter()
+            .find(|r| r.event == "orphan")
+            .and_then(|r| r.orphan_pid);
+        let guard = pid.and_then(crate::procs::identify).map(KillOnDrop);
+        (w, out, pid, guard)
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_process_that_leaves_the_tree_but_stays_in_codexs_session_is_stopped() {
+        // M4 (1.11): only the session sweep finds the orphan (on Linux, the walk below the
+        // runner too), after Codex has exited as before; it is stopped, and recorded, before
+        // the result is written.
+        let (w, out, orphan, _guard) = run_with_orphan("codex");
+        assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
+        let pid = orphan.expect("the fake logged its orphan");
+        let r = w.result().unwrap();
+        assert_eq!(r.status, Status::Ready);
+        assert!(r.stopped.iter().any(|p| p.pid == pid), "{:?}", r.stopped);
+        assert_eq!(
+            crate::procs::identify(pid),
+            None,
+            "the orphan outlived the dispatch"
+        );
+    }
+
+    #[cfg(all(feature = "testing", target_os = "linux"))]
+    #[test]
+    fn a_process_that_starts_its_own_session_is_stopped_on_linux() {
+        // M4 (1.11), Linux: the orphan leaves Codex's session as well as its tree, so neither
+        // the tag sweep nor the session sweep finds it. The runner is a child subreaper, so the
+        // orphan is re-parented to it, and the walk below the runner finds it.
+        let (w, out, orphan, _guard) = run_with_orphan("new");
+        assert_eq!(out.status.code(), Some(0), "{}", shown(&out));
+        let pid = orphan.expect("the fake logged its orphan");
+        let r = w.result().unwrap();
+        assert_eq!(r.status, Status::Ready);
+        assert!(r.stopped.iter().any(|p| p.pid == pid), "{:?}", r.stopped);
+        assert_eq!(
+            crate::procs::identify(pid),
+            None,
+            "the orphan outlived the dispatch"
         );
     }
 

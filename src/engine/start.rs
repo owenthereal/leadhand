@@ -77,7 +77,7 @@ pub fn start(deck: &Path, repo_arg: &Path, new: bool) -> Result<StartResult> {
     refuse_errors(&parsed, &id, &config)?;
     let mut err = std::io::stderr().lock();
     for msg in unsupported_warnings(&config) {
-        writeln!(err, "warning: {msg}")?;
+        writeln!(err, "warning: {}", crate::display::shown(&msg))?;
     }
     drop(err);
     let docs = docs_dir_for(&config, &id.top);
@@ -193,8 +193,9 @@ fn find_unfinished(
                 let mut err = std::io::stderr().lock();
                 writeln!(
                     err,
-                    "warning: skipping the earlier run {}: its event log is unreadable ({e})",
-                    dir.display()
+                    "warning: skipping the earlier run {}: its event log is unreadable ({})",
+                    crate::display::shown(&dir.display().to_string()),
+                    crate::display::shown(&e.to_string())
                 )?;
                 continue;
             }
@@ -408,7 +409,7 @@ pub fn command(deck: &OsStr, repo: &OsStr, new: bool, json: bool) -> Result<Exit
             text.extend_from_slice(started.run_dir.as_os_str().as_bytes());
             text.push(b'\n');
         }
-        out.write_all(&text)?;
+        out.write_all(&crate::display::shown_bytes(&text))?;
     }
     out.flush()?;
     Ok(ExitCode::SUCCESS)

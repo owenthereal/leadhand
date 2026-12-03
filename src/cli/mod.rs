@@ -312,8 +312,9 @@ pub struct Caller {
 
 /// The caller, from `LEADHAND_RUN_DIR` and `LEADHAND_RUN_ID`. A `LEADHAND_RUN_DIR` that is
 /// set but empty (or only whitespace) is a cleared anchor, never an operator's terminal
-/// (which has none at all), and is refused. Only the handlers that check the run anchor fail
-/// on that refusal (`dispatch`, `stop-dispatch`, `dispatch-runner`); `main` keeps it for them.
+/// (which has none at all), and is refused: by `main` for every command but `version` and
+/// `dispatch-runner` (`recorded_caller`), and by `dispatch-runner`'s run-anchor check, for
+/// which `main` keeps it.
 pub fn resolve_caller() -> Result<Caller> {
     resolve_caller_in(&|name| std::env::var_os(name))
 }
@@ -336,27 +337,46 @@ pub(crate) fn resolve_caller_in(env: &dyn Fn(&str) -> Option<OsString>) -> Resul
 // --------------------------------------------------------------------------
 // Running a command
 
-/// Parses the command line, resolves the caller, runs the command and prints its error.
+/// Parses the command line, resolves the caller, checks it (`recorded_caller`), runs the
+/// command and prints its error.
 pub fn main() -> ExitCode {
-    // First, as every Python command does (R41a): drop the run.lock descriptor a supervisor's
-    // Bash command inherited, so a long-lived command never keeps the run locked.
-    let lock = std::env::var_os("LEADHAND_RUN_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| PathBuf::from(dir).join("run.lock"));
-    crate::sys::close_inherited_fd(lock.as_deref());
     let (command, _) = match parse(std::env::args_os()) {
         Ok(parsed) => parsed,
         Err(e) => {
             // Help goes to stdout with exit 0; a usage error to stderr with exit 2.
-            let _ = e.print();
+            let text = e.to_string();
+            let text = crate::display::shown(&text);
+            if e.use_stderr() {
+                let _ = std::io::stderr().write_all(text.as_bytes());
+            } else {
+                let _ = std::io::stdout().write_all(text.as_bytes());
+            }
             return ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2));
         }
     };
     let caller = resolve_caller();
-    match run(command, &caller) {
+    match recorded_caller(&command, &caller).and_then(|()| run(command, &caller)) {
         Ok(code) => code,
         Err(e) => report(&e, &mut std::io::stdout(), &mut std::io::stderr().lock()),
     }
+}
+
+/// What every command checks before it does anything (spec 1.6, "The session must be the
+/// recorded one"): a caller with a run directory is a command of that run's supervisor
+/// session, and acts only when it is a command of the session the launcher recorded
+/// (`launch::lock::recorded_session`); a run directory set but empty is a cleared anchor, and
+/// refused. `version` is exempt, and so is `dispatch-runner`, which is detached from the
+/// session and proves its start another way.
+fn recorded_caller(command: &Command, caller: &Result<Caller>) -> Result<()> {
+    if matches!(command, Command::Version | Command::DispatchRunner { .. }) {
+        return Ok(());
+    }
+    let caller = caller.as_ref().map_err(Clone::clone)?;
+    if let Some(dir) = &caller.run_dir {
+        let me = rustix::process::getpid().as_raw_pid();
+        crate::launch::lock::recorded_session(&crate::state::run_paths(dir), me)?;
+    }
+    Ok(())
 }
 
 /// The parsed command and its name as typed (the subcommand clap matched).
@@ -440,7 +460,7 @@ fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
 /// on `err`, then the fixing command, if any, alone as the last line.
 fn report(e: &Error, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
     if e.exit == EXIT_STILL_RUNNING {
-        let _ = writeln!(out, "{}", e.message);
+        let _ = writeln!(out, "{}", crate::display::shown(&e.message));
         ExitCode::from(e.exit)
     } else {
         human::fail_with_fix(e.clone(), err)
@@ -480,7 +500,7 @@ fn check(deck_arg: &OsStr, repo_arg: &OsStr, json: bool) -> Result<ExitCode> {
     human::print_or_json(&check_text(&report), &report, json)?;
     if let (false, Some(fix)) = (json, &report.fix) {
         let mut err = std::io::stderr().lock();
-        writeln!(err, "{}", fix.shown())?;
+        writeln!(err, "{}", crate::display::shown(&fix.shown()))?;
         err.flush()?;
     }
     Ok(if report.ok {
@@ -537,7 +557,11 @@ fn check_report(found: std::result::Result<(usize, Vec<deck::Problem>), Failure>
 fn check_text(report: &CheckReport) -> String {
     let mut text = String::new();
     for p in &report.problems {
-        text += &format!("{}: {}\n", p.level, p.message.shown());
+        text += &format!(
+            "{}: {}\n",
+            p.level,
+            crate::display::shown(&p.message.shown())
+        );
     }
     if let (true, Some(cards)) = (report.ok, report.cards) {
         text += &format!("ok: {cards} cards\n");
@@ -607,7 +631,7 @@ fn route(args: RouteArgs) -> Result<ExitCode> {
         Ok(res) => res,
         Err(crate::route::RouteError::LadderExhausted(m)) => {
             let mut err = std::io::stderr().lock();
-            writeln!(err, "ladder exhausted: {m}")?;
+            writeln!(err, "ladder exhausted: {}", crate::display::shown(&m))?;
             err.flush()?;
             return Ok(ExitCode::FAILURE);
         }
@@ -620,7 +644,7 @@ fn route(args: RouteArgs) -> Result<ExitCode> {
         text.push('\n');
     }
     let mut out = std::io::stdout().lock();
-    out.write_all(text.as_bytes())?;
+    out.write_all(crate::display::shown(&text).as_bytes())?;
     out.flush()?;
     Ok(ExitCode::SUCCESS)
 }
@@ -1132,6 +1156,26 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    #[test]
+    fn display_check_lines_escape_deck_text() {
+        let report = check_report(Err(Failure::msg("deck \x1b[31m\u{202e}")));
+        crate::display::tests::assert_safe(check_text(&report).as_bytes());
+        let json = crate::wire::to_output(&report).unwrap();
+        assert!(json.contains(r"\u001b[31m\u202e"));
+    }
+
+    #[test]
+    fn display_still_running_line_escapes_worker_text() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let _ = report(
+            &Error::still_running("worker \x1b[31m\u{202e}"),
+            &mut out,
+            &mut err,
+        );
+        crate::display::tests::assert_safe(&out);
+        assert!(err.is_empty());
     }
 
     #[test]

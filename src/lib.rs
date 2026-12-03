@@ -8,6 +8,7 @@ pub mod cli;
 pub mod config;
 pub mod deck;
 pub mod dispatch;
+pub mod display;
 pub mod engine;
 pub mod error;
 pub mod git;

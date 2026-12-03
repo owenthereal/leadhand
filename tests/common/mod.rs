@@ -24,6 +24,7 @@ pub mod plugin;
 pub mod recovery;
 pub mod rundir;
 pub mod rust_src;
+pub mod session;
 pub mod supervisor;
 
 pub use executable::write_executable;

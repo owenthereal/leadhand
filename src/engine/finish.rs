@@ -313,7 +313,10 @@ fn write_handoff(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
     ]);
     let mut text = PyStr::join(&lines, "\n");
     text.push_str("\n");
-    write_file_atomic(&run.paths.handoff, text.encode_utf8()?.as_bytes())
+    write_file_atomic(
+        &run.paths.handoff,
+        crate::display::shown_py(&text).encode_utf8()?.as_bytes(),
+    )
 }
 
 /// `" ".join(str(text).split()).replace("|", "\\|")`: one table cell.
@@ -349,14 +352,18 @@ fn record_run_line(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
     );
     // The file is UTF-8, as the Python writes it: a run directory whose name is not fails here.
     let root = path_text(&run.root);
-    let run_cell = format!("| {} |", md_cell(root.encode_utf8()?));
+    let run_cell = format!(
+        "| {} |",
+        md_cell(&crate::display::shown(root.encode_utf8()?))
+    );
     let cost = usd.map_or_else(|| "unknown".to_string(), |u| format!("${}", py_fixed(u, 2)));
     let line = format!(
         "| {} | {} | {outcome} | {accepted}/{} cards | {cost} {run_cell}",
         super::start::today()?,
-        md_cell(&run.deck.title),
+        md_cell(&crate::display::shown(&run.deck.title)),
         cards.len(),
     );
+    let line = crate::display::shown(&line).into_owned();
     let docs = docs_dir_for(&run.config, &run.repo);
     std::fs::create_dir_all(&docs).map_err(|e| Error::io(&docs, e))?;
     let path = docs.join("runs.md");
@@ -424,6 +431,59 @@ fn lock(path: &Path) -> Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn display_run() -> (tempfile::TempDir, Run, Outcome, Log) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("deck.md"),
+            "# Deck: deck \x1b[31m\u{202e}\nSource: docs/plan.md\nBase: main @ abc\nBranch: leadhand/demo\nBuild: true\nTest: true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("run.json"),
+            serde_json::json!({
+                "repo": root, "workspace": root.join("ws"), "branch": "leadhand/demo"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let user = root.join("user.toml");
+        std::fs::write(&user, "docs_dir = 'docs'\n").unwrap();
+        let config = crate::config::load_config_from(root, &user).unwrap();
+        crate::store::write_json_atomic(
+            &root.join(crate::config::SNAPSHOT),
+            &crate::config::ConfigSnapshot(&config),
+        )
+        .unwrap();
+        let run = Run::load(root).unwrap();
+        let ended = serde_json::from_str(r#"{"outcome":"blocked","head":"abc","qualifier":"worker \u001b[31m\u202e","reasons":["reason \u001b[31m\u202e"]}"#).unwrap();
+        (dir, run, ended, Log::new(Vec::new()))
+    }
+
+    #[test]
+    fn display_handoff_file_escapes_deck_and_worker_text() {
+        let (_dir, run, ended, log) = display_run();
+        write_handoff(&run, &ended, &log).unwrap();
+        crate::display::tests::assert_safe(&std::fs::read(&run.paths.handoff).unwrap());
+    }
+
+    #[test]
+    fn display_runs_line_escapes_deck_and_worker_text() {
+        let (_dir, run, ended, log) = display_run();
+        record_run_line(&run, &ended, &log).unwrap();
+        let path = docs_dir_for(&run.config, &run.repo).join("runs.md");
+        crate::display::tests::assert_safe(&std::fs::read(&path).unwrap());
+        record_run_line(&run, &ended, &log).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains(r"deck \x1b"))
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn a_table_cell_is_written_as_the_python_writes_it() {

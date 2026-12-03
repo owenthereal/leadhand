@@ -79,6 +79,7 @@ use super::drive;
 use super::git::{self, IDENTITY};
 use super::json::{self, Json};
 use super::rundir::{RunPaths, read_records, run_paths};
+use super::session::Session;
 use super::{
     Env, Group, Out, Spawn, TIMEOUT, TempRoot, bin, read_json, read_jsonl, run_argv_spawn,
     same_process, shlex_split, start_time, started_by,
@@ -1789,6 +1790,17 @@ impl FakeSupervisor {
         let mut args = vec![OsStr::new("record"), &run_dir, OsStr::new(kind)];
         args.extend_from_slice(flags);
         self.engine_cli(&args).ok().json()
+    }
+
+    /// The world's run as a supervisor session the launcher recorded (`common::session`): a
+    /// holder.json naming the test process as the launcher and the supervisor, and the
+    /// environment a command of that session carries (the world's, with the clock offset as
+    /// it is now, and the run's `LEADHAND_RUN_DIR` and `LEADHAND_RUN_ID`); its commands run
+    /// from `tmp`.
+    #[track_caller]
+    pub fn as_session(&mut self) -> Session {
+        let run_id = text(&self.meta()["run_id"]).to_string();
+        Session::recorded(&self.paths(), &run_id, &self.clock_env(), &self.tmp)
     }
 
     /// The binary with `args` from `tmp`, in the world's environment with no crash point.

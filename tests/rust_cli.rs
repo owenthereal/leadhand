@@ -370,7 +370,7 @@ mod release_build {
     use crate::common::supervisor::{FakeSupervisor, run_dir};
     use crate::common::{Env, TIMEOUT, TempRoot, cli, jv, patch_env, py_str, run_argv};
 
-    pub(super) const HOOKS: [&str; 13] = [
+    pub(super) const HOOKS: [&str; 15] = [
         "LEADHAND_TESTING",
         "LEADHAND_CRASH_AT",
         "LEADHAND_CRASH_LOG",
@@ -384,6 +384,8 @@ mod release_build {
         "LEADHAND_TEST_CLOCK_OFFSET",
         "LEADHAND_TEST_CLI",
         "LEADHAND_TEST_FOREGROUND_WAIT",
+        "LEADHAND_TEST_PROC_TABLE",
+        "LEADHAND_TEST_SUBREAPER",
     ];
 
     /// The crash points `next` itself passes: the rest are a runner's
@@ -498,7 +500,9 @@ mod release_build {
             .set("LEADHAND_MINUTE_SECONDS", "1")
             .set("LEADHAND_TEST_CLOCK_OFFSET", "3600")
             .set("LEADHAND_TEST_CLI", "/x/router")
-            .set("LEADHAND_TEST_FOREGROUND_WAIT", "1");
+            .set("LEADHAND_TEST_FOREGROUND_WAIT", "1")
+            .set("LEADHAND_TEST_PROC_TABLE", "unreadable")
+            .set("LEADHAND_TEST_SUBREAPER", "fails");
         let unset: Vec<&str> = HOOKS
             .iter()
             .copied()
@@ -773,11 +777,11 @@ mod release_build_dispatch {
 }
 
 mod release_build_commands {
-    //! Review focus 4 for `record`, `run` and `pause` (deliberate change 5): each, run by the
-    //! release build with LEADHAND_TESTING=1 and one hook it reads in a testing build, gives
-    //! the unhooked result. Each case's control runs the same command through LEADHAND_BIN
-    //! (the testing build), which honours the hook. `start` reads no hook, so its test only
-    //! shows that a release `start` runs with every hook variable set.
+    //! Review focus 4 for `record`, `run`, `pause` and a session's `status` (deliberate change
+    //! 5): each, run by the release build with LEADHAND_TESTING=1 and one hook it reads in a
+    //! testing build, gives the unhooked result. Each case's control runs the same command
+    //! through LEADHAND_BIN (the testing build), which honours the hook. `start` reads no
+    //! hook, so its test only shows that a release `start` runs with every hook variable set.
     use std::ffi::OsStr;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -791,7 +795,9 @@ mod release_build_commands {
     use crate::common::launch_world::{self, FIRST_MESSAGE_END, RunOpts};
     use crate::common::rundir::{epoch_seconds, read_records, run_paths};
     use crate::common::supervisor::{FakeSupervisor, card};
-    use crate::common::{Env, Out, TIMEOUT, cli, path_str, read_json, run_argv, shlex_quote};
+    use crate::common::{
+        Env, Out, TIMEOUT, cli, os_vec, path_str, read_json, run_argv, shlex_quote, started_by,
+    };
 
     /// The path LEADHAND_TEST_CLI names.
     const ROUTER: &str = "/x/router";
@@ -898,6 +904,119 @@ mod release_build_commands {
     }
 
     #[test]
+    fn test_release_run_ignores_the_proc_table_hook() {
+        // `run` refuses while holder.json names a live supervisor. The release build reads the
+        // process table and names it as running; the testing build, told the table cannot be
+        // read (LEADHAND_TEST_PROC_TABLE=unreadable), says it cannot tell.
+        require_release_bin();
+        let mut w = launch_world::World::new();
+        fs::write(&w.paths.lock, "").unwrap(); // stale: nobody holds the flock
+        let env = w.env.clone();
+        let live = w.popen(&os_vec(&["sleep", "60"]), &env);
+        let start = launch_world::wait_for("the live process", None, || {
+            started_by(live.pid(), launch_world::now())
+        });
+        w.write_holder(&Json::object([
+            ("run_id", Json::from(w.run_id.as_str())),
+            ("launcher_pid", Json::from(1)),
+            ("supervisor_pid", Json::from(live.pid())),
+            ("supervisor_start", Json::from(start.as_str())),
+            ("started_at", Json::from("2026-11-10T00:00:00.000Z")),
+        ]));
+        let hook = ("LEADHAND_TEST_PROC_TABLE", "unreadable");
+        let env = w.env.with(hook.0, hook.1);
+        assert_eq!(env.get("LEADHAND_TESTING"), Some(OsStr::new("1")));
+        let r = run_release(
+            &os_args!["run", w.run_dir],
+            &env,
+            &w.elsewhere,
+            Duration::from_secs(60),
+        );
+        assert_eq!(r.code, 3, "{r}");
+        assert!(
+            r.stderr_text().contains(&format!(
+                "Run already in progress: supervisor pid {} since 2026-11-10T00:00:00.000Z",
+                live.pid()
+            )),
+            "the release build honoured LEADHAND_TEST_PROC_TABLE: {r}"
+        );
+        let r = w.run_with(
+            &[],
+            RunOpts {
+                env: &[hook],
+                ..RunOpts::default()
+            },
+        );
+        assert_eq!(r.code, 3, "{r}");
+        assert!(
+            r.stderr_text().contains(&format!(
+                "cannot tell whether supervisor pid {} is still running",
+                live.pid()
+            )),
+            "the testing build did not honour LEADHAND_TEST_PROC_TABLE: {r}"
+        );
+        assert!(w.starts().is_empty());
+    }
+
+    #[test]
+    fn test_release_launch_and_session_check_ignore_the_proc_table_hook() {
+        // A launch reads its supervisor's start time from the process table to record it, and
+        // a command of a recorded session reads the table to place itself under that
+        // supervisor. The release build reads the table; the testing build, told it cannot be
+        // read (LEADHAND_TEST_PROC_TABLE=unreadable), stops the `claude` it cannot record, and
+        // refuses the command it cannot place.
+        require_release_bin();
+        let hook = ("LEADHAND_TEST_PROC_TABLE", "unreadable");
+        let mut w = launch_world::World::new();
+        let env = w.env.with(hook.0, hook.1);
+        assert_eq!(env.get("LEADHAND_TESTING"), Some(OsStr::new("1")));
+        let r = run_release(
+            &os_args!["run", w.run_dir],
+            &env,
+            &w.elsewhere,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            r.code, 0,
+            "the release build honoured LEADHAND_TEST_PROC_TABLE: {r}"
+        );
+        let holder = w.holder();
+        assert_eq!(holder["supervisor_pid"], i64::from(w.starts()[0].pid));
+        assert!(holder["supervisor_start"].as_str().is_some(), "{holder}");
+        fs::remove_file(&w.paths.holder).unwrap(); // its supervisor is one the hook can't tell
+        let r = w.run_with(
+            &[],
+            RunOpts {
+                env: &[hook],
+                ..RunOpts::default()
+            },
+        );
+        assert_eq!(
+            r.code, 1,
+            "the testing build did not honour LEADHAND_TEST_PROC_TABLE: {r}"
+        );
+        assert!(!w.paths.holder.exists(), "{}", w.holder());
+
+        let session = w.sup.as_session();
+        let env = session.env().with(hook.0, hook.1);
+        let args = os_args!["status", w.run_dir];
+        let r = run_release(&args, &env, &w.tmp, TIMEOUT);
+        assert_eq!(
+            r.code, 0,
+            "the release build honoured LEADHAND_TEST_PROC_TABLE: {r}"
+        );
+        let r = cli(&args, &env, &w.tmp);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text().contains(&format!(
+                "refused: cannot tell whether supervisor pid {} is still running",
+                std::process::id()
+            )),
+            "the testing build did not honour LEADHAND_TEST_PROC_TABLE: {r}"
+        );
+    }
+
+    #[test]
     fn test_release_pause_ignores_the_cli_hook() {
         // `pause` names the command that continues the run, `<cli> run <run dir>`: the release
         // build names itself.
@@ -948,7 +1067,9 @@ mod release_build_commands {
                     .set("LEADHAND_MINUTE_SECONDS", "1")
                     .set("LEADHAND_TEST_CLOCK_OFFSET", "3600")
                     .set("LEADHAND_TEST_CLI", ROUTER)
-                    .set("LEADHAND_TEST_FOREGROUND_WAIT", "1");
+                    .set("LEADHAND_TEST_FOREGROUND_WAIT", "1")
+                    .set("LEADHAND_TEST_PROC_TABLE", "unreadable")
+                    .set("LEADHAND_TEST_SUBREAPER", "fails");
                 let unset: Vec<&str> = HOOKS.into_iter().filter(|k| env.get(k).is_none()).collect();
                 assert_eq!(unset, Vec::<&str>::new());
             }

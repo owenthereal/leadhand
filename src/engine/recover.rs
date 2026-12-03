@@ -10,8 +10,11 @@
 //! Python's rules exactly, from Git and the run directory:
 //!
 //! - a dispatch the run waits on whose worker (or proxy) died with an earlier session: a live
-//!   Codex runner is waited for; a finished runner's result is recorded; a hung, orphaned or dead
-//!   runner is cancelled first (confirmed, after a `reconciled{stage: cancel}` intent). Otherwise
+//!   Codex runner is waited for, and so is one the process table cannot tell about
+//!   (`dispatch::runner_state` counts it running); a finished runner's result is recorded; a
+//!   hung, orphaned or dead runner is cancelled first (confirmed, after a
+//!   `reconciled{stage: cancel}` intent: a stop never confirms what the table cannot tell
+//!   about, so the cancel fails rather than dispatching again). Otherwise
 //!   the worker counts as interrupted: a report in the scratch folder is recorded as its result,
 //!   else the result is marked interrupted, and the next step continues from the branch's commits
 //!   or requests the same attempt again (`next::recovery`);

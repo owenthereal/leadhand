@@ -12,8 +12,8 @@
 //!   it surfaces here, where the Python's `anchored_run` makes it.
 //! - Without it (an operator's terminal): the run directory must hold `run.json` with a
 //!   `run_id`, and no live supervisor may own it (`holder.json` naming the same `run_id` and
-//!   a supervisor whose pid and start time still match): that supervisor's own commands
-//!   carry the variable.
+//!   a supervisor whose pid and start time still match, or one the process table cannot tell
+//!   about): that supervisor's own commands carry the variable.
 //! - Either way the run directory must not lie inside its own workspace or repository, the
 //!   worker's cwd must be the run's workspace or its evidence base worktree, the brief and
 //!   report must resolve under `<cwd>/.leadhand/`, and a worker folder must be exactly
@@ -33,7 +33,7 @@ use crate::cli::Caller;
 use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::git::workspace::{base_worktree_path, resolves_in_place};
-use crate::procs;
+use crate::procs::{self, Presence};
 use crate::pytext::{abspath, pure_path, py_float, py_repr, py_splitlines_bytes, real_path};
 use crate::wire::{PyMap, PyStr};
 
@@ -237,7 +237,8 @@ pub fn anchored_run(caller: &Result<Caller>, run_dir: &Path) -> Result<Anchor> {
 }
 
 /// Without the session's anchor: refused when `holder.json` names another run, or a
-/// supervisor that is still running (its pid and start time match).
+/// supervisor that is still running (its pid and start time match), or one the process table
+/// cannot tell about.
 fn check_holder(real: &Path, shown_run: &Path, run_id: &PyStr) -> Result<()> {
     let holder = read_json_object(&real.join("holder.json"))?.unwrap_or_default();
     let field = |key: &str| {
@@ -258,19 +259,30 @@ fn check_holder(real: &Path, shown_run: &Path, run_id: &PyStr) -> Result<()> {
     // `isinstance(pid, int) and not isinstance(pid, bool)`: an integer literal.
     let pid = field("supervisor_pid").and_then(|raw| serde_json::from_str::<i64>(raw.get()).ok());
     let start = text_field(&holder, "supervisor_start");
-    if let (Some(pid), Some(start)) = (pid, start) {
-        // `procs.process_info` knows no pid below 1.
-        let live = i32::try_from(pid).is_ok_and(|pid| {
-            pid > 0
-                && std::str::from_utf8(start.as_wtf8())
-                    .is_ok_and(|start| procs::same_process(Some(pid), Some(start)))
-        });
-        if live {
-            return Err(refuse(format!(
-                "supervisor pid {pid} owns run {}; only commands from its session \
-                 ($LEADHAND_RUN_DIR set) act on it",
-                run_id.lossy()
-            )));
+    if let Some(pid) = pid {
+        // `procs.process_info` knows no pid below 1 (`presence` reads one as no pid), and no
+        // start that is not text (read as none). A pid recorded without a start is gone only
+        // when the table can be trusted (ruling S1-R23).
+        let start = start
+            .as_ref()
+            .and_then(|start| std::str::from_utf8(start.as_wtf8()).ok());
+        let supervisor =
+            i32::try_from(pid).map_or(Presence::Gone, |pid| procs::presence(Some(pid), start));
+        match supervisor {
+            Presence::Alive => {
+                return Err(refuse(format!(
+                    "supervisor pid {pid} owns run {}; only commands from its session \
+                     ($LEADHAND_RUN_DIR set) act on it",
+                    run_id.lossy()
+                )));
+            }
+            Presence::Unknown => {
+                return Err(refuse(format!(
+                    "cannot tell whether supervisor pid {pid} is still running (run {})",
+                    run_id.lossy()
+                )));
+            }
+            Presence::Gone => {}
         }
     }
     Ok(())

@@ -176,11 +176,10 @@ mod status {
         assert!(parked.is_empty(), "{lines:?}");
     }
 
-    /// Covers limit L7 (terminal escapes): worker text reaches `status` with no
-    /// control-character filtering, so a park reason's escape sequence and bell are printed
-    /// as they are, in the attention line and the card line.
+    /// Covers limit L7: a worker's park reason is visibly escaped in the attention
+    /// line and the card line, without sending terminal escapes or a bell.
     #[test]
-    fn test_park_reason_control_characters_reach_status_unfiltered() {
+    fn test_park_reason_control_characters_are_visibly_escaped() {
         let reason = "\x1b[31mred\x1b[0m and a bell\x07";
         let w = RunDir::with_cards(1);
         w.ev(
@@ -196,13 +195,21 @@ mod status {
             [("card", Json::from(1)), ("reason", Json::from(reason))],
         );
         let lines = status(&w, None);
+        let shown_reason = r"\x1b[31mred\x1b[0m and a bell\x07";
         assert_eq!(lines[0], "Needs your decision on card 1", "{lines:?}");
-        assert!(is_unpark_line(&lines[1], 1, &w.root, reason), "{lines:?}");
-        assert_eq!(
-            lines[2],
-            format!("Card 1: Card number 1 · parked · {reason}"),
+        assert!(
+            is_unpark_line(&lines[1], 1, &w.root, shown_reason),
             "{lines:?}"
         );
+        assert_eq!(
+            lines[2],
+            format!("Card 1: Card number 1 · parked · {shown_reason}"),
+            "{lines:?}"
+        );
+        for line in &lines {
+            assert!(!line.as_bytes().contains(&0x1b), "{line:?}");
+            assert!(!line.as_bytes().contains(&0x07), "{line:?}");
+        }
     }
 
     #[test]

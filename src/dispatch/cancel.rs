@@ -17,7 +17,7 @@ use serde::Serialize;
 use super::caller::py_name;
 use super::commit::RunnerCommits;
 use super::finalize::finalize;
-use super::own::{owner_lock, runner_alive_in, runner_target};
+use super::own::{owner_lock, runner_alive_in, runner_target, unconfirmed_stop};
 use super::runner::{CANCEL_FINISH_MARGIN, Finish, POLL, StopReason};
 use super::tracker::{Tracker, stop};
 use super::{
@@ -120,6 +120,12 @@ pub(crate) fn cancel_locked(
     // The runner is gone: stop what it left, then finalize.
     let mut tracker = Tracker::load(wd)?;
     let left = stop(&mut tracker, Some(deadline));
+    if left.is_empty() && tracker.unconfirmed() {
+        return Err(Error::msg(format!(
+            "cancel timed out; {}",
+            unconfirmed_stop(wd).message
+        )));
+    }
     if !left.is_empty() {
         let named: Vec<String> = left
             .iter()

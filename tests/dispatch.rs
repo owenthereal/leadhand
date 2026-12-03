@@ -670,6 +670,53 @@ mod runner_lifecycle {
     }
 
     #[test]
+    fn test_a_runner_whose_start_cannot_be_read_is_stopped_and_the_dispatch_fails() {
+        // The process table cannot be read (the testing build's
+        // LEADHAND_TEST_PROC_TABLE=unreadable) just after `dispatch` starts its runner: the
+        // runner is stopped again, spawn.json never names it without a start, no Codex starts,
+        // and the error says why (ruling S1-R20).
+        let mut w = World::new();
+        w.scenario("ready", &[]);
+        w.env.set("LEADHAND_TEST_PROC_TABLE", "unreadable");
+        let r = w.dispatch("d1");
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text()
+                .contains("which was stopped: the process table could not be read"),
+            "{r}"
+        );
+        let wd = w.wd("d1");
+        assert!(!wd.join("spawn.json").exists());
+        assert!(!wd.join("result.json").exists());
+        let lock = wd.join("runner.lock");
+        assert!(
+            !lock.exists() || common::lockable(&lock),
+            "a runner holds runner.lock"
+        );
+        assert!(w.records("start").is_empty(), "a Codex started");
+    }
+
+    #[test]
+    fn test_a_runner_that_cannot_become_a_subreaper_says_so_and_finishes() {
+        // Spec 1.11: the runner becomes a child subreaper before it starts Codex; a failure
+        // (the testing build's LEADHAND_TEST_SUBREAPER=fails, on macOS too) is said in the
+        // runner's log, `runner.err`, and the dispatch goes on to its result.
+        let mut w = World::new();
+        w.scenario("ready", &[]);
+        w.env.set("LEADHAND_TEST_SUBREAPER", "fails");
+        let r = w.dispatch("d1");
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.result("d1")["status"], "READY");
+        assert_eq!(w.records("start").len(), 1, "Codex did not start once");
+        let log = fs::read_to_string(w.wd("d1").join("runner.err")).unwrap_or_default();
+        assert!(
+            log.contains("leadhand: cannot become a child subreaper (")
+                && log.contains("LEADHAND_TEST_SUBREAPER=fails"),
+            "runner.err: {log:?}"
+        );
+    }
+
+    #[test]
     fn test_second_dispatch_attaches_to_live_runner() {
         let mut w = World::new();
         w.scenario("ready", &[("delay", "2")]);

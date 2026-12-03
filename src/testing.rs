@@ -72,6 +72,19 @@ pub fn codex_bin() -> Option<PathBuf> {
     codex_bin_in(&process_env)
 }
 
+/// `LEADHAND_TEST_PROC_TABLE=unreadable`: the process table cannot be read, as on a system
+/// that refuses it. Every `sys::proc_lookup` is `Unreadable` and every `sys::all_procs` is
+/// `None`.
+pub fn proc_table_unreadable() -> bool {
+    proc_table_unreadable_in(&process_env)
+}
+
+/// `LEADHAND_TEST_SUBREAPER=fails`: the runner cannot become a child subreaper, as where the
+/// system refuses it. `sys::become_subreaper` fails, on macOS too.
+pub fn subreaper_fails() -> bool {
+    subreaper_fails_in(&process_env)
+}
+
 /// Fault injection, with `state.crash_point`'s protocol: exits at once with code 97 when
 /// `LEADHAND_CRASH_AT` names this point.
 /// - `LEADHAND_CRASH_LOG=<file>`: every point passed appends its name there, crash or not.
@@ -215,6 +228,14 @@ fn codex_bin_in(env: Env) -> Option<PathBuf> {
     hook_set(env, "LEADHAND_TEST_CODEX_BIN").map(PathBuf::from)
 }
 
+fn proc_table_unreadable_in(env: Env) -> bool {
+    hook(env, "LEADHAND_TEST_PROC_TABLE").as_deref() == Some(OsStr::new("unreadable"))
+}
+
+fn subreaper_fails_in(env: Env) -> bool {
+    hook(env, "LEADHAND_TEST_SUBREAPER").as_deref() == Some(OsStr::new("fails"))
+}
+
 /// Logs the pass and counts it; true when the point should crash now.
 fn crash_due(env: Env, name: &str) -> Result<bool> {
     if !enabled_in(env) {
@@ -329,6 +350,8 @@ mod tests {
             ("LEADHAND_TEST_CARD_LOOP_ONLY", "1"),
             ("LEADHAND_INSTALLED_VENDORS", "codex"),
             ("LEADHAND_TEST_CODEX_BIN", "/x/fake codex"),
+            ("LEADHAND_TEST_PROC_TABLE", "unreadable"),
+            ("LEADHAND_TEST_SUBREAPER", "fails"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), OsString::from(v)))
@@ -382,6 +405,8 @@ mod tests {
         assert!(!card_loop_only_in(&env));
         assert_eq!(installed_vendors_in(&env), None);
         assert_eq!(codex_bin_in(&env), None);
+        assert!(!proc_table_unreadable_in(&env));
+        assert!(!subreaper_fails_in(&env));
         assert!(!crash_due(&env, "here").unwrap());
         assert!(!log.exists() && !counter.exists());
         // Malformed values are never read either.
@@ -410,6 +435,8 @@ mod tests {
             assert!(!card_loop_only_in(&env));
             assert_eq!(installed_vendors_in(&env), None);
             assert_eq!(codex_bin_in(&env), None);
+            assert!(!proc_table_unreadable_in(&env));
+            assert!(!subreaper_fails_in(&env));
         }
     }
 
@@ -425,6 +452,8 @@ mod tests {
         assert_eq!(installed_vendors_in(&env), None);
         assert_eq!(codex_bin_in(&env), None);
         assert!(!card_loop_only_in(&env));
+        assert!(!proc_table_unreadable_in(&env));
+        assert!(!subreaper_fails_in(&env));
         assert!(seconds_from_now(now_in(&env).unwrap()).abs() < 60.0);
     }
 
@@ -445,6 +474,18 @@ mod tests {
         assert!(card_loop_only_in(&env));
         assert_eq!(installed_vendors_in(&env), Some(vec!["codex".to_string()]));
         assert_eq!(codex_bin_in(&env), Some(PathBuf::from("/x/fake codex")));
+        assert!(proc_table_unreadable_in(&env));
+        // Only that value: anything else leaves the table readable.
+        for other in ["", "1", "Unreadable", " unreadable"] {
+            let env = hooked(&[("LEADHAND_TEST_PROC_TABLE", other)]);
+            assert!(!proc_table_unreadable_in(&lookup(&env)), "{other:?}");
+        }
+        assert!(subreaper_fails_in(&env));
+        // Only that value: anything else leaves the subreaper call to the system.
+        for other in ["", "1", "Fails", " fails"] {
+            let env = hooked(&[("LEADHAND_TEST_SUBREAPER", other)]);
+            assert!(!subreaper_fails_in(&lookup(&env)), "{other:?}");
+        }
         let behind = hooked(&[("LEADHAND_TEST_CLOCK_OFFSET", " -7200 ")]);
         let behind = seconds_from_now(now_in(&lookup(&behind)).unwrap());
         assert!((-7260.0..-7140.0).contains(&behind), "{behind}");

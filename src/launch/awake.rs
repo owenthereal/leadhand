@@ -2,8 +2,8 @@
 //! <pid>` on macOS; on Linux with `systemd-inhibit` on PATH, `systemd-inhibit --what=idle
 //! --why="leadhand run" tail --pid=<pid> -f /dev/null`; nothing elsewhere. It never wraps the
 //! supervisor, which stays the launcher's direct child, and it never holds `run.lock`: every
-//! file Rust opens is close-on-exec, and only `claude`'s pre-exec step clears the flag on the
-//! lock. Its stdin, stdout and stderr are `/dev/null`, so it never holds a caller's pipes.
+//! file Rust opens is close-on-exec, and the launcher passes the lock to nobody. Its stdin,
+//! stdout and stderr are `/dev/null`, so it never holds a caller's pipes.
 
 use std::ffi::OsString;
 use std::path::PathBuf;

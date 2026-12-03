@@ -573,8 +573,23 @@ pub fn to_pretty<T: Serialize + ?Sized>(value: &T) -> Result<String> {
 }
 
 fn write<T: Serialize + ?Sized>(value: &T, layout: Layout) -> Result<String> {
+    write_with(value, layout, false)
+}
+
+/// Re-emits a stored event as printable ASCII JSON, retaining raw payload spellings.
+/// This output-only mode never changes raw values in persisted files.
+pub fn raw_to_output(value: &RawLine) -> Result<String> {
+    write_with(value, Layout::Spaced, true)
+}
+
+fn write_with<T: Serialize + ?Sized>(
+    value: &T,
+    layout: Layout,
+    raw_output: bool,
+) -> Result<String> {
     let mut out = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(&mut out, PyFormatter(layout));
+    let mut serializer =
+        serde_json::Serializer::with_formatter(&mut out, PyFormatter(layout, raw_output));
     value
         .serialize(&mut serializer)
         .map_err(|e| Error::msg(format!("cannot write the record as JSON: {e}")))?;
@@ -593,7 +608,7 @@ enum Layout {
 }
 
 /// `serde_json`'s writer with Python's layouts and `ensure_ascii=True` escaping.
-struct PyFormatter(Layout);
+struct PyFormatter(Layout, bool);
 
 impl Formatter for PyFormatter {
     fn begin_array<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
@@ -687,6 +702,47 @@ impl Formatter for PyFormatter {
             n => n.to_string(),
         };
         w.write_all(text.as_bytes())
+    }
+
+    fn write_raw_fragment<W: ?Sized + io::Write>(
+        &mut self,
+        w: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        if !self.1 {
+            return w.write_all(fragment.as_bytes());
+        }
+        let mut out = String::with_capacity(fragment.len());
+        let (mut in_string, mut escaped) = (false, false);
+        for c in fragment.chars() {
+            if in_string {
+                if u32::from(c) >= 0x7f {
+                    push_escaped(u32::from(c), &mut out);
+                } else {
+                    out.push(c);
+                }
+                match (escaped, c) {
+                    (true, _) => escaped = false,
+                    (false, '\\') => escaped = true,
+                    (false, '"') => in_string = false,
+                    _ => {}
+                }
+            } else {
+                match c {
+                    ' ' | '\t' | '\r' | '\n' => {}
+                    '"' => {
+                        in_string = true;
+                        out.push(c);
+                    }
+                    ',' | ':' => {
+                        out.push(c);
+                        out.push(' ');
+                    }
+                    _ => out.push(c),
+                }
+            }
+        }
+        w.write_all(out.as_bytes())
     }
 
     /// The unescaped run of a string: everything but `"`, `\` and control characters, which
@@ -841,6 +897,16 @@ pub(crate) mod tests {
     /// `python-events.jsonl`: records the reference's `append_jsonl` wrote, with a surrogate
     /// escape (`b'a\xffb'`), non-ASCII text, an astral character, a path of every kind at once
     /// and a lone surrogate. Rust reads each one, and its rewrite of them is the same bytes.
+    #[test]
+    fn display_raw_output_keeps_persisted_json_fragments_unchanged() {
+        let input = "{\t\"text\":\"\u{202e}😀\",\"n\":1e-05,\"surrogate\":\"\\ud800\"}";
+        let raw = RawValue::from_string(input.into()).unwrap();
+        assert_eq!(to_line(&raw).unwrap(), input);
+        assert_eq!(to_pretty(&raw).unwrap(), input);
+        assert_eq!(to_output(&raw).unwrap(), input);
+        assert!(raw_to_output(&raw).unwrap().is_ascii());
+    }
+
     #[test]
     fn reference_events_with_raw_bytes_round_trip() {
         let written = read_reference("python-events.jsonl");

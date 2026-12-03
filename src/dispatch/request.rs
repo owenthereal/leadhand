@@ -124,8 +124,11 @@ impl ExitReason {
 }
 
 /// A process as the worker folder records it (`runner.json`, `procs.json`) and `result.json`
-/// lists it. Codex's own record may have no start time (`null`), when it could not be read at
-/// launch. Everything leadhand records has a group; a record read without one (a hand-written
+/// lists it. Codex's own record may have no start time (`null`) in a folder an older runner
+/// wrote, when it could not be read at launch; this runner stops a Codex whose start time it
+/// cannot read instead (`shell::launch`). A record with no start time is gone when the
+/// process-table self-check succeeds, and Unknown when it fails (`procs::presence`).
+/// Everything leadhand records has a group; a record read without one (a hand-written
 /// or foreign file) is still judged by its pid and start time, and its group is never signalled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoppedProc {
@@ -144,10 +147,22 @@ impl StoppedProc {
         })
     }
 
+    /// Whether the recorded process is alive with its recorded start time, gone, or one the
+    /// process table cannot tell about (`procs::presence`).
+    pub fn presence(&self) -> crate::procs::Presence {
+        crate::procs::presence(Some(self.pid), self.start.as_deref())
+    }
+
     /// Whether the recorded process is alive with its recorded start time
-    /// (`procs.same_process`).
+    /// (`procs.same_process`): `presence` is `Alive`.
     pub fn alive(&self) -> bool {
-        crate::procs::same_process(Some(self.pid), self.start.as_deref())
+        self.presence() == crate::procs::Presence::Alive
+    }
+
+    /// Whether the recorded process may still be there: alive, or the process table cannot
+    /// tell. What a stop or a look must not count as gone.
+    pub fn not_gone(&self) -> bool {
+        self.presence() != crate::procs::Presence::Gone
     }
 }
 

@@ -1,7 +1,7 @@
 //! `run` and `launch-line` in Rust: the conventions for the commands a person types (the run
 //! found from the current directory, `--json`, bare `leadhand` when PATH finds this binary),
-//! a CLI path with a space in it (R28), and the run-lock descriptor, which reaches `claude`
-//! alone. Rust-only while the Python reference existed.
+//! a CLI path with a space in it (R28), and the descriptors, of which none, the run lock's
+//! included, reaches `claude`. Rust-only while the Python reference existed.
 //!
 //! The Rust form of the Python contract suite's `contract_rust_launch`, on the launch world
 //! (`common::launch_world::World`).
@@ -13,11 +13,11 @@
 //! found on PATH is this same binary (spec, "Calls made in planning"); the Python always
 //! prints its path.
 //!
-//! The descriptors (spec, bug class 6): every file Rust opens is close-on-exec, and the
-//! launcher clears the flag on run.lock only in `claude`'s pre-exec step, so the keep-awake
-//! tool beside it never holds the run lock; like Python's `Popen(close_fds=True)`, neither
-//! child gets anything else the launcher inherited. The fakes (shell scripts, `FD_CLAUDE`
-//! and `FD_TOOL`) list their open descriptors from /dev/fd (no `lsof`).
+//! The descriptors (spec, bug class 6, and Plan 2's 1.10): every file Rust opens is
+//! close-on-exec, and the launcher keeps the run lock to itself, so neither `claude` nor the
+//! keep-awake tool beside it holds it; like Python's `Popen(close_fds=True)`, neither child
+//! gets anything else the launcher inherited. The fakes (shell scripts, `FD_CLAUDE` and
+//! `FD_TOOL`) list their open descriptors from /dev/fd (no `lsof`).
 
 #[macro_use]
 mod common;
@@ -375,12 +375,13 @@ mod descriptors {
         (d["dev"].as_i64().unwrap(), d["ino"].as_i64().unwrap())
     }
 
-    /// The platform's keep-awake tool (`caffeinate` on macOS, `systemd-inhibit` on Linux)
-    /// runs beside the supervisor without run.lock; `claude` has it, at LEADHAND_LOCK_FD. A
-    /// descriptor the launcher inherited reaches neither; the tool's stdin, stdout and stderr
-    /// are /dev/null.
+    /// The launcher keeps the run lock to itself (spec 1.10): `claude` holds no descriptor
+    /// on run.lock, and has no LEADHAND_LOCK_FD. Nor does the platform's keep-awake tool
+    /// beside it (`caffeinate` on macOS, `systemd-inhibit` on Linux); neither gets a
+    /// descriptor the launcher inherited, and the tool's stdin, stdout and stderr are
+    /// /dev/null.
     #[test]
-    fn test_lock_fd_reaches_claude_but_not_caffeinate() {
+    fn test_claude_gets_no_descriptor_on_run_lock() {
         if keep_awake_unsupported() {
             return;
         }
@@ -396,7 +397,7 @@ mod descriptors {
         let argv: Vec<OsString> =
             vec![common::bin().into(), "run".into(), w.run_dir.clone().into()];
         let env = w.env.clone();
-        let launcher = w.popen_with(&argv, &env, Some(fd), false);
+        let launcher = w.popen_with(&argv, &env, Some(fd));
         let r = w.finish(&launcher, Duration::from_secs(30));
         assert_eq!(r.code, 0, "{r}");
 
@@ -406,20 +407,17 @@ mod descriptors {
 
         let sup = common::one(w.records());
         assert_eq!(sup["ppid"], i64::from(launcher.pid()));
-        let fds = sup["fds"].as_array().unwrap();
-        let held: BTreeMap<(i64, i64), i64> = fds
+        let fds: BTreeMap<i64, (i64, i64)> = sup["fds"]
+            .as_array()
+            .unwrap()
             .iter()
-            .map(|d| (id(d), d["fd"].as_i64().unwrap()))
+            .map(|d| (d["fd"].as_i64().unwrap(), id(d)))
             .collect();
-        assert!(held.contains_key(&lock_id), "{sup}");
-        assert_eq!(sup["lock_fd"], held[&lock_id].to_string().as_str(), "{sup}");
-        let lock_fds: Vec<i64> = fds
-            .iter()
-            .filter(|d| id(d) == lock_id)
-            .map(|d| d["fd"].as_i64().unwrap())
-            .collect();
-        assert_eq!(lock_fds, [held[&lock_id]]);
-        assert!(!held.contains_key(&stray_id), "{sup}");
+        // The listing read the supervisor's descriptors: its standard three at least.
+        assert!([0, 1, 2].iter().all(|n| fds.contains_key(n)), "{sup}");
+        assert!(!fds.values().any(|v| *v == lock_id), "{sup}");
+        assert_eq!(sup["lock_fd"], Json::Null, "{sup}");
+        assert!(!fds.values().any(|v| *v == stray_id), "{sup}");
 
         let recs = read_jsonl(&w.keep_awake_log);
         let names: Vec<String> = recs
@@ -455,7 +453,7 @@ mod descriptors {
             .is_none(),
             "keep-awake left running"
         );
-        // The launch released the lock once the supervisor exited: the run launches again.
+        // The launch released the lock: the run launches again.
         let r = w.run(&[]);
         assert_eq!(r.code, 0, "{r}");
     }

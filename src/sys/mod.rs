@@ -1,40 +1,42 @@
 #![allow(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
-//! The only module with `unsafe` code (spec, decision 5). It holds these things, each unsafe
-//! block with its safety argument and a test:
-//! - the process table: `sysctl` on macOS (`macos.rs`), `/proc` on Linux (`linux.rs`, no
-//!   `unsafe`); never `ps`;
-//! - closing the run-lock descriptor a command inherited (`close_inherited_fd`), after the
-//!   device-and-inode check `launch._close_if_same` makes, and the thread count it relies on;
-//! - the steps a child takes before `exec`: `setsid` (`detach_session`) and keeping one
-//!   descriptor open across `exec` (`pass_fd_to_child`);
-//! - the dispatch runner's start: SIGHUP set to `SIG_IGN` with `signal(2)` (`ignore_sighup`,
-//!   ruling S2-R37), and every inherited descriptor kept from its children
-//!   (`keep_inherited_fds_from_children`, S2-R38);
-//! - the launcher's SIGINT and SIGTERM forwarding handler (`forward_signals`, ruling S2-R40):
-//!   installed and restored with `sigaction(2)`, so the previous dispositions come back as the
-//!   Python restores its handlers; it sends with rustix's `kill_process` and keeps `errno` for
-//!   the code it interrupts;
-//! - the local date a new run directory is named for (`local_date`, `localtime_r(3)`).
+//! The only module with `unsafe` code (spec, decision 5). It holds:
+//! - the macOS process table and session listing (`sysctl`, `getsid`); Linux reads `/proc`
+//!   without `unsafe`; neither runs `ps`;
+//! - signal dispositions and forwarding: SIGHUP ignored, and SIGINT/SIGTERM handlers
+//!   installed and restored with `sigaction`, preserving the interrupted code's errno;
+//! - close-on-exec flags that keep inherited descriptors from children;
+//! - starting a child in a session of its own (`setsid` before `exec`);
+//! - the Linux subreaper call (`PR_SET_CHILD_SUBREAPER`);
+//! - local time (`tzset`, `localtime_r`).
 //!
-//! The safe layer over the process table is `crate::procs`.
+//! Test-only support also covers descriptor inheritance (`pass_fd_to_child`), macOS thread
+//! counting (`proc_pidinfo`), and the Linux zombie-leader fixture (`end_main_thread_alone`).
+//! Every unsafe block has its safety argument and a test. The safe layer over the process
+//! table is `crate::procs`.
 
-use std::ffi::OsStr;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
+#[cfg(test)]
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use libc::c_int;
+#[cfg(test)]
 use rustix::io::{Errno, FdFlags, fcntl_getfd, fcntl_setfd};
 use rustix::process::{Pid, Signal};
 
-#[cfg(target_os = "linux")]
+// Compiled in every test build too, so its `/proc` reader's tests run on macOS against a
+// made-up `/proc`; only Linux uses it.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use linux::end_main_thread_alone;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -51,26 +53,84 @@ pub struct ProcInfo {
     /// macOS, `"ticks:<field 22 of /proc/<pid>/stat>"` on Linux. A process's identity is still
     /// decided by equality alone; `procs::started_before` orders two starts of one format.
     pub start: String,
-    /// Exited and not yet reaped: it cannot run or write anything, so it counts as gone.
+    /// Exited and not yet reaped, every thread of it: it cannot run or hold anything, so it
+    /// counts as gone. On Linux that is a leader in state `Z` or `X` with no other thread
+    /// of the process in another state: a leader that has exited while another thread still
+    /// runs (and holds the process's files and locks) is no zombie.
     pub zombie: bool,
     /// The real user on macOS (`kp_eproc.e_pcred.p_ruid`); the owner of `/proc/<pid>` on
     /// Linux.
     pub uid: u32,
 }
 
-/// The process's entry, or `None` if there is none (`procs.process_info`). A zombie is
-/// returned, marked.
-pub fn proc_info(pid: i32) -> Option<ProcInfo> {
+/// What looking a process up in the table found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// Its entry; a zombie is returned, marked.
+    Found(ProcInfo),
+    /// No such process: on Linux, `ENOENT` or `ESRCH` reading `/proc/<pid>/stat`; on macOS,
+    /// an empty answer.
+    Missing,
+    /// The table could not say: any other failure, or a record that does not parse.
+    Unreadable,
+}
+
+/// The process's entry, no such process, or a table that cannot say. A pid of 0 or less is
+/// no process. With the `testing` build's `LEADHAND_TEST_PROC_TABLE=unreadable`, every lookup
+/// of a pid is `Unreadable`.
+pub fn proc_lookup(pid: i32) -> Lookup {
     if pid <= 0 {
-        None
+        Lookup::Missing
+    } else if crate::testing::proc_table_unreadable() {
+        Lookup::Unreadable
     } else {
-        platform::proc_info(pid)
+        platform::proc_lookup(pid)
     }
 }
 
-/// The whole process table, zombies included; `None` when it cannot be read.
+/// The process's entry, or `None` if there is none or the table cannot say
+/// (`procs.process_info`). A zombie is returned, marked.
+pub fn proc_info(pid: i32) -> Option<ProcInfo> {
+    match proc_lookup(pid) {
+        Lookup::Found(info) => Some(info),
+        Lookup::Missing | Lookup::Unreadable => None,
+    }
+}
+
+/// The whole process table, zombies included; `None` when it cannot be read (with the
+/// `testing` build's `LEADHAND_TEST_PROC_TABLE=unreadable`, always).
 pub fn all_procs() -> Option<Vec<ProcInfo>> {
-    platform::all_procs()
+    if crate::testing::proc_table_unreadable() {
+        None
+    } else {
+        platform::all_procs()
+    }
+}
+
+/// Every process in session `sid`, read as `all_procs` reads the table: on Linux the
+/// processes whose `/proc/<pid>/stat` has `sid` in field 6, zombies included; on macOS, which
+/// has no session listing, the table's processes that `getsid(2)` says are in `sid` (a zombie
+/// is not). A session whose leader has exited is listed all the same. `None` when the table
+/// cannot be read (with the `testing` build's `LEADHAND_TEST_PROC_TABLE=unreadable`, always);
+/// a session of 0 or less is none: empty.
+pub fn session_procs(sid: i32) -> Option<Vec<ProcInfo>> {
+    if sid <= 0 {
+        Some(Vec::new())
+    } else if crate::testing::proc_table_unreadable() {
+        None
+    } else {
+        platform::session_procs(sid)
+    }
+}
+
+/// Makes this process a child subreaper (Linux's `PR_SET_CHILD_SUBREAPER`): a process below it
+/// whose parent exits is re-parented to it, not to init. Nothing on macOS, which has no such
+/// thing. With the `testing` build's `LEADHAND_TEST_SUBREAPER=fails`, an error on both.
+pub fn become_subreaper() -> io::Result<()> {
+    if crate::testing::subreaper_fails() {
+        return Err(io::Error::other("refused (LEADHAND_TEST_SUBREAPER=fails)"));
+    }
+    platform::become_subreaper()
 }
 
 /// Whether the process's initial environment holds `entry` (`NAME=value`, matched whole);
@@ -91,66 +151,6 @@ pub(crate) fn parse_record(pid: i32, raw: &[u8]) -> Option<ProcInfo> {
     platform::parse_record(pid, raw)
 }
 
-/// The variable a launcher sets to the run-lock descriptor it passes `claude` (R41a).
-pub(crate) const LOCK_FD_VAR: &str = "LEADHAND_LOCK_FD";
-
-/// Whether `close_inherited_fd` has run in this process.
-static CLOSE_INHERITED_DONE: AtomicBool = AtomicBool::new(false);
-
-/// Drops the run-lock descriptor a supervisor's Bash command inherited, as
-/// `launch.close_inherited_lock` does (R41a). `main` calls it first; it acts at most once per
-/// process, and every later call does nothing.
-/// - `LEADHAND_LOCK_FD` is removed from the environment, so children do not try again: but
-///   only when the process has one thread (counted at run time), because removing a variable
-///   is unsound while another thread may read the environment. With more threads, or a count
-///   that cannot be read, the variable stays and only the close below happens.
-/// - With `same_file_as` given (the run's `run.lock`), the descriptor the variable names is
-///   closed only when it is open and is the same file (device and inode) as that path: never
-///   any other descriptor, never 0–2, and never an unlock (closing one reference leaves the
-///   supervisor's lock in place). A value that is not an integer is ignored.
-pub(crate) fn close_inherited_fd(same_file_as: Option<&Path>) {
-    if CLOSE_INHERITED_DONE.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let Some(raw) = std::env::var_os(LOCK_FD_VAR) else {
-        return;
-    };
-    if platform::thread_count() == Some(1) {
-        // SAFETY: `remove_var` is unsound only while another thread may read or write the
-        // environment. The process has exactly one thread, this one, counted just now; no
-        // other can start before the call returns, since only this thread could start it.
-        unsafe { std::env::remove_var(LOCK_FD_VAR) };
-    }
-    let (Some(path), Some(fd)) = (same_file_as, descriptor(&raw)) else {
-        return;
-    };
-    // SAFETY: `fd` is > 2 (never -1) and is borrowed for this one `fstat` call. This function
-    // runs at most once, and its one caller is the start of `main`, before anything in the
-    // process opens a descriptor: no object owns `fd`, so the borrow aliases no owner and
-    // nothing closes it during the call. If it is not open, `fstat` fails with EBADF and
-    // nothing else happens.
-    let held = rustix::fs::fstat(unsafe { BorrowedFd::borrow_raw(fd) });
-    let (Ok(held), Ok(want)) = (held, rustix::fs::stat(path)) else {
-        return;
-    };
-    if (held.st_dev, held.st_ino) == (want.st_dev, want.st_ino) {
-        // SAFETY: `fstat` just showed `fd` open, and it is the inherited descriptor, which
-        // no object in this process owns (as above): taking ownership once and dropping it
-        // closes it exactly once, and nothing uses the number afterwards.
-        drop(unsafe { OwnedFd::from_raw_fd(fd) });
-    }
-}
-
-/// The descriptor number in `raw`, as `launch._close_if_same` reads it (`int()`, so
-/// surrounding whitespace is allowed); `None` for anything else, or 0–2.
-fn descriptor(raw: &OsStr) -> Option<RawFd> {
-    raw.to_str()?
-        .trim()
-        .parse::<RawFd>()
-        .ok()
-        .filter(|&fd| fd > 2)
-}
-
 /// Starts the child in a new session (`setsid` before `exec`, as Python's
 /// `start_new_session=True`): its own session and process group, no controlling terminal.
 pub fn detach_session(cmd: &mut Command) {
@@ -166,14 +166,16 @@ pub fn detach_session(cmd: &mut Command) {
 
 /// Keeps descriptor `fd` open across the child's `exec` by clearing `FD_CLOEXEC` in the child
 /// only: Rust opens every file close-on-exec, so this one child, and no other, inherits it
-/// (`subprocess.Popen(pass_fds=…)`).
+/// (`subprocess.Popen(pass_fds=…)`). Test code only: the tests that pass a child a
+/// descriptor of their own use it; leadhand itself passes none.
 ///
 /// The descriptor is borrowed here, so it is open when the step is registered, and its
 /// identity (device and inode) is recorded. In the child the step first checks that the same
 /// number is still that file; if the caller closed it before spawning (the number then names
 /// nothing, or a descriptor opened since, such as std's own exec-error pipe), the spawn fails
 /// with EBADF instead of clearing the flag on the wrong descriptor.
-pub fn pass_fd_to_child(cmd: &mut Command, fd: BorrowedFd<'_>) {
+#[cfg(test)]
+pub(crate) fn pass_fd_to_child(cmd: &mut Command, fd: BorrowedFd<'_>) {
     let raw = fd.as_raw_fd();
     let identity = rustix::fs::fstat(fd).ok().map(|st| (st.st_dev, st.st_ino));
     let keep_open = move || -> io::Result<()> {
@@ -226,8 +228,7 @@ pub fn local_date(secs: i64) -> Option<(i32, u32, u32)> {
     let t = libc::time_t::try_from(secs).ok()?;
     // SAFETY: `tzset` takes no arguments and only (re)reads `TZ` into the C library's zone
     // state. Reading the environment races only with a concurrent `setenv`/`unsetenv`, and
-    // leadhand changes its own environment only in `close_inherited_fd`, at the start of
-    // `main` with one thread.
+    // leadhand never changes its own environment.
     unsafe { tzset() };
     // SAFETY: `tm` is a zeroed, valid `struct tm` owned by this frame, and `localtime_r`
     // writes only into it (the reentrant form: no shared static buffer). `t` is a live local
@@ -435,9 +436,8 @@ impl Drop for Forwarding {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs::File;
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
     use std::os::unix::process::ExitStatusExt;
-    use std::path::PathBuf;
     use std::process::{Child, Stdio};
 
     use rustix::io::FdFlags;
@@ -539,229 +539,63 @@ pub(crate) mod tests {
         assert!(cmd.status().is_err(), "a closed descriptor");
     }
 
-    const CLOSE_CHILD: &str = "LEADHAND_SYS_TEST_CLOSE_CHILD";
-    const CLOSE_LOCK: &str = "LEADHAND_SYS_TEST_LOCK";
-    const CLOSE_AGAIN: &str = "LEADHAND_SYS_TEST_AGAIN";
-
-    /// Not a test of its own: the child process `run_close_child` starts (this test binary,
-    /// running this test alone). It makes one `close_inherited_fd` call as `main` makes it
-    /// (then a second one, with another lock path, if asked), and reports whether
-    /// `LEADHAND_LOCK_FD` is still set and which listed descriptors are open. Does nothing in
-    /// an ordinary run.
-    ///
-    /// libtest runs every test on a thread of its own, so this process always has more than
-    /// one thread, and `close_inherited_fd` always keeps the variable here. A parked thread is
-    /// started as well, so that stays true however libtest runs it. Only a single-threaded
-    /// process (`main`) removes the variable.
     #[test]
-    fn close_inherited_fd_child() {
-        let Some(fds) = std::env::var_os(CLOSE_CHILD) else {
-            return;
-        };
-        std::thread::spawn(|| {
-            loop {
-                std::thread::park();
-            }
-        });
-        assert!(platform::thread_count().unwrap() > 1);
-        let lock = std::env::var_os(CLOSE_LOCK).map(PathBuf::from);
-        close_inherited_fd(lock.as_deref());
-        if let Some(again) = std::env::var_os(CLOSE_AGAIN) {
-            close_inherited_fd(Some(Path::new(&again)));
-        }
-        let var = std::env::var_os(LOCK_FD_VAR).is_some();
-        let open: Vec<String> = fds
-            .to_str()
-            .unwrap()
-            .split(',')
-            .map(|fd| format!("{fd}={}", Path::new(&format!("/dev/fd/{fd}")).exists()))
-            .collect();
-        println!("report var={var} {}", open.join(" "));
-    }
-
-    /// One run of `close_inherited_fd_child`.
-    #[derive(Default)]
-    struct CloseCase<'a> {
-        /// `LEADHAND_LOCK_FD`'s value; unset when `None`.
-        value: Option<&'a str>,
-        /// The lock path `main` would pass.
-        lock: Option<&'a Path>,
-        /// Descriptors the child inherits and reports on; 0-2 are reported, not passed.
-        fds: &'a [BorrowedFd<'a>],
-        /// Call again, with this lock path.
-        again: Option<&'a Path>,
-        /// Another variable set in the child.
-        extra: Option<(&'a str, &'a str)>,
-    }
-
-    /// Runs `close_inherited_fd_child` for `case`; returns its report.
-    fn run_close_child(case: CloseCase) -> String {
-        let listed: Vec<String> = case
-            .fds
-            .iter()
-            .map(|fd| fd.as_raw_fd().to_string())
-            .collect();
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "sys::tests::close_inherited_fd_child",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CLOSE_CHILD, listed.join(","))
-        .env_remove(LOCK_FD_VAR)
-        .env_remove(CLOSE_LOCK)
-        .env_remove(CLOSE_AGAIN)
-        .stdin(Stdio::null());
-        if let Some(value) = case.value {
-            cmd.env(LOCK_FD_VAR, value);
-        }
-        if let Some(path) = case.lock {
-            cmd.env(CLOSE_LOCK, path);
-        }
-        if let Some(path) = case.again {
-            cmd.env(CLOSE_AGAIN, path);
-        }
-        if let Some((name, value)) = case.extra {
-            cmd.env(name, value);
-        }
-        for fd in case.fds {
-            if fd.as_raw_fd() > 2 {
-                pass_fd_to_child(&mut cmd, fd.as_fd());
+    fn a_lookup_tells_a_missing_process_from_a_found_one() {
+        let me = getpid().as_raw_pid();
+        let kid = sleeper(false);
+        for pid in [me, kid.pid()] {
+            match proc_lookup(pid) {
+                Lookup::Found(info) => assert_eq!((info.pid, info.zombie), (pid, false)),
+                other => panic!("pid {pid}: {other:?}"),
             }
         }
-        let out = cmd.output().unwrap();
-        let stdout = String::from_utf8(out.stdout).unwrap();
+        for pid in [0, -1, (1 << 22) + 12345] {
+            assert_eq!(proc_lookup(pid), Lookup::Missing, "pid {pid}");
+        }
+    }
+
+    #[test]
+    fn a_session_listing_holds_its_processes_and_fails_closed() {
+        let me = getpid().as_raw_pid();
+        let ours = getsid(None).unwrap().as_raw_pid();
+        let listed = session_procs(ours).expect("the table reads");
         assert!(
-            out.status.success(),
-            "child failed: {stdout}{}",
-            String::from_utf8_lossy(&out.stderr)
+            listed.iter().any(|p| p.pid == me && !p.zombie),
+            "this process is not in its own session's listing: {listed:?}"
         );
-        // libtest prints the report after the test's name, on the same line.
-        let (_, report) = stdout
-            .split_once("report ")
-            .unwrap_or_else(|| panic!("no report in {stdout:?}"));
-        report.lines().next().unwrap().to_owned()
-    }
-
-    /// `run_close_child` with `LEADHAND_LOCK_FD=value`, the lock path `lock` and the
-    /// descriptors `fds`, nothing else.
-    fn close_in_child(value: &str, lock: Option<&Path>, fds: &[BorrowedFd]) -> String {
-        run_close_child(CloseCase {
-            value: Some(value),
-            lock,
-            fds,
-            ..CloseCase::default()
-        })
-    }
-
-    #[test]
-    fn close_inherited_fd_closes_only_the_same_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("run.lock");
-        let lock = File::create(&lock_path).unwrap();
-        let other = File::create(dir.path().join("other")).unwrap();
-        let (l, o) = (lock.as_raw_fd(), other.as_raw_fd());
-        let fds = [lock.as_fd(), other.as_fd()];
-
-        // Another file under the variable stays open.
+        // A child in a session of its own (this test binary, waiting for its stdin to close)
+        // is listed there, alone, and not in ours.
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["sys::tests::start_child", "--exact", "--test-threads=1"])
+            .env(START_CHILD, "wait")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        detach_session(&mut cmd);
+        let kid = Kid(cmd.spawn().expect("spawn the test binary"));
+        let theirs = session_procs(kid.pid()).expect("the table reads");
         assert_eq!(
-            close_in_child(&o.to_string(), Some(&lock_path), &fds),
-            format!("var=true {l}=true {o}=true")
+            theirs.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            [kid.pid()]
         );
-        // The same file (device and inode) is closed, and nothing else.
+        let listed = session_procs(ours).expect("the table reads");
+        assert!(!listed.iter().any(|p| p.pid == kid.pid()));
+        // A session that does not exist, and none at all.
+        assert_eq!(session_procs((1 << 22) + 12345), Some(vec![]));
+        assert_eq!(session_procs(0), Some(vec![]));
+        assert_eq!(session_procs(-1), Some(vec![]));
+        // A table that cannot be read (the testing build's hook, in a child: it is the
+        // whole process's) gives no listing at all.
+        #[cfg(feature = "testing")]
         assert_eq!(
-            close_in_child(&l.to_string(), Some(&lock_path), &fds),
-            format!("var=true {l}=false {o}=true")
+            start_with(
+                "session",
+                &[
+                    ("LEADHAND_TESTING", "1"),
+                    ("LEADHAND_TEST_PROC_TABLE", "unreadable")
+                ]
+            ),
+            "None"
         );
-        // A hard link to run.lock is the same file.
-        let link = dir.path().join("link.lock");
-        std::fs::hard_link(&lock_path, &link).unwrap();
-        assert_eq!(
-            close_in_child(&l.to_string(), Some(&link), &fds),
-            format!("var=true {l}=false {o}=true")
-        );
-        // Without a run directory, nothing is closed.
-        assert_eq!(
-            close_in_child(&l.to_string(), None, &fds),
-            format!("var=true {l}=true {o}=true")
-        );
-        // A missing run.lock closes nothing.
-        assert_eq!(
-            close_in_child(&l.to_string(), Some(&dir.path().join("missing")), &fds),
-            format!("var=true {l}=true {o}=true")
-        );
-        // Not a number, or a standard descriptor: ignored.
-        for value in ["", "x", "2", "-1", "99999999999"] {
-            assert_eq!(
-                close_in_child(
-                    value,
-                    Some(&lock_path),
-                    &[std::io::stderr().as_fd(), lock.as_fd(), other.as_fd()]
-                ),
-                format!("var=true 2=true {l}=true {o}=true"),
-                "value {value:?}"
-            );
-        }
-        // Surrounding whitespace is allowed, as Python's int() allows it.
-        assert_eq!(
-            close_in_child(&format!(" {l}\n"), Some(&lock_path), &fds),
-            format!("var=true {l}=false {o}=true")
-        );
-    }
-
-    #[test]
-    fn close_inherited_fd_acts_at_most_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("run.lock");
-        let lock = File::create(&lock_path).unwrap();
-        let other_path = dir.path().join("other");
-        let other = File::create(&other_path).unwrap();
-        let (l, o) = (lock.as_raw_fd(), other.as_raw_fd());
-        // The variable stays (more than one thread), so a second call could still act on it:
-        // the first call (another file) closes nothing, and the second (run.lock) does
-        // nothing at all.
-        let report = run_close_child(CloseCase {
-            value: Some(&l.to_string()),
-            lock: Some(&other_path),
-            fds: &[lock.as_fd(), other.as_fd()],
-            again: Some(&lock_path),
-            extra: None,
-        });
-        assert_eq!(report, format!("var=true {l}=true {o}=true"));
-    }
-
-    #[test]
-    fn close_inherited_fd_with_threads_still_closes_but_keeps_the_variable() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("run.lock");
-        let lock = File::create(&lock_path).unwrap();
-        let other = File::create(dir.path().join("other")).unwrap();
-        let (l, o) = (lock.as_raw_fd(), other.as_raw_fd());
-        let report = run_close_child(CloseCase {
-            value: Some(&l.to_string()),
-            lock: Some(&lock_path),
-            fds: &[lock.as_fd(), other.as_fd()],
-            ..CloseCase::default()
-        });
-        assert_eq!(report, format!("var=true {l}=false {o}=true"));
-    }
-
-    #[test]
-    fn close_inherited_fd_reads_only_its_own_variable() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("run.lock");
-        let lock = File::create(&lock_path).unwrap();
-        let l = lock.as_raw_fd();
-        // Python's in-place checkout claim variable, naming run.lock: not Rust's to close.
-        let report = run_close_child(CloseCase {
-            value: None,
-            lock: Some(&lock_path),
-            fds: &[lock.as_fd()],
-            extra: Some(("LEADHAND_CHECKOUT_FD", &l.to_string())),
-            ..CloseCase::default()
-        });
-        assert_eq!(report, format!("var=false {l}=true"));
     }
 
     #[test]
@@ -816,6 +650,14 @@ pub(crate) mod tests {
                 format!("{before} {after} {flagged}")
             }
             Some("forwarding") => forwarding_verdict(),
+            Some("session") => {
+                let sid = getsid(None).unwrap().as_raw_pid();
+                format!("{:?}", session_procs(sid).map(|found| found.len()))
+            }
+            Some("wait") => {
+                let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+                "waited".into()
+            }
             _ => "unknown".into(),
         };
         println!("verdict: {verdict}");
@@ -824,6 +666,11 @@ pub(crate) mod tests {
 
     /// `start_child`'s verdict on `what`.
     fn start(what: &str) -> String {
+        start_with(what, &[])
+    }
+
+    /// `start`, the child's environment also holding `vars`.
+    fn start_with(what: &str, vars: &[(&str, &str)]) -> String {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
                 "sys::tests::start_child",
@@ -832,6 +679,7 @@ pub(crate) mod tests {
                 "--nocapture",
             ])
             .env(START_CHILD, what)
+            .envs(vars.iter().copied())
             .stdin(Stdio::null())
             .output()
             .unwrap();
