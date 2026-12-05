@@ -171,13 +171,14 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
     if cancelled() {
         return without_codex(Some(StopReason::Cancelled));
     }
+    let cannot_prepare = |e: Error| {
+        let text = format!("leadhand: cannot prepare the Codex worker: {e}\n");
+        write_text(&wd.join(STDERR), &PyStr::from(text))?;
+        without_codex(None)
+    };
     let prepared = match prepare(wd, &req, &run_id, &tag) {
         Ok(prepared) => prepared,
-        Err(e) => {
-            let text = format!("leadhand: cannot prepare the Codex worker: {e}\n");
-            write_text(&wd.join(STDERR), &PyStr::from(text))?;
-            return without_codex(None);
-        }
+        Err(e) => return cannot_prepare(e),
     };
     record_untracked(wd, &req)?;
     // Spec 1.11: on Linux, a process that leaves Codex's tree (its parent exits) is then
@@ -189,14 +190,17 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
              tree is found only by the session and tag sweeps"
         );
     }
-    let mut child = match launch(wd, &mut record, &prepared, &req.cwd, &cancelled)? {
-        Launch::Started(child) => child,
-        Launch::Cancelled => return without_codex(Some(StopReason::Cancelled)),
-        Launch::CannotStart(program, e) => {
+    let selection = || crate::git::Tree::load(&req.run_dir, &req.cwd).map(|_| ());
+    let launched = launch_checked(wd, &mut record, &prepared, &req.cwd, &cancelled, &selection)?;
+    let mut child = match launched {
+        Ok(Launch::Started(child)) => child,
+        Ok(Launch::Cancelled) => return without_codex(Some(StopReason::Cancelled)),
+        Ok(Launch::CannotStart(program, e)) => {
             let text = format!("leadhand: cannot start {}: {e}\n", program.display());
             write_text(&wd.join(STDERR), &PyStr::from(text))?;
             return without_codex(None);
         }
+        Err(e) => return cannot_prepare(e),
     };
     if let Some(mut stdin) = child.stdin.take() {
         let prompt = prepared.prompt;
@@ -350,9 +354,9 @@ enum Launch {
     CannotStart(PathBuf, Error),
 }
 
-/// `_launch`, two-phase: record the intent, re-check for a cancel, start Codex in a new
-/// session (its own process group), record it. An argument the OS cannot be given is an error
-/// after the intent, which is not marked aborted, as the Python's `Popen` raises there.
+/// `launch_checked` with no selection check, for the unit tests that launch in a folder that is
+/// no run's.
+#[cfg(test)]
 fn launch(
     wd: &Path,
     record: &mut RunnerRecord,
@@ -360,6 +364,22 @@ fn launch(
     cwd: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Launch> {
+    launch_checked(wd, record, prepared, cwd, cancelled, &|| Ok(()))?
+}
+
+/// `_launch`, two-phase: record the intent, re-check for a cancel, start Codex in a new
+/// session (its own process group), record it. An argument the OS cannot be given is an error
+/// after the intent, which is not marked aborted, as the Python's `Popen` raises there.
+/// `selection` checks the run's Git selection again just before the start: its refusal is
+/// the inner error, the launch aborted and nothing started.
+fn launch_checked(
+    wd: &Path,
+    record: &mut RunnerRecord,
+    prepared: &Prepared,
+    cwd: &Path,
+    cancelled: &dyn Fn() -> bool,
+    selection: &dyn Fn() -> Result<()>,
+) -> Result<Result<Launch>> {
     let runner_json = wd.join(RUNNER);
     record.launching = Some(Launching {
         at: utc_now(),
@@ -375,7 +395,7 @@ fn launch(
     };
     if cancelled() {
         abort(record)?;
-        return Ok(Launch::Cancelled);
+        return Ok(Ok(Launch::Cancelled));
     }
     let program = match &prepared.argv {
         Ok(argv) => PathBuf::from(&argv[0]),
@@ -393,7 +413,7 @@ fn launch(
         Ok(files) => files,
         Err(e) => {
             abort(record)?;
-            return Ok(Launch::CannotStart(program, e));
+            return Ok(Ok(Launch::CannotStart(program, e)));
         }
     };
     let argv = prepared.argv.as_ref().map_err(Clone::clone)?;
@@ -406,12 +426,16 @@ fn launch(
         .stdout(out)
         .stderr(err);
     detach_session(&mut cmd);
+    if let Err(e) = selection() {
+        abort(record)?;
+        return Ok(Err(e));
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
             abort(record)?;
             let e = Error::io(&program, e);
-            return Ok(Launch::CannotStart(program, e));
+            return Ok(Ok(Launch::CannotStart(program, e)));
         }
     };
     let pid = i32::try_from(child.id()).unwrap_or(i32::MAX);
@@ -428,7 +452,7 @@ fn launch(
             "the process table could not be read, so its start time is not known; it (pid \
              {pid}) was stopped"
         ));
-        return Ok(Launch::CannotStart(program, e));
+        return Ok(Ok(Launch::CannotStart(program, e)));
     };
     record.codex = Some(StoppedProc {
         pid,
@@ -437,7 +461,7 @@ fn launch(
     });
     write_json_atomic(&runner_json, record)?;
     crash_point("after_worker_launch");
-    Ok(Launch::Started(child))
+    Ok(Ok(Launch::Started(child)))
 }
 
 /// `_cancel_deadline`: the canceller's deadline, from the cancel request, less

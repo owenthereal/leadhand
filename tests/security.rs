@@ -298,6 +298,111 @@ mod c3_git_pointers {
         }
     }
 
+    /// An entry changed after `prepare` has passed, while the runner is held just before the
+    /// spawn, starts no Codex either. The hold is the crash log as a FIFO: `launch` records its
+    /// intent in runner.json, then its crash point's append waits in `open` for a reader.
+    #[test]
+    fn test_the_runner_checks_the_pointers_again_just_before_it_starts_codex() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        for entry in [".git", "commondir", "gitdir"] {
+            let mut s = Anchored::new();
+            let admin = PathBuf::from(run_git(&s.ws, &["rev-parse", "--absolute-git-dir"]));
+            let decoy_git = make_repo_named(&s.tmp, "other repository", "main").join(".git");
+            let wd = s.run_dir.join("workers/d1");
+            mkdir_new(&wd);
+            write_text(
+                &wd.join("request.json"),
+                json::dumps(&s.w.request_json("d1")),
+            );
+            let fifo = s.tmp.join("crash log");
+            let made = Command::new("/usr/bin/mkfifo").arg(&fifo).status().unwrap();
+            assert!(made.success(), "mkfifo {}", fifo.display());
+            let mut env = s.env(Session::Unset);
+            env.set("LEADHAND_CRASH_LOG", &fifo);
+            let child = Command::new(common::bin())
+                .args([OsStr::new("dispatch-runner"), wd.as_os_str()])
+                .current_dir(&s.tmp)
+                .env_clear()
+                .envs(env.vars())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap_or_else(|e| panic!("starting {}: {e}", common::bin().display()));
+            let p = common::supervisor::Proc::new(child);
+            s.w.sup.proxies.push(p.clone());
+            wait_for_with(
+                &format!("{entry}: the runner's launch intent"),
+                WAIT,
+                Some(&p),
+                || {
+                    let runner = fs::read(wd.join("runner.json")).ok()?;
+                    let runner = json::try_parse(&runner).ok()?;
+                    runner.get("launching")?.as_object().map(|_| ())
+                },
+            );
+            let (path, pointer) = match entry {
+                ".git" => (
+                    s.ws.join(entry),
+                    format!("gitdir: {}\n", decoy_git.display()),
+                ),
+                _ => (admin.join(entry), format!("{}\n", decoy_git.display())),
+            };
+            write_text(&path, pointer);
+            // Opening the read end releases the runner; nonblocking, it waits for no writer.
+            let mut log = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+                .unwrap_or_else(|e| panic!("opening {} to read: {e}", fifo.display()));
+            let (stdout, stderr) = p
+                .communicate(Duration::from_secs(60))
+                .unwrap_or_else(|| panic!("{entry}: the runner did not finish within 60 s"));
+            let mut passed = String::new();
+            log.read_to_string(&mut passed).unwrap();
+            let starts = s.starts().len();
+            assert_eq!(starts, 0, "{entry}: Codex started");
+            let r = Out {
+                argv: vec!["dispatch-runner".into(), wd.clone().into()],
+                code: p.wait(),
+                stdout,
+                stderr,
+            };
+            assert_eq!(r.code, 0, "{entry}: {r}");
+            assert_eq!(
+                passed.lines().next(),
+                Some("before_worker_launch"),
+                "{entry}: {passed}"
+            );
+            let res = s.w.result("d1");
+            assert_eq!(
+                (
+                    text(&res["status"]),
+                    text(&res["blocked_by"]),
+                    text(&res["commit_skipped"])
+                ),
+                ("BLOCKED", "environment", "Codex never ran"),
+                "{entry}: {res}"
+            );
+            let stderr = read_text(&wd.join("codex.stderr"));
+            assert!(
+                stderr.contains("cannot prepare the Codex worker: Git selection refused: "),
+                "{entry}: {stderr}"
+            );
+            let runner = read_json(&wd.join("runner.json"));
+            assert_eq!(
+                (&runner["codex"], &runner["launching"]["aborted"]),
+                (&Json::Null, &Json::from(true)),
+                "{entry}: {runner}"
+            );
+        }
+    }
+
     #[test]
     fn test_clean_ordinary_registration_keeps_the_intended_repository() {
         let w = PointerWorld::new();
@@ -384,6 +489,128 @@ mod c4_worktree_config {
         assert!(r.stderr_text().contains(REFUSAL), "{r}");
         assert!(w.starts().is_empty(), "a supervisor was started");
         assert!(w.sup.events("resumed").is_empty());
+    }
+}
+
+/// R5: a replacement ref (`refs/replace/`) changes nothing leadhand reads from a commit.
+mod r5_replacement_refs {
+    use super::*;
+
+    const CARD_BRANCH: &str = "refs/heads/leadhand/demo--card-1";
+
+    /// Makes `refs/replace/<commit>` name a new commit with `tree` and `commit`'s own parents:
+    /// the history stays, the content read through `commit` changes.
+    #[track_caller]
+    fn replace(repo: &Path, commit: &str, tree: &str) {
+        let listed = run_git(repo, &["rev-list", "--parents", "-n", "1", commit]);
+        let mut args = vec!["commit-tree"];
+        for parent in listed.split(' ').skip(1) {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-m", "a replacement", tree]);
+        let other = run_git(repo, &args);
+        run_git(repo, &["replace", commit, &other]);
+    }
+
+    /// Acts on every action up to and including the card's first `kind` dispatch.
+    #[track_caller]
+    fn act_through(w: &mut FakeSupervisor, kind: &str) {
+        for _ in 0..30 {
+            let a = w.next();
+            w.act(&a);
+            if a.get("kind").is_some_and(|k| k == kind) {
+                return;
+            }
+        }
+        panic!("no {kind} dispatch");
+    }
+
+    /// With `refs/replace/<base>` naming a commit whose tree already holds the card's sensitive
+    /// change, the security gate is still required: leadhand reads the true changed paths. (A
+    /// review brief names its diff range by commit IDs only, which a replacement leaves as is.)
+    #[test]
+    fn test_a_replacement_ref_for_the_base_changes_no_diff() {
+        const SENSITIVE: &str = ".github/workflows/ci.yml";
+        let mut w = gated(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [files(&[(SENSITIVE, "x\n")])]);
+        act_through(&mut w, "implement");
+        let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
+        replace(&w.repo, &w.base, &format!("{tip}^{{tree}}"));
+        // Git that honours the replacement reads no change since the base.
+        assert_eq!(
+            run_git(&w.repo, &["diff", "--name-only", &w.base, &tip]),
+            ""
+        );
+        w.run();
+        let ran = w
+            .run_started
+            .iter()
+            .filter(|a| a["kind"] == "security")
+            .count();
+        assert_eq!(ran, 1, "the security gate ran {ran} times");
+        assert!(
+            gate_names(&w).iter().any(|g| g == "security"),
+            "{:?}",
+            gate_names(&w)
+        );
+    }
+
+    /// With `refs/replace/<pre-fix tip>` naming a commit with the base's tree, a fix that only
+    /// touched a test still gets the diff check, not a re-review, and fix.diff is the true diff.
+    /// (A review brief names its diff range by commit IDs only, which a replacement leaves as is.)
+    #[test]
+    fn test_a_replacement_ref_for_a_fixs_starting_tip_changes_no_fix_diff() {
+        const TEST_FILE: &str = "tests/test_widget.py";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [files(&[
+                ("src/widget.py", "W = 1\n"),
+                (TEST_FILE, "assert True\n"),
+            ])],
+        );
+        w.script(
+            1,
+            "review",
+            [Step {
+                verdict: Some("defects".into()),
+                findings: Some(common::str_vec(&[
+                    "[medium] tests/test_widget.py — weak — assert more",
+                ])),
+                ..Step::default()
+            }],
+        );
+        w.script(1, "fix", [files(&[(TEST_FILE, "assert more\n")])]);
+        act_through(&mut w, "fix");
+        let round = one(w.events("fix_round"));
+        let pre = text(&round["pre_tip"]).to_string();
+        let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
+        replace(&w.repo, &pre, &format!("{}^{{tree}}", w.base));
+        // Git that honours the replacement reads the production file as the fix's too.
+        assert_eq!(
+            run_git(&w.repo, &["diff", "--name-only", &pre, &tip]),
+            format!("src/widget.py\n{TEST_FILE}")
+        );
+        let a = w.next();
+        assert_eq!(a["action"], "check_diff", "{a}");
+        assert_eq!(common::strs(&a["paths"]), [TEST_FILE], "{a}");
+        let true_diff = run_git(
+            &w.repo,
+            &[
+                "--no-replace-objects",
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                &pre,
+                &tip,
+                "--",
+            ],
+        );
+        assert!(true_diff.contains("+assert more"), "{true_diff}");
+        assert_eq!(read_text(&os_path(&a["diff"])), format!("{true_diff}\n"));
     }
 }
 
