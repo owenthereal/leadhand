@@ -7,9 +7,12 @@
 //!   remote the repository's config names), with the sealed environment and the pinned settings
 //!   of every leadhand Git call. A fetch re-hashes every object it receives, so nothing sits in
 //!   the copy under an ID that isn't its own. A fetch never borrows the shared store: no
-//!   alternates, no hard links. Replacement refs are ignored on both sides: `GIT_NO_REPLACE_OBJECTS`
-//!   on this side; Git's local transport strips that variable from upload-pack's environment, and
-//!   upload-pack and pack-objects ignore replacement refs themselves.
+//!   alternates, no hard links. Every Git call on the copy is `Git::own`, so an inherited
+//!   `GIT_ALTERNATE_OBJECT_DIRECTORIES` never lends it another store's objects either (reads of
+//!   the shared store stay `Git::bare`). Replacement refs are ignored on both sides:
+//!   `GIT_NO_REPLACE_OBJECTS` on this side; Git's local transport strips that variable from
+//!   upload-pack's environment, and upload-pack and pack-objects ignore replacement refs
+//!   themselves.
 //! - **What it holds (R18).** The base, under `refs/leadhand/base`, and every commit from the base
 //!   to each commit taken, each with its trees and files, under `refs/leadhand/taken/<id>`. When a
 //!   remote-tracking ref of `origin` in `<common>` already contains the base, the base comes
@@ -165,7 +168,7 @@ impl Copy {
             Err(e) => return Err(refusal(&parent, run_id, &path, e)),
         };
         inspect(&dir).map_err(|why| not_the_copy(&path, &why))?;
-        let git = Git::bare(&path)?;
+        let git = Git::own(&path)?;
         let bare = git
             .run(&[os("rev-parse"), os("--is-bare-repository")])
             .is_ok_and(|out| out.trim_ascii_end() == b"true");
@@ -251,7 +254,7 @@ fn build(common: &Path, dir: &OwnedFd, path: &Path, base: &str) -> Result<()> {
     let format = shared.run(&[os("rev-parse"), os("--show-object-format")])?;
     let mut object_format = OsString::from("--object-format=");
     object_format.push(OsStr::from_bytes(format.trim_ascii_end()));
-    let git = Git::bare(path)?;
+    let git = Git::own(path)?;
     git.run(&[
         os("init"),
         os("--quiet"),
@@ -871,6 +874,79 @@ mod tests {
         assert!(Copy::open(&w.common, RUN).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         Copy::open(&w.common, RUN).unwrap();
+    }
+
+    /// Every `Git` call on this thread gets the fixture's sealed variables and, when `objects`
+    /// is given, `GIT_ALTERNATE_OBJECT_DIRECTORIES` naming it: as if leadhand had inherited the
+    /// variable (the runner's thread-local overlay, so no other test sees it).
+    fn inherit_alternates(f: &Fixture, objects: Option<&Path>) {
+        let mut vars = f.hermetic_env();
+        if let Some(objects) = objects {
+            vars.push((
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
+                Some(objects.as_os_str().to_os_string()),
+            ));
+        }
+        crate::git::runner::set_test_env(vars);
+    }
+
+    /// Whether Git reads the object `sha` in the repository `path` with no alternates variable.
+    fn holds_itself(f: &Fixture, path: &Path, sha: &str) -> bool {
+        inherit_alternates(f, None);
+        Git::bare(path)
+            .unwrap()
+            .ok(&[os("cat-file"), os("-e"), os(sha)])
+    }
+
+    #[test]
+    fn an_inherited_alternates_variable_lends_the_copy_nothing() {
+        let w = world();
+        let copy = Copy::create(&w.common, RUN, &w.base).unwrap();
+        // A second disposable repository, holding a commit the shared store lacks.
+        let other = w.f.make_repo("other");
+        let foreign =
+            w.f.commit(&other, &[("o.txt", "only here\n")], "only in other");
+        inherit_alternates(&w.f, Some(&other.join(".git").join("objects")));
+        assert!(!copy.has(&foreign));
+        let taken = copy.take(&foreign);
+        assert!(
+            matches!(&taken, Err(e) if e.message == OBJECTS_CHANGED),
+            "{taken:?}"
+        );
+        assert!(!copy.has(&foreign));
+        assert!(!copy.git().ok(&[os("cat-file"), os("-e"), os(&foreign)]));
+        let path = Copy::path(&w.common, RUN).unwrap();
+        assert!(!holds_itself(&w.f, &path, &foreign));
+    }
+
+    #[test]
+    fn a_copy_made_under_an_inherited_alternates_variable_holds_its_base_itself() {
+        let w = world();
+        let mirror = w.f.root().join("mirror.git");
+        w.f.git(
+            w.f.root(),
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                "--no-local",
+                w.repo.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        inherit_alternates(&w.f, Some(&mirror.join("objects")));
+        let copy = Copy::create(&w.common, RUN, &w.base).unwrap();
+        assert!(copy.has(&w.base));
+        let path = Copy::path(&w.common, RUN).unwrap();
+        assert!(
+            holds_itself(&w.f, &path, &w.base),
+            "the copy borrowed its base"
+        );
+        let files = listing(&path.join("objects"), None)
+            .values()
+            .filter(|bytes| bytes.is_some())
+            .count();
+        assert!(files > 0, "no object file in the copy");
     }
 
     #[test]

@@ -747,6 +747,43 @@ mod r13_copy {
         assert_eq!(in_copy(&copy, &["cat-file", "-p", &readme]), "hello");
         assert_eq!(in_copy(&copy, &["log", "--format=%s", &w.base]), "initial");
     }
+
+    /// leadhand inherits `GIT_ALTERNATE_OBJECT_DIRECTORIES` naming a clone's objects, which
+    /// hold the base: the copy `start` makes still holds the base itself, read with no such
+    /// variable, in object files of its own.
+    #[test]
+    fn test_an_inherited_alternates_variable_lends_the_copy_nothing() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let mirror = w.tmp.join("mirror.git");
+        run_git(
+            &w.tmp,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                "--no-local",
+                w.repo.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        w.env
+            .set("GIT_ALTERNATE_OBJECT_DIRECTORIES", mirror.join("objects"));
+        w.start();
+        let copy = copy_of(&w);
+        assert!(copy.is_dir(), "no copy at {}", copy.display());
+        let dir = format!("--git-dir={}", copy.display());
+        assert!(
+            common::git::git_ok(&copy, &[&dir, "cat-file", "-e", &w.base]),
+            "the copy borrowed its base"
+        );
+        let files = walk(&copy.join("objects"))
+            .into_iter()
+            .filter(|p| p.is_file())
+            .count();
+        assert!(files > 0, "no object file in the copy");
+        let readme = format!("{}:README.md", w.base);
+        assert_eq!(in_copy(&copy, &["cat-file", "-p", &readme]), "hello");
+    }
 }
 
 /// An environment of `env`'s variables less those `drop` names (Python's

@@ -7,6 +7,7 @@
 //!   output named from the top with `a/` and `b/`;
 //! - drops the variables that point Git at another repository (`REPO_VARS`), and sets
 //!   `SAFE_ENV` (no terminal prompt, no git-lfs smudge);
+//! - in leadhand's own bare repository (`Git::own`), empties `GIT_ALTERNATE_OBJECT_DIRECTORIES`;
 //! - reads nothing from stdin unless the call gives it input (`run_input`, the Python's
 //!   `input=`), and is killed at its deadline;
 //! - returns stdout as bytes, with Git's stderr carried in the error.
@@ -87,6 +88,8 @@ enum Selection {
     Discover,
     Tree(Tree, Result<Registration>),
     Bare(PathBuf),
+    /// leadhand's own bare repository: as `Bare`, and no alternates from the environment.
+    Own(PathBuf),
 }
 
 impl Git {
@@ -111,6 +114,15 @@ impl Git {
     pub fn bare(dir: &Path) -> Result<Git> {
         let mut git = Self::validated(dir)?;
         git.selection = Selection::Bare(dir.to_path_buf());
+        Ok(git)
+    }
+
+    /// Git in a bare repository of leadhand's own (a run's copy of its commits): as `bare`, and
+    /// every call sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, which Git reads as none, so an
+    /// inherited one never lends it another store's objects.
+    pub fn own(dir: &Path) -> Result<Git> {
+        let mut git = Self::validated(dir)?;
+        git.selection = Selection::Own(dir.to_path_buf());
         Ok(git)
     }
 
@@ -151,6 +163,10 @@ impl Git {
                 set("GIT_WORK_TREE", &tree.work);
             }
             Selection::Bare(dir) => set("GIT_DIR", dir),
+            Selection::Own(dir) => {
+                set("GIT_DIR", dir);
+                set("GIT_ALTERNATE_OBJECT_DIRECTORIES", Path::new(""));
+            }
         }
         env
     }
@@ -181,7 +197,7 @@ impl Git {
                 registered.as_ref().map_err(Clone::clone)?.check(tree)?;
                 Ok(&tree.git_dir)
             }
-            Selection::Bare(dir) => Ok(dir),
+            Selection::Bare(dir) | Selection::Own(dir) => Ok(dir),
             Selection::Discover => Err(Error::msg(
                 "git: operation checks require a recorded repository selection",
             )),

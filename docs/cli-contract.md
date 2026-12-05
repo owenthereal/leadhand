@@ -357,7 +357,8 @@ run ends again (a resumed blocked run):
     base's ancestors those refs lack. No network call decides this.
   - Objects enter it only by `git fetch` from the common folder, named by its path. A fetch
     re-hashes every object it receives. The copy has no alternates and no hard links into the
-    shared store, and replacement refs reach it from neither side.
+    shared store, and replacement refs reach it from neither side. Every Git call on the copy
+    sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one lends it nothing.
   - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
     taken with every commit from the base to it.
   - A commit that can't be fetched whole fails with `the repository's objects no longer match
