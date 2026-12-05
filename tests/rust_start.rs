@@ -65,6 +65,8 @@ macro_rules! assert_nothing_created {
 mod start {
     use super::*;
     use crate::common::git::commit;
+    use crate::common::json::Json;
+    use crate::common::supervisor::CliOpts;
     use crate::common::{TIMEOUT, cli, run_argv, shlex_quote, shlex_split};
 
     #[test]
@@ -312,6 +314,74 @@ mod start {
         assert_eq!(
             read_json(&fresh_run.join("run.json"))["branch"],
             "leadhand/demo-2"
+        );
+    }
+
+    /// A commit no branch holds, with the base's tree and the base as its parent: one a
+    /// replacement ref can name.
+    #[track_caller]
+    fn loose_commit(w: &FakeSupervisor, message: &str) -> String {
+        let tree = format!("{}^{{tree}}", w.base);
+        run_git(
+            &w.repo,
+            &["commit-tree", "-p", &w.base, "-m", message, &tree],
+        )
+    }
+
+    /// run.json's `replace_refs`, when it has one.
+    #[track_caller]
+    fn replace_refs(run_dir: &Path) -> Option<Json> {
+        read_json(&run_dir.join("run.json"))
+            .get("replace_refs")
+            .cloned()
+    }
+
+    #[test]
+    fn test_start_records_the_replacement_refs_present_at_start() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let other = loose_commit(&w, "a replacement for the base");
+        run_git(&w.repo, &["replace", &w.base, &other]);
+        let run_dir = w.start();
+        let name = format!("refs/replace/{}", w.base);
+        assert_eq!(
+            replace_refs(&run_dir),
+            Some(Json::object([(name.as_str(), other.as_str().into())]))
+        );
+    }
+
+    #[test]
+    fn test_start_records_no_replacement_refs_as_an_empty_object() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let run_dir = w.start();
+        assert_eq!(replace_refs(&run_dir), Some(Json::object([])));
+    }
+
+    #[test]
+    fn test_a_resumed_start_keeps_the_replacement_refs_the_first_recorded() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let first = loose_commit(&w, "the replacement at start");
+        run_git(&w.repo, &["replace", &w.base, &first]);
+        let interrupted = w.cli_with(
+            &os_args!["start", w.deck_path, "--repo", w.repo],
+            CliOpts {
+                crash: Some("after_run_worktree_add"),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(interrupted.code, 97, "{interrupted}");
+        // The replacement changes before the second `start` finishes the setup.
+        let later = loose_commit(&w, "a later replacement");
+        run_git(&w.repo, &["replace", "-f", &w.base, &later]);
+        let run_dir = w.start();
+        assert!(
+            read_json(&run_dir.join("run.json"))
+                .get("initializing")
+                .is_none()
+        );
+        let name = format!("refs/replace/{}", w.base);
+        assert_eq!(
+            replace_refs(&run_dir),
+            Some(Json::object([(name.as_str(), first.as_str().into())]))
         );
     }
 

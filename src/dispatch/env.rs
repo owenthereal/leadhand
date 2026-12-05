@@ -40,6 +40,9 @@ pub const CREDENTIAL_HELPER_RESET: (&str, &str) = ("credential.helper", "");
 pub const ASKPASS_RESET: &str = "'core.askPass='";
 /// `<run id>:<dispatch id>:<generation>`, set in Codex's environment and its tool shells'.
 pub const TAG_VAR: &str = "LEADHAND_DISPATCH_TAG";
+/// Set in Codex's environment and its tool shells', after everything else: their Git ignores
+/// replacement refs, as leadhand's own Git calls do (`git::SAFE_ENV`; spec 1.8, C32).
+pub const NO_REPLACE_OBJECTS: (&str, &str) = ("GIT_NO_REPLACE_OBJECTS", "1");
 
 /// The variables that block credential use, in the Python's order: `BLOCKING_ENV`, an empty
 /// `GH_CONFIG_DIR`, every `GIT_CONFIG_*` entry (the parent's, in order, then
@@ -113,7 +116,7 @@ fn py_strip_os(s: &OsStr) -> &OsStr {
 
 /// Codex's environment: the parent's without `CREDENTIAL_VARS`, with `LEADHAND_RUN_ID`,
 /// the blocking variables and the dispatch tag (`run_runner`: `{**worker_env(…), TAG_VAR:
-/// tag}`).
+/// tag}`), and `NO_REPLACE_OBJECTS`.
 pub fn worker_env(parent: &Env, run_id: &str, gh_config_dir: &Path, tag: &str) -> Env {
     let mut env: Env = parent
         .iter()
@@ -127,11 +130,14 @@ pub fn worker_env(parent: &Env, run_id: &str, gh_config_dir: &Path, tag: &str) -
     env.insert("LEADHAND_RUN_ID".into(), run_id.into());
     env.extend(blocking_env(parent, gh_config_dir));
     env.insert(TAG_VAR.into(), tag.into());
+    let (key, value) = NO_REPLACE_OBJECTS;
+    env.insert(key.into(), value.into());
     env
 }
 
 /// What Codex passes on to its tool shells through `shell_environment_policy.set`, in order:
-/// the blocking variables, `LEADHAND_RUN_ID` and the dispatch tag (`run_runner`).
+/// the blocking variables, `LEADHAND_RUN_ID`, the dispatch tag (`run_runner`) and
+/// `NO_REPLACE_OBJECTS`.
 pub fn codex_overrides(
     parent: &Env,
     run_id: &str,
@@ -141,6 +147,8 @@ pub fn codex_overrides(
     let mut out = blocking_env(parent, gh_config_dir);
     out.push(("LEADHAND_RUN_ID".into(), run_id.into()));
     out.push((TAG_VAR.into(), tag.into()));
+    let (key, value) = NO_REPLACE_OBJECTS;
+    out.push((key.into(), value.into()));
     out
 }
 
@@ -251,21 +259,30 @@ mod tests {
             serde_json::from_str(out[0].as_str().unwrap()).unwrap();
         assert_eq!(theirs.len(), parents.len());
         let gh = Path::new(gh);
+        // The golden remains the prior contract; C32 adds exactly this pair to Codex's
+        // environment and, last, to its overrides.
+        let added = (
+            OsString::from("GIT_NO_REPLACE_OBJECTS"),
+            OsString::from("1"),
+        );
         for (parent, (b, w, o)) in parents.iter().zip(theirs) {
             assert_eq!(
                 blocking_env(parent, gh),
                 to_os(b),
                 "blocking_env {parent:?}"
             );
-            let want_env: Env = to_os(w).into_iter().collect();
+            let mut want_env: Env = to_os(w).into_iter().collect();
+            assert_eq!(want_env.insert(added.0.clone(), added.1.clone()), None);
             assert_eq!(
                 worker_env(parent, "r-1", gh, "r-1:c1-a1:2"),
                 want_env,
                 "worker_env {parent:?}"
             );
+            let mut want_overrides = to_os(o);
+            want_overrides.push(added.clone());
             assert_eq!(
                 codex_overrides(parent, "r-1", gh, "r-1:c1-a1:2"),
-                to_os(o),
+                want_overrides,
                 "overrides {parent:?}"
             );
         }
@@ -329,5 +346,22 @@ mod tests {
         assert_eq!(get("GIT_SSH_COMMAND"), Some("false"));
         assert_eq!(get("GH_CONFIG_DIR"), Some("/gh"));
         assert_eq!(TAG_VAR, "LEADHAND_DISPATCH_TAG");
+    }
+
+    #[test]
+    fn worker_env_and_codex_overrides_ignore_replacement_refs() {
+        // Spec 1.8, C32: Codex's own Git and its tool shells' ignore replacement refs, as
+        // leadhand's Git calls do; a parent's value is not inherited.
+        let parent = env(&[("GIT_NO_REPLACE_OBJECTS", b"")]);
+        let got = worker_env(&parent, "r-1", Path::new("/gh"), "r-1:c1:1");
+        assert_eq!(
+            got.get(OsStr::new("GIT_NO_REPLACE_OBJECTS")),
+            Some(&OsString::from("1"))
+        );
+        let set: Vec<_> = codex_overrides(&parent, "r-1", Path::new("/gh"), "r-1:c1:1")
+            .into_iter()
+            .filter(|(k, _)| k == "GIT_NO_REPLACE_OBJECTS")
+            .collect();
+        assert_eq!(set, os_pairs(&[("GIT_NO_REPLACE_OBJECTS", "1")]));
     }
 }

@@ -256,6 +256,49 @@ mod c3_git_pointers {
     }
 
     #[test]
+    fn test_the_runner_starts_no_codex_in_a_worktree_whose_pointers_changed() {
+        for entry in [".git", "commondir", "gitdir"] {
+            let s = Anchored::new();
+            let admin = PathBuf::from(run_git(&s.ws, &["rev-parse", "--absolute-git-dir"]));
+            let decoy_git = make_repo_named(&s.tmp, "other repository", "main").join(".git");
+            let wd = s.run_dir.join("workers/d1");
+            mkdir_new(&wd);
+            write_text(
+                &wd.join("request.json"),
+                json::dumps(&s.w.request_json("d1")),
+            );
+            // Between the request and the runner's start, the entry names the decoy.
+            let (path, pointer) = match entry {
+                ".git" => (
+                    s.ws.join(entry),
+                    format!("gitdir: {}\n", decoy_git.display()),
+                ),
+                _ => (admin.join(entry), format!("{}\n", decoy_git.display())),
+            };
+            write_text(&path, pointer);
+            let r = s.cli(&os_args!["dispatch-runner", wd], Session::Unset);
+            assert_eq!(r.code, 0, "{entry}: {r}");
+            let starts = s.starts().len();
+            assert_eq!(starts, 0, "{entry}: Codex started");
+            let res = s.w.result("d1");
+            assert_eq!(
+                (
+                    text(&res["status"]),
+                    text(&res["blocked_by"]),
+                    text(&res["commit_skipped"])
+                ),
+                ("BLOCKED", "environment", "Codex never ran"),
+                "{entry}: {res}"
+            );
+            let stderr = read_text(&wd.join("codex.stderr"));
+            assert!(
+                stderr.contains("cannot prepare the Codex worker: Git selection refused: "),
+                "{entry}: {stderr}"
+            );
+        }
+    }
+
+    #[test]
     fn test_clean_ordinary_registration_keeps_the_intended_repository() {
         let w = PointerWorld::new();
         let other = w.sup.tmp.join("unrelated ordinary checkout");

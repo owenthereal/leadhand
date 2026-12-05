@@ -279,6 +279,28 @@ fn free_branch(docs: &Path, git: &Git, top: &Path, requested: &str) -> Result<St
     Ok(branch)
 }
 
+/// Each ref under `refs/replace/` and the object it names, as `run.json` records them at
+/// `start` (spec 1.8, C32). A line that is not `<object> <name>` is an error.
+fn replace_refs(git: &Git) -> Result<PyMap<String>> {
+    let listing = git.run(&[
+        OsStr::new("for-each-ref"),
+        OsStr::new("--format=%(objectname) %(refname)"),
+        OsStr::new("refs/replace/"),
+    ])?;
+    let mut refs = PyMap::default();
+    for line in py_splitlines_bytes(&listing) {
+        let Some(at) = line.iter().position(|b| *b == b' ') else {
+            return Err(Error::msg(format!(
+                "unexpected replacement ref listing: {}",
+                String::from_utf8_lossy(line)
+            )));
+        };
+        let name = PyStr::from_os(OsStr::from_bytes(&line[at + 1..]));
+        *refs.entry(&name, String::new) = String::from_utf8_lossy(&line[..at]).into_owned();
+    }
+    Ok(refs)
+}
+
 /// The run's slug from its title (`engine._slug`): lowercase, each run of characters other
 /// than `a-z` and `0-9` a `-`, trimmed of `-` and cut to `SLUG_MAX`; `run` when nothing is left.
 fn slug(title: &str) -> String {
@@ -348,6 +370,7 @@ fn new_run(
         git_common: Some(id.common_dir.clone()),
         git_dirs: PyMap::default(),
         git_identities: PyMap(vec![(repo, main_identity)]),
+        replace_refs: replace_refs(&git)?,
         deck_source: Some(PyStr::from_os(deck_path.as_os_str())),
         deck_digest: Some(deck.digest.clone()),
         base_ref: Some(Some(base_ref)),

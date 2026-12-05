@@ -220,6 +220,14 @@ mod worker_environment {
         assert_eq!(wk.policy["GH_CONFIG_DIR"], wk.var("GH_CONFIG_DIR"));
         assert_eq!(wk.var("GIT_SSH_COMMAND"), "false");
         assert_eq!(wk.var("GIT_TERMINAL_PROMPT"), "0");
+        let one = Json::from("1");
+        assert_eq!(
+            (
+                wk.logged.get("GIT_NO_REPLACE_OBJECTS"),
+                wk.policy.get("GIT_NO_REPLACE_OBJECTS")
+            ),
+            (Some(&one), Some(&one))
+        );
         assert_eq!(wk.var("PATH"), wk.w.env.get_str("PATH"));
         let r = wk.git(&["config", "--get-all", "credential.helper"]);
         let stdout = r.stdout_text();

@@ -217,7 +217,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | File | Owner (who writes) | Format |
 |---|---|---|
 | `deck.md` | `start` | The deck's bytes as they were when the run started. |
-| `run.json` | `start`, worktree creation and supervisor session registration | JSON: `run_id` (12 hex digits), `repo`, `git_common` (absolute common Git directory), `git_dirs` (absolute worktree paths mapped to their Git admin directories), `git_identities` (filesystem identities and expected selectors recorded at registration), `deck_source`, `deck_digest` (sha256 hex), `base_ref`, `base_sha`, `branch`, `branch_requested`, `workspace` (absolute), `slug`, `created_at`, `supervisor_sessions` (a list of Claude session IDs). |
+| `run.json` | `start`, worktree creation and supervisor session registration | JSON: `run_id` (12 hex digits), `repo`, `git_common` (absolute common Git directory), `git_dirs` (absolute worktree paths mapped to their Git admin directories), `git_identities` (filesystem identities and expected selectors recorded at registration), `replace_refs` (each ref under `refs/replace/` at `start`, mapped to the object it names; `{}` when there were none), `deck_source`, `deck_digest` (sha256 hex), `base_ref`, `base_sha`, `branch`, `branch_requested`, `workspace` (absolute), `slug`, `created_at`, `supervisor_sessions` (a list of Claude session IDs). |
 | `config.json` | `start` | JSON: the effective configuration, snapshotted, so the run never reads the live files again (S1-R8). See below. |
 | `events.jsonl` | every command that changes state | JSON lines, the source of truth. See "Run state". |
 | `status.json` | `next` and `record` (each checkpoint) | JSON: `run_id`, `deck`, `state`, `headline`, `activity`, `progress` (`{accepted, total}`), `attention` (a list of strings), `cards` (rows), `usage` (`{estimated_usd, unknown_attempts, by_role, codex_meter: {percent, observed_at}}`), `updated_at`. |
@@ -492,6 +492,7 @@ Set by leadhand:
 | `LEADHAND_RUN_ID` | Codex | The run ID. |
 | `LEADHAND_DISPATCH_TAG` | Codex and its tool shells | `<run id>:<dispatch id>:<generation>`, which finds processes that left Codex's tree. |
 | The blocking set | Codex | `GIT_SSH_COMMAND=false`, `GIT_TERMINAL_PROMPT=0`, `GH_CONFIG_DIR=<worker>/gh-config`. The parent's `GIT_CONFIG_KEY_<i>`/`GIT_CONFIG_VALUE_<i>` entries are kept in order, then `credential.helper` reset to empty is appended, and `GIT_CONFIG_COUNT` is raised by one. `GIT_CONFIG_PARAMETERS` gets the parent's entries plus `'core.askPass='`. |
+| `GIT_NO_REPLACE_OBJECTS` | Codex and its tool shells | `1`: their Git ignores replacement refs, as leadhand's own Git calls do. |
 
 The Codex worker's environment is the parent's, minus `GH_TOKEN`, `GITHUB_TOKEN`,
 `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `SSH_AUTH_SOCK`, `GIT_ASKPASS` and
@@ -582,7 +583,7 @@ codex exec -m <model>
   -s <read-only for scout, else workspace-write>
   --add-dir <git common dir>
   [--add-dir <writable dir>]...           # config codex.writable_dirs, then an evidence worker's base worktree
-  -c shell_environment_policy.set.<NAME>="<value>"   # one per variable, in this order: the blocking set, LEADHAND_RUN_ID, LEADHAND_DISPATCH_TAG
+  -c shell_environment_policy.set.<NAME>="<value>"   # one per variable, in this order: the blocking set, LEADHAND_RUN_ID, LEADHAND_DISPATCH_TAG, GIT_NO_REPLACE_OBJECTS
   --json -o <worker>/last-message.md
   [resume <thread id>]
   -

@@ -50,6 +50,9 @@ pub struct RunMeta {
     #[serde(with = "crate::git::tree::path_map")]
     pub git_dirs: PyMap<PathBuf>,
     pub git_identities: PyMap<crate::git::Registration>,
+    /// Each ref under `refs/replace/` at `start`, mapped to the object it names; written
+    /// once, `{}` when there were none.
+    pub replace_refs: PyMap<String>,
     pub deck_source: Option<PyStr>,
     pub deck_digest: Option<String>,
     #[serde(deserialize_with = "wire::present")]

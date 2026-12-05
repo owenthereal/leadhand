@@ -423,6 +423,11 @@ checkout's Git entry or either of its admin pointers changes, commands acting on
 refuse the checkout. Use `start --new` to keep the affected checkout and start a fresh run
 if a registered Git entry was lost or an older run lacks its Git registration.
 
+Leadhand's own Git calls ignore replacement refs (`refs/replace/`). Codex and its tool shells
+get `GIT_NO_REPLACE_OBJECTS=1` too, so a Codex worker's Git commands ignore them unless the
+worker unsets it. `start` records the replacement refs present at that time in `run.json`
+(`replace_refs`).
+
 Claude and Codex retain their attended dispatch and result contracts. A guarded dispatch
 requires a runtime that can protect the registered repository throughout a Git operation
 and verify when the worker, its tools and its descendants have finished writing. Guarded
