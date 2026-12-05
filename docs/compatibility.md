@@ -415,6 +415,19 @@ are not blocked:
   the Codex worker unchanged.
 - A push to a local path needs no credentials and still works.
 
+## Registered Git worktrees
+
+An attended run can continue across CLI invocations in its registered checkout. Leadhand
+records the main Git directory and each linked worktree's admin directory at setup. If the
+checkout's Git entry or either of its admin pointers changes, commands acting on the run
+refuse the checkout. Use `start --new` to keep the affected checkout and start a fresh run
+if a registered Git entry was lost or an older run lacks its Git registration.
+
+Claude and Codex retain their attended dispatch and result contracts. A guarded dispatch
+requires a runtime that can protect the registered repository throughout a Git operation
+and verify when the worker, its tools and its descendants have finished writing. Guarded
+dispatch is unavailable in this version.
+
 ## Security
 
 The supervisor runs the leadhand CLI outside Claude Code's sandbox (the `"<cli> *"`

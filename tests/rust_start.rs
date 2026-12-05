@@ -318,7 +318,30 @@ mod start {
     #[test]
     fn test_start_sparse_refusal_ends_with_fix_command() {
         let w = FakeSupervisor::new(&[card(1)]);
+        commit(
+            &w.repo,
+            &[("src/operator.txt", "the operator's tracked content\n")],
+            "operator content outside the sparse set",
+        );
+        fs::write(
+            w.repo.join("README.md"),
+            "the operator's uncommitted edit\n",
+        )
+        .unwrap();
+        let checkout = || {
+            (
+                run_git(&w.repo, &["symbolic-ref", "HEAD"]),
+                run_git(&w.repo, &["rev-parse", "HEAD"]),
+                run_git(&w.repo, &["ls-files", "--stage"]),
+                run_git(&w.repo, &["ls-files", "-v"]),
+                run_git(&w.repo, &["status", "--porcelain", "--untracked-files=all"]),
+                fs::read(w.repo.join("README.md")).unwrap(),
+                fs::read(w.repo.join("src/operator.txt")).unwrap(),
+            )
+        };
+        let original_checkout = checkout();
         let before = branches(&w.repo);
+        run_git(&w.repo, &["config", "extensions.worktreeConfig", "true"]);
         run_git(
             &w.repo,
             &["sparse-checkout", "set", "--no-cone", "/README.md"],
@@ -332,6 +355,7 @@ mod start {
             lines[0].contains(&format!("{NOT_SUPPORTED}{} is a sparse checkout", s(&repo))),
             "{r}"
         );
+        assert_nothing_created!(w, before);
         // The last line is the one command that turns it off, alone, and it works as printed.
         assert_eq!(
             lines[1..],
@@ -345,7 +369,27 @@ mod start {
         let argv: Vec<&OsStr> = words.iter().map(OsStr::new).collect();
         let done = run_argv(&argv, &w.env, &w.tmp, None, TIMEOUT);
         assert_eq!(done.code, 0, "{done}");
+        let r = start(&w, &[], None);
+        assert_eq!(r.code, 1, "{r}");
+        let extension_lines = common::lines(&r.stderr_text());
+        assert_eq!(
+            extension_lines,
+            [
+                format!("error: the deck has errors: {NOT_SUPPORTED}extensions.worktreeConfig"),
+                format!(
+                    "git -C {} config --unset extensions.worktreeConfig",
+                    shlex_quote(s(&repo))
+                ),
+            ],
+            "{r}"
+        );
+        assert_nothing_created!(w, before);
+        let words = shlex_split(extension_lines.last().unwrap()).expect("shell words");
+        let argv: Vec<&OsStr> = words.iter().map(OsStr::new).collect();
+        let done = run_argv(&argv, &w.env, &w.tmp, None, TIMEOUT);
+        assert_eq!(done.code, 0, "{done}");
         start(&w, &[], None).ok();
         assert_ne!(branches(&w.repo), before);
+        assert_eq!(checkout(), original_checkout);
     }
 }

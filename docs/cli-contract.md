@@ -217,7 +217,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | File | Owner (who writes) | Format |
 |---|---|---|
 | `deck.md` | `start` | The deck's bytes as they were when the run started. |
-| `run.json` | `start` (then `next` adds supervisor sessions) | JSON: `run_id` (12 hex digits), `repo`, `deck_source`, `deck_digest` (sha256 hex), `base_ref`, `base_sha`, `branch`, `branch_requested`, `workspace` (absolute), `slug`, `created_at`, `supervisor_sessions` (a list of Claude session IDs). |
+| `run.json` | `start`, worktree creation and supervisor session registration | JSON: `run_id` (12 hex digits), `repo`, `git_common` (absolute common Git directory), `git_dirs` (absolute worktree paths mapped to their Git admin directories), `git_identities` (filesystem identities and expected selectors recorded at registration), `deck_source`, `deck_digest` (sha256 hex), `base_ref`, `base_sha`, `branch`, `branch_requested`, `workspace` (absolute), `slug`, `created_at`, `supervisor_sessions` (a list of Claude session IDs). |
 | `config.json` | `start` | JSON: the effective configuration, snapshotted, so the run never reads the live files again (S1-R8). See below. |
 | `events.jsonl` | every command that changes state | JSON lines, the source of truth. See "Run state". |
 | `status.json` | `next` and `record` (each checkpoint) | JSON: `run_id`, `deck`, `state`, `headline`, `activity`, `progress` (`{accepted, total}`), `attention` (a list of strings), `cards` (rows), `usage` (`{estimated_usd, unknown_attempts, by_role, codex_meter: {percent, observed_at}}`), `updated_at`. |
@@ -255,6 +255,18 @@ Configuration sources, merged in this order: the preset, the user file, then the
 - The user file is `$LEADHAND_CONFIG`, else `~/.config/leadhand/config.toml`.
 - `{repo}` in `docs_dir` is replaced by the repository folder's name, then `~` is expanded. A
   relative `docs_dir` is resolved against the repository.
+
+During setup, `run.json` carries `initializing: true` and a null workspace. Before adding
+a linked checkout, Leadhand saves the intended path, branch, starting commit and unique
+worktree lock reason in `git-creation.json`. A retry can use that record to identify the
+checkout created by the interrupted add. Leadhand removes it after registration and unlock.
+Repeating `start` completes the same run and publishes its workspace after saving the
+untracked-file baseline and the single `run_started` event.
+
+Run-owned Git commands use the registered checkout, admin and common directories. A changed
+selection is an error even when the alternate repository contains a branch of the same name.
+The registered paths and identity checks apply to ordinary attended runs. Guarded dispatch
+is unavailable until the runtime can verify the lifetime of the write boundary.
 
 ## 5. Files in each worker folder
 
@@ -365,16 +377,18 @@ run ends again (a resumed blocked run):
 - **Excludes.** `.worktrees/` and `.leadhand/` are each added once to
   `<git common dir>/info/exclude`.
 - **The evidence base worktree** is `<repo>/.worktrees/<workspace name>--base`. Its run marker
-  is the file `leadhand-run` in that worktree's admin folder (`git rev-parse
-  --absolute-git-dir`), and it is recognised only with the marker plus `base_worktree_ready`
-  (R60).
+  is the file `leadhand-run` in that worktree's recorded admin folder. Recognition requires
+  both the marker and `base_worktree_ready` (R60).
 - **Commits.** Every commit leadhand makes is unsigned (`-c commit.gpgsign=false`) and runs no
   hook. Commits of a worker's work (the runner's for Codex, a cancel's partial commit for
   Claude) carry the trailer `Leadhand-Dispatch: <dispatch id>`.
 - **How leadhand runs Git.** Every Git call leadhand makes:
-  - sets `GIT_TERMINAL_PROMPT=0` and `GIT_LFS_SKIP_SMUDGE=1`;
-  - drops `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR` and
-    `GIT_OBJECT_DIRECTORY`;
+  - sets `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1` and `GIT_NO_REPLACE_OBJECTS=1`;
+  - drops inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR` and
+    `GIT_OBJECT_DIRECTORY`. For work in a run's tree, leadhand sets `GIT_DIR`,
+    `GIT_COMMON_DIR` and `GIT_WORK_TREE` using the run record. For bare Git operations it
+    sets `GIT_DIR` to the selected directory. An unknown worktree or missing recorded common
+    directory prevents the run from using Git there;
   - passes `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c diff.ignoreSubmodules=all
     -c diff.relative=false -c diff.noprefix=false -c diff.mnemonicPrefix=false
     -c diff.srcPrefix=a/ -c diff.dstPrefix=b/`.
@@ -597,7 +611,8 @@ claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor
   lock's included.
 - **`claude`** is found on `PATH`. Its absence is `error: claude not found on PATH`.
 - **Refusals.** A run that has ended (other than blocked) is refused with exit 1. So is a CLI
-  or `--plugin-dir` inside the workspace (L6), and a sparse checkout.
+  or `--plugin-dir` inside the workspace (L6), a sparse checkout, or a repository with
+  `extensions.worktreeConfig` enabled.
 - **`resumed`.** `run` appends it only when the run has events beyond `run_started`.
 - **holder.json** names the supervisor once it has started, with the launch's nonce. When it
   can't be written, or the supervisor's start time can't be read from the process table,

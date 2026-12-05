@@ -54,7 +54,10 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
     } else {
         None
     };
-    let run_tip = git.as_ref().and_then(|g| ref_sha(g, &run_ref));
+    let run_tip = match &git {
+        Some(g) => ref_sha(g, &run_ref)?,
+        None => None,
+    };
     let mut unreconciled = ending
         .unreconciled
         .clone()

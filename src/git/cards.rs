@@ -115,13 +115,15 @@ pub fn checked_out_branch(git: &Git) -> Result<Option<PyStr>> {
     Ok(name.strip_prefix(b"refs/heads/").map(text))
 }
 
-/// The branch the workspace is on, as the engine reads it (`engine._current_branch`:
-/// `symbolic-ref --quiet --short HEAD`); `None` when HEAD is detached, or Git fails.
-pub fn current_branch(git: &Git) -> Option<PyStr> {
-    let out = git
-        .run(&[os("symbolic-ref"), os("--quiet"), os("--short"), os("HEAD")])
-        .ok()?;
-    Some(text(trim_newlines(&out)))
+/// The branch checked out in the workspace, or None for a detached HEAD.
+pub fn current_branch(git: &Git) -> Result<Option<PyStr>> {
+    let argv = [os("symbolic-ref"), os("--quiet"), os("--short"), os("HEAD")];
+    let out = git.output(&argv)?;
+    match out.status.code() {
+        Some(0) => Ok(Some(text(trim_newlines(&out.stdout)))),
+        Some(1) => Ok(None),
+        _ => Err(git.failure(&argv, &out)),
+    }
 }
 
 /// Checks out the card branch, creating it at the run tip when missing; the branch and its
@@ -199,6 +201,11 @@ pub fn needs_integration(git: &Git, run_branch: &PyStr, card_branch: &PyStr) -> 
 /// conflicted paths are returned, sorted. Any other failure is an error. The rebase's commits
 /// are never signed, never update other branches, and never autostash.
 pub fn rebase_onto(git: &Git, card_branch: &PyStr, onto: &str) -> Result<Vec<PyStr>> {
+    if let Some(op) = operation(git)? {
+        return Err(Error::msg(format!(
+            "integration refused: unregistered {op} operation in the card worktree"
+        )));
+    }
     let branch = card_branch.to_os()?;
     let mut args: Vec<&OsStr> = NO_SIGN.iter().map(|a| os(a)).collect();
     args.extend([
@@ -312,15 +319,19 @@ pub fn diff_text(git: &Git, a: &str, b: &str) -> Result<Vec<u8>> {
     Ok(trim_newlines(&out).to_vec())
 }
 
-/// The commit a ref names, or `None` when it names none or Git fails (`engine._ref_sha`).
-pub fn ref_sha(git: &Git, name: &OsStr) -> Option<String> {
+/// The commit a ref names. A missing ref returns None; inability to inspect the repository is an error.
+pub fn ref_sha(git: &Git, name: &OsStr) -> Result<Option<String>> {
     let mut spec = name.to_os_string();
     spec.push("^{commit}");
-    let out = git
-        .run(&[os("rev-parse"), os("--verify"), os("--quiet"), &spec])
-        .ok()?;
-    let sha = String::from_utf8_lossy(trim_newlines(&out)).into_owned();
-    (!sha.is_empty()).then_some(sha)
+    let argv = [os("rev-parse"), os("--verify"), os("--quiet"), &spec];
+    let out = git.output(&argv)?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(trim_newlines(&out.stdout)).into_owned(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(git.failure(&argv, &out)),
+    }
 }
 
 /// Where Git keeps `name` for this worktree (`gitops._git_path`:
@@ -335,9 +346,29 @@ pub fn git_path(git: &Git, name: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(OsStr::from_bytes(trim_newlines(&out))))
 }
 
+/// Git's absolute --git-path resolves a final symlink. Inspect the registered entry
+/// itself too: a dangling operation marker is present, and inspection errors block.
+pub(crate) fn operation_marker_present(registered: &Path, reported: &Path) -> Result<bool> {
+    for path in [registered, reported] {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(path, e)),
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a rebase is in progress (`gitops._rebase_in_progress`).
 pub fn rebase_in_progress(git: &Git) -> Result<bool> {
-    Ok(git_path(git, "rebase-merge")?.exists() || git_path(git, "rebase-apply")?.exists())
+    for name in ["rebase-merge", "rebase-apply"] {
+        let reported = git_path(git, name)?;
+        let registered = git.registered_git_dir()?.join(name);
+        if operation_marker_present(&registered, &reported)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The Git operation left in progress in the workspace (rebase, merge, …), if any
@@ -349,8 +380,13 @@ pub fn operation(git: &Git) -> Result<Option<&'static str>> {
     }
     let out = git.run(&argv)?;
     let found = py_splitlines_bytes(trim_newlines(&out));
-    for ((_, op), path) in OPERATIONS.iter().zip(found) {
-        if Path::new(OsStr::from_bytes(path)).exists() {
+    if found.len() != OPERATIONS.len() {
+        return Err(Error::msg("Git did not identify all operation paths"));
+    }
+    let registered = git.registered_git_dir()?;
+    for ((name, op), path) in OPERATIONS.iter().zip(found) {
+        let path = Path::new(OsStr::from_bytes(path));
+        if operation_marker_present(&registered.join(name), path)? {
             return Ok(Some(op));
         }
     }
@@ -464,7 +500,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::git::fixture::Fixture;
+    use crate::git::fixture::{Fixture, git_at};
     use crate::git::preserve::detect_violation;
     use crate::git::{prepare_worktree, repo_identity};
 
@@ -475,13 +511,15 @@ mod tests {
         let repo = f.make_repo("my repo");
         let base = f.git(&repo, &["rev-parse", "HEAD"]);
         let id = repo_identity(&repo).unwrap();
-        let ws = prepare_worktree(&id, RUN, &base, "run-1", &f.root().join("run dir")).unwrap();
+        let run_dir = f.root().join("run dir");
+        crate::git::fixture::record_tree(&run_dir, &repo).unwrap();
+        let ws = prepare_worktree(&id, RUN, &base, "run-1", &run_dir).unwrap();
         (repo, ws, base)
     }
 
     /// Cuts card `n` and commits `files` on it (`GitopsTests.card`): its branch, base and tip.
     fn card(f: &Fixture, ws: &Path, n: u32, files: &[(&str, &str)]) -> (PyStr, String, String) {
-        let git = Git::at(ws).unwrap();
+        let git = git_at(ws).unwrap();
         let (branch, base) = cut_card_branch(&git, &RUN.into(), &n.to_string(), true).unwrap();
         let tip = f.commit(ws, files, &format!("card {n}"));
         (branch, base, tip)
@@ -493,7 +531,7 @@ mod tests {
         let f = Fixture::new();
         let (_, ws, x) = workspace(&f);
         let (_, _, tip_a) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         assert!(is_ancestor(&git, os(&x), os(&tip_a)).unwrap());
         assert!(is_ancestor(&git, os(&tip_a), os(&tip_a)).unwrap());
         assert!(!is_ancestor(&git, os(&tip_a), os(&x)).unwrap());
@@ -503,7 +541,7 @@ mod tests {
     fn needs_integration_after_an_independent_accept_then_rebases_onto_the_run_tip() {
         let f = Fixture::new();
         let (repo, ws, _) = workspace(&f);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         let (a, _, _) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
         let (b, _, tip_b) = card(&f, &ws, 2, &[("b.txt", "b\n")]);
         assert!(!needs_integration(&git, &RUN.into(), &a).unwrap());
@@ -528,7 +566,7 @@ mod tests {
     fn rebase_onto_never_moves_a_branch_inside_the_rebased_range() {
         let f = Fixture::new();
         let (repo, ws, _) = workspace(&f);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         let (a, _, first) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
         let second = f.commit(&ws, &[("a2.txt", "a2\n")], "card 1, second commit");
         f.git(&ws, &["branch", "inside", &first]);
@@ -543,10 +581,101 @@ mod tests {
     }
 
     #[test]
+    fn host_rebase_refuses_an_unregistered_operation_before_moving_refs() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let git = git_at(&repo).unwrap();
+        let tip = f.git(&repo, &["rev-parse", "HEAD"]);
+        let branch = f.git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+        let operation_file = repo.join(".git/MERGE_HEAD");
+        let marker = format!("{tip}\n");
+        std::fs::write(&operation_file, &marker).unwrap();
+        let before = f.checkout_state(&repo);
+
+        let error = rebase_onto(&git, &branch.into(), &tip).unwrap_err();
+        assert!(error.message.contains("unregistered merge"), "{error}");
+        assert_eq!(std::fs::read_to_string(operation_file).unwrap(), marker);
+        assert_eq!(f.checkout_state(&repo), before);
+    }
+
+    #[test]
+    fn operation_recognizes_dangling_markers_without_mutating_the_checkout() {
+        for linked in [false, true] {
+            for (name, expected) in OPERATIONS {
+                let f = Fixture::new();
+                let (repo, ws, _) = workspace(&f);
+                let work = if linked { &ws } else { &repo };
+                let git = git_at(work).unwrap();
+                let admin = PathBuf::from(f.git(work, &["rev-parse", "--absolute-git-dir"]));
+                let marker = admin.join(name);
+                std::os::unix::fs::symlink("missing-operation-state", &marker).unwrap();
+                f.git(work, &["update-index", "--assume-unchanged", "README.md"]);
+                f.write(work, &[("README.md", "hidden worker edit\n")]);
+                let index = std::fs::read(admin.join("index")).unwrap();
+                let flags = f.git(work, &["ls-files", "-v"]);
+                let refs = f.git(work, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+
+                assert_eq!(
+                    operation(&git).unwrap(),
+                    Some(expected),
+                    "{name}, linked={linked}"
+                );
+                if expected == "rebase" {
+                    assert!(rebase_in_progress(&git).unwrap());
+                }
+                assert_eq!(std::fs::read(admin.join("index")).unwrap(), index);
+                assert_eq!(f.git(work, &["ls-files", "-v"]), flags);
+                assert_eq!(
+                    f.git(work, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+                    refs
+                );
+                assert_eq!(
+                    std::fs::read_to_string(work.join("README.md")).unwrap(),
+                    "hidden worker edit\n"
+                );
+                assert_eq!(
+                    std::fs::read_link(marker).unwrap(),
+                    Path::new("missing-operation-state")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_rebase_refuses_a_dangling_operation_before_mutating_checkout() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let git = git_at(&repo).unwrap();
+        let tip = f.git(&repo, &["rev-parse", "HEAD"]);
+        let branch = f.git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+        let marker = repo.join(".git/MERGE_HEAD");
+        std::os::unix::fs::symlink("missing-operation-state", &marker).unwrap();
+        f.git(&repo, &["update-index", "--assume-unchanged", "README.md"]);
+        f.write(&repo, &[("README.md", "hidden worker edit\n")]);
+        let index = std::fs::read(repo.join(".git/index")).unwrap();
+        let flags = f.git(&repo, &["ls-files", "-v"]);
+
+        let error = rebase_onto(&git, &branch.into(), &tip).unwrap_err();
+
+        assert!(error.message.contains("unregistered merge"), "{error}");
+        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+        assert_eq!(f.git(&repo, &["ls-files", "-v"]), flags);
+        assert_eq!(f.git(&repo, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            "hidden worker edit\n"
+        );
+        assert_eq!(
+            std::fs::read_link(marker).unwrap(),
+            Path::new("missing-operation-state")
+        );
+    }
+
+    #[test]
     fn rebase_onto_a_conflict_returns_the_paths_and_leaves_the_branch_unchanged() {
         let f = Fixture::new();
         let (_, ws, _) = workspace(&f);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         let (a, _, tip_a) = card(
             &f,
             &ws,
@@ -592,7 +721,7 @@ mod tests {
     fn card_branches_are_cut_at_the_run_tip_and_fast_forwarded() {
         let f = Fixture::new();
         let (repo, ws, base) = workspace(&f);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         let (branch, cut_base, tip) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
         assert_eq!(
             (branch.lossy().into_owned(), cut_base.as_str()),
@@ -644,14 +773,14 @@ mod tests {
     fn workspace_reads_name_the_branch_operation_and_refs() {
         let f = Fixture::new();
         let (_, ws, base) = workspace(&f);
-        let git = Git::at(&ws).unwrap();
-        assert_eq!(current_branch(&git), Some(PyStr::from(RUN)));
+        let git = git_at(&ws).unwrap();
+        assert_eq!(current_branch(&git).unwrap(), Some(PyStr::from(RUN)));
         assert_eq!(operation(&git).unwrap(), None);
         assert_eq!(
-            ref_sha(&git, os(&format!("refs/heads/{RUN}"))),
+            ref_sha(&git, os(&format!("refs/heads/{RUN}"))).unwrap(),
             Some(base.clone())
         );
-        assert_eq!(ref_sha(&git, os("refs/heads/missing")), None);
+        assert_eq!(ref_sha(&git, os("refs/heads/missing")).unwrap(), None);
         let (_, _, tip) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
         f.git(&ws, &["update-ref", "refs/leadhand/abc123/keep", &base]);
         f.git(&ws, &["update-ref", "refs/leadhand/other/keep", &base]);

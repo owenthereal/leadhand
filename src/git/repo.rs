@@ -27,7 +27,7 @@ pub struct RepoIdentity {
 ///
 /// The error's text is kept lossless (`Failure`); `?` turns it into an `Error`.
 pub fn repo_identity(any_dir: &Path) -> Result<RepoIdentity, Failure> {
-    let git = Git::try_at(any_dir)?;
+    let git = Git::discover(any_dir)?;
     let common_dir = rev_parse_path(&git, &["--path-format=absolute", "--git-common-dir"])?;
     let git_dir = rev_parse_path(&git, &["--path-format=absolute", "--git-dir"])?;
     let top = if git_dir == common_dir {
@@ -42,7 +42,7 @@ pub fn repo_identity(any_dir: &Path) -> Result<RepoIdentity, Failure> {
 /// The Git common directory of the checkout `dir` lies in, absolute (`gitops.git_common_dir`):
 /// the folder a Codex worker gets as an `--add-dir`.
 pub fn git_common_dir(dir: &Path) -> Result<PathBuf, Failure> {
-    let git = Git::try_at(dir)?;
+    let git = Git::discover(dir)?;
     rev_parse_path(&git, &["--path-format=absolute", "--git-common-dir"])
 }
 
@@ -61,7 +61,7 @@ pub struct LinkedWorktree {
 /// The linked worktree `any_dir` lies in, or `None` when it lies in a main working tree.
 /// An error outside a Git checkout, as `repo_identity`.
 pub fn linked_worktree(any_dir: &Path) -> Result<Option<LinkedWorktree>, Failure> {
-    let git = Git::try_at(any_dir)?;
+    let git = Git::discover(any_dir)?;
     let common_dir = rev_parse_path(&git, &["--path-format=absolute", "--git-common-dir"])?;
     let git_dir = rev_parse_path(&git, &["--path-format=absolute", "--git-dir"])?;
     if git_dir == common_dir {
@@ -82,9 +82,10 @@ pub fn linked_worktree(any_dir: &Path) -> Result<Option<LinkedWorktree>, Failure
 /// checkout into a run's worktrees, so this holds for every run. `core.sparseCheckout` is read
 /// as `top`'s own worktree sees it; a value Git does not read as `true` is not sparse
 /// (`gitops.is_sparse`).
-pub fn sparse_problem(top: &Path) -> Result<Option<OsString>, Failure> {
+pub fn sparse_problem(git: &Git) -> Result<Option<OsString>, Failure> {
+    let top = git.cwd();
     let args = ["config", "--bool", "--get", "core.sparseCheckout"].map(OsStr::new);
-    let out = Git::try_at(top)?.try_output(&args)?;
+    let out = git.try_output(&args)?;
     let sparse = out.status.success() && out.stdout.trim_ascii() == b"true";
     Ok(sparse.then(|| {
         let mut text = top.as_os_str().to_os_string();
@@ -502,13 +503,16 @@ mod tests {
     fn sparse_problem_is_the_python_refusal() {
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
-        assert_eq!(sparse_problem(&repo).unwrap(), None);
+        assert_eq!(
+            sparse_problem(&crate::git::fixture::git_at(&repo).unwrap()).unwrap(),
+            None
+        );
         f.git(
             &repo,
             &["sparse-checkout", "set", "--no-cone", "/README.md"],
         );
         assert_eq!(
-            sparse_problem(&repo).unwrap(),
+            sparse_problem(&crate::git::fixture::git_at(&repo).unwrap()).unwrap(),
             Some(OsString::from(format!(
                 "{} is a sparse checkout (core.sparseCheckout): sparse checkouts are not \
                  supported in this version; turn it off (git sparse-checkout disable) to run \
@@ -517,13 +521,17 @@ mod tests {
             )))
         );
         f.git(&repo, &["sparse-checkout", "disable"]);
-        assert_eq!(sparse_problem(&repo).unwrap(), None);
+        assert_eq!(
+            sparse_problem(&crate::git::fixture::git_at(&repo).unwrap()).unwrap(),
+            None
+        );
+        let selected = crate::git::fixture::git_at(&repo).unwrap();
         f.git(&repo, &["config", "core.sparseCheckout", "maybe"]);
         assert_eq!(
-            sparse_problem(&repo).unwrap(),
+            sparse_problem(&selected).unwrap(),
             None,
             "not a boolean: Git says no"
         );
-        assert!(sparse_problem(Path::new("relative")).is_err());
+        assert!(Git::discover(Path::new("relative")).is_err());
     }
 }

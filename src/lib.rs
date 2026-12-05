@@ -13,6 +13,7 @@ pub mod engine;
 pub mod error;
 pub mod git;
 pub mod launch;
+mod paths;
 pub mod procs;
 pub mod pytext;
 pub mod report;

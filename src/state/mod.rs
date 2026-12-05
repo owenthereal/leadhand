@@ -18,6 +18,7 @@ pub mod outcome;
 pub mod paths;
 pub mod write;
 
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,7 @@ pub use paths::{RunPaths, new_run_dir, run_paths};
 pub use write::{append_attempt, append_event, read_attempts, two_phase, two_phase_resume};
 
 use crate::error::{Error, Result};
-use crate::wire::{self, PyStr};
+use crate::wire::{self, PyMap, PyStr};
 
 /// `run.json` (contract item 4), as `status`, `report` and run selection read it. Fields
 /// whose absence and `null` the Python shows differently (`meta.get(key, default)`) keep
@@ -40,8 +41,15 @@ use crate::wire::{self, PyStr};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunMeta {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub initializing: bool,
     pub run_id: Option<String>,
     pub repo: Option<PyStr>,
+    #[serde(with = "crate::git::tree::optional_path")]
+    pub git_common: Option<PathBuf>,
+    #[serde(with = "crate::git::tree::path_map")]
+    pub git_dirs: PyMap<PathBuf>,
+    pub git_identities: PyMap<crate::git::Registration>,
     pub deck_source: Option<PyStr>,
     pub deck_digest: Option<String>,
     #[serde(deserialize_with = "wire::present")]

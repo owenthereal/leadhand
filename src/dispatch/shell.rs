@@ -47,7 +47,7 @@ use super::{
 };
 use crate::briefs::worker_prompt;
 use crate::error::{Error, Result};
-use crate::git::{git_common_dir, untracked_files};
+use crate::git::untracked_files;
 use crate::state::utc_now;
 use crate::store::write_json_atomic;
 use crate::sys::detach_session;
@@ -309,7 +309,8 @@ fn prepare(wd: &Path, req: &DispatchRequest, run_id: &str, tag: &str) -> Result<
     let parent: Env = std::env::vars_os().collect();
     let env = worker_env(&parent, run_id, &gh, tag);
     let overrides = codex_overrides(&parent, run_id, &gh, tag);
-    let git_common = git_common_dir(&req.cwd)?;
+    let tree = crate::git::Tree::load(&req.run_dir, &req.cwd)?;
+    let git_common = tree.common;
     let extra = evidence_dirs(req)?;
     let argv = codex_argv_parts(req, &wd.join(LAST), &git_common, &overrides, &extra)?;
     // S2-R33: sent as `worker_prompt(...).encode("utf-8")`, strictly.
@@ -326,7 +327,8 @@ fn record_untracked(wd: &Path, req: &DispatchRequest) -> Result<()> {
     if path.exists() {
         return Ok(());
     }
-    let (paths, error) = match untracked_files(&req.cwd) {
+    let git = crate::git::Git::in_tree(&crate::git::Tree::load(&req.run_dir, &req.cwd)?)?;
+    let (paths, error) = match untracked_files(&git) {
         Ok(paths) => (Some(paths), None),
         Err(failure) => (None, Some(failure.text)),
     };
@@ -730,6 +732,7 @@ mod tests {
                 json_path(&ws)
             );
             fs::write(run.join("run.json"), meta).unwrap();
+            crate::git::fixture::record_tree(&run, &ws).unwrap();
             let scratch = ws.join(".leadhand/1/d1");
             fs::create_dir_all(&scratch).unwrap();
             fs::write(scratch.join("brief.md"), "# Brief\n").unwrap();

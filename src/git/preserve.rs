@@ -66,7 +66,7 @@ pub fn unhide_index_entries(git: &Git) -> Result<Vec<PyStr>> {
     let hidden = hidden_index_entries(git)?;
     if !hidden.is_empty() {
         let (top, _) = top_and_prefix(git)?;
-        let top = Git::at(&top)?.with_deadline(git.deadline());
+        let top = git.in_dir(&top)?;
         let mut paths = Vec::new();
         for p in &hidden {
             paths.extend_from_slice(p);
@@ -193,10 +193,10 @@ pub fn violation_paths(git: &Git, v: Option<&Violation>) -> Result<Vec<PyStr>> {
     Ok(paths)
 }
 
-/// The top of the checkout `path` lies in; `path` itself when it is not in one
-/// (`gitops.checkout_top`).
-pub fn checkout_top(path: &Path) -> PathBuf {
-    let Ok(git) = Git::at(path) else {
+/// The top of the selected checkout that contains `path`; `path` itself when it lies outside
+/// the selection or Git cannot name its top (`gitops.checkout_top`).
+pub fn checkout_top(git: &Git, path: &Path) -> PathBuf {
+    let Ok(git) = git.in_dir(path) else {
         return path.to_path_buf();
     };
     let Ok(out) = git.run(&[
@@ -290,7 +290,7 @@ pub fn preserve_and_restore(
         .cloned()
         .collect();
     if !files.is_empty() {
-        let top_git = Git::at(&top)?.with_deadline(git.deadline());
+        let top_git = git.in_dir(&top)?;
         saved = snapshot_untracked(&top_git, &saved, &files)?;
     }
     git.run(&[
@@ -552,7 +552,7 @@ impl Drop for ScratchIndex {
 mod tests {
     use super::*;
     use crate::git::cards::{card_branch_name, cut_card_branch};
-    use crate::git::fixture::Fixture;
+    use crate::git::fixture::{Fixture, git_at};
     use crate::git::{prepare_worktree, repo_identity, status_entries};
 
     const RUN: &str = "leadhand/run-1";
@@ -562,13 +562,15 @@ mod tests {
         let repo = f.make_repo("my repo");
         let base = f.git(&repo, &["rev-parse", "HEAD"]);
         let id = repo_identity(&repo).unwrap();
-        let ws = prepare_worktree(&id, RUN, &base, "run-1", &f.root().join("run dir")).unwrap();
+        let run_dir = f.root().join("run dir");
+        crate::git::fixture::record_tree(&run_dir, &repo).unwrap();
+        let ws = prepare_worktree(&id, RUN, &base, "run-1", &run_dir).unwrap();
         (repo, ws, base)
     }
 
     /// Cuts card `n` and commits `files` on it (`GitopsTests.card`): its branch, base and tip.
     fn card(f: &Fixture, ws: &Path, n: u32, files: &[(&str, &str)]) -> (PyStr, String, String) {
-        let git = Git::at(ws).unwrap();
+        let git = git_at(ws).unwrap();
         let (branch, base) = cut_card_branch(&git, &RUN.into(), &n.to_string(), true).unwrap();
         let tip = f.commit(ws, files, &format!("card {n}"));
         (branch, base, tip)
@@ -592,7 +594,7 @@ mod tests {
         let (_, ws, _) = workspace(&f);
         let (branch, _, h) = card(&f, &ws, 1, &[("f.txt", "orig\n")]);
         f.write(&ws, &[("f.txt", "edited\n")]);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         let e = preserve_and_restore(&git, &"SAVED".into(), &h, &branch, &[]).unwrap_err();
         assert_eq!(e.message, "not a valid ref to preserve under: 'SAVED'");
         assert_eq!(
@@ -620,7 +622,7 @@ mod tests {
             "reviewer commit on the card branch",
         );
         f.git(&ws, &["checkout", "--quiet", "--detach", &h]);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         preserve_and_restore(&git, &SAVED.into(), &h, &branch, &[]).unwrap();
         assert!(ref_exists(&f, &ws, "refs/leadhand/saved/1-branch"));
         f.write(&ws, &[("f.txt", "edited\n")]);
@@ -633,7 +635,7 @@ mod tests {
         let f = Fixture::new();
         let (_, ws, base) = workspace(&f);
         let (branch, _, tip) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         assert_eq!(detect_violation(&git, &tip, &branch).unwrap(), None);
         // Untracked build output and a stat-only touch are not a violation.
         f.write(&ws, &[("build/out.o", "bin\n"), ("a.txt", "a\n")]);
@@ -686,7 +688,7 @@ mod tests {
             &repo,
             &[("README.md", "hidden\n"), ("b.txt", "hidden too\n")],
         );
-        let git = Git::at(&repo).unwrap();
+        let git = git_at(&repo).unwrap();
         assert!(!status_entries(&git).unwrap().0);
         let cleared = unhide_index_entries(&git).unwrap();
         assert_eq!(cleared, texts(&["README.md", "b.txt"]));
@@ -705,7 +707,7 @@ mod tests {
         f.write(&ws, &[("README.md", "hidden\n")]);
         std::fs::remove_file(ws.join("b.txt")).unwrap();
         assert_eq!(f.git(&ws, &["status", "--porcelain"]), "");
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         let v = detect_violation(&git, &tip, &branch).unwrap().unwrap();
         assert_eq!(v.hidden, texts(&["README.md", "b.txt"]));
         assert_eq!(v.tracked_changes, texts(&["README.md", "b.txt"]));
@@ -723,12 +725,12 @@ mod tests {
         let (branch, _, tip) = card(&f, &ws, 1, &[("src/a.txt", "a\n")]);
         f.git(&ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
         assert!(!ws.join("README.md").exists());
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         let v = detect_violation(&git, &tip, &branch).unwrap().unwrap();
         assert_eq!(v.hidden, texts(&["README.md"]));
         assert_eq!(v.tracked_changes, texts(&["README.md"]));
         let sparse = |cwd: &Path| {
-            Git::at(cwd)
+            git_at(cwd)
                 .unwrap()
                 .output(&[
                     os("config"),
@@ -761,7 +763,7 @@ mod tests {
         f.write(&ws, &[("f.txt", "staged\n")]);
         f.git(&ws, &["add", "--", "f.txt"]);
         f.write(&ws, &[("f.txt", "unstaged\n"), ("out.log", "build\n")]);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         let saved = preserve_and_restore(&git, &SAVED.into(), &h, &branch, &[]).unwrap();
         assert_eq!(f.git(&ws, &["rev-parse", SAVED]), saved);
         assert_eq!(f.git(&ws, &["rev-parse", &format!("{SAVED}^1")]), h);
@@ -789,7 +791,7 @@ mod tests {
         let f = Fixture::new();
         let (_, ws, base) = workspace(&f);
         let (branch, _, h) = card(&f, &ws, 1, &[("f.txt", "orig\n")]);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         // The card branch moved while HEAD went elsewhere: the tip is kept beside the saved one.
         let stray = f.commit(&ws, &[("f.txt", "stray\n")], "stray");
         f.git(&ws, &["checkout", "--quiet", RUN]);
@@ -865,7 +867,7 @@ mod tests {
         f.git(&repo, &["config", "gpg.program", "false"]);
         worker_git(&f, &ws, &["merge", "--no-edit", "side"]);
         assert_ne!(f.git(&ws, &["ls-files", "-u"]), "");
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         preserve_and_restore(&git, &SAVED.into(), &h, &branch, &[]).unwrap();
         assert_eq!(f.git(&ws, &["rev-parse", &format!("{SAVED}^1")]), h);
         assert_eq!(f.git(&ws, &["rev-parse", &format!("{SAVED}^2")]), side[0]);
@@ -906,7 +908,7 @@ mod tests {
         );
         f.write(&ws, &[("c.txt", "dirty\n")]);
         worker_git(&f, &ws, &["rebase", "--autostash", "side"]);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         assert!(rebase_in_progress(&git).unwrap());
         preserve_and_restore(&git, &SAVED.into(), &h, &branch, &[]).unwrap();
         assert_eq!(
@@ -935,7 +937,7 @@ mod tests {
                 ("spaced name.txt", "x\n"),
             ],
         );
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         let named = texts(&[
             "loose/deep/new.txt",
             "spaced name.txt",
@@ -966,15 +968,16 @@ mod tests {
         let f = Fixture::new();
         let (_, ws, _) = workspace(&f);
         std::fs::create_dir_all(ws.join("src/pkg")).unwrap();
+        let git = git_at(&ws).unwrap();
         assert_eq!(
-            checkout_top(&ws.join("src/pkg")),
+            checkout_top(&git, &ws.join("src/pkg")),
             ws.canonicalize().unwrap()
         );
         let outside = f.root().join("not a checkout");
         std::fs::create_dir(&outside).unwrap();
-        assert_eq!(checkout_top(&outside), outside);
+        assert_eq!(checkout_top(&git, &outside), outside);
         assert_eq!(
-            checkout_top(Path::new("relative")),
+            checkout_top(&git, Path::new("relative")),
             PathBuf::from("relative")
         );
     }
@@ -985,7 +988,7 @@ mod tests {
         // among them; its bytes take the same path through `to_os`.)
         let f = Fixture::new();
         let (_, ws, _) = workspace(&f);
-        let git = Git::at(&ws).unwrap();
+        let git = git_at(&ws).unwrap();
         let run = PyStr::from("leadhand/r\u{e9}");
         f.git(&ws, &["branch", "leadhand/r\u{e9}"]);
         let (branch, _) = cut_card_branch(&git, &run, "1", true).unwrap();

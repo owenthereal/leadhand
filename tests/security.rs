@@ -57,6 +57,293 @@ use common::{
 
 const SECRET: &str = "SECRET-KEY-MATERIAL";
 
+/// C3: changed selection entries are refused before any Git child can use them.
+/// The decoys contain only ordinary commits and refs, with no executable Git settings.
+mod c3_git_pointers {
+    use super::*;
+
+    struct PointerWorld {
+        sup: FakeSupervisor,
+        ws: PathBuf,
+        admin: PathBuf,
+        decoy: PathBuf,
+    }
+
+    impl PointerWorld {
+        fn new() -> PointerWorld {
+            let mut sup = FakeSupervisor::new(&[card(1)]);
+            sup.start();
+            let ws = sup.workspace();
+            let admin = PathBuf::from(run_git(&ws, &["rev-parse", "--absolute-git-dir"]));
+            let decoy = make_repo_named(&sup.tmp, "other repository", "main");
+            let other = commit(
+                &decoy,
+                &[("other.txt", "a different repository\n")],
+                "distinct repository state",
+            );
+            assert_ne!(other, sup.base);
+            run_git(&decoy, &["branch", "leadhand/demo", &other]);
+            PointerWorld {
+                sup,
+                ws,
+                admin,
+                decoy,
+            }
+        }
+
+        fn assert_refused_before_git(&self, decoy_git: &Path) {
+            let original = self.sup.repo.join(".git");
+            let before_original = git_files(&original);
+            let before_decoy = git_files(decoy_git);
+            let log = self.sup.tmp.join("git-trace.jsonl");
+            let r = self.sup.cli_with(
+                &os_args!["next", run_dir(&self.sup)],
+                common::supervisor::CliOpts {
+                    env: vec![("GIT_TRACE2_EVENT".into(), log.clone().into_os_string())],
+                    ..Default::default()
+                },
+            );
+            assert_ne!(r.code, 0, "{r}");
+            let reason = if !self.ws.join(".git").exists() {
+                format!(
+                    "the run worktree {} is not a worktree top (Git's top there is {})",
+                    self.ws.display(),
+                    resolve(&self.sup.repo).display()
+                )
+            } else {
+                "Git selection refused".into()
+            };
+            assert!(r.stderr_text().contains(&reason), "{r}");
+            if !self.ws.join(".git").exists() {
+                let stderr = r.stderr_text();
+                let argv = common::shlex_split(stderr.lines().last().expect("a fixing command"))
+                    .expect("a shell line");
+                let meta = self.sup.meta();
+                assert_eq!(
+                    argv[1..],
+                    [
+                        "start",
+                        text(&meta["deck_source"]),
+                        "--repo",
+                        text(&meta["repo"]),
+                        "--new"
+                    ],
+                    "{r}"
+                );
+            }
+            assert!(
+                fs::read(&log).unwrap_or_default().is_empty(),
+                "a Git child started: {r}"
+            );
+            assert_eq!(
+                git_files(&original),
+                before_original,
+                "original Git state changed"
+            );
+            assert_eq!(
+                git_files(decoy_git),
+                before_decoy,
+                "decoy Git state changed"
+            );
+        }
+    }
+
+    /// All files in a fixture's Git directory, so a write to any decoy ref, index or config
+    /// is observable even when its working directory is no longer attached to it.
+    fn git_files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        walk(dir)
+            .into_iter()
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let rel = path.strip_prefix(dir).unwrap().to_path_buf();
+                (rel, fs::read(path).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_a_replaced_dot_git_does_not_select_another_repository() {
+        let w = PointerWorld::new();
+        let replaced = w.ws.join(".git");
+        fs::remove_file(&replaced).unwrap();
+        fs::rename(w.decoy.join(".git"), &replaced).unwrap();
+        w.assert_refused_before_git(&replaced);
+    }
+
+    #[test]
+    fn test_a_rewritten_commondir_is_not_followed() {
+        let w = PointerWorld::new();
+        let decoy_git = w.decoy.join(".git");
+        write_text(
+            &w.admin.join("commondir"),
+            format!("{}\n", decoy_git.display()),
+        );
+        w.assert_refused_before_git(&decoy_git);
+    }
+
+    #[test]
+    fn test_a_dot_git_file_pointing_elsewhere_is_not_followed() {
+        let w = PointerWorld::new();
+        let other_ws = w.sup.tmp.join("other worktree");
+        run_git(
+            &w.decoy,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                path_str(&other_ws),
+            ],
+        );
+        fs::copy(other_ws.join(".git"), w.ws.join(".git")).unwrap();
+        w.assert_refused_before_git(&w.decoy.join(".git"));
+    }
+
+    #[test]
+    fn test_a_rewritten_admin_back_pointer_is_refused_before_git() {
+        let w = PointerWorld::new();
+        write_text(
+            &w.admin.join("gitdir"),
+            format!("{}\n", w.decoy.join(".git").display()),
+        );
+        w.assert_refused_before_git(&w.decoy.join(".git"));
+    }
+
+    #[test]
+    fn test_another_checkouts_inconsistent_selector_refuses_main_enumeration() {
+        let w = PointerWorld::new();
+        let other = w.sup.tmp.join("unrelated ordinary checkout");
+        run_git(
+            &w.sup.repo,
+            &["worktree", "add", "--quiet", "--detach", path_str(&other)],
+        );
+        let admin = PathBuf::from(run_git(&other, &["rev-parse", "--absolute-git-dir"]));
+        write_text(
+            &admin.join("commondir"),
+            format!("{}\n", w.decoy.join(".git").display()),
+        );
+        w.assert_refused_before_git(&w.decoy.join(".git"));
+    }
+
+    #[test]
+    fn test_missing_selection_entries_are_refused_before_git() {
+        for entry in [".git", "commondir", "gitdir"] {
+            let w = PointerWorld::new();
+            let path = if entry == ".git" {
+                w.ws.join(entry)
+            } else {
+                w.admin.join(entry)
+            };
+            fs::remove_file(path).unwrap();
+            w.assert_refused_before_git(&w.decoy.join(".git"));
+        }
+    }
+
+    #[test]
+    fn test_identical_replacement_is_refused_across_cli_processes() {
+        for entry in [".git", "commondir", "gitdir"] {
+            let w = PointerWorld::new();
+            let path = if entry == ".git" {
+                w.ws.join(entry)
+            } else {
+                w.admin.join(entry)
+            };
+            let saved = w.sup.tmp.join("saved-selection-entry");
+            fs::rename(&path, &saved).unwrap();
+            fs::copy(&saved, &path).unwrap();
+            w.assert_refused_before_git(&w.decoy.join(".git"));
+        }
+    }
+
+    #[test]
+    fn test_clean_ordinary_registration_keeps_the_intended_repository() {
+        let w = PointerWorld::new();
+        let other = w.sup.tmp.join("unrelated ordinary checkout");
+        run_git(
+            &w.sup.repo,
+            &["worktree", "add", "--quiet", "--detach", path_str(&other)],
+        );
+        let decoy = git_files(&w.decoy.join(".git"));
+        let index = fs::read(w.sup.repo.join(".git/index")).unwrap();
+        let log = w.sup.tmp.join("git-trace.jsonl");
+        let r = w.sup.cli_with(
+            &os_args!["next", run_dir(&w.sup)],
+            common::supervisor::CliOpts {
+                env: vec![("GIT_TRACE2_EVENT".into(), log.clone().into_os_string())],
+                ..Default::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(r.json()["action"], "dispatch", "{r}");
+        assert_eq!(r.json()["kind"], "implement", "{r}");
+        assert!(
+            fs::read_to_string(&log).unwrap().lines().any(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["event"] == "start"
+            }),
+            "the ordinary control must observe an actual Git child"
+        );
+        assert_eq!(
+            run_git(
+                &w.sup.repo,
+                &["rev-parse", "refs/heads/leadhand/demo--card-1"]
+            ),
+            w.sup.base
+        );
+        assert_eq!(fs::read(w.sup.repo.join(".git/index")).unwrap(), index);
+        assert_eq!(git_files(&w.decoy.join(".git")), decoy);
+    }
+}
+
+/// C4: worktree-specific configuration is refused before a run can use it.
+mod c4_worktree_config {
+    use super::*;
+
+    const REFUSAL: &str = "not supported in this version: extensions.worktreeConfig";
+
+    #[test]
+    fn test_check_refuses_worktree_config_and_gives_the_fix() {
+        let w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["config", "extensions.worktreeConfig", "true"]);
+        let r = w.cli(&os_args!["check", w.deck_path, "--repo", w.repo]);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stdout_text().contains(REFUSAL), "{r}");
+        let fix = format!(
+            "git -C {} config --unset extensions.worktreeConfig\n",
+            common::shlex_quote(path_str(&resolve(&w.repo)))
+        );
+        assert_eq!(r.stderr_text(), fix, "{r}");
+        assert_eq!(run_git(&w.repo, &["branch", "--list", "leadhand/*"]), "");
+    }
+
+    #[test]
+    fn test_start_refuses_worktree_config_before_creating_a_run() {
+        let w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["config", "extensions.worktreeConfig", "true"]);
+        let r = w.cli(&os_args!["start", w.deck_path, "--repo", w.repo]);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().contains(REFUSAL), "{r}");
+        assert!(!w.docs.join("runs").exists());
+        assert_eq!(run_git(&w.repo, &["branch", "--list", "leadhand/*"]), "");
+        assert_eq!(
+            run_git(&w.repo, &["worktree", "list", "--porcelain"])
+                .matches("worktree ")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_run_refuses_worktree_config_without_starting_a_supervisor() {
+        let w = LaunchWorld::new();
+        run_git(&w.repo, &["config", "extensions.worktreeConfig", "true"]);
+        let r = w.run(&[]);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().contains(REFUSAL), "{r}");
+        assert!(w.starts().is_empty(), "a supervisor was started");
+        assert!(w.sup.events("resumed").is_empty());
+    }
+}
+
 /// An environment of `env`'s variables less those `drop` names (Python's
 /// `{k: v for k, v in env.items() if not drop(k)}`).
 fn env_without(env: &Env, drop: impl Fn(&str) -> bool) -> Env {

@@ -19,17 +19,18 @@ use std::path::{Path, PathBuf};
 use serde_json::value::RawValue;
 
 use super::preserve::lexists;
-use super::{FETCH_TIMEOUT, Git, RepoIdentity, linked_worktree};
+use super::tree::creation::Creation;
+use super::{FETCH_TIMEOUT, Git, RepoIdentity, Tree};
 use crate::cli::human::command_line;
-use crate::dispatch::caller::{py_join, py_name, py_parent, py_str_of};
 use crate::dispatch::{field, truthy};
 use crate::error::{Error, Result};
+use crate::paths::py_str_of;
+pub use crate::paths::{base_worktree_path, resolves_in_place};
 use crate::pytext::{
-    abspath, normpath, py_repr, py_split, py_splitlines, py_splitlines_bytes, py_strip,
-    py_strip_bytes, real_path,
+    py_repr, py_split, py_splitlines, py_splitlines_bytes, py_strip, py_strip_bytes, real_path,
 };
 use crate::runsel::RUN_RECORD;
-use crate::store::write_file_atomic_mode;
+use crate::store::{state_lock, write_file_atomic_mode};
 use crate::wire::{PyMap, PyStr};
 
 /// One entry of `git worktree list --porcelain -z`: each field's value by its name
@@ -248,35 +249,6 @@ pub fn ensure_excluded(common_dir: &Path, pattern: &str) -> Result<()> {
     write_file_atomic_mode(&path, text.as_bytes(), mode)
 }
 
-/// Whether `path` lies inside `root` and resolves to itself: neither it nor any folder
-/// between `root` and it is a symlink (`gitops.resolves_in_place`, security review M3).
-/// `root`'s own location may be one.
-pub fn resolves_in_place(root: &Path, path: &Path) -> bool {
-    let (Ok(abs_root), Ok(abs_path)) = (abspath(root), abspath(path)) else {
-        return false;
-    };
-    let Ok(rel) = abs_path.strip_prefix(&abs_root) else {
-        return false;
-    };
-    real_path(path) == normpath(real_path(root).join(rel).as_os_str())
-}
-
-/// The run's evidence base worktree (`dispatch.base_worktree_path`): `<repo>/.worktrees/
-/// <workspace name>--base` when the workspace is a worktree there, else `<repo>/.worktrees/
-/// <run dir name>--base` (an in-place run).
-pub fn base_worktree_path(repo: &Path, workspace: &Path, run_name: &OsStr) -> PathBuf {
-    let worktrees = py_join(repo, ".worktrees");
-    // `ws.parent == repo / ".worktrees"`: pathlib compares the spellings (`//x` is not `/x`).
-    let name = if py_parent(workspace).as_os_str() == worktrees.as_os_str() {
-        py_name(workspace)
-    } else {
-        run_name.to_os_string()
-    };
-    let mut base = name;
-    base.push("--base");
-    worktrees.join(base)
-}
-
 /// Creates the run branch at `base_sha` when it is missing (an existing one is left as it
 /// is), then the run's worktree at `<top>/.worktrees/<slug>`, and records `run_dir` in the
 /// worktree's admin folder (`gitops.prepare_workspace` in worktree mode, plus the run record).
@@ -296,7 +268,14 @@ pub fn prepare_worktree(
     slug: &str,
     run_dir: &Path,
 ) -> Result<PathBuf> {
-    let git = Git::at(&id.top)?;
+    let _lock = state_lock(run_dir)?;
+    let repo_tree = Tree::load(run_dir, &id.top)?;
+    if repo_tree.common != id.common_dir {
+        return Err(Error::msg(
+            "Git selection refused: repository common directory changed",
+        ));
+    }
+    let git = Git::in_tree(&repo_tree)?;
     check_branch_name(&git, run_branch)?;
     if slug.is_empty() || slug.contains(['/', '\0']) || slug.starts_with('.') {
         return Err(Error::msg(format!(
@@ -327,6 +306,7 @@ pub fn prepare_worktree(
         })
         .collect();
     let base = head(&git, OsStr::new(base_sha))?;
+    let starting = head(&git, OsStr::new(&branch_ref))?;
     let folder = id.top.join(".worktrees");
     let (mut name, mut n) = (slug.to_string(), 1);
     let ws = loop {
@@ -348,7 +328,17 @@ pub fn prepare_worktree(
                 || (e.contains_key(&b"detached"[..])
                     && field(e, b"HEAD") == Some(base.clone().into_bytes())))
         {
-            write_run_record(&ws, run_dir)?;
+            let creation =
+                Creation::load(run_dir, &ws, &id.common_dir, &starting, Some(run_branch))?;
+            let tree = if Tree::has_registration(run_dir, &ws)? {
+                Tree::load(run_dir, &ws)?
+            } else {
+                creation.as_ref().ok_or_else(|| Error::msg(format!("Git selection refused: {} has no saved creation record; preserve and inspect it, then remove the unregistered checkout before retrying", ws.display())))?.register(run_dir)?
+            };
+            write_run_record(&tree, run_dir)?;
+            if let Some(creation) = creation {
+                creation.finish(run_dir, &git, &tree)?;
+            }
             return Ok(ws);
         }
         if !lexists(&ws) && !lexists(&folder.join(format!("{name}--base"))) {
@@ -357,14 +347,22 @@ pub fn prepare_worktree(
         n += 1;
         name = format!("{slug}-{n}");
     };
+    Tree::retire_missing(run_dir, &ws)?;
+    let creation = Creation::begin(run_dir, &ws, &id.common_dir, &starting, Some(run_branch))?;
     git.run(&[
         OsStr::new("worktree"),
         OsStr::new("add"),
+        OsStr::new("--lock"),
+        OsStr::new("--reason"),
+        creation.reason(),
         OsStr::new("--quiet"),
         ws.as_os_str(),
         OsStr::new(run_branch),
     ])?;
-    write_run_record(&ws, run_dir)?;
+    crate::testing::crash_point("after_run_worktree_add");
+    let tree = creation.register(run_dir)?;
+    write_run_record(&tree, run_dir)?;
+    creation.finish(run_dir, &git, &tree)?;
     Ok(ws)
 }
 
@@ -372,16 +370,10 @@ pub fn prepare_worktree(
 /// beside Git's own files: its path's bytes and a newline (spec, "Which repository and run a
 /// directory belongs to"). A file of its own: the evidence base worktree's ownership marker,
 /// `leadhand-run`, is never written or read here.
-pub(super) fn write_run_record(ws: &Path, run_dir: &Path) -> Result<()> {
-    let Some(wt) = linked_worktree(ws)? else {
-        return Err(Error::msg(format!(
-            "{} is not a linked worktree",
-            ws.display()
-        )));
-    };
+pub(super) fn write_run_record(tree: &Tree, run_dir: &Path) -> Result<()> {
     let mut data = run_dir.as_os_str().as_bytes().to_vec();
     data.push(b'\n');
-    write_file_atomic_mode(&wt.git_dir.join(RUN_RECORD), &data, 0o644)
+    write_file_atomic_mode(&tree.git_dir.join(RUN_RECORD), &data, 0o644)
 }
 
 // --------------------------------------------------------------------------
@@ -408,9 +400,11 @@ pub struct NotARunWorktree {
 /// linked worktree, not as its main working tree. Paths are compared as real paths, byte for
 /// byte. `None` when it passes. Read only, and it reads no record or marker of leadhand's, so a
 /// run the Python started passes too.
+#[cfg(test)]
 pub fn not_a_run_worktree(repo: &Path, ws: &Path) -> Option<NotARunWorktree> {
     let real = real_path(ws);
-    let listed = Git::at(repo)
+    let listed = Git::discover(repo)
+        .map_err(Error::from)
         .and_then(|git| worktrees(&git))
         .map(|entries| {
             entries.iter().position(|e| {
@@ -470,14 +464,16 @@ pub fn not_a_run_worktree(repo: &Path, ws: &Path) -> Option<NotARunWorktree> {
 /// Whether Git, run in the folder `path`, takes `path` itself as its top (real paths, compared
 /// byte for byte): false for a folder whose `.git` is gone, where Git finds the enclosing
 /// checkout, and for one Git cannot read. Read only.
+#[cfg(test)]
 pub fn is_own_top(path: &Path) -> bool {
     real_top(path).is_ok_and(|top| top == real_path(path))
 }
 
 /// Git's top for the folder `ws` (`rev-parse --show-toplevel`), as a real path; Git's failure,
 /// its text kept, when it finds none.
+#[cfg(test)]
 fn real_top(ws: &Path) -> std::result::Result<PathBuf, PyStr> {
-    let git = Git::try_at(ws).map_err(|f| f.text)?;
+    let git = Git::discover(ws).map_err(|f| f.text)?;
     let argv = args(&["rev-parse", "--show-toplevel"]);
     let out = git.try_output(&argv).map_err(|f| f.text)?;
     if !out.status.success() {
@@ -489,6 +485,85 @@ fn real_top(ws: &Path) -> std::result::Result<PathBuf, PyStr> {
 
 // --------------------------------------------------------------------------
 // The refusals of a run whose workspace is not its own worktree
+
+/// Validates recorded roots, reading pointers only to check their consistency.
+pub fn recorded_worktree_problem(
+    meta: &PyMap<Box<RawValue>>,
+    repo: &Path,
+    ws: &Path,
+) -> Option<NotARunWorktree> {
+    // Keep the ordinary missing-pointer diagnostic without asking Git to discover a top
+    // after drift. The registered workspace and its enclosing repository are host records.
+    let real_repo = real_path(repo);
+    let real_ws = real_path(ws);
+    if real_ws == real_repo {
+        return Some(NotARunWorktree {
+            problem: PyStr::from_os_parts(&[
+                OsStr::new("the run worktree "),
+                ws.as_os_str(),
+                OsStr::new(" is the repository's main working tree"),
+            ]),
+            repairable: false,
+        });
+    }
+    if real_ws != real_repo
+        && real_ws.starts_with(&real_repo)
+        && std::fs::symlink_metadata(ws.join(".git"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && real_ws
+            .ancestors()
+            .skip(1)
+            .take_while(|p| *p != real_repo)
+            .all(|p| {
+                std::fs::symlink_metadata(p.join(".git"))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+    {
+        return Some(NotARunWorktree {
+            problem: PyStr::from_os_parts(&[
+                OsStr::new("the run worktree "),
+                ws.as_os_str(),
+                OsStr::new(" is not a worktree top (Git's top there is "),
+                real_repo.as_os_str(),
+                OsStr::new(")"),
+            ]),
+            repairable: false,
+        });
+    }
+    let check = || -> Result<()> {
+        let repo_tree = Tree::from_meta(meta, repo)?;
+        let ws_tree = Tree::from_meta(meta, ws)?;
+        if ws_tree.git_dir == ws_tree.common {
+            return Err(Error::msg(
+                "the run worktree is the repository's main working tree",
+            ));
+        }
+        let gitfile = ws.join(".git");
+        if !std::fs::symlink_metadata(&gitfile).is_ok_and(|m| m.file_type().is_file()) {
+            return Err(Error::msg(format!(
+                "the run worktree {} has no regular .git file",
+                ws.display()
+            )));
+        }
+        let entries = worktrees(&Git::in_tree(&repo_tree)?)?;
+        if !entries.iter().skip(1).any(|e| {
+            e.get(&b"worktree"[..])
+                .is_some_and(|p| real_path(Path::new(OsStr::from_bytes(p))) == real_path(ws))
+        }) {
+            return Err(Error::msg(format!(
+                "the run worktree {} is not a worktree of {}",
+                ws.display(),
+                repo.display()
+            )));
+        }
+        Git::in_tree(&ws_tree)?;
+        Ok(())
+    };
+    check().err().map(|e| NotARunWorktree {
+        problem: PyStr::from(e.message),
+        repairable: false,
+    })
+}
 
 /// The refusal of a run whose workspace leadhand must not run Git in, with the text `run`
 /// prints, or `None` for a run worktree that passes (or whose folder does not exist: the
@@ -520,9 +595,8 @@ pub fn refuse_unless_run_worktree(
 
 /// The refusal of a run whose workspace folder exists but fails the identity check
 /// (`not_a_run_worktree`), or `None`: `error:` and what the check found, then the one command
-/// that fixes it alone on the last line: `git -C <repo> worktree repair` while the repository
-/// still lists the folder (it restores the `.git` file), else the command that starts a new run
-/// of the deck.
+/// that starts a fresh run alone on the last line. Repairing a pointer cannot re-authorize
+/// the filesystem identity captured for the affected run.
 fn worktree_refusal(
     meta: &PyMap<Box<RawValue>>,
     repo: &Path,
@@ -532,23 +606,12 @@ fn worktree_refusal(
     if !ws.is_dir() {
         return None;
     }
-    let found = not_a_run_worktree(repo, ws)?;
+    let found = recorded_worktree_problem(meta, repo, ws)?;
     let mut head = found.problem.to_os_lossy().into_vec();
-    head.extend_from_slice(b"; leadhand will not run Git there. ");
-    let fix = if found.repairable {
-        head.extend_from_slice(b"Restore its .git file with:");
-        command_line(&[
-            "git".into(),
-            "-C".into(),
-            real_path(repo).into_os_string(),
-            "worktree".into(),
-            "repair".into(),
-        ])
-    } else {
-        head.extend_from_slice(b"Start a new run of the deck with:");
-        start_command(meta, cli)
-    };
-    Some(fix_refusal(&head, &fix))
+    head.extend_from_slice(b"; leadhand will not run Git there. Start a new run of the deck with:");
+    let mut argv = start_words(meta, cli);
+    argv.push("--new".into());
+    Some(fix_refusal(&head, &command_line(&argv)))
 }
 
 /// The refusal of an in-place run (deliberate change 1: the Python's checkout claim is gone),
@@ -588,6 +651,10 @@ pub fn fix_refusal(head: &[u8], fix: &OsStr) -> Vec<u8> {
 /// The operator's command to start a new run of this run's deck (`launch._start_command`),
 /// every word quoted: `meta` is run.json's entries, `cli` the CLI's path.
 pub fn start_command(meta: &PyMap<Box<RawValue>>, cli: &Path) -> OsString {
+    command_line(&start_words(meta, cli))
+}
+
+fn start_words(meta: &PyMap<Box<RawValue>>, cli: &Path) -> Vec<OsString> {
     let mut argv = vec![
         cli.as_os_str().to_os_string(),
         "start".into(),
@@ -597,7 +664,7 @@ pub fn start_command(meta: &PyMap<Box<RawValue>>, cli: &Path) -> OsString {
         argv.push("--repo".into());
         argv.push(repo);
     }
-    command_line(&argv)
+    argv
 }
 
 /// run.json's non-empty string entry `key`, as a path.
@@ -681,7 +748,7 @@ mod tests {
         f.commit(&repo, &[("local.txt", "1\n")], "local only"); // local develop is ahead
 
         assert_ne!(stale, upstream);
-        let git = Git::at(&repo).unwrap();
+        let git = crate::git::fixture::git_at(&repo).unwrap();
         assert_eq!(base(&git), ("origin/develop".into(), upstream.clone())); // fetched
         assert_eq!(
             f.git(&repo, &["rev-parse", "refs/remotes/origin/develop"]),
@@ -701,7 +768,7 @@ mod tests {
         let trunk = f.git(&repo, &["rev-parse", "HEAD"]);
         f.git(&repo, &["branch", "feature"]);
         assert_eq!(
-            base(&Git::at(&repo).unwrap()),
+            base(&crate::git::fixture::git_at(&repo).unwrap()),
             ("trunk".into(), trunk.clone())
         );
 
@@ -718,7 +785,10 @@ mod tests {
             ],
         );
         f.commit(&other, &[("f.txt", "f\n")], "feature work");
-        assert_eq!(base(&Git::at(&other).unwrap()), ("trunk".into(), trunk));
+        assert_eq!(
+            base(&crate::git::fixture::git_at(&other).unwrap()),
+            ("trunk".into(), trunk)
+        );
     }
 
     fn ref_exists(f: &Fixture, repo: &Path, name: &str) -> bool {
@@ -734,6 +804,7 @@ mod tests {
         let base = f.git(&repo, &["rev-parse", "HEAD"]);
         let id = repo_identity(&repo).unwrap();
         let run_dir = f.root().join("run dir");
+        crate::git::fixture::record_tree(&run_dir, &repo).unwrap();
         for slug in ["", "a/b", ".hidden", "..", "../escape", "nul\0byte"] {
             let e = prepare_worktree(&id, RUN, &base, slug, &run_dir).unwrap_err();
             assert!(
@@ -755,6 +826,7 @@ mod tests {
         let base = f.git(&repo, &["rev-parse", "HEAD"]);
         let id = repo_identity(&repo).unwrap();
         let run_dir = f.root().join("run dir");
+        crate::git::fixture::record_tree(&run_dir, &repo).unwrap();
         let exclude = id.common_dir.join("info/exclude");
         let branches = || {
             f.git(
@@ -786,6 +858,7 @@ mod tests {
         let id = repo_identity(&repo).unwrap();
         std::fs::remove_dir_all(id.common_dir.join("info")).unwrap();
         let run_dir = f.root().join("docs dir/runs/2026-11-10-demo");
+        crate::git::fixture::record_tree(&run_dir, &repo).unwrap();
         let made = prepare_worktree(&id, RUN, &base, "2026-11-10-demo", &run_dir);
         assert!(
             made.is_ok(),
@@ -811,11 +884,12 @@ mod tests {
         std::fs::write(&exclude, "*.tmp").unwrap();
         std::fs::set_permissions(&exclude, std::fs::Permissions::from_mode(0o600)).unwrap();
         let run_dir = f.root().join("docs dir/runs/2026-11-10-demo");
+        crate::git::fixture::record_tree(&run_dir, &repo).unwrap();
         let ws = prepare_worktree(&id, RUN, &base, "2026-11-10-demo", &run_dir).unwrap();
         assert_eq!(ws, id.top.join(".worktrees/2026-11-10-demo"));
         assert_eq!(f.git(&ws, &["symbolic-ref", "--short", "HEAD"]), RUN);
         assert_eq!(f.git(&ws, &["rev-parse", "HEAD"]), base);
-        let admin = linked_worktree(&ws).unwrap().unwrap().git_dir;
+        let admin = crate::git::linked_worktree(&ws).unwrap().unwrap().git_dir;
         let mut want = run_dir.as_os_str().as_bytes().to_vec();
         want.push(b'\n');
         assert_eq!(std::fs::read(admin.join(RUN_RECORD)).unwrap(), want);
@@ -944,7 +1018,10 @@ mod tests {
         let ws = repo.join(".worktrees").join(name);
         let mut add = args(&["worktree", "add", "-q", "-b", RUN]);
         add.push(ws.as_os_str());
-        Git::at(&repo).unwrap().run(&add).unwrap();
+        crate::git::fixture::git_at(&repo)
+            .unwrap()
+            .run(&add)
+            .unwrap();
         (repo, ws)
     }
 
@@ -967,7 +1044,7 @@ mod tests {
             OsStr::new("caf\u{e9} run")
         };
         let (repo, ws) = run_worktree(&f, name);
-        let admin = linked_worktree(&ws).unwrap().unwrap().git_dir;
+        let admin = crate::git::linked_worktree(&ws).unwrap().unwrap().git_dir;
         assert!(!admin.join(RUN_RECORD).exists() && !admin.join("leadhand-run").exists());
         assert_eq!(not_a_run_worktree(&repo, &ws), None);
         assert!(is_own_top(&ws));
@@ -1073,8 +1150,7 @@ mod tests {
         serde_json::to_string(p.to_str().unwrap()).unwrap()
     }
 
-    // S2-R54: the refusal names what the check found and ends with the one command that fixes
-    // it: the repair while the repository lists the worktree (real paths), else a new run.
+    // The refusal preserves the affected run and names a fresh run explicitly.
     // A missing folder and a run worktree that passes are not refused here.
     #[test]
     fn the_worktree_refusal_ends_with_the_fix_that_is_true() {
@@ -1087,6 +1163,11 @@ mod tests {
             json(&link.join(".worktrees/demo run")),
             json(&link)
         ));
+        let run = f.root().join("run metadata");
+        std::fs::create_dir_all(&run).unwrap();
+        crate::store::write_json_atomic(&run.join("run.json"), &m).unwrap();
+        crate::git::fixture::record_tree(&run, &ws).unwrap();
+        let m = serde_json::from_slice(&std::fs::read(run.join("run.json")).unwrap()).unwrap();
         let cli = Path::new("/opt/lead hand/leadhand");
         let ws_link = link.join(".worktrees/demo run");
         assert_eq!(worktree_refusal(&m, &link, &ws_link, cli), None);
@@ -1106,8 +1187,9 @@ mod tests {
         assert_eq!(
             text(worktree_refusal(&m, &link, &ws_link, cli)),
             format!(
-                "{head}Restore its .git file with:\ngit -C '{}' worktree repair\n",
-                repo.display()
+                "{head}Start a new run of the deck with:\n'/opt/lead hand/leadhand' start \
+                 '/d/my deck.md' --repo '{}' --new\n",
+                link.display()
             )
         );
         assert_eq!(
@@ -1119,7 +1201,7 @@ mod tests {
             text(worktree_refusal(&m, &link, &ws_link, cli)),
             format!(
                 "{head}Start a new run of the deck with:\n'/opt/lead hand/leadhand' start \
-                 '/d/my deck.md' --repo '{}'\n",
+                 '/d/my deck.md' --repo '{}' --new\n",
                 link.display()
             )
         );

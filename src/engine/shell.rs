@@ -81,7 +81,7 @@ fn next_action_steps(run_dir: &Path) -> Result<Action> {
         let st = RunState::new(&run, Log::read(&run.paths)?);
         let mut obs = Observations {
             now: now(),
-            run_tip: run_tip(&run),
+            run_tip: run_tip(&run)?,
             cancel_flag: run.paths.cancel_flag.exists(),
             pause_flag: run.paths.pause_flag.exists(),
             ..base.clone()
@@ -111,12 +111,11 @@ fn next_action_steps(run_dir: &Path) -> Result<Action> {
 }
 
 /// The run branch's commit, `None` when the workspace or the branch is missing.
-fn run_tip(run: &Run) -> Option<String> {
+fn run_tip(run: &Run) -> Result<Option<String>> {
     if !run.ws.is_dir() {
-        return None;
+        return Ok(None);
     }
-    let git = run.git().ok()?;
-    ref_sha(&git, &run.run_ref().to_os().ok()?)
+    ref_sha(&run.git()?, &run.run_ref().to_os()?)
 }
 
 /// One observation `decide` asked for.
@@ -173,11 +172,7 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
             obs.ancestors.insert((name, sha), yes);
         }
         Need::RefSha(name) => {
-            // `_ref_sha`: Git's failure is no commit.
-            let sha = run
-                .git()
-                .ok()
-                .and_then(|git| ref_sha(&git, &name.to_os().ok()?));
+            let sha = ref_sha(&run.git()?, &name.to_os()?)?;
             obs.ref_shas.insert(name, sha);
         }
     }
@@ -342,7 +337,7 @@ pub(super) fn no_open_dispatch(st: &RunState, card: Option<u32>) -> Result<()> {
 /// leftovers in the way are kept and cleared first (R30). Never creates the branch.
 pub(super) fn check_out(st: &RunState, card: Option<u32>, branch: &PyStr) -> Result<()> {
     let git = st.run.git()?;
-    let current = current_branch(&git);
+    let current = current_branch(&git)?;
     if current.as_ref() == Some(branch) {
         return Ok(());
     }
@@ -357,7 +352,7 @@ pub(super) fn check_out(st: &RunState, card: Option<u32>, branch: &PyStr) -> Res
         false,
         true,
     )?;
-    if current_branch(&git).as_ref() != Some(branch) {
+    if current_branch(&git)?.as_ref() != Some(branch) {
         git.run(&[
             OsStr::new("checkout"),
             OsStr::new("--quiet"),
@@ -374,7 +369,7 @@ fn cut_card(st: &RunState, n: u32) -> Result<()> {
     let run = st.run;
     no_open_dispatch(st, Some(n))?;
     let git = run.git()?;
-    let current = current_branch(&git);
+    let current = current_branch(&git)?;
     let why = PyStr::from(format!("before cutting card {n}"));
     if ensure_clean(
         run,
@@ -494,7 +489,7 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
         if IMPLEMENTER_KINDS.contains(&r.kind.as_str()) {
             guard.start_tip = Some(Some(head(&git, &card_ref)?));
             // What is untracked already is not this dispatch's (I3).
-            guard.untracked = Some(Some(untracked_files(&run.ws).map_err(Error::from)?));
+            guard.untracked = Some(Some(untracked_files(&run.git()?).map_err(Error::from)?));
         }
     }
     if let Some(continues) = &r.continues {
@@ -504,6 +499,7 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
     let (brief, report) = write_brief(&BriefSpec {
         kind: &r.kind,
         ws: &run.ws,
+        git_common: &run.tree(&run.ws)?.common,
         deck: &run.deck,
         card: Some(card),
         attempt: r.attempt,
@@ -830,6 +826,7 @@ mod tests {
             "created_at": "2026-11-14T00:00:00.000Z", "supervisor_sessions": [],
         });
         std::fs::write(root.join("run.json"), meta.to_string()).unwrap();
+        crate::git::fixture::record_tree(&root, &ws).unwrap();
         (root, repo, ws)
     }
 
@@ -875,8 +872,8 @@ mod tests {
     // repository. `next` refuses before its first step, naming the folder and Git's top there:
     // nothing is charged or appended, and nothing is checked out, staged, committed or moved in
     // the operator's checkout, whose own edits stay. While the repository still lists the
-    // worktree the fix is `git worktree repair`, which restores it; once its record is pruned,
-    // a new run.
+    // worktree a fresh run is required; replacing its pointer cannot re-authorize the
+    // registered inode, even when its admin entry is still present.
     #[test]
     fn next_refuses_a_run_worktree_whose_git_file_is_gone() {
         let f = Fixture::new();
@@ -901,39 +898,26 @@ mod tests {
             text.push(b'\n');
             text
         };
-        let repair = crate::cli::human::command_line(&[
-            "git".into(),
-            "-C".into(),
-            repo.clone().into_os_string(),
-            "worktree".into(),
-            "repair".into(),
-        ]);
-        let e = next_action_steps(&root).unwrap_err();
-        assert_eq!(
-            String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),
-            String::from_utf8_lossy(&refusal("Restore its .git file with:", &repair))
-        );
-        assert_eq!(e.exit, 1);
-        assert!(!paths.events.exists());
-        assert!(!paths.charges.exists());
-        assert_eq!(f.checkout_state(&repo), before);
-        // The fix line is true: the repair restores the worktree.
-        f.git(&repo, &["worktree", "repair"]);
-        assert_eq!(
-            f.git(&ws, &["rev-parse", "--show-toplevel"]),
-            ws.to_str().unwrap()
-        );
-        // With the worktree's record pruned too, nothing restores it: a new run.
-        std::fs::remove_file(ws.join(".git")).unwrap();
-        f.git(&repo, &["worktree", "prune"]);
-        let before = f.checkout_state(&repo);
         let start = crate::cli::human::command_line(&[
             crate::testing::self_path().into_os_string(),
             "start".into(),
             root.join("deck.md").into_os_string(),
             "--repo".into(),
             repo.clone().into_os_string(),
+            "--new".into(),
         ]);
+        let e = next_action_steps(&root).unwrap_err();
+        assert_eq!(
+            String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),
+            String::from_utf8_lossy(&refusal("Start a new run of the deck with:", &start))
+        );
+        assert_eq!(e.exit, 1);
+        assert!(!paths.events.exists());
+        assert!(!paths.charges.exists());
+        assert_eq!(f.checkout_state(&repo), before);
+        // With the worktree's record pruned too, a fresh run is still the valid remedy.
+        f.git(&repo, &["worktree", "prune"]);
+        let before = f.checkout_state(&repo);
         let e = next_action_steps(&root).unwrap_err();
         assert_eq!(
             String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),

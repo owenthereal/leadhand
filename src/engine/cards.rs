@@ -22,8 +22,8 @@ use crate::config::{Config, Route, load_run_config};
 use crate::deck::{Card, Deck, dependency_order, parse_deck};
 use crate::dispatch::field;
 use crate::error::{Error, Result};
-use crate::git::Git;
 use crate::git::cards::card_branch_name;
+use crate::git::{Git, Tree};
 use crate::pytext::pure_path;
 use crate::state::events::{
     self, DispatchRequested, Outcome, ResultRecorded, Unparked, WorkerStarted, given,
@@ -173,7 +173,14 @@ impl Run {
     /// workspace goes through it.
     pub fn git(&self) -> Result<Git> {
         self.check_worktree()?;
-        Git::at(&self.ws)
+        Git::in_tree(&self.tree(&self.ws)?)
+    }
+
+    /// The exact Git folders recorded for a working tree.
+    pub fn tree(&self, work: &Path) -> Result<Tree> {
+        // Base preparation can register a new tree during this command. Read the latest
+        // atomic metadata rather than retaining the pre-preparation git_dirs snapshot.
+        Tree::load(&self.root, work)
     }
 
     /// `refs/heads/<run branch>`.

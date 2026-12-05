@@ -941,6 +941,7 @@ mod tests {
             "created_at": "2026-11-14T00:00:00.000Z", "supervisor_sessions": [],
         });
         std::fs::write(root.join("run.json"), meta.to_string()).unwrap();
+        crate::git::fixture::record_tree(&root, &ws).unwrap();
         let scratch = ws.join(".leadhand/1/c1-a1-review-1");
         std::fs::create_dir_all(&scratch).unwrap();
         std::fs::write(scratch.join("brief.md"), "# Brief\n").unwrap();
@@ -1069,21 +1070,22 @@ mod tests {
         };
         let run = Run::load(&root).unwrap();
         let e = record_result(&run, &fields).unwrap_err();
-        let repair = crate::cli::human::command_line(&[
-            "git".into(),
-            "-C".into(),
+        let restart = crate::cli::human::command_line(&[
+            crate::testing::self_path().into_os_string(),
+            "start".into(),
+            root.join("deck.md").into_os_string(),
+            "--repo".into(),
             repo.clone().into_os_string(),
-            "worktree".into(),
-            "repair".into(),
+            "--new".into(),
         ]);
         let mut want = format!(
             "error: the run worktree {} is not a worktree top (Git's top there is {}); leadhand \
-             will not run Git there. Restore its .git file with:\n",
+             will not run Git there. Start a new run of the deck with:\n",
             ws.display(),
             repo.display()
         )
         .into_bytes();
-        want.extend_from_slice(repair.as_encoded_bytes());
+        want.extend_from_slice(restart.as_encoded_bytes());
         want.push(b'\n');
         assert_eq!(
             String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),

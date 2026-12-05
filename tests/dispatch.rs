@@ -248,10 +248,19 @@ mod codex_command_line {
             "{}--base",
             w.ws.file_name().unwrap().to_string_lossy()
         ));
-        run_git(
-            &w.repo,
-            &["worktree", "add", "--quiet", "--detach", s(&base), "HEAD"],
-        );
+        let base_sha = w.git(&["rev-parse", "HEAD"]);
+        leadhand::git::base_worktree::prepare(
+            &leadhand::git::base_worktree::BaseWorktree {
+                repo: &w.repo,
+                path: &base,
+                base: &base_sha,
+                run_id: &w.run_id,
+                run_dir: &w.run_dir,
+                crash_window: false,
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap();
         w.scenario("ready", &[]);
         let run_level = |kind| Req {
             role: "verifier",

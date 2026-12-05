@@ -118,7 +118,7 @@ fn unmatched(st: &RunState) -> Result<Option<String>> {
     }
     let git = run.git()?;
     let run_ref = run.run_ref().to_os()?;
-    let Some(run_tip) = ref_sha(&git, &run_ref) else {
+    let Some(run_tip) = ref_sha(&git, &run_ref)? else {
         return Ok(Some(format!(
             "the run branch {} is missing",
             run.branch.shown()
@@ -145,7 +145,7 @@ fn unmatched(st: &RunState) -> Result<Option<String>> {
         let open = c.state == CardStage::Cut || super::cards::active(c.state);
         if let Some(branch) = c.branch.as_ref().filter(|b| !b.is_empty())
             && open
-            && ref_sha(&git, &heads(branch).to_os()?).is_none()
+            && ref_sha(&git, &heads(branch).to_os()?)?.is_none()
         {
             return Ok(Some(format!(
                 "card {n}'s branch {} is missing",
@@ -380,7 +380,7 @@ fn reconcile_dispatch(
 fn progress(st: &RunState, d: &Dispatch) -> Result<Progress> {
     let git = st.run.git()?;
     let mut sha = |name: PyStr| -> std::result::Result<Option<String>, Box<Decision>> {
-        Ok(ref_sha(&git, &name.to_os()?))
+        Ok(ref_sha(&git, &name.to_os()?)?)
     };
     let mut contains = |start: String, tip: String| -> std::result::Result<bool, Box<Decision>> {
         Ok(is_ancestor(&git, OsStr::new(&start), OsStr::new(&tip))?)
@@ -530,14 +530,14 @@ fn partial_steps(
     intent: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<Partial> {
     let git = run.git()?;
-    if current_branch(&git).as_ref() != Some(branch) || operation(&git)?.is_some() {
+    if current_branch(&git)?.as_ref() != Some(branch) || operation(&git)?.is_some() {
         return Ok(Partial::default());
     }
     // An edit a worker hid behind an index flag is its work too.
     unhide_index_entries(&git)?;
     let (tracked, loose) = status_entries(&git)?;
     let earlier: Vec<PyStr> = given(&d.req.untracked).cloned().unwrap_or_default();
-    let new: Vec<PyStr> = untracked_to_take(&run.root, &run.ws, &loose, GIT_TIMEOUT)?
+    let new: Vec<PyStr> = untracked_to_take(&run.root, &git, &loose, GIT_TIMEOUT)?
         .into_iter()
         .filter(|p| !earlier.contains(p))
         .collect();
@@ -549,7 +549,7 @@ fn partial_steps(
     intent(&before)?;
     // Tracked changes and the files that appeared during the dispatch; never another worker's
     // untracked leftovers (I3).
-    let (staged, gitlinks) = stage_work(&run.ws, &new, None)?;
+    let (staged, gitlinks) = stage_work(&git, &new, None)?;
     if !staged {
         return Ok(Partial {
             gitlinks,
@@ -659,6 +659,7 @@ mod tests {
             "created_at": "2026-11-14T00:00:00.000Z", "supervisor_sessions": [],
         });
         std::fs::write(root.join("run.json"), meta.to_string()).unwrap();
+        crate::git::fixture::record_tree(&root, &ws).unwrap();
         let events = format!(
             r#"{{"seq":1,"ts":"t","kind":"card_cut","card":1,"branch":"leadhand/demo--card-1","base":"{base}"}}
 {{"seq":2,"ts":"t","kind":"dispatch_requested","dispatch_id":"{ID}","card":1,"attempt":1,"dispatch_kind":"implement","role":"implementer","vendor":"claude","model":"sonnet","effort":"medium","brief":"/b","report":"/r","extra":{{}},"notes":"","resumes":null,"resume_worker":null,"resume_session":null,"minutes":60,"start_tip":"{base}","untracked":["before.txt"]}}

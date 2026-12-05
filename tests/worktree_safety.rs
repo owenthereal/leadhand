@@ -310,8 +310,10 @@ mod sparse_checkouts {
         );
         assert_eq!(run_git(&w.repo, &["branch", "--list", "leadhand/*"]), "");
 
-        // Not sparse: the same deck starts.
+        // Git leaves the worktree-config extension enabled after disabling sparse checkout.
+        // Restore a supported repository for the successful start control.
         run_git(&w.repo, &["sparse-checkout", "disable"]);
+        run_git(&w.repo, &["config", "extensions.worktreeConfig", "false"]);
         w.start();
         // Sparse again before the launch: `run` refuses it, and no supervisor starts.
         run_git(&w.repo, &sparse);
@@ -1769,5 +1771,89 @@ mod workspace {
             ),
             "N"
         );
+    }
+}
+
+#[test]
+fn start_retries_interrupted_setup_and_returns_one_usable_run() {
+    for started in [false, true] {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let root = w.start();
+        let run_json = root.join("run.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(&run_json).unwrap()).unwrap();
+        let workspace = meta["workspace"].clone();
+        meta["workspace"] = serde_json::Value::Null;
+        meta["initializing"] = true.into();
+        fs::write(&run_json, serde_json::to_vec(&meta).unwrap()).unwrap();
+        if !started {
+            fs::remove_file(root.join("events.jsonl")).unwrap();
+            fs::remove_file(root.join("untracked-at-start.json")).unwrap();
+        }
+        assert_eq!(w.start(), root);
+        assert_eq!(w.start(), root);
+        let final_meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(run_json).unwrap()).unwrap();
+        assert_eq!(final_meta["workspace"], workspace);
+        assert!(final_meta.get("initializing").is_none());
+        let events = read_text(&root.join("events.jsonl"));
+        assert_eq!(events.lines().count(), 1, "{events}");
+        assert!(events.contains("run_started"), "{events}");
+        assert!(root.join("untracked-at-start.json").is_file());
+        let next = w.cli(&os_args!["next", root]);
+        assert_eq!(next.json()["action"], "dispatch", "{next}");
+    }
+}
+
+#[test]
+fn start_recovers_an_interrupted_add_only_with_its_creation_record() {
+    for keep_record in [true, false] {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let deck_path = w.deck_path.clone();
+        let repo = w.repo.clone();
+        let args = os_args!["start", deck_path, "--repo", repo];
+        let interrupted = w.cli_with(
+            &args,
+            CliOpts {
+                crash: Some("after_run_worktree_add"),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(interrupted.code, 97, "{interrupted}");
+        let root = fs::read_dir(w.docs.join("runs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let creation = root.join("git-creation.json");
+        let intent: serde_json::Value =
+            serde_json::from_slice(&fs::read(&creation).unwrap()).unwrap();
+        let work = Path::new(intent["work"].as_str().unwrap());
+        let pointer = fs::read(work.join(".git")).unwrap();
+        let initial: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+        assert_eq!(initial["initializing"], true);
+        assert!(initial["git_dirs"].as_object().unwrap().is_empty());
+        if keep_record {
+            assert_eq!(w.start(), root);
+            assert!(!creation.exists());
+            assert_eq!(w.start(), root);
+            assert_eq!(read_text(&root.join("events.jsonl")).lines().count(), 1);
+            assert_eq!(w.cli(&os_args!["next", root]).json()["action"], "dispatch");
+        } else {
+            fs::remove_file(creation).unwrap();
+            let retry = w.cli(&args);
+            assert_eq!(retry.code, 1, "{retry}");
+            assert!(
+                retry.stderr_text().contains("no saved creation record"),
+                "{retry}"
+            );
+            assert!(!root.join("events.jsonl").exists());
+            let meta: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+            assert_eq!(meta, initial);
+        }
+        assert_eq!(fs::read(work.join(".git")).unwrap(), pointer);
     }
 }

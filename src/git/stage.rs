@@ -10,7 +10,7 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::{GIT_TIMEOUT, Git, split_nul};
@@ -46,8 +46,7 @@ pub fn top_and_prefix(git: &Git) -> Result<(PathBuf, PyStr)> {
 
 /// `untracked_files`: the untracked paths Git does not ignore, named from the checkout's top;
 /// a nested repository is its folder with a trailing slash (Git never looks inside).
-pub fn untracked_files(ws: &Path) -> std::result::Result<Vec<PyStr>, Failure> {
-    let git = Git::try_at(ws)?;
+pub fn untracked_files(git: &Git) -> std::result::Result<Vec<PyStr>, Failure> {
     let args = [
         "ls-files",
         "--others",
@@ -116,15 +115,14 @@ pub(super) fn pathspecs(paths: &[PyStr]) -> Result<Vec<u8>> {
 /// when it is a subdirectory of its checkout. `deadline` bounds every Git call but the last,
 /// as in the Python. Whether anything is staged, and the gitlinks left out (sorted).
 pub fn stage_work(
-    ws: &Path,
+    ws: &Git,
     new_paths: &[PyStr],
     deadline: Option<Instant>,
 ) -> Result<(bool, Vec<PyStr>)> {
     let at = |git: &Git| -> Result<Git> { Ok(git.with_deadline(call_deadline(deadline)?)) };
-    let ws = Git::at(ws)?;
     // `new_paths` and the gitlinks below are named from the top; only the workspace's are taken.
-    let (top, prefix) = top_and_prefix(&at(&ws)?)?;
-    let top = Git::at(&top)?;
+    let (top, prefix) = top_and_prefix(&at(ws)?)?;
+    let top = ws.in_dir(&top)?.with_deadline(GIT_TIMEOUT);
     at(&top)?.run(&[os("add"), os("-u"), os("--"), os(":/")])?;
     let files: Vec<PyStr> = new_paths
         .iter()
@@ -202,7 +200,8 @@ pub fn stage_work(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::fixture::Fixture;
+    use crate::git::Tree;
+    use crate::git::fixture::{Fixture, git_at};
 
     fn texts(items: &[&str]) -> Vec<PyStr> {
         items.iter().map(|s| PyStr::from(*s)).collect()
@@ -213,20 +212,26 @@ mod tests {
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
         std::fs::create_dir_all(repo.join("src/pkg")).unwrap();
-        let (top, prefix) = top_and_prefix(&Git::at(&repo).unwrap()).unwrap();
+        let (top, prefix) = top_and_prefix(&git_at(&repo).unwrap()).unwrap();
         assert_eq!((top, prefix), (repo.clone(), PyStr::from("")));
-        let (top, prefix) = top_and_prefix(&Git::at(&repo.join("src/pkg")).unwrap()).unwrap();
+        let (top, prefix) = top_and_prefix(&git_at(&repo.join("src/pkg")).unwrap()).unwrap();
         assert_eq!((top, prefix), (repo.clone(), PyStr::from("src/pkg/")));
         let outside = f.root().join("not a checkout");
         std::fs::create_dir(&outside).unwrap();
-        assert!(top_and_prefix(&Git::at(&outside).unwrap()).is_err());
+        let outside_git = Git::in_tree(&Tree {
+            work: outside.clone(),
+            git_dir: outside.clone(),
+            common: outside,
+        })
+        .unwrap();
+        assert!(top_and_prefix(&outside_git).is_err());
     }
 
     #[test]
     fn status_entries_tell_tracked_changes_from_untracked_files() {
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
-        let git = Git::at(&repo).unwrap();
+        let git = git_at(&repo).unwrap();
         assert_eq!(status_entries(&git).unwrap(), (false, vec![]));
         f.write(&repo, &[("new file.txt", "x\n"), ("dir/deep.txt", "y\n")]);
         assert_eq!(
@@ -236,7 +241,7 @@ mod tests {
         f.write(&repo, &[("README.md", "changed\n")]);
         assert!(status_entries(&git).unwrap().0);
         // Named from the top, whatever the directory.
-        let sub = Git::at(&repo.join("dir")).unwrap();
+        let sub = git_at(&repo.join("dir")).unwrap();
         assert!(
             status_entries(&sub)
                 .unwrap()
@@ -244,7 +249,7 @@ mod tests {
                 .contains(&PyStr::from("new file.txt"))
         );
         assert_eq!(
-            untracked_files(&repo).unwrap(),
+            untracked_files(&git).unwrap(),
             texts(&["dir/deep.txt", "new file.txt"])
         );
     }
@@ -262,7 +267,8 @@ mod tests {
                 ("src/inner.py", "x\n"),
             ],
         );
-        let (staged, gitlinks) = stage_work(&repo, &texts(&["new.py", "src/"]), None).unwrap();
+        let (staged, gitlinks) =
+            stage_work(&git_at(&repo).unwrap(), &texts(&["new.py", "src/"]), None).unwrap();
         assert!(staged);
         assert_eq!(gitlinks, Vec::<PyStr>::new());
         assert_eq!(
@@ -277,7 +283,7 @@ mod tests {
         let repo = f.make_repo("my repo");
         f.write(&repo, &[("src/new.py", "x\n"), ("other/notes.txt", "y\n")]);
         let paths = texts(&["src/new.py", "other/notes.txt"]);
-        let (staged, _) = stage_work(&repo.join("src"), &paths, None).unwrap();
+        let (staged, _) = stage_work(&git_at(&repo.join("src")).unwrap(), &paths, None).unwrap();
         assert!(staged);
         assert_eq!(
             f.git(&repo, &["diff", "--cached", "--name-only"]),
@@ -293,7 +299,7 @@ mod tests {
         f.commit(&nested, &[("n.txt", "n\n")], "n");
         // `git add -A` would stage it as a gitlink: the worker's own `add`.
         f.git(&repo, &["add", "nested"]);
-        let (staged, gitlinks) = stage_work(&repo, &[], None).unwrap();
+        let (staged, gitlinks) = stage_work(&git_at(&repo).unwrap(), &[], None).unwrap();
         assert!(!staged);
         assert_eq!(gitlinks, texts(&["nested"]));
         assert_eq!(f.git(&repo, &["diff", "--cached", "--name-only"]), "");
@@ -305,7 +311,7 @@ mod tests {
         let repo = f.make_repo("my repo");
         f.write(&repo, &[("README.md", "changed\n")]);
         let past = Instant::now() - Duration::from_secs(1);
-        let e = stage_work(&repo, &[], Some(past)).unwrap_err();
+        let e = stage_work(&git_at(&repo).unwrap(), &[], Some(past)).unwrap_err();
         assert_eq!(e.message, "no time left before the deadline");
         assert_eq!(f.git(&repo, &["diff", "--cached", "--name-only"]), "");
     }

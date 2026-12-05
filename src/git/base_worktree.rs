@@ -11,9 +11,9 @@
 //! (`leadhand-run`, which `git worktree remove` deletes, so a worktree that later replaces it
 //! lacks the marker), the run directory beside it (`leadhand-run-dir`, the run record a person's
 //! commands look up), and `base_worktree_ready` is recorded. A worktree at the path is the run's
-//! only when its marker names the run; in the crash window (an add recorded without its
-//! `base_worktree_ready`), one detached at the base commit with nothing in `status --ignored`
-//! and no assume-unchanged or skip-worktree entry is adopted, as resetting it loses nothing.
+//! only when its registered identity and marker match. Between add and `base_worktree_ready`,
+//! recovery requires a saved creation record or a registered checkout. It also checks the
+//! detached base commit, clean status including ignored files, and absence of hidden entries.
 //! Anything else is refused, and so is a path that is a symlink or lies behind one (security
 //! review M3). The operator's checkout is never reset: its only writes here are the prune, the
 //! add and the `.worktrees/` exclude (bug class 1).
@@ -27,8 +27,9 @@ use std::path::{Path, PathBuf};
 
 use super::cards::{os, text, trim_newlines};
 use super::preserve::{hidden_index_entries, lexists, unhide_index_entries};
+use super::tree::creation::Creation;
 use super::workspace::{ensure_excluded, resolves_in_place, worktrees, write_run_record};
-use super::{Git, git_common_dir};
+use super::{Git, Tree};
 use crate::error::{Error, Result};
 use crate::pytext::{py_splitlines_bytes, py_strip, real_path};
 use crate::wire::PyStr;
@@ -62,9 +63,24 @@ pub struct BaseWorktree<'a> {
 /// module's comment. Idempotent. `record` is called for each event as it is due. Returns the
 /// worktree's path.
 pub fn prepare(b: &BaseWorktree, record: &mut dyn FnMut(Record) -> Result<()>) -> Result<PathBuf> {
+    let _lock = crate::store::state_lock(b.run_dir)?;
     let path = b.path;
     in_place(b)?;
-    let repo = Git::at(b.repo)?;
+    let repo_tree = Tree::load(b.run_dir, b.repo)?;
+    let repo = Git::in_tree(&repo_tree)?;
+    let mut creation = Creation::load(b.run_dir, path, &repo_tree.common, b.base, None)?;
+    if lexists(path) {
+        if Tree::has_registration(b.run_dir, path)? {
+            Tree::load(b.run_dir, path)?;
+        } else {
+            let pending = creation.as_ref().filter(|_| b.crash_window).ok_or_else(|| Error::msg(format!(
+                "{} is a worktree this run did not add; it is never reset for the evidence gate; no attributable saved creation record exists. Move it aside (git worktree move or remove), then run next again", path.display()
+            )))?;
+            pending.register(b.run_dir)?;
+        }
+    } else {
+        Tree::retire_missing(b.run_dir, path)?;
+    }
     repo.run(&[os("worktree"), os("prune")])?;
     let registered: HashSet<PathBuf> = worktrees(&repo)?
         .iter()
@@ -89,21 +105,30 @@ pub fn prepare(b: &BaseWorktree, record: &mut dyn FnMut(Record) -> Result<()>) -
         claim(b, record)?;
     }
     if !lexists(path) {
-        let common = git_common_dir(b.repo)?;
-        ensure_excluded(&common, ".worktrees/")?;
+        let common = &repo_tree.common;
+        ensure_excluded(common, ".worktrees/")?;
+        creation = Some(Creation::begin(b.run_dir, path, common, b.base, None)?);
+        let pending = creation.as_ref().expect("creation just recorded");
         record(Record::Added)?;
         repo.run(&[
             os("worktree"),
             os("add"),
+            os("--lock"),
+            os("--reason"),
+            pending.reason(),
             os("--quiet"),
             os("--detach"),
             path.as_os_str(),
             os(b.base),
         ])?;
+        pending.register(b.run_dir)?;
         claim(b, record)?;
     }
+    if let Some(creation) = creation {
+        creation.finish(b.run_dir, &repo, &Tree::load(b.run_dir, path)?)?;
+    }
     in_place(b)?;
-    let git = Git::at(path)?;
+    let git = Git::in_tree(&Tree::load(b.run_dir, path)?)?;
     // Or a skip-worktree edit would survive the reset.
     unhide_index_entries(&git)?;
     git.run(&[
@@ -150,14 +175,13 @@ fn in_place(b: &BaseWorktree) -> Result<()> {
 }
 
 /// The marker's path in the worktree's admin folder.
-fn marker(path: &Path) -> Result<PathBuf> {
-    let out = Git::at(path)?.run(&[os("rev-parse"), os("--absolute-git-dir")])?;
-    Ok(Path::new(OsStr::from_bytes(trim_newlines(&out))).join(BASE_MARKER))
+fn marker(b: &BaseWorktree) -> Result<PathBuf> {
+    Ok(Tree::load(b.run_dir, b.path)?.git_dir.join(BASE_MARKER))
 }
 
 /// Whether the worktree's marker names this run.
 fn mine(b: &BaseWorktree) -> bool {
-    let Ok(marker) = marker(b.path) else {
+    let Ok(marker) = marker(b) else {
         return false;
     };
     std::fs::read(marker)
@@ -170,7 +194,7 @@ fn mine(b: &BaseWorktree) -> bool {
 /// `status --ignored`, and no entry hiding an edit behind assume-unchanged (the reset would
 /// overwrite it) or skip-worktree (the reset would leave the base off its commit).
 fn holds_nothing(b: &BaseWorktree) -> bool {
-    let Ok(git) = Git::at(b.path) else {
+    let Ok(git) = Tree::load(b.run_dir, b.path).and_then(|tree| Git::in_tree(&tree)) else {
         return false;
     };
     let head = git.run(&[os("rev-parse"), os("--verify"), os("HEAD")]);
@@ -199,8 +223,8 @@ fn holds_nothing(b: &BaseWorktree) -> bool {
 /// run's (`mine`) and never claim it again, so a record that failed after the marker would stay
 /// missing.
 fn claim(b: &BaseWorktree, record: &mut dyn FnMut(Record) -> Result<()>) -> Result<()> {
-    let marker = marker(b.path)?;
-    write_run_record(b.path, b.run_dir)?;
+    let marker = marker(b)?;
+    write_run_record(&Tree::load(b.run_dir, b.path)?, b.run_dir)?;
     std::fs::write(&marker, format!("{}\n", b.run_id)).map_err(|e| Error::io(&marker, e))?;
     record(Record::Ready)
 }
@@ -217,6 +241,7 @@ mod tests {
         let base = f.git(repo, &["rev-parse", "HEAD"]);
         let path = repo.join(".worktrees").join("ws--base");
         let run_dir = f.root().join("run dir");
+        crate::git::fixture::record_tree(&run_dir, repo).unwrap();
         let mut seen = Vec::new();
         let out = prepare(
             &BaseWorktree {
@@ -300,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_window_worktree_that_holds_nothing_is_adopted() {
+    fn a_crash_window_worktree_without_a_saved_creation_is_refused() {
         let f = Fixture::new();
         let repo = f.make_repo("repo");
         let base = f.git(&repo, &["rev-parse", "HEAD"]);
@@ -318,9 +343,95 @@ mod tests {
         );
         let (out, _) = prepared(&f, &repo, false);
         assert!(out.is_err(), "outside the crash window it is not the run's");
+        let admin = PathBuf::from(f.git(&path, &["rev-parse", "--absolute-git-dir"]));
+        let index = std::fs::read(admin.join("index")).unwrap();
+        let readme = std::fs::read(path.join("README.md")).unwrap();
+        let (out, seen) = prepared(&f, &repo, true);
+        let error = out.unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("no attributable saved creation record"),
+            "{error}"
+        );
+        assert!(seen.is_empty());
+        assert_eq!(std::fs::read(admin.join("index")).unwrap(), index);
+        assert_eq!(std::fs::read(path.join("README.md")).unwrap(), readme);
+        assert_eq!(f.git(&path, &["rev-parse", "HEAD"]), base);
+    }
+
+    #[test]
+    fn a_saved_creation_recovers_after_add_before_registration() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let base = f.git(&repo, &["rev-parse", "HEAD"]);
+        let path = repo.join(".worktrees/ws--base");
+        let run = f.root().join("run dir");
+        crate::git::fixture::record_tree(&run, &repo).unwrap();
+        let creation = Creation::begin(&run, &path, &repo.join(".git"), &base, None).unwrap();
+        f.git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                "--lock",
+                "--reason",
+                creation.reason().to_str().unwrap(),
+                path.to_str().unwrap(),
+                &base,
+            ],
+        );
         let (out, seen) = prepared(&f, &repo, true);
         assert_eq!(out.unwrap(), path);
         assert_eq!(seen, [Record::Ready]);
+        assert!(!run.join("git-creation.json").exists());
+        let (out, seen) = prepared(&f, &repo, true);
+        assert_eq!(out.unwrap(), path);
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn registration_before_the_marker_keeps_recovery_attributable() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let base = f.git(&repo, &["rev-parse", "HEAD"]);
+        let path = repo.join(".worktrees/ws--base");
+        f.git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                path.to_str().unwrap(),
+                &base,
+            ],
+        );
+        crate::git::fixture::record_tree(&f.root().join("run dir"), &path).unwrap();
+        let (out, seen) = prepared(&f, &repo, true);
+        assert_eq!(out.unwrap(), path);
+        assert_eq!(seen, [Record::Ready]);
+    }
+
+    #[test]
+    fn a_removed_registered_base_is_replaced_and_the_replacement_is_reusable() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let (out, _) = prepared(&f, &repo, false);
+        let path = out.unwrap();
+        let run = f.root().join("run dir");
+        let before = crate::state::read_run_meta(&crate::state::run_paths(&run)).unwrap();
+        f.git(&repo, &["worktree", "remove", path.to_str().unwrap()]);
+        let (out, seen) = prepared(&f, &repo, false);
+        assert_eq!(out.unwrap(), path);
+        assert_eq!(seen, [Record::Added, Record::Ready]);
+        let after = crate::state::read_run_meta(&crate::state::run_paths(&run)).unwrap();
+        assert_ne!(before.git_identities, after.git_identities);
+        let (out, seen) = prepared(&f, &repo, false);
+        assert_eq!(out.unwrap(), path);
+        assert!(seen.is_empty());
     }
 
     // The run record is written before the marker: a claim whose record fails leaves no
@@ -332,6 +443,9 @@ mod tests {
         let repo = f.make_repo("repo");
         let base = f.git(&repo, &["rev-parse", "HEAD"]);
         let path = repo.join(".worktrees").join("ws--base");
+        let run = f.root().join("run dir");
+        crate::git::fixture::record_tree(&run, &repo).unwrap();
+        let creation = Creation::begin(&run, &path, &repo.join(".git"), &base, None).unwrap();
         f.git(
             &repo,
             &[
@@ -339,6 +453,9 @@ mod tests {
                 "add",
                 "-q",
                 "--detach",
+                "--lock",
+                "--reason",
+                creation.reason().to_str().unwrap(),
                 path.to_str().unwrap(),
                 &base,
             ],
@@ -381,7 +498,7 @@ mod tests {
         let repo = f.make_repo("repo");
         f.commit(&repo, &[("b c.txt", "1\n"), ("a.txt", "1\n")], "two");
         f.write(&repo, &[("b c.txt", "2\n"), ("a.txt", "2\n")]);
-        let git = Git::at(&repo).unwrap();
+        let git = crate::git::fixture::git_at(&repo).unwrap();
         let (now, paths) = head_and_status(&git).unwrap();
         assert_eq!(now, f.git(&repo, &["rev-parse", "HEAD"]));
         let shown: Vec<String> = paths.iter().map(|p| p.lossy().into_owned()).collect();

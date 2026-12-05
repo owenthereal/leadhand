@@ -394,8 +394,8 @@ pub(super) fn base_violation(
     let req = d.req;
     let path = super::gates::base_worktree_at(run, d);
     let base = &run.base_sha;
-    // A worktree Git cannot read counts as moved, with nothing to keep.
-    let (hidden, now, dirty) = base_state(&path).unwrap_or_default();
+    let git = Git::in_tree(&run.tree(&path)?)?;
+    let (hidden, now, dirty) = base_state(&git, &path)?;
     if now.as_deref() == Some(base.as_str()) && dirty.is_empty() && hidden.is_empty() {
         return Ok(None);
     }
@@ -438,16 +438,15 @@ pub(super) fn base_violation(
 /// sorted). An error, with nothing read or unhidden, unless the folder is its own Git top
 /// (S2-R54): one whose `.git` is gone lies inside the operator's checkout, whose index
 /// entries Git would unhide.
-fn base_state(path: &Path) -> Result<(Vec<PyStr>, Option<String>, Vec<PyStr>)> {
-    let git = Git::at(path)?;
-    if !crate::git::workspace::is_own_top(path) {
+fn base_state(git: &Git, path: &Path) -> Result<(Vec<PyStr>, Option<String>, Vec<PyStr>)> {
+    if !std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.file_type().is_file()) {
         return Err(Error::msg(format!(
             "the evidence base worktree {} is not a worktree top",
             path.display()
         )));
     }
-    let hidden = crate::git::unhide_index_entries(&git)?;
-    let (now, dirty) = crate::git::base_worktree::head_and_status(&git)?;
+    let hidden = crate::git::unhide_index_entries(git)?;
+    let (now, dirty) = crate::git::base_worktree::head_and_status(git)?;
     Ok((hidden, Some(now), dirty))
 }
 
@@ -535,8 +534,8 @@ pub(super) fn ensure_clean(
     let tip = head(&git, &branch_ref(branch)?)?;
     let v = detect_violation(&git, &tip, branch)?;
     let loose = if untracked {
-        let paths = untracked_files(&run.ws).map_err(Error::from)?;
-        untracked_to_take(&run.root, &run.ws, &paths, GIT_TIMEOUT)?
+        let paths = untracked_files(&run.git()?).map_err(Error::from)?;
+        untracked_to_take(&run.root, &git, &paths, GIT_TIMEOUT)?
     } else {
         Vec::new()
     };
@@ -579,7 +578,7 @@ pub(super) fn ensure_clean(
 pub(super) fn finish_leftovers(run: &Run, pending: &[&events::Violation]) -> Result<()> {
     let git = run.git()?;
     // Git names untracked paths from the checkout's top.
-    let top = checkout_top(&run.ws);
+    let top = checkout_top(&git, &run.ws);
     let id = run_id(run)?;
     for f in pending {
         let loose: Vec<PyStr> = given(&f.untracked)
@@ -648,20 +647,24 @@ mod tests {
                 "HEAD",
             ],
         );
+        let git = crate::git::fixture::git_at(&base).unwrap();
         assert_eq!(
-            base_state(&base),
+            base_state(&git, &base),
             Ok((Vec::new(), Some(sha.clone()), Vec::new()))
         );
         // A genuine one reached through a symlink reads too.
         let link = f.root().join("base link");
         std::os::unix::fs::symlink(&base, &link).unwrap();
-        assert_eq!(base_state(&link), Ok((Vec::new(), Some(sha), Vec::new())));
+        assert_eq!(
+            base_state(&git, &link),
+            Ok((Vec::new(), Some(sha), Vec::new()))
+        );
         std::fs::remove_file(base.join(".git")).unwrap();
         // The operator hides an edit of their own behind assume-unchanged.
         f.write(&repo, &[("README.md", "the operator's edit\n")]);
         f.git(&repo, &["update-index", "--assume-unchanged", "README.md"]);
         let before = f.checkout_state(&repo);
-        let e = base_state(&base).unwrap_err();
+        let e = base_state(&git, &base).unwrap_err();
         assert!(e.message.contains("is not a worktree top"), "{e}");
         assert_eq!(f.checkout_state(&repo), before);
     }

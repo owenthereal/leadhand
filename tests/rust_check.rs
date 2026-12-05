@@ -204,6 +204,31 @@ mod check {
     #[test]
     fn test_check_sparse_refusal_ends_with_fix_command() {
         let w = FakeSupervisor::new(&[card(1)]);
+        commit(
+            &w.repo,
+            &[("src/operator.txt", "the operator's tracked content\n")],
+            "operator content outside the sparse set",
+        );
+        fs::write(
+            w.repo.join("README.md"),
+            "the operator's uncommitted edit\n",
+        )
+        .unwrap();
+        let checkout = || {
+            (
+                run_git(&w.repo, &["symbolic-ref", "HEAD"]),
+                run_git(&w.repo, &["rev-parse", "HEAD"]),
+                run_git(&w.repo, &["ls-files", "--stage"]),
+                run_git(&w.repo, &["ls-files", "-v"]),
+                run_git(&w.repo, &["status", "--porcelain", "--untracked-files=all"]),
+                fs::read(w.repo.join("README.md")).unwrap(),
+                fs::read(w.repo.join("src/operator.txt")).unwrap(),
+            )
+        };
+        let original_checkout = checkout();
+        // Make the extension left behind by sparse-checkout explicit across supported Git
+        // versions. Each refusal below must supply its own remedy, in order.
+        run_git(&w.repo, &["config", "extensions.worktreeConfig", "true"]);
         run_git(
             &w.repo,
             &["sparse-checkout", "set", "--no-cone", "/README.md"],
@@ -240,12 +265,29 @@ mod check {
         let done = common::run_argv(&argv, &w.env, &w.tmp, None, common::TIMEOUT);
         assert_eq!(done.code, 0, "{done}");
         let r = check(&w, &[]);
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(
+            refusals(&r),
+            [format!("error: {NOT_SUPPORTED}extensions.worktreeConfig")],
+            "{r}"
+        );
+        let want = format!(
+            "git -C {} config --unset extensions.worktreeConfig\n",
+            common::shlex_quote(repo.to_str().unwrap())
+        );
+        assert_eq!(r.stderr_text(), want, "{r}");
+        let words = common::shlex_split(r.stderr_text().trim_end()).unwrap();
+        let argv: Vec<&std::ffi::OsStr> = words.iter().map(std::ffi::OsStr::new).collect();
+        let done = common::run_argv(&argv, &w.env, &w.tmp, None, common::TIMEOUT);
+        assert_eq!(done.code, 0, "{done}");
+        let r = check(&w, &[]);
         assert_eq!(r.code, 0, "{r}");
         assert_eq!(
             (refusals(&r), r.stderr_text()),
             (Vec::<String>::new(), String::new()),
             "{r}"
         );
+        assert_eq!(checkout(), original_checkout);
     }
 
     #[test]

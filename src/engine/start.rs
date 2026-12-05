@@ -6,12 +6,9 @@
 //! in `docs_dir` and the `.worktrees/` folder all come from there. Every run gets its own
 //! worktree: `run.worktree = false` is refused with the other unsupported settings.
 //!
-//! A new run's side effects, in the Python's order (a start interrupted between two of them is
-//! retried on a free branch, `contract_recovery`): the run directory, `deck.md`, the
-//! configuration snapshot, the fetch of `origin` when the base is the default branch, the
-//! excludes, the run branch, the worktree and its run record, `untracked-at-start.json`,
-//! `run.json`, and the `run_started` event. The files are what the Python writes, so its
-//! `next` continues a run this started.
+//! New runs persist their repository registration before creating a worktree. Under the run
+//! state lock, setup registers the worktree, records its untracked files, appends the start
+//! event and publishes the workspace. A repeated start can finish an interrupted setup.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -32,14 +29,14 @@ use crate::dispatch::commit::UNTRACKED_AT_START;
 use crate::error::{Error, Result};
 use crate::git::workspace::head;
 use crate::git::{
-    Git, RepoIdentity, default_base, prepare_worktree, repo_identity, untracked_files,
+    Git, RepoIdentity, Tree, default_base, prepare_worktree, repo_identity, untracked_files,
 };
 use crate::pytext::{py_splitlines_bytes, real_path};
 use crate::state::events::RunStarted;
 use crate::state::{Event, RunMeta, append_event, new_run_dir, read_events, run_paths, utc_now};
 use crate::store::{write_file_atomic, write_json_atomic};
 use crate::usage::meter::VendorStr;
-use crate::wire::{self, PyStr};
+use crate::wire::{self, PyMap, PyStr};
 
 /// The longest slug a run's title gives (`engine.SLUG_MAX`).
 const SLUG_MAX: usize = 40;
@@ -83,7 +80,34 @@ pub fn start(deck: &Path, repo_arg: &Path, new: bool) -> Result<StartResult> {
     let docs = docs_dir_for(&config, &id.top);
     if !new {
         let source = PyStr::from_os(deck_path.as_os_str());
-        if let Some(existing) = find_unfinished(&docs, &source, &parsed.digest, &id.top)? {
+        if let Some((existing, initializing)) =
+            find_unfinished(&docs, &source, &parsed.digest, &id.top)?
+        {
+            if initializing {
+                let _lock = crate::store::state_lock(&existing)?;
+                let paths = run_paths(&existing);
+                let meta = crate::state::read_run_meta(&paths)?;
+                if meta.initializing {
+                    let stored_deck =
+                        std::fs::read(&paths.deck).map_err(|e| Error::io(&paths.deck, e))?;
+                    if meta.deck_source.as_ref() != Some(&source)
+                        || meta.deck_digest.as_ref() != Some(&parsed.digest)
+                        || meta.repo != Some(PyStr::from_os(id.top.as_os_str()))
+                        || meta.git_common.as_ref() != Some(&id.common_dir)
+                        || meta.branch_requested != Some(PyStr::from(parsed.branch.as_str()))
+                        || stored_deck != raw
+                    {
+                        return Err(Error::msg(
+                            "interrupted run does not match the requested deck and repository",
+                        ));
+                    }
+                    let snapshot = existing.join(SNAPSHOT);
+                    let config_text =
+                        std::fs::read_to_string(&snapshot).map_err(|e| Error::io(&snapshot, e))?;
+                    crate::config::config_from_snapshot(&config_text)?;
+                    complete_setup(&existing, &id, &meta)?;
+                }
+            }
             let mut note = OsString::from("existing run: ");
             note.push(&existing);
             return Ok(StartResult {
@@ -138,6 +162,7 @@ fn refuse_errors(deck: &Deck, id: &RepoIdentity, config: &Config) -> Result<()> 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Listed {
+    initializing: bool,
     repo: VendorStr,
     deck_source: VendorStr,
     deck_digest: VendorStr,
@@ -176,15 +201,21 @@ fn find_unfinished(
     source: &PyStr,
     digest: &str,
     top: &Path,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<(PathBuf, bool)>> {
     let real_top = real_path(top);
-    let mut found: Vec<((PyStr, PyStr), PathBuf)> = Vec::new();
+    let mut found = Vec::new();
     for (dir, run) in list_runs(docs) {
         if run.deck_source.0.as_ref() != Some(source) || !run.deck_digest.is(digest) {
             continue;
         }
         let repo = run.repo.0.as_ref().and_then(|r| r.to_os().ok());
         if repo.is_none_or(|r| real_path(Path::new(&r)) != real_top) {
+            continue;
+        }
+        let created = run.created_at.0.unwrap_or_default();
+        let sort_key = (created, PyStr::from_os(dir.as_os_str()));
+        if run.initializing {
+            found.push((sort_key, (dir, true)));
             continue;
         }
         let events = match read_events(&run_paths(&dir)) {
@@ -209,8 +240,7 @@ fn find_unfinished(
             }
         }
         if ended.is_none_or(|o| o.as_deref() == Some("blocked")) {
-            let created = run.created_at.0.clone().unwrap_or_default();
-            found.push(((created, PyStr::from_os(dir.as_os_str())), dir));
+            found.push((sort_key, (dir, false)));
         }
     }
     Ok(found.into_iter().max().map(|(_, dir)| dir))
@@ -276,7 +306,7 @@ fn slug(title: &str) -> String {
 // A new run
 
 /// `untracked-at-start.json`.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct UntrackedAtStart {
     paths: Vec<PyStr>,
 }
@@ -289,7 +319,13 @@ fn new_run(
     raw: &[u8],
     docs: &Path,
 ) -> Result<StartResult> {
-    let git = Git::at(&id.top)?;
+    let main_tree = Tree {
+        work: id.top.clone(),
+        git_dir: id.common_dir.clone(),
+        common: id.common_dir.clone(),
+    };
+    let main_identity = crate::git::Registration::capture(&main_tree)?;
+    let git = Git::in_tree(&main_tree)?;
     let branch = free_branch(docs, &git, &id.top, &deck.branch)?;
     let slug = slug(&deck.title);
     let root = new_run_dir(docs, &slug, &today()?)?;
@@ -304,40 +340,30 @@ fn new_run(
         let sha = head(&git, OsStr::new(&deck.base_sha))?;
         (PyStr::from(deck.base_ref.as_str()), sha)
     };
-    // The worktree is named after the run directory, which is unique, so no two runs share it.
-    let name = root
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or_else(|| Error::msg(format!("not a run directory name: {}", root.display())))?;
-    let ws = prepare_worktree(id, &branch, &base_sha, name, &root)?;
-    // What the workspace holds untracked at the start: never swept, never committed (R48').
-    let untracked = UntrackedAtStart {
-        paths: untracked_files(&ws)?,
-    };
-    write_json_atomic(&root.join(UNTRACKED_AT_START), &untracked)?;
-    let run_id = new_run_id()?;
+    let repo = PyStr::from_os(id.top.as_os_str());
     let meta = RunMeta {
-        run_id: Some(run_id.clone()),
-        repo: Some(PyStr::from_os(id.top.as_os_str())),
+        initializing: true,
+        run_id: Some(new_run_id()?),
+        repo: Some(repo.clone()),
+        git_common: Some(id.common_dir.clone()),
+        git_dirs: PyMap::default(),
+        git_identities: PyMap(vec![(repo, main_identity)]),
         deck_source: Some(PyStr::from_os(deck_path.as_os_str())),
         deck_digest: Some(deck.digest.clone()),
         base_ref: Some(Some(base_ref)),
         base_sha: Some(base_sha.clone()),
         branch: Some(Some(PyStr::from(branch.as_str()))),
         branch_requested: Some(PyStr::from(deck.branch.as_str())),
-        workspace: Some(Some(PyStr::from_os(ws.as_os_str()))),
+        workspace: None,
         slug: Some(slug),
         created_at: Some(utc_now()),
         supervisor_sessions: Some(Vec::new()),
     };
+    // Persist the common folder before creating a worktree. Its admin folder is registered
+    // immediately after Git creates it, while the state lock remains held.
+    let _lock = crate::store::state_lock(&root)?;
     write_json_atomic(&paths.run_json, &meta)?;
-    let started = RunStarted {
-        run_id: Some(run_id),
-        base_sha: Some(base_sha),
-        branch: Some(PyStr::from(branch.as_str())),
-        ..RunStarted::default()
-    };
-    append_event(&paths, Event::RunStarted(started))?;
+    complete_setup(&root, id, &meta)?;
     let note = (branch != deck.branch).then(|| {
         OsString::from(format!(
             "run branch: {branch} ({} belongs to another run)",
@@ -349,6 +375,105 @@ fn new_run(
         existing: false,
         note,
     })
+}
+
+/// Called with the run state lock held. Publish a usable workspace only after its initial
+/// records are durable. Retrying after the event append must preserve the original baseline.
+fn complete_setup(root: &Path, id: &RepoIdentity, meta: &RunMeta) -> Result<()> {
+    let invalid = || Error::msg("incomplete or inconsistent run setup record");
+    let name = root
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(invalid)?;
+    let run_id = meta
+        .run_id
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(invalid)?;
+    let base = meta
+        .base_sha
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(invalid)?;
+    let branch = meta
+        .branch
+        .as_ref()
+        .and_then(Option::as_ref)
+        .ok_or_else(invalid)?;
+    let branch_os = branch.to_os()?;
+    let branch_name = branch_os.to_str().ok_or_else(invalid)?;
+    let paths = run_paths(root);
+    let baseline = root.join(UNTRACKED_AT_START);
+    let events = read_events(&paths)?;
+    let started = match events.as_slice() {
+        [] => false,
+        [(Event::RunStarted(e), _)]
+            if e.run_id.as_ref() == Some(run_id)
+                && e.base_sha.as_deref() == Some(base)
+                && e.branch.as_ref() == Some(branch) =>
+        {
+            true
+        }
+        _ => return Err(invalid()),
+    };
+    if started {
+        let bytes = std::fs::read(&baseline).map_err(|e| Error::io(&baseline, e))?;
+        serde_json::from_slice::<UntrackedAtStart>(&bytes).map_err(|_| invalid())?;
+    }
+    // Once a workspace is registered, setup cannot switch to a different one on retry.
+    let recorded_work = match meta.git_dirs.0.as_slice() {
+        [] if !started => None,
+        [(work, _)] => Some(PathBuf::from(work.to_os()?)),
+        _ => return Err(invalid()),
+    };
+    let verify_checkout = |ws: &Path| -> Result<Git> {
+        let git = Git::in_tree(&Tree::load(root, ws)?)?;
+        if crate::git::cards::checked_out_branch(&git)?.as_ref() != Some(branch)
+            || head(&git, OsStr::new("HEAD"))? != base
+        {
+            return Err(Error::msg(
+                "interrupted run checkout no longer has its starting branch and commit",
+            ));
+        }
+        Ok(git)
+    };
+    if let Some(work) = &recorded_work {
+        verify_checkout(work)?;
+    } else {
+        let main = Git::in_tree(&Tree::load(root, &id.top)?)?;
+        let branch_ref = format!("refs/heads/{branch_name}");
+        if crate::git::cards::ref_sha(&main, OsStr::new(&branch_ref))?
+            .is_some_and(|tip| tip != base)
+        {
+            return Err(Error::msg("run branch has moved since setup began"));
+        }
+    }
+    let ws = prepare_worktree(id, branch_name, base, name, root)?;
+    if recorded_work.as_ref().is_some_and(|work| work != &ws) {
+        return Err(invalid());
+    }
+    let git = verify_checkout(&ws)?;
+    if !started {
+        write_json_atomic(
+            &baseline,
+            &UntrackedAtStart {
+                paths: untracked_files(&git)?,
+            },
+        )?;
+        append_event(
+            &paths,
+            Event::RunStarted(RunStarted {
+                run_id: Some(run_id.clone()),
+                base_sha: Some(base.to_owned()),
+                branch: Some(branch.clone()),
+                ..RunStarted::default()
+            }),
+        )?;
+    }
+    let mut registered = crate::state::read_run_meta(&paths)?;
+    registered.workspace = Some(Some(PyStr::from_os(ws.as_os_str())));
+    registered.initializing = false;
+    write_json_atomic(&paths.run_json, &registered)
 }
 
 /// Today's local date as `YYYY-MM-DD` (Python's `date.today().isoformat()`): the real clock,

@@ -72,7 +72,7 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
         guard.refs = Some(Some(PyMap(vec![(run_ref.clone(), Some(run_tip))])));
         guard.ref_scope = Some(Some(vec![run_ref]));
         guard.start_tip = Some(Some(head(&git, &branch_ref(&branch)?)?));
-        guard.untracked = Some(Some(untracked_files(&run.ws).map_err(Error::from)?));
+        guard.untracked = Some(Some(untracked_files(&run.git()?).map_err(Error::from)?));
     }
     let mut extra = r.extra.clone();
     if r.kind == "evidence" {
@@ -117,6 +117,7 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
     let (brief, report) = write_brief(&BriefSpec {
         kind: &r.kind,
         ws: &run.ws,
+        git_common: &run.tree(&run.ws)?.common,
         deck: &run.deck,
         card: None,
         attempt: r.attempt,

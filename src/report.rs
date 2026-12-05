@@ -134,7 +134,9 @@ fn branch_line(snap: &Snapshot) -> Option<PyStr> {
     let path = |p: &Option<PyStr>| p.as_ref().map(|p| PathBuf::from(p.to_os_lossy()));
     let ws = path(&meta.workspace.clone().flatten()).unwrap_or_default();
     let status = match path(&meta.repo) {
-        Some(repo) => release::branch_status(&repo, &ws, &branch),
+        Some(repo) => crate::git::Tree::load(&snap.root, &repo)
+            .and_then(|tree| crate::git::Git::in_tree(&tree))
+            .and_then(|git| release::branch_status(&git, &ws, &branch)),
         None => Err(Error::msg("run.json names no repository")),
     };
     release::report_line(&branch, &ws, &status)
