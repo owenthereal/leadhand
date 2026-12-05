@@ -2,8 +2,8 @@
 //! directory belongs to (spec, "Which repository and run a directory belongs to"), and what a
 //! worker changed and how its work is staged for the runner's commit (`stage`), a run's base
 //! and worktree (`workspace`), its card branches, integration and acceptance (`cards`), and a
-//! worker's changes found, kept and undone (`preserve`), and the evidence base worktree
-//! (`base_worktree`).
+//! worker's changes found, kept and undone (`preserve`), the evidence base worktree
+//! (`base_worktree`), and leadhand's own copy of the commits a run trusts (`copy`).
 //!
 //! Nothing outside this module starts a `git` process: later modules call `Git` only. The
 //! one other place that runs `git` is the unit tests' fixture below, which plays the operator
@@ -11,6 +11,7 @@
 
 pub mod base_worktree;
 pub mod cards;
+pub mod copy;
 pub mod preserve;
 mod repo;
 mod runner;
@@ -18,6 +19,7 @@ pub mod stage;
 pub(crate) mod tree;
 pub mod workspace;
 
+pub use copy::{COPY_MISSING, Copy, OBJECTS_CHANGED};
 pub use preserve::unhide_index_entries;
 pub use repo::{
     LinkedWorktree, RepoIdentity, git_common_dir, linked_worktree, repo_identity, sparse_problem,

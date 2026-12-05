@@ -350,6 +350,22 @@ run ends again (a resumed blocked run):
   - A card's branch is `<branch>--card-<n>`; the fix waves' branch is `<branch>--card-final`.
   - A card branch the run did not record is adopted only when it sits at the run tip (R54').
 - **The run's worktree** is `<repo>/.worktrees/<run dir name>`, on the run branch at the base.
+- **leadhand's copy of the run's commits** is the bare repository
+  `<git common dir>/leadhand/<run id>`, mode 0700, which leadhand alone writes (R13, R18).
+  - `start` makes it with the base, before the run's worktree. It holds the base alone when a
+    remote-tracking ref of `origin` already contains the base; otherwise it also holds the
+    base's ancestors those refs lack. No network call decides this.
+  - Objects enter it only by `git fetch` from the common folder, named by its path. A fetch
+    re-hashes every object it receives. The copy has no alternates and no hard links into the
+    shared store, and replacement refs reach it from neither side.
+  - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
+    taken with every commit from the base to it.
+  - A commit that can't be fetched whole fails with `the repository's objects no longer match
+    their IDs`. A run whose copy is needed and missing fails with `leadhand's copy of this
+    run's commits is missing: <path>`.
+  - The wrap-up removes it after `report_written` once the run has ended `complete`, `failed`
+    or cancelled; a blocked run keeps it. A run started before leadhand kept copies has none,
+    and nothing is removed.
 - **Refs under `refs/leadhand/<run id>/`:**
 
   | Ref | What it holds |

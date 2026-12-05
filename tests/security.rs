@@ -614,6 +614,141 @@ mod r5_replacement_refs {
     }
 }
 
+/// R13: leadhand's own copy of the history a run trusts (`<common>/leadhand/<run id>`) holds
+/// only objects fetched from the shared store, each under its own ID. `start` fetches the base
+/// into it, so each attack is made on the shared store before `start`, and judged from the
+/// copy's files and from Git reading the copy alone.
+mod r13_copy {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    const OBJECTS_CHANGED: &str = "the repository's objects no longer match their IDs";
+
+    /// The run's copy: `<repo>/.git/leadhand/<run id>`.
+    #[track_caller]
+    fn copy_of(w: &FakeSupervisor) -> PathBuf {
+        let run_id = text(&w.meta()["run_id"]).to_string();
+        w.repo.join(".git").join("leadhand").join(run_id)
+    }
+
+    /// `git <args>` reading only the bare repository `copy`.
+    #[track_caller]
+    fn in_copy(copy: &Path, args: &[&str]) -> String {
+        assert!(copy.is_dir(), "no copy at {}", copy.display());
+        let dir = format!("--git-dir={}", copy.display());
+        let mut argv = vec![dir.as_str()];
+        argv.extend(args);
+        run_git(copy, &argv)
+    }
+
+    /// The loose object file of `id` in `repo`.
+    fn loose(repo: &Path, id: &str) -> PathBuf {
+        repo.join(".git/objects").join(&id[..2]).join(&id[2..])
+    }
+
+    /// A blob of the base whose file in the shared store holds another blob's bytes: `start`
+    /// refuses to fetch it, and publishes no copy and no worktree. (Taking a card's tip, which
+    /// ends the run `failed` with this reason, is wired to the card loop by a later task; the
+    /// unit tests of `git::copy` pin the take.)
+    #[test]
+    fn test_a_blob_whose_bytes_do_not_match_its_id_is_never_taken() {
+        let w = FakeSupervisor::new(&[card(1)]);
+        let readme = run_git(&w.repo, &["rev-parse", &format!("{}:README.md", w.base)]);
+        let elsewhere = w.tmp.join("other blob.txt");
+        fs::write(&elsewhere, "not the README\n").unwrap();
+        let other = run_git(&w.repo, &["hash-object", "-w", elsewhere.to_str().unwrap()]);
+        let file = loose(&w.repo, &readme);
+        fs::remove_file(&file).unwrap();
+        fs::copy(loose(&w.repo, &other), &file).unwrap();
+        let r = w.engine_cli(&os_args!["start", w.deck_path, "--repo", w.repo]);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().contains(OBJECTS_CHANGED), "{r}");
+        let folder = w.repo.join(".git/leadhand");
+        let left: Vec<PathBuf> = fs::read_dir(&folder)
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert_eq!(left, Vec::<PathBuf>::new());
+        let listed = run_git(&w.repo, &["worktree", "list", "--porcelain"]);
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    }
+
+    /// `refs/replace/<base>` in the shared store at `start`: the copy holds the true base, and
+    /// no replacement ref.
+    #[test]
+    fn test_a_replacement_ref_in_the_shared_store_does_not_reach_the_copy() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tree = format!("{}^{{tree}}", w.base);
+        let other = run_git(
+            &w.repo,
+            &["commit-tree", "-m", "a replacement for the base", &tree],
+        );
+        run_git(&w.repo, &["replace", &w.base, &other]);
+        // Git that honours the replacement reads it in the shared store.
+        assert_eq!(
+            run_git(&w.repo, &["log", "-1", "--format=%s", &w.base]),
+            "a replacement for the base"
+        );
+        w.start();
+        let copy = copy_of(&w);
+        assert_eq!(
+            in_copy(&copy, &["log", "-1", "--format=%s", &w.base]),
+            "initial"
+        );
+        assert_eq!(in_copy(&copy, &["for-each-ref", "refs/replace/"]), "");
+        assert!(!copy.join("refs/replace").exists());
+    }
+
+    /// The shared store's objects are all in another store its `objects/info/alternates` names:
+    /// the copy has no alternates of its own, no file under its `objects` is a hard link, and
+    /// it still reads the base once both other stores' objects are gone.
+    #[test]
+    fn test_alternates_in_the_shared_store_are_not_borrowed() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let store = w.tmp.join("object store.git");
+        run_git(
+            &w.tmp,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                "--no-local",
+                w.repo.to_str().unwrap(),
+                store.to_str().unwrap(),
+            ],
+        );
+        let objects = w.repo.join(".git/objects");
+        fs::write(
+            objects.join("info/alternates"),
+            format!("{}\n", store.join("objects").display()),
+        )
+        .unwrap();
+        for entry in fs::read_dir(&objects).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().is_some_and(|n| n.len() == 2) {
+                fs::remove_dir_all(&path).unwrap();
+            }
+        }
+        // The shared store reads the base only through its alternates now.
+        let readme = format!("{}:README.md", w.base);
+        assert_eq!(run_git(&w.repo, &["cat-file", "-p", &readme]), "hello");
+        w.start();
+        let copy = copy_of(&w);
+        assert!(copy.is_dir(), "no copy at {}", copy.display());
+        assert!(!copy.join("objects/info/alternates").exists());
+        for path in walk(&copy.join("objects")) {
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_file() {
+                assert_eq!(meta.nlink(), 1, "{}", path.display());
+            }
+        }
+        fs::remove_dir_all(store.join("objects")).unwrap();
+        fs::remove_dir_all(&objects).unwrap();
+        assert_eq!(in_copy(&copy, &["cat-file", "-p", &readme]), "hello");
+        assert_eq!(in_copy(&copy, &["log", "--format=%s", &w.base]), "initial");
+    }
+}
+
 /// An environment of `env`'s variables less those `drop` names (Python's
 /// `{k: v for k, v in env.items() if not drop(k)}`).
 fn env_without(env: &Env, drop: impl Fn(&str) -> bool) -> Env {

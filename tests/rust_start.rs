@@ -462,4 +462,102 @@ mod start {
         assert_ne!(branches(&w.repo), before);
         assert_eq!(checkout(), original_checkout);
     }
+
+    /// The one run folder a `start` interrupted by `crash` left.
+    #[track_caller]
+    fn interrupted_start(w: &FakeSupervisor, crash: &str) -> PathBuf {
+        let r = w.cli_with(
+            &os_args!["start", w.deck_path, "--repo", w.repo],
+            CliOpts {
+                crash: Some(crash),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        let mut runs: Vec<PathBuf> = fs::read_dir(w.docs.join("runs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        runs.pop().unwrap()
+    }
+
+    /// leadhand's folder of copies in the world's repository, and its entries' names.
+    #[track_caller]
+    fn copies(w: &FakeSupervisor) -> (PathBuf, Vec<String>) {
+        let folder = w.repo.join(".git").join("leadhand");
+        let mut names: Vec<String> = fs::read_dir(&folder)
+            .map(|entries| {
+                entries
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        (folder, names)
+    }
+
+    /// `git <args>` reading only the bare repository `copy`.
+    #[track_caller]
+    fn in_copy(copy: &Path, args: &[&str]) -> String {
+        assert!(copy.is_dir(), "no copy at {}", copy.display());
+        let dir = format!("--git-dir={}", copy.display());
+        let mut argv = vec![dir.as_str()];
+        argv.extend(args);
+        run_git(copy, &argv)
+    }
+
+    #[test]
+    fn test_start_makes_the_runs_copy_with_the_base_before_its_worktree() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = FakeSupervisor::new(&[card(1)]);
+        let before = branches(&w.repo);
+        let root = interrupted_start(&w, "after_copy_create");
+        let run_id = read_json(&root.join("run.json"))["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (folder, names) = copies(&w);
+        assert_eq!(names, [run_id.as_str()]);
+        let copy = folder.join(&run_id);
+        let mode = fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o700);
+        assert_eq!(
+            in_copy(&copy, &["rev-parse", "--is-bare-repository"]),
+            "true"
+        );
+        assert_eq!(in_copy(&copy, &["cat-file", "-t", &w.base]), "commit");
+        assert_eq!(
+            in_copy(&copy, &["show", &format!("{}:README.md", w.base)]),
+            "hello"
+        );
+        // No worktree yet, and no run branch.
+        assert!(!w.repo.join(".worktrees").exists());
+        assert_eq!(branches(&w.repo), before);
+        let listed = run_git(&w.repo, &["worktree", "list", "--porcelain"]);
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    }
+
+    #[test]
+    fn test_a_start_interrupted_on_either_side_of_the_copy_ends_with_one_copy() {
+        for crash in ["before_copy_publish", "after_copy_create"] {
+            let mut w = FakeSupervisor::new(&[card(1)]);
+            let root = interrupted_start(&w, crash);
+            let run_id = read_json(&root.join("run.json"))["run_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let published = copies(&w).1.contains(&run_id);
+            assert_eq!(published, crash == "after_copy_create", "{crash}");
+            assert_eq!(w.start(), root, "{crash}");
+            let (folder, names) = copies(&w);
+            assert_eq!(names, [run_id.as_str()], "{crash}");
+            let copy = folder.join(&run_id);
+            assert_eq!(in_copy(&copy, &["cat-file", "-t", &w.base]), "commit");
+            let events = fs::read_to_string(root.join("events.jsonl")).unwrap();
+            assert_eq!(events.lines().count(), 1, "{crash}: {events}");
+            let next = w.cli(&os_args!["next", root]);
+            assert_eq!(next.json()["action"], "dispatch", "{crash}: {next}");
+        }
+    }
 }

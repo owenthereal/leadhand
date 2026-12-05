@@ -7,8 +7,9 @@
 //! worktree: `run.worktree = false` is refused with the other unsupported settings.
 //!
 //! New runs persist their repository registration before creating a worktree. Under the run
-//! state lock, setup registers the worktree, records its untracked files, appends the start
-//! event and publishes the workspace. A repeated start can finish an interrupted setup.
+//! state lock, setup makes leadhand's own copy of the run's commits with the base, registers
+//! the worktree, records its untracked files, appends the start event and publishes the
+//! workspace. A repeated start can finish an interrupted setup.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -29,7 +30,8 @@ use crate::dispatch::commit::UNTRACKED_AT_START;
 use crate::error::{Error, Result};
 use crate::git::workspace::head;
 use crate::git::{
-    Git, RepoIdentity, Tree, default_base, prepare_worktree, repo_identity, untracked_files,
+    Copy, Git, OBJECTS_CHANGED, RepoIdentity, Tree, default_base, prepare_worktree, repo_identity,
+    untracked_files,
 };
 use crate::pytext::{py_splitlines_bytes, real_path};
 use crate::state::events::RunStarted;
@@ -471,6 +473,8 @@ fn complete_setup(root: &Path, id: &RepoIdentity, meta: &RunMeta) -> Result<()> 
             return Err(Error::msg("run branch has moved since setup began"));
         }
     }
+    let common = meta.git_common.as_deref().ok_or_else(invalid)?;
+    ensure_copy(common, run_id, base)?;
     let ws = prepare_worktree(id, branch_name, base, name, root)?;
     if recorded_work.as_ref().is_some_and(|work| work != &ws) {
         return Err(invalid());
@@ -497,6 +501,23 @@ fn complete_setup(root: &Path, id: &RepoIdentity, meta: &RunMeta) -> Result<()> 
     registered.workspace = Some(Some(PyStr::from_os(ws.as_os_str())));
     registered.initializing = false;
     write_json_atomic(&paths.run_json, &registered)
+}
+
+/// leadhand's own copy of the run's commits, holding the base (`git::copy`): a step of its
+/// own, before the worktree exists. `Copy::create` builds the copy aside and publishes it with
+/// one rename, so a repeated `start` finds the whole copy and keeps it, or finds none and makes
+/// it, removing what an interrupted one left.
+fn ensure_copy(common: &Path, run_id: &str, base: &str) -> Result<()> {
+    if let Some(copy) = Copy::find(common, run_id)? {
+        return if copy.has(base) {
+            Ok(())
+        } else {
+            Err(Error::msg(OBJECTS_CHANGED))
+        };
+    }
+    Copy::create(common, run_id, base)?;
+    crate::testing::crash_point("after_copy_create");
+    Ok(())
 }
 
 /// Today's local date as `YYYY-MM-DD` (Python's `date.today().isoformat()`): the real clock,

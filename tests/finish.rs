@@ -2507,3 +2507,128 @@ mod runner_finalize {
         );
     }
 }
+
+/// leadhand's own copy of the run's commits (`<repo>/.git/leadhand/<run id>`), made by
+/// `start`: the wrap-up removes it after `report_written` once the run has ended complete,
+/// failed or cancelled; a blocked run keeps it, and resumes with it.
+mod copy_lifetime {
+    use super::*;
+
+    /// The run's copy.
+    #[track_caller]
+    fn copy_of(w: &FakeSupervisor) -> PathBuf {
+        w.repo.join(".git").join("leadhand").join(run_id(w))
+    }
+
+    /// Whether the bare repository `copy` holds the commit `sha`.
+    #[track_caller]
+    fn holds_commit(copy: &Path, sha: &str) -> bool {
+        let dir = format!("--git-dir={}", copy.display());
+        copy.is_dir()
+            && git::git_ok(
+                copy,
+                &[&dir, "cat-file", "-e", &format!("{sha}^{{commit}}")],
+            )
+    }
+
+    /// The copy is gone after the report, and nothing else is left in leadhand's folder.
+    #[track_caller]
+    fn assert_removed_after_the_report(w: &FakeSupervisor, copy: &Path) {
+        assert_eq!(w.events("report_written").len(), 1);
+        assert!(!copy.exists(), "{} is still there", copy.display());
+        let left: Vec<PathBuf> = fs::read_dir(copy.parent().unwrap())
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert_eq!(left, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn test_a_complete_run_removes_its_copy() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        assert_eq!(finish_run(&mut w)["outcome"], "complete");
+        assert_removed_after_the_report(&w, &copy);
+        // A later `next` gives the same `done`, with nothing to say about the copy.
+        let again = w.cli(&os_args!["next", run_dir(&w)]).ok();
+        assert_eq!(again.json()["action"], "done", "{again}");
+        assert_eq!(again.stderr_text(), "", "{again}");
+    }
+
+    #[test]
+    fn test_a_failed_run_removes_its_copy() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        let fail = || Step {
+            result: Some("fail".into()),
+            ..Step::default()
+        };
+        w.script(None, "verify", [fail(), fail(), fail()]);
+        assert_eq!(finish_run(&mut w)["outcome"], "failed");
+        assert_removed_after_the_report(&w, &copy);
+    }
+
+    #[test]
+    fn test_a_cancelled_run_removes_its_copy() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome", "qualifier"]),
+            jv(r#"["done", "incomplete", "cancelled"]"#),
+            "{done}"
+        );
+        assert_removed_after_the_report(&w, &copy);
+    }
+
+    #[test]
+    fn test_a_blocked_run_keeps_its_copy_until_it_ends_otherwise() {
+        let mut w = gated_with(&[card(1)], "[run]\nevidence = \"block\"\n");
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        let gap = || Step {
+            result: Some("fail".into()),
+            ..Step::default()
+        };
+        w.script(None, "evidence", [gap(), gap(), gap()]);
+        assert_eq!(finish_run(&mut w)["outcome"], "blocked");
+        assert_eq!(w.events("report_written").len(), 1);
+        assert!(holds_commit(&copy, &w.base));
+        relaunch(&w);
+        w.script(
+            None,
+            "evidence",
+            [Step {
+                result: Some("pass".into()),
+                ..Step::default()
+            }],
+        );
+        assert_eq!(finish_run(&mut w)["outcome"], "complete");
+        assert_eq!(w.events("report_written").len(), 2);
+        assert!(!copy.exists(), "{} is still there", copy.display());
+    }
+
+    /// A run with no copy (one started before leadhand kept copies, or whose copy was deleted)
+    /// ends as any other, and nothing is said about it.
+    #[test]
+    fn test_a_run_without_its_copy_ends_without_a_word_about_it() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        fs::remove_dir_all(&copy).unwrap();
+        assert_eq!(finish_run(&mut w)["outcome"], "complete");
+        assert_eq!(w.events("report_written").len(), 1);
+        assert!(!copy.exists());
+        let again = w.cli(&os_args!["next", run_dir(&w)]).ok();
+        assert_eq!(again.json()["action"], "done", "{again}");
+        assert_eq!(again.stderr_text(), "", "{again}");
+    }
+}

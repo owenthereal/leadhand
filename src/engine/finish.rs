@@ -1,10 +1,12 @@
 //! The end of a run (the Python `engine` module: `_end`, `_wrap_up`, `_write_handoff`,
 //! `_record_run_line`, `_done_action`): the outcome decided and recorded, then, once per outcome,
 //! the branch release (a terminal outcome: `release`), the handoff (a blocked run) or its removal,
-//! `report.md`, the run's line in `<docs_dir>/runs.md` and `report_written`; then `done`.
+//! `report.md`, the run's line in `<docs_dir>/runs.md` and `report_written`; then the removal of
+//! leadhand's own copy of the run's commits (complete, failed or cancelled); then `done`.
 //!
 //! The outcome's Git reads are in the run's worktree: the run branch's tip, and whether every
-//! accepted commit is still on it. Nothing here writes Git but the release.
+//! accepted commit is still on it. Nothing here writes Git but the release, and the removal of
+//! the run's copy (leadhand's own repository, never the operator's).
 
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
@@ -20,7 +22,9 @@ use super::record::cancel_codex;
 use super::release::release;
 use crate::cli::human::shell_quote;
 use crate::config::docs_dir_for;
+use crate::dispatch::field;
 use crate::error::{Error, Result};
+use crate::git::Copy;
 use crate::git::cards::{is_ancestor, ref_sha};
 use crate::git::workspace::head;
 use crate::pytext::{path_text, pure_path, py_fixed, py_isspace, py_split, py_splitlines};
@@ -158,9 +162,10 @@ pub(super) fn stop_codex_runners(st: &RunState) -> Result<()> {
 
 /// After an outcome (`_wrap_up`), once per outcome: the branch release (a terminal outcome),
 /// the handoff (a blocked run; a resumed blocked run's earlier handoff no longer applies to
-/// any other), `report.md`, the `runs.md` line, then `report_written`. Then the `done` action
-/// (`_done_action`). Repeat-safe: after a crash part way, the release is finished first, then
-/// the rest is written again.
+/// any other), `report.md`, the `runs.md` line, then `report_written`. Then, at every call, the
+/// removal of the run's copy (`remove_copy`), and the `done` action (`_done_action`).
+/// Repeat-safe: after a crash part way, the release is finished first, then the rest is written
+/// again.
 pub fn wrap_up(run: &Run) -> Result<Action> {
     let log = Log::read(&run.paths)?;
     let ended = log
@@ -195,6 +200,7 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
             }),
         )?;
     }
+    remove_copy(run, &ended)?;
     let log = Log::read(&run.paths)?;
     let cards = log.cards(&run.numbers());
     let report = run
@@ -210,6 +216,26 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
         cards: card_summary(run, &cards)?,
         card_loop_only: false,
     }))
+}
+
+/// After `report_written`, leadhand's own copy of the run's commits (`git::copy`) is removed
+/// once the run has ended complete, failed or cancelled; a blocked run keeps it, to resume with.
+/// Two-phase and repeat-safe: the copy leaves its path in one rename and is then deleted, and
+/// every wrap-up finishes a removal a crash interrupted. A run with no copy (one that recorded
+/// no Git common folder, started before leadhand kept copies, or whose copy is gone) has
+/// nothing removed and nothing said.
+fn remove_copy(run: &Run, ended: &Outcome) -> Result<()> {
+    let cancelled = ended.qualifier.as_deref() == Some("cancelled");
+    let over = match ended.outcome.as_deref() {
+        Some("complete" | "failed") => true,
+        Some("incomplete") => cancelled,
+        _ => false,
+    };
+    let common = field::<PyStr>(&run.meta, "git_common");
+    match (over, common, run.run_id.as_deref()) {
+        (true, Some(common), Some(run_id)) => Copy::remove_at(Path::new(&common.to_os()?), run_id),
+        _ => Ok(()),
+    }
 }
 
 /// `handoff.md` for a blocked run (`_write_handoff`): where it stopped, why, and what to do.
