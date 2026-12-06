@@ -1027,6 +1027,55 @@ mod security {
             "{status}"
         );
     }
+
+    #[test]
+    fn test_a_symlink_committed_at_dot_claude_requires_the_security_gate_and_is_named() {
+        const SENTENCE: &str =
+            "These files, which agents or tools take instructions from, changed:";
+        // The implementer rewrites README.md as it is (no change), then commits one inert
+        // symlink at `.claude`, to a plain folder name: the run's only change.
+        let mut step = tampering(|_, ws, _| {
+            std::os::unix::fs::symlink("tools", ws.join(".claude")).unwrap();
+            run_git(ws, &["add", "--", ".claude"]);
+            run_git(
+                ws,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "link",
+                ],
+            );
+        });
+        step.files = files(&[("README.md", "hello\n")]).files;
+        let mut w = gated(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [step]);
+        w.run();
+        let ran: Vec<&Json> = w
+            .run_started
+            .iter()
+            .filter(|a| a["kind"] == "security")
+            .collect();
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert_eq!(outcome(&w)["outcome"], "complete");
+        let base = &w.base;
+        let changed = run_git(
+            &w.repo,
+            &["diff", "--name-only", base, &format!("refs/heads/{RUN}")],
+        );
+        assert_eq!(changed, ".claude");
+        let mode = run_git(
+            &w.repo,
+            &["ls-tree", &format!("refs/heads/{RUN}"), ".claude"],
+        );
+        assert!(mode.starts_with("120000 blob "), "{mode}");
+        let report = read_text(&w.paths().report);
+        let item = format!("- {SENTENCE}\n  - .claude\n");
+        assert!(attention_of(&report).contains(&item), "{report}");
+    }
 }
 
 mod verification {

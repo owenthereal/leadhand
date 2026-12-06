@@ -436,8 +436,8 @@ pub fn is_sensitive_path(path: &PyStr) -> bool {
 }
 
 /// Whether a changed path is a file an agent or a tool takes instructions or commands from
-/// (spec 1.8, C27): `CLAUDE.md` and `CLAUDE.local.md`, `AGENTS.md`, anything under a `.claude/`
-/// or `.codex/` folder, `.mcp.json`, `.leadhand.toml`, `.gitattributes`, `.lfsconfig` and
+/// (spec 1.8, C27): `CLAUDE.md` and `CLAUDE.local.md`, `AGENTS.md`, a `.claude` or `.codex`
+/// entry itself (a symlink or gitlink there) and anything under one, `.mcp.json`, `.leadhand.toml`, `.gitattributes`, `.lfsconfig` and
 /// `.gitmodules`, each in any folder, matched as `is_sensitive_path` matches.
 pub fn is_instruction_path(path: &PyStr) -> bool {
     let s: Vec<u32> = path.code_points().map(fold).collect();
@@ -456,7 +456,11 @@ fn instruction(s: &[u32]) -> bool {
         ".lfsconfig",
         ".gitmodules",
     ];
-    component(s, &files, end) || component(s, &[".claude/", ".codex/"], |_, _| true)
+    // The folders' own entries too: a symlink or a gitlink at `.claude` is read through.
+    let folders = [".claude", ".codex"];
+    component(s, &files, end)
+        || component(s, &folders, end)
+        || component(s, &[".claude/", ".codex/"], |_, _| true)
 }
 
 /// A code point as an ASCII-lowercase pattern sees it under `re.IGNORECASE`.
@@ -761,6 +765,32 @@ mod tests {
             "src/widget.py",
         ];
         for p in no {
+            let path = PyStr::from(p);
+            assert!(!is_instruction_path(&path), "{p:?} is an instruction file");
+            assert!(!is_sensitive_path(&path), "{p:?} is sensitive");
+        }
+    }
+
+    // A path that is the `.claude` or `.codex` folder's own entry (a symlink or a gitlink there,
+    // say) carries instructions as surely as a file under it.
+    #[test]
+    fn the_claude_and_codex_entries_themselves_are_instruction_paths() {
+        // A final newline is the end, as the other `end` families read it.
+        for p in [".claude", "a/.codex", ".Claude\n", ".CODEX", "x/y/.claude"] {
+            let path = PyStr::from(p);
+            assert!(
+                is_instruction_path(&path),
+                "{p:?} is not an instruction file"
+            );
+            assert!(is_sensitive_path(&path), "{p:?} is not sensitive");
+        }
+        for p in [
+            "x.claude",
+            ".claudex",
+            "a/.codex.bak",
+            ".claude\nx",
+            "claude",
+        ] {
             let path = PyStr::from(p);
             assert!(!is_instruction_path(&path), "{p:?} is an instruction file");
             assert!(!is_sensitive_path(&path), "{p:?} is sensitive");
