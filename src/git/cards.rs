@@ -407,17 +407,45 @@ pub fn ref_snapshot(git: &Git, run_branch: &PyStr, run_id: &str) -> Result<PyMap
         })?,
         os(&format!("refs/leadhand/{run_id}/")),
     ])?;
+    Ok(ref_listing(&out, |_| true))
+}
+
+/// ref → object for every ref outside the run's own (spec 1.8, "External ref changes"): one
+/// `for-each-ref` over the whole store, less the refs `ref_snapshot` lists, matched as Git
+/// matches its patterns there.
+pub fn outside_refs(git: &Git, run_branch: &PyStr, run_id: &str) -> Result<PyMap<String>> {
+    let branch = branch_ref(run_branch)?;
+    let branch = branch.as_bytes();
+    let cards = [branch, CARD_INFIX.as_bytes()].concat();
+    let own_store = format!("refs/leadhand/{run_id}/");
+    // `for-each-ref`'s patterns: a name is the pattern or under it as a folder, and the card
+    // glob's `*` takes no `/`.
+    let own = |name: &[u8]| {
+        name.strip_prefix(branch)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+            || name
+                .strip_prefix(cards.as_slice())
+                .is_some_and(|rest| !rest.contains(&b'/'))
+            || name.starts_with(own_store.as_bytes())
+    };
+    let out = git.run(&[os("for-each-ref"), os("--format=%(objectname) %(refname)")])?;
+    Ok(ref_listing(&out, |name| !own(name)))
+}
+
+/// `<object> <ref>` lines, as `for-each-ref --format='%(objectname) %(refname)'` prints them, as
+/// a map; a line with no ref name is skipped, and so is a ref `keep` refuses.
+fn ref_listing(out: &[u8], keep: impl Fn(&[u8]) -> bool) -> PyMap<String> {
     let mut snap = PyMap::default();
-    for line in py_splitlines_bytes(trim_newlines(&out)) {
+    for line in py_splitlines_bytes(trim_newlines(out)) {
         let (sha, name) = match line.iter().position(|b| *b == b' ') {
             Some(at) => (&line[..at], &line[at + 1..]),
             None => (line, &b""[..]),
         };
-        if !name.is_empty() {
+        if !name.is_empty() && keep(name) {
             *snap.entry(&text(name), String::new) = String::from_utf8_lossy(sha).into_owned();
         }
     }
-    Ok(snap)
+    snap
 }
 
 /// The test and doc folders that count at the top level only.
@@ -816,6 +844,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(operation(&git).unwrap(), Some("merge"));
+    }
+
+    #[test]
+    fn outside_refs_are_every_ref_but_the_runs_own() {
+        let f = Fixture::new();
+        let (_, ws, base) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let (_, _, tip) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
+        for (name, at) in [
+            // The run's own, as `ref_snapshot` lists them.
+            ("refs/leadhand/abc123/keep", &base),
+            // Outside it: another run's, names that only start like the run's, a tag, a
+            // replacement ref, and a card-like name one folder down.
+            ("refs/leadhand/abc1234/keep", &base),
+            ("refs/leadhand/other/keep", &tip),
+            ("refs/heads/leadhand/run-10", &base),
+            ("refs/heads/leadhand/run-1--card-x/y", &tip),
+            ("refs/tags/v1", &tip),
+            (&format!("refs/replace/{base}"), &tip),
+        ] {
+            f.git(&ws, &["update-ref", name, at]);
+        }
+        let all = ref_listing(
+            &f.git(&ws, &["for-each-ref", "--format=%(objectname) %(refname)"])
+                .into_bytes(),
+            |_| true,
+        );
+        let own = ref_snapshot(&git, &RUN.into(), "abc123").unwrap();
+        let outside = outside_refs(&git, &RUN.into(), "abc123").unwrap();
+        let names = |m: &PyMap<String>| -> Vec<String> {
+            m.0.iter().map(|(k, _)| k.lossy().into_owned()).collect()
+        };
+        assert_eq!(
+            names(&own),
+            [
+                "refs/heads/leadhand/run-1",
+                "refs/heads/leadhand/run-1--card-1",
+                "refs/leadhand/abc123/keep"
+            ]
+        );
+        let mut want: Vec<String> = names(&all)
+            .into_iter()
+            .filter(|n| !names(&own).contains(n))
+            .collect();
+        want.sort();
+        assert_eq!(names(&outside), want);
+        for name in [
+            "refs/heads/leadhand/run-10",
+            "refs/heads/leadhand/run-1--card-x/y",
+            "refs/leadhand/abc1234/keep",
+            "refs/leadhand/other/keep",
+            "refs/tags/v1",
+        ] {
+            assert!(want.iter().any(|n| n == name), "{name} is not outside");
+        }
+        // Each with the object it names.
+        assert_eq!(
+            outside.get(&PyStr::from(format!("refs/replace/{base}"))),
+            Some(&tip)
+        );
+        assert_eq!(outside.get(&PyStr::from("refs/tags/v1")), Some(&tip));
     }
 
     #[test]

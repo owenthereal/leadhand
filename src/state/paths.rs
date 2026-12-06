@@ -25,6 +25,10 @@ pub struct RunPaths {
     pub cancel_flag: PathBuf,
     pub cards_dir: PathBuf,
     pub workers_dir: PathBuf,
+    /// `refs-at-start.json`: every ref outside the run's own, with the object it named, when
+    /// the run started (spec 1.8, "External ref changes"). A run started before leadhand wrote
+    /// it has none.
+    pub refs_at_start: PathBuf,
 }
 
 /// The files of the run directory `root`, spelled as `pathlib` spells them
@@ -55,6 +59,7 @@ pub fn run_paths(root: &Path) -> RunPaths {
         cancel_flag: join("cancel"),
         cards_dir: join("cards"),
         workers_dir: join("workers"),
+        refs_at_start: join("refs-at-start.json"),
         root,
     }
 }
@@ -129,6 +134,19 @@ mod tests {
         assert_eq!(p.cancel_flag, root.join("cancel"));
         assert_eq!(p.cards_dir, root.join("cards"));
         assert_eq!(p.workers_dir, root.join("workers"));
+    }
+
+    #[test]
+    fn refs_at_start_is_in_the_run_directory() {
+        let root = Path::new("/tmp/run with spaces");
+        assert_eq!(
+            run_paths(root).refs_at_start,
+            root.join("refs-at-start.json")
+        );
+        assert_eq!(
+            run_paths(Path::new(".")).refs_at_start,
+            Path::new("refs-at-start.json")
+        );
     }
 
     /// Every field, in `RunPaths` order, as text.

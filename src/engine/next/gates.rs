@@ -427,10 +427,36 @@ pub(crate) fn waiting_on_decisions(
 /// secrets, CI, release or install scripts, data migrations) plus infrastructure. Matched
 /// against repo-relative POSIX paths, case-insensitively as Python's `re.IGNORECASE` matches
 /// (so `İ` and `ı` match `i`, the Kelvin sign `k`, and `ſ` `s`); `$` also matches before a
-/// final newline, as Python's does. A false match only costs one review.
+/// final newline, as Python's does. A false match only costs one review. The files agents and
+/// tools take instructions from are sensitive too (`is_instruction_path`, C27), which the
+/// Python's list has no family for.
 pub fn is_sensitive_path(path: &PyStr) -> bool {
     let s: Vec<u32> = path.code_points().map(fold).collect();
-    SENSITIVE.iter().any(|m| m(&s))
+    SENSITIVE.iter().any(|m| m(&s)) || instruction(&s)
+}
+
+/// Whether a changed path is a file an agent or a tool takes instructions or commands from
+/// (spec 1.8, C27): `CLAUDE.md` and `CLAUDE.local.md`, `AGENTS.md`, anything under a `.claude/`
+/// or `.codex/` folder, `.mcp.json`, `.leadhand.toml`, `.gitattributes`, `.lfsconfig` and
+/// `.gitmodules`, each in any folder, matched as `is_sensitive_path` matches.
+pub fn is_instruction_path(path: &PyStr) -> bool {
+    let s: Vec<u32> = path.code_points().map(fold).collect();
+    instruction(&s)
+}
+
+/// `is_instruction_path` of a folded path.
+fn instruction(s: &[u32]) -> bool {
+    let files = [
+        "claude.md",
+        "claude.local.md",
+        "agents.md",
+        ".mcp.json",
+        ".leadhand.toml",
+        ".gitattributes",
+        ".lfsconfig",
+        ".gitmodules",
+    ];
+    component(s, &files, end) || component(s, &[".claude/", ".codex/"], |_, _| true)
 }
 
 /// A code point as an ASCII-lowercase pattern sees it under `re.IGNORECASE`.
@@ -689,6 +715,56 @@ mod tests {
         }
         // A newline that is not the last character is not the end.
         assert!(!is_sensitive_path(&PyStr::from("certs/server.pem\nx")));
+    }
+
+    #[test]
+    fn instruction_files_are_sensitive_paths() {
+        let yes = [
+            "CLAUDE.md",
+            "sub/CLAUDE.md",
+            "CLAUDE.local.md",
+            "AGENTS.md",
+            ".claude/x",
+            "a/.claude/agents/y.md",
+            ".codex/config.toml",
+            ".mcp.json",
+            ".leadhand.toml",
+            ".gitattributes",
+            "a/.gitattributes",
+            ".lfsconfig",
+            ".gitmodules",
+            // Case-insensitively, as the other families match, and before a final newline.
+            "claude.MD",
+            "x/Agents.md",
+            ".CLAUDE/settings.json",
+            ".Codex/x",
+            ".GitAttributes",
+            "CLAUDE.md\n",
+        ];
+        for p in yes {
+            let path = PyStr::from(p);
+            assert!(
+                is_instruction_path(&path),
+                "{p:?} is not an instruction file"
+            );
+            assert!(is_sensitive_path(&path), "{p:?} is not sensitive");
+        }
+        let no = [
+            "docs/claude.md.txt",
+            "src/claude/x.rs",
+            "my.gitattributes",
+            "xCLAUDE.md",
+            "CLAUDE.md/x",
+            ".claudex/y",
+            "a.claude/y",
+            ".mcp.json.bak",
+            "src/widget.py",
+        ];
+        for p in no {
+            let path = PyStr::from(p);
+            assert!(!is_instruction_path(&path), "{p:?} is an instruction file");
+            assert!(!is_sensitive_path(&path), "{p:?} is sensitive");
+        }
     }
 
     #[test]

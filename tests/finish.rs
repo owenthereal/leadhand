@@ -980,6 +980,53 @@ mod security {
             assert!(on_run_branch(&w, path), "{path}");
         }
     }
+
+    /// The `## Needs your attention` section of a report, up to `## Result`.
+    fn attention_of(report: &str) -> &str {
+        let from = report
+            .find("## Needs your attention")
+            .expect("an attention section");
+        let to = report.find("## Result").expect("a Result section");
+        &report[from..to]
+    }
+
+    #[test]
+    fn test_a_change_to_an_instruction_file_requires_the_security_gate_and_is_named() {
+        const SENTENCE: &str =
+            "These files, which agents or tools take instructions from, changed:";
+        let path = ".claude/settings.json";
+        let (w, ran) = security_ran(card(1), &[(path, "{}\n")]);
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert!(on_run_branch(&w, path));
+        assert_eq!(outcome(&w)["outcome"], "complete");
+        let item = format!("- {SENTENCE}\n  - {path}\n");
+        // The report written as the run ended, read from the run's copy.
+        let report = read_text(&w.paths().report);
+        assert!(attention_of(&report).contains(&item), "{report}");
+        // Written again once the copy is gone, read from the repository.
+        let copies = w.repo.join(".git").join("leadhand");
+        assert!(
+            !copies.join(run_id(&w)).exists(),
+            "the run's copy is still there"
+        );
+        w.cli(&os_args!["report", run_dir(&w)]).ok();
+        let again = read_text(&w.paths().report);
+        assert!(attention_of(&again).contains(&item), "{again}");
+        // `status` has the same item under attention.
+        let status = w
+            .cli(&os_args!["status", run_dir(&w), "--json"])
+            .ok()
+            .json();
+        let want = format!("{SENTENCE}\n  - {path}");
+        assert!(
+            status["attention"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str() == Some(want.as_str())),
+            "{status}"
+        );
+    }
 }
 
 mod verification {

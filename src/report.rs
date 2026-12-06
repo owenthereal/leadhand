@@ -142,18 +142,6 @@ fn branch_line(snap: &Snapshot) -> Option<PyStr> {
     release::report_line(&branch, &ws, &status)
 }
 
-/// The run branch tip as recorded: the last accepted commit, else the base.
-fn run_head(snap: &Snapshot) -> String {
-    snap.events
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            Event::Accepted(a) => a.sha.clone().filter(|s| !s.is_empty()),
-            _ => None,
-        })
-        .unwrap_or_else(|| snap.meta.base_sha.clone().unwrap_or_default())
-}
-
 /// The last result of each gate and the commit it examined; stale if that is not the run head.
 fn evidence(snap: &Snapshot) -> Vec<PyStr> {
     let mut last: Vec<(String, &events::GateResult)> = Vec::new();
@@ -166,7 +154,7 @@ fn evidence(snap: &Snapshot) -> Vec<PyStr> {
             }
         }
     }
-    let head = run_head(snap);
+    let head = status::run_head(snap);
     last.into_iter()
         .map(|(gate, g)| {
             let verdict = if g.passed == Some(true) {

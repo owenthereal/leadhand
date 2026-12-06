@@ -513,3 +513,32 @@ mod fix_round {
         );
     }
 }
+
+mod outside_changes {
+    //! The report's "Needs your attention" lists what changed beyond the cards (spec 1.8): the
+    //! refs outside the run's own that changed since `start`, under one sentence each.
+    use super::*;
+    use crate::common::git::run_git;
+    use crate::common::supervisor::{FakeSupervisor, card};
+
+    #[test]
+    fn test_attention_lists_the_refs_outside_the_run_that_changed() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["branch", "went", &w.base]);
+        let run_dir = w.start();
+        run_git(&w.repo, &["branch", "appeared", &w.base]);
+        run_git(&w.repo, &["branch", "-D", "went"]);
+        w.cli(&os_args!["report", run_dir]).ok();
+        let text = fs::read_to_string(w.paths().report).unwrap();
+        let attention = section(&text, "Needs your attention", Some("Result"));
+        let base = &w.base[..12];
+        let want = format!(
+            "\n- These refs outside the run changed during the run; check whether you intended \
+             them:\n  - refs/heads/appeared: appeared at {base}\n  - refs/heads/went: gone (was \
+             at {base})\n"
+        );
+        assert!(attention.contains(&want), "{attention}");
+        // The run branch is the run's own.
+        assert!(!attention.contains("leadhand/demo"), "{attention}");
+    }
+}

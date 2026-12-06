@@ -385,6 +385,92 @@ mod start {
         );
     }
 
+    /// Every ref in `repo` with the object it names, as `for-each-ref` lists them.
+    #[track_caller]
+    fn all_refs(repo: &Path) -> Vec<(String, String)> {
+        run_git(repo, &["for-each-ref", "--format=%(refname) %(objectname)"])
+            .lines()
+            .map(|l| {
+                let (name, sha) = l.split_once(' ').unwrap();
+                (name.to_string(), sha.to_string())
+            })
+            .collect()
+    }
+
+    /// refs-at-start.json's refs, in its order; it must exist.
+    #[track_caller]
+    fn refs_at_start(run_dir: &Path) -> Vec<(String, String)> {
+        let path = run_dir.join("refs-at-start.json");
+        assert!(path.is_file(), "start wrote no {}", path.display());
+        let Json::Obj(refs) = read_json(&path)["refs"].clone() else {
+            panic!("{} has no refs object", path.display())
+        };
+        refs.into_iter()
+            .map(|(k, v)| (String::from_utf8(k).unwrap(), v.as_str().unwrap().into()))
+            .collect()
+    }
+
+    #[test]
+    fn test_start_records_every_ref_outside_the_run() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let other = loose_commit(&w, "another line of work");
+        run_git(&w.repo, &["branch", "other", &other]);
+        run_git(&w.repo, &["tag", "v1", &w.base]);
+        run_git(
+            &w.repo,
+            &["update-ref", "refs/leadhand/0123456789ab/kept", &other],
+        );
+        run_git(&w.repo, &["replace", &w.base, &other]);
+        let run_dir = w.start();
+        let branch = read_json(&run_dir.join("run.json"))["branch"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let run_ref = format!("refs/heads/{branch}");
+        let recorded = refs_at_start(&run_dir);
+        // Every ref but the run branch (the run has no other yet), with its object.
+        let want: Vec<(String, String)> = all_refs(&w.repo)
+            .into_iter()
+            .filter(|(name, _)| *name != run_ref)
+            .collect();
+        assert_eq!(recorded, want);
+        for name in [
+            "refs/heads/main",
+            "refs/heads/other",
+            "refs/tags/v1",
+            "refs/leadhand/0123456789ab/kept",
+        ] {
+            assert!(
+                recorded.iter().any(|(n, _)| n == name),
+                "{name}: {recorded:?}"
+            );
+        }
+        let replace = format!("refs/replace/{}", w.base);
+        assert!(recorded.contains(&(replace, other.clone())), "{recorded:?}");
+        assert!(!recorded.iter().any(|(n, _)| *n == run_ref), "{recorded:?}");
+    }
+
+    #[test]
+    fn test_a_resumed_start_records_the_refs_when_the_run_starts() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let interrupted = w.cli_with(
+            &os_args!["start", w.deck_path, "--repo", w.repo],
+            CliOpts {
+                crash: Some("after_run_worktree_add"),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(interrupted.code, 97, "{interrupted}");
+        // A branch made before the second `start` finishes the setup is there when it starts.
+        run_git(&w.repo, &["branch", "made-in-between", &w.base]);
+        let run_dir = w.start();
+        assert!(
+            refs_at_start(&run_dir)
+                .iter()
+                .any(|(n, _)| n == "refs/heads/made-in-between")
+        );
+    }
+
     #[test]
     fn test_start_sparse_refusal_ends_with_fix_command() {
         let w = FakeSupervisor::new(&[card(1)]);

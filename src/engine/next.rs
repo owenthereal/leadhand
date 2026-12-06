@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+pub use gates::is_instruction_path;
 pub(super) use gates::waiting_on_decisions;
 pub(super) use recovery::{Progress, branch_progress, interrupted_notes};
 

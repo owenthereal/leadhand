@@ -28,6 +28,7 @@ use crate::config::{
 use crate::deck::{Deck, Level, check_deck, parse_deck};
 use crate::dispatch::commit::UNTRACKED_AT_START;
 use crate::error::{Error, Result};
+use crate::git::cards::outside_refs;
 use crate::git::workspace::head;
 use crate::git::{
     Copy, Git, RepoIdentity, Tree, default_base, objects_changed, prepare_worktree, repo_identity,
@@ -335,6 +336,14 @@ struct UntrackedAtStart {
     paths: Vec<PyStr>,
 }
 
+/// `refs-at-start.json` (`RunPaths::refs_at_start`): every ref outside the run's own and the
+/// object it named when the run started, which `status` and `report` compare with the refs
+/// now (spec 1.8, "External ref changes").
+#[derive(Serialize, Deserialize)]
+pub struct RefsAtStart {
+    pub refs: PyMap<String>,
+}
+
 fn new_run(
     deck_path: &Path,
     id: &RepoIdentity,
@@ -481,6 +490,15 @@ fn complete_setup(root: &Path, id: &RepoIdentity, meta: &RunMeta) -> Result<()> 
     }
     let git = verify_checkout(&ws)?;
     if !started {
+        // Read through the admitted main tree; the run's own refs are left out, so it doesn't
+        // matter that the run branch exists by now.
+        let main = Git::in_tree(&Tree::load(root, &id.top)?)?;
+        write_json_atomic(
+            &paths.refs_at_start,
+            &RefsAtStart {
+                refs: outside_refs(&main, branch, run_id)?,
+            },
+        )?;
         write_json_atomic(
             &baseline,
             &UntrackedAtStart {
