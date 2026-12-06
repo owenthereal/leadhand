@@ -1169,22 +1169,7 @@ fn mount_points_above(
 /// doesn't end: the caller refuses the search.
 #[cfg(target_os = "macos")]
 fn above_a_mount_point_by_another_road(mounts: &[PathBuf], target: &Place) -> Result<bool, String> {
-    let placed = |at: &PathBuf| match place(at) {
-        Ok(there) if there.missing.is_empty() => Ok(there),
-        Ok(_) => Err("a mount point on the way up from it isn't found".to_string()),
-        Err(why) => Err(format!(
-            "a mount point on the way up from it can't be placed: {why}"
-        )),
-    };
-    // A mount point's path with no link on it: its last folder is the one it stands in.
-    let real = |at: &PathBuf| placed(at).map(|there| there.real);
-    let of_folder = |why: String| format!("of the folder a mount point stands in, {why}");
-    let mounts = mounts.iter().map(real).collect::<Result<Vec<_>, _>>()?;
-    let held_at = |folder: &Path| -> Result<Vec<PathBuf>, String> {
-        let said = mount_points(folder).map_err(of_folder)?;
-        said.iter().map(real).collect()
-    };
-    for at in mount_points_above(&mounts, held_at)? {
+    for at in mount_points_above(&without_links(mounts)?, held_at_by_the_system)? {
         let (Some(holder), Some(name)) = (at.parent(), at.file_name()) else {
             return Err("a mount point on the way up from it has no name".to_string());
         };
@@ -1193,16 +1178,101 @@ fn above_a_mount_point_by_another_road(mounts: &[PathBuf], target: &Place) -> Re
             .iter()
             .map(|road| road.join(name))
             .collect();
-        if on_another_road(&roads, &placed(&at)?, target)? {
+        if on_another_road(&roads, &mount_point_placed(&at)?, target)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+/// A mount point on the way up, as the guard places it: found where the system says it is.
+#[cfg(target_os = "macos")]
+fn mount_point_placed(at: &Path) -> Result<Place, String> {
+    match place(at) {
+        Ok(there) if there.missing.is_empty() => Ok(there),
+        Ok(_) => Err("a mount point on the way up from it isn't found".to_string()),
+        Err(why) => Err(format!(
+            "a mount point on the way up from it can't be placed: {why}"
+        )),
+    }
+}
+
+/// `mounts`, each by its path with no link on it: the last folder of that path is the one
+/// the mount point stands in.
+#[cfg(target_os = "macos")]
+fn without_links(mounts: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let real = |at: &PathBuf| mount_point_placed(at).map(|there| there.real);
+    mounts.iter().map(real).collect()
+}
+
+/// What went wrong, when it went wrong with the folder a mount point stands in.
+#[cfg(target_os = "macos")]
+fn of_folder(why: String) -> String {
+    format!("of the folder a mount point stands in, {why}")
+}
+
+/// Where the file system that holds `folder` is mounted, as the system says: what
+/// `mount_points_above` asks on its way up.
+#[cfg(target_os = "macos")]
+fn held_at_by_the_system(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    without_links(&mount_points(folder).map_err(of_folder)?)
+}
+
+/// One of `mounts`, the mount points of the file system that holds a denied path, or a
+/// mount point above one of them, is the search's root at `target` or lies below it (ruling
+/// S1-R87). `held_at` says where the file system that holds a folder is mounted, as for
+/// `mount_points_above`.
+///
+/// A file system shows whole below the place it is mounted, with every folder it holds and
+/// so with each mount point that stands in one. A walk down from a mount point on the way
+/// up, or from above it, comes to the denied path's own, whatever the folders between are
+/// named there: no road has to be worked out.
+#[cfg(any(target_os = "macos", test))]
+fn mounted_below_on_the_way_up(
+    mounts: &[PathBuf],
+    held_at: impl Fn(&Path) -> Result<Vec<PathBuf>, String>,
+    target: &Place,
+) -> Result<bool, String> {
+    mounted_below(&mount_points_above(mounts, held_at)?, target)
+}
+
+/// The same, with the system asked where the file system that holds a folder is mounted.
+#[cfg(target_os = "macos")]
+fn at_or_above_a_mount_point_on_the_way_up(
+    mounts: &[PathBuf],
+    target: &Place,
+) -> Result<bool, String> {
+    mounted_below_on_the_way_up(&without_links(mounts)?, held_at_by_the_system, target)
+}
+
+/// What a search whose root is at `target` has against it for the way up from `mounts`,
+/// the mount points of the file system that holds a denied path. The root is above a mount
+/// point on that way by another road than the mount point's own (ruling S1-R86), or a
+/// mount point on that way is the root or lies below it (ruling S1-R87). `None` where
+/// neither is so.
+#[cfg(target_os = "macos")]
+fn road_by_the_way_up(mounts: &[PathBuf], target: &Place) -> Result<Option<&'static str>, String> {
+    if above_a_mount_point_by_another_road(mounts, target)? {
+        return Ok(Some(
+            "the file system of a path the session's settings deny reading is mounted below \
+             its path by another road than its mount point's own, so the search would go \
+             down into it",
+        ));
+    }
+    if at_or_above_a_mount_point_on_the_way_up(mounts, target)? {
+        return Ok(Some(
+            "the file system of a path the session's settings deny reading is mounted inside \
+             another file system, and its path is the place that one is mounted or is above \
+             it, so the search would go down through both",
+        ));
+    }
+    Ok(None)
+}
+
 /// A worker's Read, Grep or Glob (spec 1.4, C29): nowhere the session's settings deny
 /// reading, and nowhere in `/dev` or `/proc`. Nor does a Grep or Glob start where a second
-/// road may lead to a path the settings deny reading (rulings S1-R82, S1-R83 and S1-R86).
+/// road may lead to a path the settings deny reading (rulings S1-R82, S1-R83, S1-R86 and
+/// S1-R87).
 fn worker_read(
     input: &Map<String, Value>,
     tool: FileTool,
@@ -1309,16 +1379,14 @@ fn readable(
         }
         // The folder a mount point stands in may have another road to it, and that road
         // leads on to the mount point, by folders that are on no chain of the mount point's
-        // own (ruling S1-R86): a search from one of those is refused too. Linux lists every
-        // place where a file system shows, so there the list has said it already.
+        // own (ruling S1-R86): a search from one of those is refused too. And the file
+        // system that holds that folder shows whole below the place it is mounted, so a
+        // search from that place or from above it is refused as well, and so on up to the
+        // root (ruling S1-R87). Linux lists every place where a file system shows, so
+        // there the list has said it already.
         #[cfg(target_os = "macos")]
-        if above_a_mount_point_by_another_road(&mounts, &target).map_err(unknown)? {
-            return Err(
-                "the file system of a path the session's settings deny reading is mounted \
-                 below its path by another road than its mount point's own, so the search \
-                 would go down into it"
-                    .to_string(),
-            );
+        if let Some(why) = road_by_the_way_up(&mounts, &target).map_err(unknown)? {
+            return Err(why.to_string());
         }
         // Its file system may show the denied path in another place too, with folders
         // above it there that are on no chain of its own (ruling S1-R83): a search from
@@ -4459,6 +4527,217 @@ mod tests {
                 passes(searched(root, facts), &what);
             }
         }
+    }
+
+    // ---- A mount point above a denied path's own (ruling S1-R87) ----
+
+    /// A file system is mounted in a folder that another file system holds. That one shows
+    /// whole below the place it is mounted, so a walk down from there, or from above it,
+    /// comes to the first, whatever name the folder has on the way. A search's root is a
+    /// place with a second road when a mount point on the way up is the root or lies below
+    /// it, and not when every one lies beside it or above it.
+    #[test]
+    fn a_mount_point_on_the_way_up_below_a_searchs_root_is_a_second_road() {
+        let w = World::new();
+        let t = fs::canonicalize(w.dir.path()).unwrap();
+        for folder in ["alias/vol", "alias/beside", "mnt/disk/else", "mnt/other"] {
+            fs::create_dir_all(t.join(folder)).unwrap();
+        }
+        symlink("../mnt", t.join("ws/tomnt")).unwrap();
+        // Made up: a denied path's file system is mounted at `alias/vol`. The folder `alias`
+        // is held by a disk mounted at `mnt/disk`, which shows it under a name of its own:
+        // no road to `alias/vol` can be spelled from the path of `alias`. The disk's mount
+        // point stands in a folder of the file system at the root.
+        let held_at = |folder: &Path| -> Result<Vec<PathBuf>, String> {
+            if folder == t.join("alias") {
+                Ok(vec![t.join("mnt/disk")])
+            } else if folder == t.join("mnt") {
+                Ok(vec![PathBuf::from("/")])
+            } else {
+                panic!("asked where the file system of {folder:?} is mounted")
+            }
+        };
+        let mounts = [t.join("alias/vol")];
+        let root = |rel: &str| place(&t.join(rel)).unwrap_or_else(|why| panic!("{rel}: {why}"));
+        let below = |rel: &str| mounted_below_on_the_way_up(&mounts, held_at, &root(rel));
+        // The disk's mount point is the root, or lies below it: refused, though the root is
+        // on no chain of `alias/vol`.
+        for rel in ["mnt/disk", "mnt", "ws/tomnt", "ws/tomnt/disk"] {
+            assert_eq!(below(rel), Ok(true), "{rel}");
+        }
+        // The denied path's own mount point, and the folders above both.
+        for rel in ["alias/vol", "alias"] {
+            assert_eq!(below(rel), Ok(true), "{rel}");
+        }
+        let above = place(&t).unwrap();
+        assert_eq!(
+            mounted_below_on_the_way_up(&mounts, held_at, &above),
+            Ok(true)
+        );
+        // The root is beside every mount point on the way up, or below one: passes.
+        for rel in [
+            "ws",
+            "outside",
+            "alias/beside",
+            "mnt/other",
+            "mnt/disk/else",
+            "mnt/new",
+        ] {
+            assert_eq!(below(rel), Ok(false), "{rel}");
+        }
+        // A mount point on the way up that isn't where the system says, or that the guard
+        // can't place, tells it nothing: refused.
+        let ws = root("ws");
+        for unplaced in [
+            t.join("mnt/gone"),
+            t.join("ws/loop/x"),
+            PathBuf::from("mnt/disk"),
+        ] {
+            let held_at = |folder: &Path| -> Result<Vec<PathBuf>, String> {
+                if folder == t.join("alias") {
+                    Ok(vec![unplaced.clone()])
+                } else {
+                    Ok(vec![PathBuf::from("/")])
+                }
+            };
+            let got = mounted_below_on_the_way_up(&mounts, held_at, &ws);
+            assert!(got.is_err(), "{unplaced:?} is a mount point on the way up");
+        }
+        // So does a way up the system doesn't tell, and one that doesn't end.
+        let unsaid = |_: &Path| -> Result<Vec<PathBuf>, String> {
+            Err("made up: the system doesn't say".to_string())
+        };
+        let got = mounted_below_on_the_way_up(&mounts, unsaid, &ws);
+        assert!(got.is_err(), "the system doesn't say");
+        let ring = |folder: &Path| -> Result<Vec<PathBuf>, String> {
+            if folder == t.join("alias") {
+                Ok(vec![t.join("mnt/disk")])
+            } else {
+                Ok(vec![t.join("alias/vol")])
+            }
+        };
+        let got = mounted_below_on_the_way_up(&mounts, ring, &ws);
+        assert!(got.is_err(), "a ring");
+    }
+
+    /// The same with the system asked. The temp folder is on the data volume, so a file
+    /// system mounted in it would have the data volume's mount point above its own: a
+    /// search's root has a second road when it is that place or is above it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_at_or_above_the_mount_point_of_a_mount_points_folder_has_a_second_road() {
+        let w = World::new();
+        let Some(t) = on_the_data_volume(&w) else {
+            eprintln!("{NOT_ON_DATA}");
+            return;
+        };
+        let root =
+            |path: &str| place(Path::new(path)).unwrap_or_else(|why| panic!("{path}: {why}"));
+        // Say a file system is mounted over `run`.
+        let run = format!("{t}/run");
+        let mounts = [PathBuf::from(&run)];
+        let from = |path: &str| at_or_above_a_mount_point_on_the_way_up(&mounts, &root(path));
+        // The data volume holds the temp folder: its mount point, and the folders above it.
+        for path in [DATA, "/System/Volumes", "/System"] {
+            assert_eq!(from(path), Ok(true), "{path}");
+        }
+        // `run` itself and the folders above it.
+        for path in [run.as_str(), t.as_str(), "/"] {
+            assert_eq!(from(path), Ok(true), "{path}");
+        }
+        // The root is beside both mount points, or below one: no second road.
+        for path in [
+            "/usr",
+            "/System/Library",
+            "/System/Volumes/Preboot",
+            "/System/Volumes/Data/usr",
+            w.at("ws").as_str(),
+            w.at("outside").as_str(),
+            w.at("run/guard").as_str(),
+        ] {
+            assert_eq!(from(path), Ok(false), "{path}");
+        }
+        // A mount point that isn't where the system says, and one the guard can't place,
+        // tell it nothing: refused.
+        let ws = root(&w.at("ws"));
+        for unplaced in [
+            format!("{t}/nowhere"),
+            format!("{t}/ws/loop/x"),
+            "run".to_string(),
+        ] {
+            let mounts = [PathBuf::from(&run), PathBuf::from(&unplaced)];
+            let got = at_or_above_a_mount_point_on_the_way_up(&mounts, &ws);
+            assert!(got.is_err(), "{unplaced} is a mount point");
+        }
+        // The data volume's own mount point has the root's above it and no other, and the
+        // root has none.
+        for mounts in [&[DATA][..], &["/"], &[]] {
+            let mounts: Vec<PathBuf> = mounts.iter().map(PathBuf::from).collect();
+            let got = at_or_above_a_mount_point_on_the_way_up(&mounts, &root("/usr"));
+            assert_eq!(got, Ok(false), "/usr, with {mounts:?} the mount points");
+        }
+    }
+
+    /// A search is told which of the two the way up from a mount point has against it:
+    /// another road to a mount point, which is asked first, or a mount point at the
+    /// search's root or below it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_search_is_told_what_the_way_up_from_a_mount_point_has_against_it() {
+        let w = World::new();
+        let Some(t) = on_the_data_volume(&w) else {
+            eprintln!("{NOT_ON_DATA}");
+            return;
+        };
+        let told = |mounts: &[&str], path: &str| {
+            let mounts: Vec<PathBuf> = mounts.iter().map(PathBuf::from).collect();
+            let root = place(Path::new(path)).unwrap_or_else(|why| panic!("{path}: {why}"));
+            road_by_the_way_up(&mounts, &root)
+        };
+        let reason = |mounts: &[&str], path: &str| match told(mounts, path) {
+            Ok(Some(why)) => why,
+            other => {
+                panic!("{path}, with {mounts:?} the mount points: want a reason, got {other:?}")
+            }
+        };
+        // Say a file system is mounted over `run`. The data volume's mount point and the
+        // folders above it are above `run` by the temp folder's other road, and that is
+        // said first.
+        let run = format!("{t}/run");
+        let run = [run.as_str()];
+        for path in [DATA, "/System/Volumes", "/System"] {
+            let why = reason(&run, path);
+            assert!(
+                why.contains("is mounted below its path by another road"),
+                "{path}: {why}"
+            );
+        }
+        // The data volume's mount point taken alone has no other road to it, and it is at
+        // these roots or below them. (For a denied path's own mount point `readable` has
+        // refused such a root before it asks this.)
+        for path in [DATA, "/System/Volumes", "/System"] {
+            let why = reason(&[DATA], path);
+            assert!(
+                why.contains("is mounted inside another file system"),
+                "{path}: {why}"
+            );
+        }
+        // Beside every mount point on the way up and every road to one: nothing.
+        let ws = w.at("ws");
+        for (mounts, path) in [
+            (&run[..], "/usr"),
+            (&run, "/System/Library"),
+            (&run, ws.as_str()),
+            (&[DATA], "/usr"),
+            (&[], DATA),
+        ] {
+            let what = format!("{path}, with {mounts:?} the mount points");
+            assert_eq!(told(mounts, path), Ok(None), "{what}");
+        }
+        // A mount point the guard can't place: an error, and the caller refuses.
+        let nowhere = format!("{t}/nowhere");
+        let got = told(&[nowhere.as_str()], DATA);
+        assert!(got.is_err(), "nowhere is a mount point");
     }
 
     // ---- The supervisor (spec 1.5) ----
