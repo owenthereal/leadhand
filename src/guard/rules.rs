@@ -451,7 +451,7 @@ fn git_pushes(args: &[String]) -> Option<String> {
 }
 
 /// A path as the file system has it: its deepest part that exists, with every link in it
-/// followed, and the names below that part, which don't exist.
+/// followed, and the names below that part, under none of which anything is found.
 struct Place {
     real: PathBuf,
     missing: Vec<OsString>,
@@ -469,12 +469,21 @@ fn id_of(file: &fs::Metadata) -> Id {
 /// Where `path` leads. It must be absolute and hold no `..`: what a `..` after a link means
 /// is for the file system to say, and a tool's caller has no need of one. A link that leads
 /// nowhere, or round in a ring, places nothing.
+///
+/// Neither does a path on which a name is found below a name that isn't. From the first
+/// name not found, every longer part of the path must be not found too, down to the whole
+/// path: that is what names still to be made look like. macOS finds
+/// `/.vol/<device>/<inode>`, and what stands below it, under a `/.vol/<device>` it says isn't
+/// there; such a path leads past every folder above the file, and a place worked out from
+/// its names would be a wrong one.
 fn place(path: &Path) -> Result<Place, String> {
     if !path.is_absolute() {
         return Err("it isn't an absolute path".to_string());
     }
     let mut real = PathBuf::new();
     let mut missing = Vec::new();
+    // The path as far as it is read, from the first name not found on.
+    let mut beyond = PathBuf::new();
     for part in path.components() {
         match part {
             Component::RootDir => real.push(part),
@@ -487,11 +496,23 @@ fn place(path: &Path) -> Result<Place, String> {
                         })?;
                     }
                     Ok(_) => real = next,
-                    Err(e) if e.kind() == ErrorKind::NotFound => missing.push(name.to_os_string()),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        missing.push(name.to_os_string());
+                        beyond = next;
+                    }
                     Err(e) => return Err(format!("it can't be looked at ({})", e.kind())),
                 }
             }
-            Component::Normal(name) => missing.push(name.to_os_string()),
+            Component::Normal(name) => {
+                beyond.push(name);
+                match fs::symlink_metadata(&beyond) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => missing.push(name.to_os_string()),
+                    Ok(_) => {
+                        return Err("a name on it is found below a name that isn't".to_string());
+                    }
+                    Err(e) => return Err(format!("it can't be looked at ({})", e.kind())),
+                }
+            }
             Component::ParentDir => return Err("it holds a `..`".to_string()),
             Component::CurDir | Component::Prefix(_) => {
                 return Err("it isn't a path the guard knows".to_string());
@@ -1884,6 +1905,200 @@ mod tests {
         facts.deny_read = Vec::new();
         passes(read(&w.at("run/guard/stamp"), &facts), "nothing denied");
         passes(searched("/", &facts), "nothing denied");
+    }
+
+    /// The name macOS gives the file at `rel` in the temp folder by its volume and inode,
+    /// `/.vol/<device>/<inode>`, on a system that has such names. The name leads to the
+    /// file; what sets it apart is that `/.vol/<device>`, the folder it stands in, is not
+    /// there when asked for.
+    fn by_inode(w: &World, rel: &str) -> Option<String> {
+        if !Path::new("/.vol").is_dir() {
+            return None;
+        }
+        let found = fs::symlink_metadata(w.dir.path().join(rel)).unwrap();
+        let name = format!("/.vol/{}/{}", found.dev(), found.ino());
+        let through = fs::symlink_metadata(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(id_of(&through), id_of(&found), "{name} is another file");
+        Some(name)
+    }
+
+    const NO_VOL: &str = "skipped: this system has no /.vol, so no path by volume and inode";
+
+    /// A name that is found below a name that isn't: the reader's picture of such a path is
+    /// wrong, so it places nothing, whatever the path leads to.
+    #[test]
+    fn a_name_found_below_a_name_not_found_places_nothing() {
+        let w = World::new();
+        let Some(folder) = by_inode(&w, "run/guard") else {
+            eprintln!("{NO_VOL}");
+            return;
+        };
+        let file = by_inode(&w, "run/guard/stamp").unwrap();
+        for path in [
+            folder.clone(),
+            file,
+            format!("{folder}/stamp"),
+            format!("{folder}/new"),
+            format!("{folder}/new/deeper"),
+        ] {
+            assert!(place(Path::new(&path)).is_err(), "{path} is placed");
+        }
+    }
+
+    /// What isn't there yet is placed as before: a new file in a new folder, below the
+    /// deepest folder that exists, with nothing found under the first name not found.
+    #[test]
+    fn names_not_there_yet_are_placed_below_the_deepest_folder_that_is() {
+        let w = World::new();
+        let t = fs::canonicalize(w.dir.path()).unwrap();
+        let placed = |rel: &str| {
+            let place = place(&w.dir.path().join(rel)).unwrap_or_else(|why| panic!("{rel}: {why}"));
+            (place.real, place.missing)
+        };
+        let names = |names: &[&str]| names.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            placed("ws/new/folder/b.rs"),
+            (t.join("ws"), names(&["new", "folder", "b.rs"]))
+        );
+        assert_eq!(
+            placed("ws/src/new.rs"),
+            (t.join("ws/src"), names(&["new.rs"]))
+        );
+        assert_eq!(placed("ws/src/a.rs"), (t.join("ws/src/a.rs"), names(&[])));
+        // Below a link that is followed.
+        assert_eq!(
+            placed("ws/inner/new/c.rs"),
+            (t.join("ws/src"), names(&["new", "c.rs"]))
+        );
+        assert_eq!(
+            placed("ws/link/new/folder"),
+            (t.join("outside"), names(&["new", "folder"]))
+        );
+        // So a worker still writes a new file in a new folder of its workspace, and reads
+        // and searches what isn't there yet.
+        for rel in ["ws/new/folder/b.rs", "ws/a/b/c/d/e.rs", "ws/inner/new/c.rs"] {
+            passes(written(&w.at(rel), &w.facts), rel);
+            passes(read(&w.at(rel), &w.facts), rel);
+            passes(searched(&w.at(rel), &w.facts), rel);
+        }
+        refused(
+            written(&w.at("ws/link/new/folder"), &w.facts),
+            "worker.write.path",
+            "ws/link/new/folder",
+        );
+        refused(
+            read(&w.at("run/guard/new/folder/x"), &w.facts),
+            "worker.read.denied",
+            "run/guard/new/folder/x",
+        );
+    }
+
+    /// A path by volume and inode goes past every folder above the file, a denied one too.
+    /// The guard can't place it, so it reads and searches nothing through one.
+    #[test]
+    fn a_path_by_volume_and_inode_reads_nothing() {
+        let w = World::new();
+        let Some(folder) = by_inode(&w, "run/guard") else {
+            eprintln!("{NO_VOL}");
+            return;
+        };
+        let named = |rel: &str| by_inode(&w, rel).unwrap();
+        // The denied folder, what is in it, a denied file, and a second name of one.
+        for path in [
+            format!("{folder}/stamp"),
+            named("run/guard/stamp"),
+            folder.clone(),
+            format!("{folder}/new"),
+            format!("{folder}/new/deeper"),
+            named("records/session.jsonl"),
+            named("ws/hardrec"),
+        ] {
+            refused(read(&path, &w.facts), "worker.read.denied", &path);
+            refused(searched(&path, &w.facts), "worker.read.denied", &path);
+        }
+        // A folder above the denied one, and one beside it: by such a path the guard can
+        // tell neither from it.
+        for rel in ["run", "records", "ws", "ws/src", "ws/src/a.rs", "outside/x"] {
+            let path = named(rel);
+            refused(read(&path, &w.facts), "worker.read.denied", &path);
+            refused(searched(&path, &w.facts), "worker.read.denied", &path);
+            let below = format!("{path}/guard/stamp");
+            refused(read(&below, &w.facts), "worker.read.denied", &below);
+            refused(searched(&below, &w.facts), "worker.read.denied", &below);
+        }
+        // Through a link a worker made to such a path.
+        symlink(&folder, w.dir.path().join("ws/byinode")).unwrap();
+        for rel in ["ws/byinode", "ws/byinode/stamp", "ws/byinode/new"] {
+            refused(read(&w.at(rel), &w.facts), "worker.read.denied", rel);
+            refused(searched(&w.at(rel), &w.facts), "worker.read.denied", rel);
+        }
+        // With nothing denied, too: a path the guard can't place is refused for that alone.
+        let mut open = w.facts.clone();
+        open.deny_read = Vec::new();
+        let stamp = format!("{folder}/stamp");
+        refused(read(&stamp, &open), "worker.read.denied", "nothing denied");
+        refused(
+            searched(&folder, &open),
+            "worker.read.denied",
+            "nothing denied",
+        );
+        // A write by such a path was refused before, for leading out of the workspace, and
+        // still is.
+        for path in [
+            format!("{}/src/a.rs", named("ws")),
+            format!("{}/new.rs", named("ws/src")),
+            format!("{}/new/folder/b.rs", named("ws")),
+            format!("{}/config", named("ws/.git")),
+            named("ws/src/a.rs"),
+        ] {
+            refused(written(&path, &w.facts), "worker.write.path", &path);
+        }
+    }
+
+    /// macOS has two more names at the root that lead to a file by another road:
+    /// `/.nofollow/<path>` and `/.resolve/<flags>/<path>`, the path with links not followed.
+    /// Each folder on the first is the folder itself, so identity places it; the second
+    /// stands below a name that can't be looked at.
+    #[test]
+    fn a_path_through_a_root_that_changes_how_links_are_followed_is_placed_or_refused() {
+        let w = World::new();
+        // The temp folder with no link on its path, for the kernel follows none here.
+        let t = fs::canonicalize(w.dir.path()).unwrap();
+        let t = t.to_str().unwrap();
+        for (root, flags) in [("/.nofollow", ""), ("/.resolve", "/1")] {
+            if !Path::new(root).is_dir() {
+                eprintln!("skipped: this system has no {root}");
+                continue;
+            }
+            let at = |rel: &str| format!("{root}{flags}{t}/{rel}");
+            let stamp = at("run/guard/stamp");
+            let found = fs::metadata(&stamp).unwrap_or_else(|e| panic!("{stamp}: {e}"));
+            let real = fs::metadata(w.dir.path().join("run/guard/stamp")).unwrap();
+            assert_eq!(id_of(&found), id_of(&real), "{stamp} is another file");
+            for rel in [
+                "run/guard/stamp",
+                "run/guard",
+                "run/guard/new",
+                "records/session.jsonl",
+            ] {
+                let path = at(rel);
+                refused(read(&path, &w.facts), "worker.read.denied", &path);
+                refused(searched(&path, &w.facts), "worker.read.denied", &path);
+            }
+            for rel in ["run", "records"] {
+                let path = at(rel);
+                refused(searched(&path, &w.facts), "worker.read.denied", &path);
+            }
+            for rel in [
+                "ws/.git/config",
+                "ws/sub/.git/new",
+                "outside/x",
+                "ws/link/x",
+            ] {
+                let path = at(rel);
+                refused(written(&path, &w.facts), "worker.write.path", &path);
+            }
+        }
     }
 
     // ---- The supervisor (spec 1.5) ----
