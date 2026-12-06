@@ -30,20 +30,29 @@
 //!   before, without following one, and the removal deletes through those descriptors. `open`
 //!   refuses anything but the bare repository `create` made, and never initialises or repairs
 //!   it. A run ID is 12 hex digits; anything else is refused, never joined to a path.
+//! - **The checkout comparison.** `differences` lists what in a tree isn't a commit's checkout,
+//!   byte for byte, against a checkout made from the copy alone in a folder of its own
+//!   (`leadhand-checkout`), deleted afterwards. Nothing in the engine calls it yet: what a
+//!   difference does to a run waits for a ruling.
 
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fs::File;
+use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, mkdirat, openat, renameat, statat,
-    unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, mkdirat, openat, readlinkat, renameat,
+    statat, unlinkat,
 };
 use rustix::io::Errno;
 
-use super::{FETCH_TIMEOUT, Git};
+use super::{FETCH_TIMEOUT, Git, Tree};
+use crate::briefs::SCRATCH;
 use crate::error::{Error, Result};
+use crate::wire::PyStr;
 
 /// Why a commit could not be taken whole (spec 1.8, "What a difference means").
 pub const OBJECTS_CHANGED: &str = "the repository's objects no longer match their IDs";
@@ -61,6 +70,8 @@ const ORIGIN: &str = "refs/remotes/origin/";
 /// The suffixes of a copy being built, and of one being removed.
 const CREATING: &str = ".creating";
 const REMOVING: &str = ".removing";
+/// The folder in the copy where `differences` checks a commit out, deleted afterwards.
+const CHECKOUT: &str = "leadhand-checkout";
 
 /// Every fetch into the copy: no tags followed, no `FETCH_HEAD`, no maintenance started in the
 /// background, no submodule fetched.
@@ -220,6 +231,112 @@ impl Copy {
         &self.git
     }
 
+    /// The repository-relative paths whose bytes or mode in `tree.work` differ from a checkout
+    /// of `sha` made from the copy, under that commit's own attributes (spec 1.8, "A tree that
+    /// something reads or runs must be the commit's checkout"), in byte order. A file that
+    /// cleans back to its blob but isn't its checkout is listed; a symlink is compared by its
+    /// target and never followed; a path behind a symlink or a file is listed. With
+    /// `pristine`, anything else in the tree is listed too, ignored files included (an
+    /// untracked folder once, by its own path), apart from the worktree's `.git` and
+    /// leadhand's scratch folder.
+    ///
+    /// The reference is checked out from the copy alone, in Git's environment for every
+    /// leadhand call (`SAFE_ENV`: a file stored through LFS is its pointer on both sides),
+    /// into a folder of the copy's own that is deleted afterwards. It reads the tree and
+    /// restores nothing. A commit the copy doesn't hold is refused, never taken.
+    pub fn differences(&self, sha: &str, tree: &Tree, pristine: bool) -> Result<Vec<PyStr>> {
+        object_id(sha)?;
+        Copy::open(&self.common, &self.run_id)?;
+        if !self.has(sha) {
+            return Err(Error::msg(format!(
+                "{sha} is not in leadhand's copy of this run's commits"
+            )));
+        }
+        let path = Copy::path(&self.common, &self.run_id)?;
+        let parent = folder(&self.common, false)?
+            .ok_or_else(|| Error::msg(format!("{COPY_MISSING}: {}", path.display())))?;
+        let dir = openat(&parent, self.run_id.as_str(), DIR_FLAGS, Mode::empty())
+            .map_err(|e| refusal(&parent, &self.run_id, &path, e))?;
+        let scratch = path.join(CHECKOUT);
+        discard(&dir, CHECKOUT, &scratch)?;
+        mkdirat(&dir, CHECKOUT, Mode::RWXU).map_err(|e| Error::io(&scratch, e.into()))?;
+        let listed = openat(&dir, CHECKOUT, DIR_FLAGS, Mode::empty())
+            .map_err(|e| refusal(&dir, CHECKOUT, &scratch, e))
+            .and_then(|at| self.compare(sha, &at, &scratch, &tree.work, pristine));
+        let removed = discard(&dir, CHECKOUT, &scratch);
+        let listed = listed?;
+        removed?;
+        Ok(listed
+            .iter()
+            .map(|p| PyStr::from_os(OsStr::from_bytes(p)))
+            .collect())
+    }
+
+    /// `differences` once `scratch` (open as `at`) is an empty folder of the copy's own: `sha`
+    /// read into an index there and checked out from it into `tree/`, so the checkout reads the
+    /// commit's own `.gitattributes`, then each path compared.
+    fn compare(
+        &self,
+        sha: &str,
+        at: &OwnedFd,
+        scratch: &Path,
+        work: &Path,
+        pristine: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        let index = scratch.join("index");
+        let reference = scratch.join("tree");
+        mkdirat(at, "tree", Mode::RWXU).map_err(|e| Error::io(&reference, e.into()))?;
+        let index_env = ("GIT_INDEX_FILE", index.as_os_str());
+        self.git
+            .run_env(&[os("read-tree"), os(sha)], &[index_env])?;
+        self.git.run_env(
+            &[os("checkout-index"), os("--all"), os("--force")],
+            &[index_env, ("GIT_WORK_TREE", reference.as_os_str())],
+        )?;
+        let listed = self
+            .git
+            .run(&[os("ls-tree"), os("-r"), os("-z"), os(sha)])?;
+        let mut entries = Vec::new();
+        for record in super::split_nul(&listed) {
+            let (Some(tab), Some(space)) = (
+                record.iter().position(|b| *b == b'\t'),
+                record.iter().position(|b| *b == b' '),
+            ) else {
+                return Err(Error::msg(format!(
+                    "git ls-tree: unexpected output for {sha}"
+                )));
+            };
+            entries.push((record[..space].to_vec(), record[tab + 1..].to_vec()));
+        }
+        let theirs = openat(at, "tree", DIR_FLAGS, Mode::empty())
+            .map_err(|e| refusal(at, "tree", &reference, e))?;
+        let ours = rustix::fs::open(work, DIR_FLAGS, Mode::empty())
+            .map_err(|e| Error::io(work, e.into()))?;
+        let mut out = Vec::new();
+        for (mode, name) in &entries {
+            let want = entry(&theirs, name)
+                .map_err(|e| Error::io(&reference.join(OsStr::from_bytes(name)), e.into()))?;
+            if !same(mode, &want, entry(&ours, name).ok().as_ref()) {
+                out.push(name.clone());
+            }
+        }
+        if pristine {
+            let tracked: BTreeSet<&[u8]> = entries.iter().map(|(_, n)| n.as_slice()).collect();
+            let mut parents = BTreeSet::new();
+            for name in tracked.iter().copied() {
+                for (i, b) in name.iter().enumerate() {
+                    if *b == b'/' {
+                        parents.insert(&name[..i]);
+                    }
+                }
+            }
+            extras(&ours, b"", &tracked, &parents, work, &mut out)?;
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     /// Deletes the copy.
     pub fn remove(self) -> Result<()> {
         Copy::remove_at(&self.common, &self.run_id)
@@ -328,6 +445,146 @@ fn reached(git: &Git, sha: &str) -> bool {
         os("refs/leadhand/"),
     ])
     .is_ok_and(|out| !out.trim_ascii().is_empty())
+}
+
+/// What is at a path in a tree, reached without following a symlink.
+enum Found {
+    /// A regular file, open, and whether its owner may execute it.
+    File(File, bool),
+    /// A symlink, by its target.
+    Link(Vec<u8>),
+    Folder,
+    /// Anything else.
+    Other,
+}
+
+/// What is at the repository-relative path `name` under the folder `root`, each folder on the
+/// way opened without following a symlink. A component Git never checks out (empty, `.` or
+/// `..`) is not found.
+fn entry(root: &OwnedFd, name: &[u8]) -> rustix::io::Result<Found> {
+    let mut parts = name.split(|b| *b == b'/');
+    let last = OsStr::from_bytes(parts.next_back().unwrap_or_default());
+    let mut opened: Option<OwnedFd> = None;
+    let plain = |part: &OsStr| !matches!(part.as_bytes(), b"" | b"." | b"..");
+    for part in parts.map(OsStr::from_bytes) {
+        if !plain(part) {
+            return Err(Errno::NOENT);
+        }
+        let at = opened.as_ref().unwrap_or(root);
+        opened = Some(openat(at, part, DIR_FLAGS, Mode::empty())?);
+    }
+    if !plain(last) {
+        return Err(Errno::NOENT);
+    }
+    let at = opened.as_ref().unwrap_or(root);
+    let st = statat(at, last, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(st.st_mode).is_symlink() {
+        return Ok(Found::Link(readlinkat(at, last, Vec::new())?.into_bytes()));
+    }
+    // Never blocks on a FIFO put in a file's place since.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = openat(at, last, flags, Mode::empty())?;
+    let st = fstat(&fd)?;
+    let kind = FileType::from_raw_mode(st.st_mode);
+    Ok(if kind.is_file() {
+        Found::File(File::from(fd), st.st_mode & 0o100 != 0)
+    } else if kind.is_dir() {
+        Found::Folder
+    } else {
+        Found::Other
+    })
+}
+
+/// Whether `got`, what the tree has at a path Git tracks with `mode`, is what the checkout
+/// made there, `want`: a file's bytes and executable bit, a symlink's target, a submodule's
+/// folder.
+fn same(mode: &[u8], want: &Found, got: Option<&Found>) -> bool {
+    match (mode, want, got) {
+        (b"100644" | b"100755", Found::File(theirs, _), Some(Found::File(ours, exec))) => {
+            *exec == (mode == b"100755") && same_bytes(theirs, ours).unwrap_or(false)
+        }
+        (b"120000", Found::Link(theirs), Some(Found::Link(ours))) => theirs == ours,
+        (b"160000", Found::Folder, Some(Found::Folder)) => true,
+        _ => false,
+    }
+}
+
+/// Whether two open files hold the same bytes, read a block at a time.
+fn same_bytes(mut a: &File, mut b: &File) -> std::io::Result<bool> {
+    const BLOCK: usize = 1 << 16;
+    let (mut x, mut y) = (vec![0; BLOCK], vec![0; BLOCK]);
+    loop {
+        let n = fill(&mut a, &mut x)?;
+        let m = fill(&mut b, &mut y)?;
+        if x[..n] != y[..m] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Reads into `buf` until it is full or the file ends; how much was read.
+fn fill(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// Into `out`, what `pristine` lists under the folder `dir` (the tree's `prefix`, the tree
+/// being at `work`): each entry that isn't tracked and that no tracked path lies under, by its
+/// own path, and anything but a folder where tracked paths lie under; the worktree's `.git`
+/// and leadhand's scratch folder at the top left out.
+fn extras(
+    dir: &OwnedFd,
+    prefix: &[u8],
+    tracked: &BTreeSet<&[u8]>,
+    parents: &BTreeSet<&[u8]>,
+    work: &Path,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    let shown = work.join(OsStr::from_bytes(prefix));
+    let names: Vec<CString> = Dir::read_from(dir)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|e| e.file_name().to_owned()))
+                .collect()
+        })
+        .map_err(|e| Error::io(&shown, e.into()))?;
+    for name in names
+        .iter()
+        .map(|n| n.to_bytes())
+        .filter(|n| *n != b"." && *n != b"..")
+    {
+        if prefix.is_empty() && (name == b".git" || name == SCRATCH.as_bytes()) {
+            continue;
+        }
+        let mut rel = prefix.to_vec();
+        if !rel.is_empty() {
+            rel.push(b'/');
+        }
+        rel.extend_from_slice(name);
+        if tracked.contains(rel.as_slice()) {
+            continue;
+        }
+        if parents.contains(rel.as_slice()) {
+            match openat(dir, OsStr::from_bytes(name), DIR_FLAGS, Mode::empty()) {
+                Ok(sub) => extras(&sub, &rel, tracked, parents, work, out)?,
+                Err(_) => out.push(rel),
+            }
+        } else {
+            out.push(rel);
+        }
+    }
+    Ok(())
 }
 
 /// A full object ID: 40 or 64 lowercase hex digits.
@@ -1038,5 +1295,151 @@ mod tests {
         let e = Copy::open(&gone, RUN).unwrap_err();
         assert!(e.message.starts_with(COPY_MISSING), "{e}");
         assert!(!gone.exists());
+    }
+
+    /// `repo` checked out at a commit on the base holding a text file, an executable script, a
+    /// symlink to the text file, a `.gitignore` for `*.log` and, unless empty, `attributes` as
+    /// its `.gitattributes`; the copy made with that commit as its base, and the repository's
+    /// tree.
+    struct Checkout {
+        w: World,
+        sha: String,
+        copy: Copy,
+        tree: Tree,
+    }
+
+    fn checkout(attributes: &str) -> Checkout {
+        let w = world();
+        let mut files = vec![
+            ("src/a.txt", "one\ntwo\n"),
+            ("run.sh", "#!/bin/sh\n"),
+            (".gitignore", "*.log\n"),
+        ];
+        if !attributes.is_empty() {
+            files.push((".gitattributes", attributes));
+        }
+        w.f.write(&w.repo, &files);
+        chmod(&w.repo.join("run.sh"), 0o755);
+        std::os::unix::fs::symlink("src/a.txt", w.repo.join("link")).unwrap();
+        w.f.git(&w.repo, &["add", "--all"]);
+        w.f.git(&w.repo, &["commit", "--quiet", "-m", "files"]);
+        let sha = w.f.git(&w.repo, &["rev-parse", "HEAD"]);
+        let copy = Copy::create(&w.common, RUN, &sha).unwrap();
+        let tree = Tree {
+            work: w.repo.clone(),
+            git_dir: w.common.clone(),
+            common: w.common.clone(),
+        };
+        Checkout { w, sha, copy, tree }
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    impl Checkout {
+        fn differences(&self, pristine: bool) -> Vec<String> {
+            self.copy
+                .differences(&self.sha, &self.tree, pristine)
+                .unwrap()
+                .iter()
+                .map(|p| p.lossy().into_owned())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn an_untouched_checkout_has_no_differences() {
+        let c = checkout("");
+        assert_eq!(c.differences(false), Vec::<String>::new());
+        assert_eq!(c.differences(true), Vec::<String>::new());
+    }
+
+    #[test]
+    fn one_changed_byte_is_listed_and_neither_the_tree_nor_the_copy_changes() {
+        let c = checkout("");
+        let path = Copy::path(&c.w.common, RUN).unwrap();
+        let copy_before = listing(&path, None);
+        std::fs::write(c.w.repo.join("src/a.txt"), "one\ntwO\n").unwrap();
+        let tree_before = listing(&c.w.repo, Some(&c.w.common));
+        assert_eq!(c.differences(false), ["src/a.txt"]);
+        assert_eq!(listing(&c.w.repo, Some(&c.w.common)), tree_before);
+        assert_eq!(listing(&path, None), copy_before);
+    }
+
+    #[test]
+    fn a_flipped_executable_bit_is_listed() {
+        let c = checkout("");
+        chmod(&c.w.repo.join("run.sh"), 0o644);
+        chmod(&c.w.repo.join("src/a.txt"), 0o755);
+        assert_eq!(c.differences(false), ["run.sh", "src/a.txt"]);
+    }
+
+    #[test]
+    fn a_file_replaced_by_a_symlink_to_itself_is_listed() {
+        let c = checkout("");
+        let file = c.w.repo.join("src/a.txt");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("a.txt", &file).unwrap();
+        assert_eq!(c.differences(false), ["src/a.txt"]);
+    }
+
+    #[test]
+    fn a_symlink_is_compared_by_its_target_and_never_followed() {
+        let c = checkout("");
+        let link = c.w.repo.join("link");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("run.sh", &link).unwrap();
+        assert_eq!(c.differences(false), ["link"]);
+        // A regular file with the target's bytes is not the symlink either.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "src/a.txt").unwrap();
+        assert_eq!(c.differences(false), ["link"]);
+    }
+
+    #[test]
+    fn a_deleted_file_is_listed() {
+        let c = checkout("");
+        std::fs::remove_file(c.w.repo.join("run.sh")).unwrap();
+        assert_eq!(c.differences(false), ["run.sh"]);
+    }
+
+    #[test]
+    fn a_crlf_file_that_cleans_back_to_its_blob_is_listed() {
+        let c = checkout("* text eol=lf\n");
+        std::fs::write(c.w.repo.join("src/a.txt"), "one\r\ntwo\r\n").unwrap();
+        c.w.f.git(&c.w.repo, &["add", "src/a.txt"]);
+        // Git reads the file as its blob: nothing to commit.
+        assert_eq!(c.w.f.git(&c.w.repo, &["status", "--porcelain"]), "");
+        assert_eq!(c.differences(false), ["src/a.txt"]);
+    }
+
+    #[test]
+    fn pristine_lists_untracked_and_ignored_files_and_never_the_scratch_folder() {
+        let c = checkout("");
+        c.w.f.write(
+            &c.w.repo,
+            &[
+                ("new.txt", "untracked\n"),
+                ("build.log", "ignored\n"),
+                ("notes/todo.txt", "an untracked folder\n"),
+                ("src/extra.txt", "beside a tracked file\n"),
+                (".leadhand/card-1/brief.md", "leadhand's scratch\n"),
+            ],
+        );
+        assert_eq!(c.differences(false), Vec::<String>::new());
+        assert_eq!(
+            c.differences(true),
+            ["build.log", "new.txt", "notes", "src/extra.txt"]
+        );
+    }
+
+    #[test]
+    fn a_commit_the_copy_does_not_hold_is_refused() {
+        let c = checkout("");
+        let later = c.w.f.commit(&c.w.repo, &[("b.txt", "b\n")], "later");
+        let e = c.copy.differences(&later, &c.tree, false).unwrap_err();
+        assert!(e.message.contains(&later), "{e}");
+        assert!(!c.copy.has(&later));
     }
 }
