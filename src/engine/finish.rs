@@ -4,9 +4,10 @@
 //! `report.md`, the run's line in `<docs_dir>/runs.md` and `report_written`; then the removal of
 //! leadhand's own copy of the run's commits (complete, failed or cancelled); then `done`.
 //!
-//! The outcome's Git reads are in the run's worktree: the run branch's tip, and whether every
-//! accepted commit is still on it. Nothing here writes Git but the release, and the removal of
-//! the run's copy (leadhand's own repository, never the operator's).
+//! The outcome reads the run branch's tip in the run's worktree, takes it into the run's copy,
+//! and reads from the copy whether every accepted commit is still in its history (C32).
+//! Nothing here writes Git but those takes, the release, and the removal of the run's copy
+//! (leadhand's own repository, never the operator's).
 
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
@@ -20,15 +21,17 @@ use super::next::{Ending, RunState, head_problem, waiting_on_decisions};
 use super::protocol::{Action, DoneAction};
 use super::record::cancel_codex;
 use super::release::release;
+use super::shell::holding;
 use crate::cli::human::shell_quote;
 use crate::config::docs_dir_for;
 use crate::dispatch::field;
 use crate::error::{Error, Result};
-use crate::git::Copy;
 use crate::git::cards::{is_ancestor, ref_sha};
 use crate::git::workspace::head;
+use crate::git::{Copy, OBJECTS_CHANGED};
 use crate::pytext::{path_text, pure_path, py_fixed, py_isspace, py_split, py_splitlines};
 use crate::state::events::{self, Outcome};
+use crate::state::outcome::decide_failed;
 use crate::state::{
     Blocked, CardStage, Event, OutcomeInput, allowed_next_step, append_event, decide_outcome,
 };
@@ -44,7 +47,8 @@ use crate::wire::PyStr;
 /// accepted card and fix must still be on the run branch; otherwise the state cannot be
 /// reconciled and the run fails (`unreconciled` names another mismatch). When everything left
 /// needs the operator's decision, the run ends blocked for it (R44). `cancelled`: the
-/// operator's cancel, after every worker stopped.
+/// operator's cancel, after every worker stopped. `objects_changed`, or a commit the outcome
+/// can't take into the run's copy whole: the run fails with `OBJECTS_CHANGED` alone.
 pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
     let run = st.run;
     if ending.stop_codex {
@@ -62,6 +66,28 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         Some(g) => ref_sha(g, &run_ref)?,
         None => None,
     };
+    let accepted: Vec<(&events::Accepted, &str)> = log
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Accepted(a) => a.sha.as_deref().filter(|s| !s.is_empty()).map(|s| (a, s)),
+            _ => None,
+        })
+        .collect();
+    // The outcome takes the commit it records, and every accepted one, and reads whether each
+    // accepted commit is in its history from the run's copy (C32). One that can't be taken
+    // whole fails the run with that reason.
+    let mut objects_changed = ending.objects_changed;
+    let mut copy = None;
+    if let (Some(tip), false) = (&run_tip, objects_changed) {
+        let mut commits = vec![tip.as_str()];
+        commits.extend(accepted.iter().map(|(_, sha)| *sha));
+        match holding(run, &commits) {
+            Ok(held) => copy = Some(held),
+            Err(e) if e.message == OBJECTS_CHANGED => objects_changed = true,
+            Err(e) => return Err(e),
+        }
+    }
     let mut unreconciled = ending
         .unreconciled
         .clone()
@@ -69,13 +95,9 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         .map(PyStr::from);
     // With no run branch at all, every accepted card's work is missing from it.
     let mut missing = Vec::new();
-    for e in &log.events {
-        let Event::Accepted(a) = e else { continue };
-        let Some(sha) = a.sha.as_deref().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let on_branch = match (&git, &run_tip) {
-            (Some(g), Some(_)) => is_ancestor(g, os(sha), &run_ref)?,
+    for (a, sha) in accepted.iter().filter(|_| !objects_changed) {
+        let on_branch = match (&copy, &run_tip) {
+            (Some(c), Some(tip)) => is_ancestor(c.git(), os(sha), os(tip))?,
             _ => false,
         };
         if !on_branch {
@@ -101,6 +123,7 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         && !ending.cancelled
         && unreconciled.is_none()
         && !ending.verification_failed
+        && !objects_changed
     {
         let waiting = waiting_on_decisions(run, &cards, &log)?;
         if !waiting.is_empty() {
@@ -120,19 +143,25 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
             why = all;
         }
     }
-    let decision = decide_outcome(&OutcomeInput {
-        cards: &cards,
-        removed: Default::default(),
-        open_findings: ending.open_findings,
-        holds: ending.holds.clone(),
-        gates_current: ending.gates_current,
-        verification_failed: ending.verification_failed,
-        cancelled: ending.cancelled,
-        blocked_reason: blocked,
-        unreconciled,
-    });
+    let decision = if objects_changed {
+        decide_failed(OBJECTS_CHANGED.into())
+    } else {
+        decide_outcome(&OutcomeInput {
+            cards: &cards,
+            removed: Default::default(),
+            open_findings: ending.open_findings,
+            holds: ending.holds.clone(),
+            gates_current: ending.gates_current,
+            verification_failed: ending.verification_failed,
+            cancelled: ending.cancelled,
+            blocked_reason: blocked,
+            unreconciled,
+        })
+    };
     let mut reasons = decision.reasons.clone();
-    reasons.extend(why);
+    if !objects_changed {
+        reasons.extend(why);
+    }
     append_event(
         &run.paths,
         Event::Outcome(events::Outcome {

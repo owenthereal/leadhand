@@ -10,6 +10,8 @@
 //! only when missing); the run-scoped refs `refs/leadhand/<run id>/final/<wave>` and
 //! `…/violations/<n>-final` that keep a fix wave's unaccepted commits (plain `update-ref`,
 //! S2-R47); the run branch's fast-forward to a clean fix; and the evidence base worktree.
+//! Before a gate or a fix wave's review is requested, and before a fix is accepted, the
+//! commits it examines or records are taken into the run's copy (`git::copy`, C32).
 //!
 //! Crash points sit at the Python's positions (S2-R34): `before_gate_record` before a gate's
 //! result is recorded; `before_fast_forward` and `after_fast_forward` around a fix's
@@ -21,7 +23,7 @@ use std::path::PathBuf;
 use super::cards::{Dispatch, Log, Run, final_branch, final_card, heads, os};
 use super::next::{RunRequest, RunState};
 use super::protocol::RUN_CHECK_KINDS;
-use super::shell::{Guard, NewDispatch, append_request, check_out};
+use super::shell::{Guard, NewDispatch, append_request, check_out, checked_commits, holding};
 use super::violations::{ensure_clean, run_id};
 use crate::briefs_write::{BriefSpec, write_brief};
 use crate::error::{Error, Result};
@@ -52,13 +54,20 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
     } else {
         final_branch(run)
     };
+    let check = RUN_CHECK_KINDS.contains(&r.kind.as_str());
+    if check {
+        // The commits a gate or a fix wave's review examines are taken first (C32).
+        holding(run, &checked_commits(&r.extra))?;
+    }
     check_out(st, None, &branch)?;
     let mut guard = Guard::default();
-    if RUN_CHECK_KINDS.contains(&r.kind.as_str()) {
+    if check {
         let why = PyStr::from(format!("before {} {}", r.kind, r.dispatch_id));
         ensure_clean(run, &branch, &why, None, false, false)?;
         let git = run.git()?;
         let expected_head = head(&git, &branch_ref(&branch)?)?;
+        // The head the gate examines, the final head, is taken before it runs (C32).
+        holding(run, &[&expected_head])?;
         let snap = ref_snapshot(&git, &run.branch, run_id(run)?)?;
         guard.expected_branch = Some(Some(branch.clone()));
         guard.expected_head = Some(Some(expected_head));
@@ -295,6 +304,8 @@ pub(super) fn accept_fix(
     target: &str,
     started: bool,
 ) -> Result<()> {
+    // The commit the acceptance records is taken first (C32).
+    holding(run, &[target])?;
     let git = run.git()?;
     let act = || fast_forward(&git, &run.branch, target);
     let done = |_: &String| {

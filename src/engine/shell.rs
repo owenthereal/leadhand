@@ -5,6 +5,11 @@
 //! card branch, requesting a dispatch (its guard, its brief, `dispatch_requested`), accepting
 //! a card, writing a test-only fix's diff, and recording a Codex runner's result. Integration
 //! and violations are `integrate`'s and `violations`', which this calls.
+//!
+//! Every diff, changed-path list, merge base and ancestry test the engine reads of a run's
+//! history comes from the run's copy (`git::copy`, C32), each commit taken into it first: a
+//! card's tip before its review, the commit an acceptance records, and any other commit read.
+//! A commit that can't be taken whole ends the run `failed` (`OBJECTS_CHANGED`).
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -13,8 +18,8 @@ use std::process::ExitCode;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
-use super::cards::{Dispatch, Log, Run, current_session, session_env};
-use super::next::{Decision, DiffCheck, Need, Observations, Request, RunState, decide};
+use super::cards::{Dispatch, Log, Run, card_branch, current_session, heads, session_env};
+use super::next::{Decision, DiffCheck, Ending, Need, Observations, Request, RunState, decide};
 use super::protocol::{
     Action, CHECK_KINDS, CheckDiffAction, IMPLEMENTER_KINDS, MAX_STEPS, REPLY_FILE, now, tag,
 };
@@ -29,10 +34,10 @@ use crate::dispatch::{DispatchResult, ExitReason, load_result};
 use crate::error::{Error, Result};
 use crate::git::cards::{
     branch_ref, card_branch_name, changed_paths, current_branch, cut_card_branch, diff_text,
-    fast_forward, is_ancestor, merge_base, needs_integration, operation, ref_sha, ref_snapshot,
+    fast_forward, is_ancestor, merge_base, operation, ref_sha, ref_snapshot,
 };
-use crate::git::untracked_files;
 use crate::git::workspace::head;
+use crate::git::{Copy, OBJECTS_CHANGED, untracked_files};
 use crate::pytext::path_text;
 use crate::state::events::{self, Opt, given};
 use crate::state::{CardRef, CardStage, Event, append_event, two_phase, two_phase_resume};
@@ -86,28 +91,45 @@ fn next_action_steps(run_dir: &Path) -> Result<Action> {
             pause_flag: run.paths.pause_flag.exists(),
             ..base.clone()
         };
-        let mut asked = 0;
-        let decision = loop {
-            match decide(&st, &obs) {
-                Decision::Need(need) if asked < 16 => {
-                    asked += 1;
-                    gather(&st, &mut obs, need)?;
-                }
-                Decision::Need(need) => {
-                    return Err(Error::msg(format!(
-                        "the engine asked for {need:?} again; the run state does not settle"
-                    )));
-                }
-                d => break d,
+        match step(&st, &mut obs) {
+            Ok(Some(action)) => return Ok(action),
+            Ok(None) => {}
+            // A commit that can't be taken into the copy whole ends the run failed (C32).
+            Err(e) if e.message == OBJECTS_CHANGED && st.log.ended().is_none() => {
+                let ending = Ending {
+                    objects_changed: true,
+                    stop_codex: true,
+                    ..Ending::default()
+                };
+                finish::end(&st, &ending)?;
             }
-        };
-        if let Some(action) = execute(&st, &obs, decision)? {
-            return Ok(action);
+            Err(e) => return Err(e),
         }
     }
     Err(Error::msg(format!(
         "no action after {MAX_STEPS} steps; the run state does not settle"
     )))
+}
+
+/// One step: what `decide` asks for observed, then its decision carried out; the action to
+/// return, if it yields one.
+fn step(st: &RunState, obs: &mut Observations) -> Result<Option<Action>> {
+    let mut asked = 0;
+    let decision = loop {
+        match decide(st, obs) {
+            Decision::Need(need) if asked < 16 => {
+                asked += 1;
+                gather(st, obs, need)?;
+            }
+            Decision::Need(need) => {
+                return Err(Error::msg(format!(
+                    "the engine asked for {need:?} again; the run state does not settle"
+                )));
+            }
+            d => break d,
+        }
+    };
+    execute(st, obs, decision)
 }
 
 /// The run branch's commit, `None` when the workspace or the branch is missing.
@@ -118,7 +140,9 @@ fn run_tip(run: &Run) -> Result<Option<String>> {
     ref_sha(&run.git()?, &run.run_ref().to_os()?)
 }
 
-/// One observation `decide` asked for.
+/// One observation `decide` asked for. Every diff, changed-path list, merge base and ancestry
+/// test is read from the run's copy (C32), each commit taken into it first; a branch of the
+/// run's own stands for the commit the run recorded for it (C5, `recorded`).
 fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
     let run = st.run;
     match need {
@@ -130,7 +154,8 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
             obs.operation = Some(operation(&run.git()?)?.map(str::to_string));
         }
         Need::Changed(a, b) => {
-            let paths = changed_paths(&run.git()?, &a, &b)?;
+            let copy = holding(run, &[&a, &b])?;
+            let paths = changed_paths(copy.git(), &a, &b)?;
             obs.changed.insert((a, b), paths);
         }
         Need::Text(path) => {
@@ -146,16 +171,24 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
             obs.guards.insert(id, found);
         }
         Need::NeedsIntegration(branch) => {
-            let needs = needs_integration(&run.git()?, &run.branch, &branch)?;
+            // Whether the run tip is not in the card's history (`gitops.needs_integration`).
+            let onto = recorded(st, &run.run_ref())?;
+            let tip = recorded(st, &branch)?;
+            let copy = holding(run, &[&onto, &tip])?;
+            let needs = !is_ancestor(copy.git(), OsStr::new(&onto), OsStr::new(&tip))?;
             obs.needs_integration.insert(branch, needs);
         }
         Need::Contains(branch, sha) => {
             // `_contains`: whether the branch's tip has `sha` in its history.
-            let yes = is_ancestor(&run.git()?, OsStr::new(&sha), &branch_ref(&branch)?)?;
+            let tip = recorded(st, &branch)?;
+            let copy = holding(run, &[&sha, &tip])?;
+            let yes = is_ancestor(copy.git(), OsStr::new(&sha), OsStr::new(&tip))?;
             obs.contains.insert((branch, sha), yes);
         }
         Need::MergeBase(a, b) => {
-            let base = merge_base(&run.git()?, &a.to_os()?, &b.to_os()?)?;
+            let (x, y) = (recorded(st, &a)?, recorded(st, &b)?);
+            let copy = holding(run, &[&x, &y])?;
+            let base = merge_base(copy.git(), OsStr::new(&x), OsStr::new(&y))?;
             obs.merge_bases.insert((a, b), base);
         }
         Need::Tip(branch) => {
@@ -168,7 +201,9 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
             obs.base_guards.insert(id, found);
         }
         Need::Ancestor(name, sha) => {
-            let yes = is_ancestor(&run.git()?, &name.to_os()?, OsStr::new(&sha))?;
+            let from = recorded(st, &name)?;
+            let copy = holding(run, &[&from, &sha])?;
+            let yes = is_ancestor(copy.git(), OsStr::new(&from), OsStr::new(&sha))?;
             obs.ancestors.insert((name, sha), yes);
         }
         Need::RefSha(name) => {
@@ -177,6 +212,72 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The commit `name` stands for (C5): a commit ID is itself; the run branch is the last commit
+/// the run accepted, else its base; a card's branch is the tip the run recorded for the card.
+/// Only a name the run recorded no commit for is read from its ref.
+fn recorded(st: &RunState, name: &PyStr) -> Result<String> {
+    let run = st.run;
+    if is_commit_id(name.as_wtf8()) {
+        return Ok(name.lossy().into_owned());
+    }
+    if *name == run.run_ref() || *name == run.branch {
+        let accepted = st.log.events.iter().rev().find_map(|e| match e {
+            Event::Accepted(a) => a.sha.clone().filter(|s| !s.is_empty()),
+            _ => None,
+        });
+        return Ok(accepted.unwrap_or_else(|| run.base_sha.clone()));
+    }
+    for c in st.cards.values() {
+        let branch = card_branch(run, c);
+        if (*name == branch || *name == heads(&branch))
+            && let Some(tip) = c.tip.as_ref().filter(|t| !t.is_empty())
+        {
+            return Ok(tip.clone());
+        }
+    }
+    let full = if name.starts_with("refs/") {
+        name.to_os()?
+    } else {
+        branch_ref(name)?
+    };
+    head(&run.git()?, &full)
+}
+
+/// A full object ID: 40 or 64 lowercase hex digits.
+fn is_commit_id(text: &[u8]) -> bool {
+    matches!(text.len(), 40 | 64) && text.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The run's copy, once it holds each of `commits` (C32): one it doesn't hold yet is taken
+/// from the shared store first. A commit that can't be taken whole is `OBJECTS_CHANGED`; a run
+/// with no copy fails with `COPY_MISSING`, never falling back to the shared store.
+pub(super) fn holding<S: AsRef<str>>(run: &Run, commits: &[S]) -> Result<Copy> {
+    let copy = run.copy()?;
+    for sha in commits {
+        if !copy.has(sha.as_ref()) {
+            copy.take(sha.as_ref())?;
+        }
+    }
+    Ok(copy)
+}
+
+/// The commits a check's brief names, taken before it is dispatched (C32): both ends of its
+/// `diff_range`, and a verify's `tip`.
+pub(super) fn checked_commits(extra: &PyMap<Option<PyStr>>) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["diff_range", "tip"] {
+        let Some(Some(value)) = extra.get(&PyStr::from(key)) else {
+            continue;
+        };
+        for part in value.lossy().split("..") {
+            if is_commit_id(part.as_bytes()) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Carries out one decision; the action to return, if it yields one.
@@ -435,6 +536,10 @@ pub(super) struct NewDispatch<'a> {
 fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
     let run = st.run;
     let c = st.cards.get(&r.card).ok_or_else(|| key_error(r.card))?;
+    if CHECK_KINDS.contains(&r.kind.as_str()) {
+        // A card's tip is taken before its review (C32).
+        holding(run, &checked_commits(&r.extra))?;
+    }
     let mut full = PyMap(vec![
         (PyStr::from("base"), Some(PyStr::from(r.base.as_str()))),
         (
@@ -613,6 +718,8 @@ fn accept(run: &Run, card: u32, target: Option<String>) -> Result<()> {
     let cards = log.cards(&run.numbers());
     // `fold_cards(events, ctx.numbers)[card]`.
     cards.get(&card).ok_or_else(|| key_error(card))?;
+    // The commit the acceptance records is taken first (C32).
+    holding(run, &[&target])?;
     let git = run.git()?;
     let intent = Event::AcceptStarted(events::AcceptStarted {
         card: Some(CardRef::Number(card.into())),
@@ -641,6 +748,10 @@ fn accepted(card: u32, target: &str) -> Event {
 /// Completes an acceptance whose intent is recorded (`_finish_accept`). Idempotent: a run
 /// branch that already contains the target is left where it is.
 pub(super) fn finish_accept(run: &Run, card: u32, target: Option<String>) -> Result<()> {
+    if let Some(target) = &target {
+        // The commit the acceptance records is taken first (C32).
+        holding(run, &[target])?;
+    }
     let target = target.unwrap_or_else(|| "None".to_string());
     let git = run.git()?;
     two_phase_resume(
@@ -662,7 +773,8 @@ fn write_diff_check(st: &RunState, check: &DiffCheck) -> Result<Action> {
     std::fs::create_dir_all(folder).map_err(|e| Error::io(folder, e))?;
     let mut data = Vec::new();
     if let (false, Some(pre), Some(tip)) = (check.changed.is_empty(), &check.pre, &check.tip) {
-        data = diff_text(&run.git()?, pre, tip)?;
+        let copy = holding(run, &[pre, tip])?;
+        data = diff_text(copy.git(), pre, tip)?;
     }
     if !data.is_empty() {
         data.push(b'\n');
