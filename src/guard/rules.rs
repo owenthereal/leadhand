@@ -1116,9 +1116,93 @@ fn on_another_road(roads: &[PathBuf], denied: &Place, target: &Place) -> Result<
     Ok(false)
 }
 
+/// The most mount points the guard goes up through, from one to the root.
+#[cfg(any(target_os = "macos", test))]
+const NESTED: usize = 32;
+
+/// `mounts`, and after each the mount points above it: the place where the file system is
+/// mounted that holds the folder the mount point stands in, the place where the one is
+/// mounted that holds that place's folder, and so on up to the root. The root stands in no
+/// folder, and is left out. `held_at` says where the file system that holds a folder is
+/// mounted.
+///
+/// A way up that goes through more than `NESTED` mount points is an error: the guard can't
+/// tell that it ends.
+#[cfg(any(target_os = "macos", test))]
+fn mount_points_above(
+    mounts: &[PathBuf],
+    held_at: impl Fn(&Path) -> Result<Vec<PathBuf>, String>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    // Those still to go up from, the next one last.
+    let mut waiting: Vec<PathBuf> = mounts.iter().rev().cloned().collect();
+    while let Some(at) = waiting.pop() {
+        // The root: the way up ends.
+        let Some(holder) = at.parent() else {
+            continue;
+        };
+        if found.len() == NESTED {
+            return Err(format!(
+                "the way up from its mount point to the root goes through more than {NESTED} \
+                 mount points"
+            ));
+        }
+        waiting.extend(held_at(holder)?);
+        found.push(at);
+    }
+    Ok(found)
+}
+
+/// The search's root at `target` is above one of `mounts`, the mount points of the file
+/// system that holds a denied path, or above a mount point above one of them, by a road
+/// that is on no chain of that mount point's own (ruling S1-R86).
+///
+/// A mount point stands in a folder, and every other road to that folder is one to the
+/// mount point, with the mount point's name below it. `/Volumes` is a folder of macOS's
+/// data volume, so a volume mounted at `/Volumes/disk` is found at
+/// `/System/Volumes/Data/Volumes/disk` too. A road counts where it is found and leads to
+/// the same folder as the mount point's own path, by identity. A walk down that reaches a
+/// mount point above the denied path's own goes on down to that one, so every mount point
+/// on the way up to the root is asked the same.
+///
+/// A mount point or a road the guard can't place is an error, and so is a way up that
+/// doesn't end: the caller refuses the search.
+#[cfg(target_os = "macos")]
+fn above_a_mount_point_by_another_road(mounts: &[PathBuf], target: &Place) -> Result<bool, String> {
+    let placed = |at: &PathBuf| match place(at) {
+        Ok(there) if there.missing.is_empty() => Ok(there),
+        Ok(_) => Err("a mount point on the way up from it isn't found".to_string()),
+        Err(why) => Err(format!(
+            "a mount point on the way up from it can't be placed: {why}"
+        )),
+    };
+    // A mount point's path with no link on it: its last folder is the one it stands in.
+    let real = |at: &PathBuf| placed(at).map(|there| there.real);
+    let of_folder = |why: String| format!("of the folder a mount point stands in, {why}");
+    let mounts = mounts.iter().map(real).collect::<Result<Vec<_>, _>>()?;
+    let held_at = |folder: &Path| -> Result<Vec<PathBuf>, String> {
+        let said = mount_points(folder).map_err(of_folder)?;
+        said.iter().map(real).collect()
+    };
+    for at in mount_points_above(&mounts, held_at)? {
+        let (Some(holder), Some(name)) = (at.parent(), at.file_name()) else {
+            return Err("a mount point on the way up from it has no name".to_string());
+        };
+        let roads: Vec<PathBuf> = other_roads(holder)
+            .map_err(of_folder)?
+            .iter()
+            .map(|road| road.join(name))
+            .collect();
+        if on_another_road(&roads, &placed(&at)?, target)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A worker's Read, Grep or Glob (spec 1.4, C29): nowhere the session's settings deny
 /// reading, and nowhere in `/dev` or `/proc`. Nor does a Grep or Glob start where a second
-/// road may lead to a path the settings deny reading (rulings S1-R82 and S1-R83).
+/// road may lead to a path the settings deny reading (rulings S1-R82, S1-R83 and S1-R86).
 fn worker_read(
     input: &Map<String, Value>,
     tool: FileTool,
@@ -1220,6 +1304,19 @@ fn readable(
             return Err(
                 "the file system of a path the session's settings deny reading is mounted at \
                  its path or below it, so another road than that path's own may lead to it"
+                    .to_string(),
+            );
+        }
+        // The folder a mount point stands in may have another road to it, and that road
+        // leads on to the mount point, by folders that are on no chain of the mount point's
+        // own (ruling S1-R86): a search from one of those is refused too. Linux lists every
+        // place where a file system shows, so there the list has said it already.
+        #[cfg(target_os = "macos")]
+        if above_a_mount_point_by_another_road(&mounts, &target).map_err(unknown)? {
+            return Err(
+                "the file system of a path the session's settings deny reading is mounted \
+                 below its path by another road than its mount point's own, so the search \
+                 would go down into it"
                     .to_string(),
             );
         }
@@ -4068,6 +4165,300 @@ mod tests {
         }
         let what = format!("a Read of /usr, with {denied} denied");
         passes(read("/usr", &facts), &what);
+    }
+
+    // ---- Another road to a mount point (ruling S1-R86) ----
+
+    /// A file system is mounted in a folder, and that folder is held by a file system
+    /// mounted in a folder too. The way up goes through each of those places and ends
+    /// below the root.
+    #[test]
+    fn the_mount_points_above_a_mount_point_are_found_up_to_the_root() {
+        // Made up: a volume is mounted in a folder of a disk, which is mounted in
+        // `/Volumes`, a folder of the data volume, which is mounted in a folder of the
+        // volume at the root.
+        let held_at = |folder: &Path| -> Result<Vec<PathBuf>, String> {
+            let at = match folder.to_str().unwrap() {
+                "/Volumes/disk/mnt" => "/Volumes/disk",
+                "/Volumes" => DATA,
+                "/System/Volumes" | "/srv" => "/",
+                "/Volumes/gone" => return Err("made up: the system doesn't say".to_string()),
+                other => panic!("asked where the file system of {other} is mounted"),
+            };
+            Ok(vec![PathBuf::from(at)])
+        };
+        let above = |mounts: &[&str]| {
+            let mounts: Vec<PathBuf> = mounts.iter().map(PathBuf::from).collect();
+            mount_points_above(&mounts, held_at)
+        };
+        let are = |mounts: &[&str]| Ok(mounts.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(
+            above(&["/Volumes/disk/mnt/inner"]),
+            are(&["/Volumes/disk/mnt/inner", "/Volumes/disk", DATA])
+        );
+        assert_eq!(above(&["/Volumes/disk"]), are(&["/Volumes/disk", DATA]));
+        assert_eq!(above(&[DATA]), are(&[DATA]));
+        // Each of several, with what is above it.
+        assert_eq!(
+            above(&["/srv/copy", "/Volumes/disk"]),
+            are(&["/srv/copy", "/Volumes/disk", DATA])
+        );
+        // Where the system doesn't say what holds a folder, nothing is found.
+        assert!(above(&["/Volumes/gone/x"]).is_err(), "/Volumes/gone/x");
+        assert!(
+            above(&["/Volumes/disk", "/Volumes/gone/x"]).is_err(),
+            "/Volumes/gone/x after another"
+        );
+        // The root stands in no folder: nothing is above it, and it is left out.
+        assert_eq!(above(&["/"]), are(&[]));
+        assert_eq!(above(&[]), are(&[]));
+    }
+
+    /// The way up from a mount point ends at the root. One that doesn't end, or goes
+    /// through more mount points than `NESTED`, is an error, and the caller refuses the
+    /// search.
+    #[test]
+    fn a_way_up_through_mount_points_that_does_not_end_is_an_error() {
+        let start = [PathBuf::from("/a/x")];
+        // Made up: two file systems, each mounted in a folder of the other.
+        let ring = |folder: &Path| -> Result<Vec<PathBuf>, String> {
+            let at = if folder == Path::new("/a") {
+                "/b/y"
+            } else {
+                "/a/x"
+            };
+            Ok(vec![PathBuf::from(at)])
+        };
+        assert!(mount_points_above(&start, ring).is_err(), "a ring");
+        // One mounted in a folder of its own.
+        let own = |_: &Path| -> Result<Vec<PathBuf>, String> { Ok(vec![PathBuf::from("/a/x")]) };
+        assert!(mount_points_above(&start, own).is_err(), "its own folder");
+        // A straight way up, each folder the mount point of the file system that holds it:
+        // `NESTED` mount points are gone through, and one more is not.
+        let deep = |depth: usize| {
+            let at = PathBuf::from(format!("/{}", vec!["m"; depth].join("/")));
+            mount_points_above(&[at], |folder| Ok(vec![folder.to_path_buf()]))
+        };
+        assert_eq!(deep(NESTED).map(|found| found.len()), Ok(NESTED));
+        assert!(deep(NESTED + 1).is_err(), "one more than the most");
+    }
+
+    const NO_VOLUME: &str = "skipped: no volume is mounted in /Volumes that is found below \
+                             /System/Volumes/Data/Volumes too";
+
+    /// The mount point of a volume macOS has mounted in `/Volumes`, where that folder is
+    /// found below the data volume too, by identity, and holds nothing by the made-up name.
+    /// The names in `/Volumes` are listed to find one, and each is asked for the made-up
+    /// name; no folder of a volume is read.
+    fn a_volume_in_volumes() -> Option<String> {
+        let id = |path: &str| fs::symlink_metadata(path).ok().map(|found| id_of(&found));
+        let (around, _) = id("/Volumes")?;
+        let mut names: Vec<String> = fs::read_dir("/Volumes")
+            .ok()?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        let mut volumes = names.into_iter().map(|name| format!("/Volumes/{name}"));
+        volumes.find(|at| {
+            let here = id(at);
+            let nothing = fs::symlink_metadata(format!("{at}/{MADE_UP}"));
+            // On another device than the folder it stands in: a mount point.
+            here.is_some_and(|(device, _)| device != around)
+                && id(&format!("{DATA}{at}")) == here
+                && nothing.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        })
+    }
+
+    /// With the mount points of a denied path's file system known, a search's root has a
+    /// second road to one when the folder the mount point stands in has another road, and
+    /// the root is on the chain of that road with the mount point's name below it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_root_on_another_road_to_a_mount_point_has_a_second_road() {
+        let w = World::new();
+        let Some(t) = on_the_data_volume(&w) else {
+            eprintln!("{NOT_ON_DATA}");
+            return;
+        };
+        let root =
+            |path: &str| place(Path::new(path)).unwrap_or_else(|why| panic!("{path}: {why}"));
+        // Say a file system is mounted over `run`. The temp folder is on the data volume, so
+        // it is found below that volume's mount point too, and `run` in it.
+        let mounts = [PathBuf::from(format!("{t}/run"))];
+        let from = |path: &str| above_a_mount_point_by_another_road(&mounts, &root(path));
+        let by_data = format!("{DATA}{t}");
+        for path in [DATA, "/System/Volumes", "/System", by_data.as_str()] {
+            assert_eq!(from(path), Ok(true), "{path}");
+        }
+        // The root is beside that road, or below the mount point by it: no second road.
+        let below = format!("{by_data}/run/guard");
+        let beside = format!("{by_data}/ws");
+        for path in [
+            "/usr",
+            "/System/Library",
+            "/System/Volumes/Preboot",
+            "/System/Volumes/Data/usr",
+            w.at("ws").as_str(),
+            w.at("outside").as_str(),
+            w.at("run/guard").as_str(),
+            below.as_str(),
+            beside.as_str(),
+        ] {
+            assert_eq!(from(path), Ok(false), "{path}");
+        }
+        // A mount point that isn't where the system says, and one the guard can't place,
+        // tell it nothing: refused.
+        let ws = root(&w.at("ws"));
+        for unplaced in [
+            format!("{t}/nowhere"),
+            format!("{t}/run/gone/below"),
+            format!("{t}/ws/loop/x"),
+            "run".to_string(),
+        ] {
+            let mounts = [PathBuf::from(format!("{t}/run")), PathBuf::from(&unplaced)];
+            let got = above_a_mount_point_by_another_road(&mounts, &ws);
+            assert!(got.is_err(), "{unplaced} is a mount point");
+        }
+        // The data volume's own mount point stands in a folder of the volume at the root,
+        // which has one road. The root stands in no folder. And with no mount point there
+        // is no road.
+        for path in ["/System", "/System/Volumes", "/usr"] {
+            for mounts in [&[DATA][..], &["/"], &[]] {
+                let mounts: Vec<PathBuf> = mounts.iter().map(PathBuf::from).collect();
+                let got = above_a_mount_point_by_another_road(&mounts, &root(path));
+                assert_eq!(got, Ok(false), "{path}, with {mounts:?} the mount points");
+            }
+        }
+        // A volume macOS has mounted in `/Volumes`, a folder of the data volume.
+        let Some(volume) = a_volume_in_volumes() else {
+            eprintln!("{NO_VOLUME}");
+            return;
+        };
+        let mounts = [PathBuf::from(&volume)];
+        let from = |path: &str| above_a_mount_point_by_another_road(&mounts, &root(path));
+        for path in [DATA, "/System/Volumes", "/System"] {
+            assert_eq!(
+                from(path),
+                Ok(true),
+                "{path}, with {volume} the mount point"
+            );
+        }
+        for path in [
+            "/usr",
+            "/Library",
+            "/System/Library",
+            "/System/Volumes/Preboot",
+        ] {
+            assert_eq!(
+                from(path),
+                Ok(false),
+                "{path}, with {volume} the mount point"
+            );
+        }
+    }
+
+    /// A refusal of a search whose root is above the place a denied path's file system is
+    /// mounted, by another road than that place's own.
+    #[track_caller]
+    fn refused_above_a_mount(got: Decision, what: &str) {
+        match got {
+            Decision::Deny(refusal) if refusal.rule == "worker.read.denied" => {
+                assert!(
+                    refusal
+                        .reason
+                        .contains("is mounted below its path by another road"),
+                    "{what}: the reason is another: {}",
+                    refusal.reason
+                );
+            }
+            other => panic!("{what}: want worker.read.denied, got {other:?}"),
+        }
+    }
+
+    /// `/Volumes` is a folder of the data volume, so a volume mounted in it is found below
+    /// the data volume's mount point too. A search from that mount point, or from above it,
+    /// reaches a denied path on such a volume by a road that is on no chain of the path,
+    /// nor of the place its volume is mounted.
+    #[test]
+    fn a_search_from_above_a_denied_folder_on_a_volume_in_volumes_is_refused() {
+        let Some(volume) = a_volume_in_volumes() else {
+            eprintln!("{NO_VOLUME}");
+            return;
+        };
+        for down in [MADE_UP.to_string(), format!("{MADE_UP}/guard")] {
+            let denied = format!("{volume}/{down}");
+            let facts = denying(&[denied.as_str()]);
+            for root in [DATA, "/System/Volumes", "/System"] {
+                let what = format!("{root}, with {denied} denied");
+                refused_above_a_mount(searched(root, &facts), &what);
+                refused_above_a_mount(searched_for(root, "**", &facts), &what);
+            }
+        }
+    }
+
+    /// Pins, not tests that failed first: with a path on a volume in `/Volumes` denied, a
+    /// search beside every road to that volume passes as it did, on the system volume and
+    /// on the data volume, and so does a Read of a folder above the volume by its other
+    /// road: a Read is no search.
+    #[test]
+    fn a_search_beside_the_roads_to_a_volume_in_volumes_passes_as_it_did() {
+        let Some(volume) = a_volume_in_volumes() else {
+            eprintln!("{NO_VOLUME}");
+            return;
+        };
+        for down in [MADE_UP.to_string(), format!("{MADE_UP}/guard")] {
+            let denied = format!("{volume}/{down}");
+            let facts = denying(&[denied.as_str()]);
+            for root in [
+                "/usr",
+                "/usr/share",
+                "/Library",
+                "/System/Library",
+                "/System/Library/Frameworks",
+                "/System/Applications",
+                "/System/Volumes/Preboot",
+                "/System/Volumes/Data/usr/share",
+                "/System/Volumes/Data/Library",
+            ] {
+                let what = format!("{root}, with {denied} denied");
+                passes(searched(root, &facts), &what);
+                passes(searched_for(root, "**", &facts), &what);
+            }
+            for path in [DATA, "/System/Volumes", "/System"] {
+                let what = format!("a Read of {path}, with {denied} denied");
+                passes(read(path, &facts), &what);
+            }
+        }
+    }
+
+    /// Pins, not tests that failed first: a folder of `/System` beside the place the data
+    /// volume is mounted is searched as it was, with something denied in the temp folder,
+    /// on the system volume or on a volume in `/Volumes`.
+    #[test]
+    fn a_search_of_a_folder_of_system_beside_its_volumes_passes_as_it_did() {
+        if !Path::new("/System/Library").is_dir() {
+            eprintln!("skipped: this system has no /System/Library");
+            return;
+        }
+        let w = World::new();
+        let on_system = format!("/usr/bin/{MADE_UP}");
+        let mut denials = vec![w.facts.clone(), denying(&[on_system.as_str()])];
+        match a_volume_in_volumes() {
+            Some(volume) => denials.push(denying(&[format!("{volume}/{MADE_UP}").as_str()])),
+            None => eprintln!("{NO_VOLUME}"),
+        }
+        for facts in &denials {
+            for root in [
+                "/System/Library",
+                "/system/library",
+                "/System/Library/Frameworks",
+                "/System/Applications",
+                "/System/leadhand-test-no-such-folder",
+            ] {
+                let what = format!("{root}, with {:?} denied", facts.deny_read);
+                passes(searched(root, facts), &what);
+            }
+        }
     }
 
     // ---- The supervisor (spec 1.5) ----
