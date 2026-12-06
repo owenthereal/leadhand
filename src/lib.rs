@@ -12,6 +12,7 @@ pub mod display;
 pub mod engine;
 pub mod error;
 pub mod git;
+pub mod guard;
 pub mod launch;
 mod paths;
 pub mod procs;
