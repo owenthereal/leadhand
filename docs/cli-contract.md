@@ -231,7 +231,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `run.lock` | `run` | A lock file, held by the launcher for its own life (see "Locks"). |
 | `holder.json` | `run` | JSON: `run_id`, `launcher_pid`, `launcher_start`, `supervisor_pid`, `supervisor_start`, `started_at`, `launch` (the launch's nonce: 32 hex digits, new at each launch), and `plugin_dir` when given. The two `*_start` fields use the process start-time format; `supervisor_start` is never null. |
 | `pause`, `cancel` | `pause`, `cancel` | Flag files, JSON `{requested_at, by_pid}`. Their existence is the request. |
-| `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. Run-level dispatches use `cards/run/<dispatch id>/`. |
+| `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. `fix.diff` is Git's diff of the fix's two commits read from leadhand's copy of the run's commits, with no attributes, so a `.gitattributes` in a worker's commit (`-diff`, `binary`, a diff driver) never shortens it. Run-level dispatches use `cards/run/<dispatch id>/`. |
 | `workers/<dispatch id>/` | `dispatch` and the runner | The Codex worker folder. See item 5. |
 
 `config.json` keys, values and types (S1-R8):

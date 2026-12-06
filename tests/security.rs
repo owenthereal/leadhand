@@ -1849,7 +1849,8 @@ macro_rules! assert_every_smudge_skipped {
 
 /// H3: a worker's .gitattributes and .lfsconfig never make leadhand's own Git calls fetch LFS
 /// objects (a smudge POSTs to the URL in .lfsconfig, outside every sandbox), while the
-/// operator's LFS clean filter keeps working (no LFS file reads as modified).
+/// operator's LFS clean filter keeps working (no LFS file reads as modified). Nor does an
+/// attribute in a worker's commit shorten the diff leadhand gives the supervisor to check.
 ///
 /// The operator's global configuration (GIT_CONFIG_GLOBAL, as `git lfs install` writes it)
 /// reaches only the binary; the harness's own Git calls and the fake workers' commits shut it
@@ -2059,6 +2060,57 @@ mod h3_filter_drivers {
         assert_eq!(trailer, "c1-a1-implement-1");
         assert_no_fetch!(lfs);
         assert_every_smudge_skipped!(lfs);
+    }
+
+    /// A test-only fix to a file that a .gitattributes in the card's commits marks `-diff`
+    /// still gets a fix.diff holding that file's changed lines: Git that read the commits' own
+    /// attributes would show only "Binary files ... differ" (S1-R76). The attribute is plain
+    /// text; no driver is named.
+    #[test]
+    fn test_a_diff_attribute_in_a_workers_commit_leaves_the_fix_diff_whole() {
+        const TEST_FILE: &str = "tests/test_widget.py";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [files(&[
+                ("src/widget.py", "W = 1\n"),
+                (TEST_FILE, "assert True\n"),
+                (".gitattributes", "tests/test_widget.py -diff\n"),
+            ])],
+        );
+        w.script(
+            1,
+            "review",
+            [Step {
+                verdict: Some("defects".into()),
+                findings: Some(common::str_vec(&[
+                    "[medium] tests/test_widget.py — weak — assert more",
+                ])),
+                ..Step::default()
+            }],
+        );
+        w.script(1, "fix", [files(&[(TEST_FILE, "assert more\n")])]);
+        let mut a = w.next();
+        for _ in 0..30 {
+            if a["action"] == "check_diff" {
+                break;
+            }
+            w.act(&a);
+            a = w.next();
+        }
+        assert_eq!(a["action"], "check_diff", "{a}");
+        assert_eq!(common::strs(&a["paths"]), [TEST_FILE], "{a}");
+        let pre = text(&one(w.events("fix_round"))["pre_tip"]).to_string();
+        let tip = run_git(&w.repo, &["rev-parse", "refs/heads/leadhand/demo--card-1"]);
+        // Control: Git in the card's checkout, which reads the commits' .gitattributes, shows
+        // no line of the file.
+        let shown = run_git(&w.workspace(), &["diff", &pre, &tip, "--"]);
+        assert!(shown.contains("Binary files"), "{shown}");
+        assert!(!shown.contains("+assert more"), "{shown}");
+        let diff = read_text(&os_path(&a["diff"]));
+        assert!(diff.contains("\n-assert True\n+assert more\n"), "{diff}");
     }
 }
 
