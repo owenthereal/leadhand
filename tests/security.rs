@@ -41,8 +41,8 @@ use std::time::{Duration, SystemTime};
 
 use common::dispatch_world::{Req, WAIT, World, alive, at, os_refs, wait_for_with};
 use common::engine::{
-    CODEX_CARD, base_wt, codex_world, drive_until_refused, files, gate_names, gated, marker,
-    tampering, write_script,
+    CODEX_CARD, NOTE, base_wt, codex_world, drive_until_refused, files, gate_names, gated, marker,
+    parked_world, tampering, unpark, write_script,
 };
 use common::git::{commit, make_repo, make_repo_named, run_git, write};
 use common::json::{self, Json};
@@ -612,6 +612,74 @@ mod r5_replacement_refs {
         assert!(true_diff.contains("+assert more"), "{true_diff}");
         assert_eq!(read_text(&os_path(&a["diff"])), format!("{true_diff}\n"));
     }
+
+    /// Card 1 waits, parked, while card 2 is accepted. When card 1 reaches its acceptance,
+    /// `refs/replace/<card 1's tip>` names a commit with card 1's tree and the run tip as its
+    /// parent, so Git that honours it reads card 1 as already holding card 2. leadhand reads
+    /// the ancestry from its copy, which has no replacement refs: card 1 is integrated first,
+    /// never accepted as it stands. (`GIT_NO_REPLACE_OBJECTS` pins this too: a mutant that
+    /// drops it from leadhand's Git environment fails this test only while the ancestry is
+    /// read from the shared store.)
+    #[test]
+    fn test_ancestry_is_read_from_the_copy() {
+        let mut w = parked_world();
+        let run_tip = w.branch_tip("leadhand/demo");
+        unpark(&w, 1, NOTE);
+        act_through(&mut w, "review");
+        let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
+        let tree = format!("{tip}^{{tree}}");
+        let other = run_git(
+            &w.repo,
+            &["commit-tree", "-p", &run_tip, "-m", "a replacement", &tree],
+        );
+        run_git(&w.repo, &["replace", &tip, &other]);
+        // Git that honours the replacement reads the run tip in card 1's history.
+        assert_eq!(run_git(&w.repo, &["merge-base", &run_tip, &tip]), run_tip);
+        let r = w.engine_cli(&os_args!["next", run_dir(&w)]);
+        let card_1 = |kind: &str| -> Vec<Json> {
+            w.events(kind)
+                .into_iter()
+                .filter(|e| e["card"] == 1)
+                .collect()
+        };
+        assert_eq!(card_1("accepted"), Vec::<Json>::new(), "{r}");
+        let intent = one(card_1("integration_started"));
+        assert_eq!(intent["onto"], run_tip.as_str(), "{r}");
+        assert_eq!(intent["tip"], tip.as_str(), "{r}");
+    }
+
+    /// A low-risk card under `card_review = "by-risk"` is accepted at the tip recorded for its
+    /// implementer. Once that tip is recorded, the card branch's ref is moved, outside any
+    /// dispatch, to a commit of unrelated history: leadhand still accepts the recorded tip,
+    /// integrates nothing, and the run branch's diff is that tip's.
+    #[test]
+    fn test_moving_a_branch_ref_after_its_tip_is_recorded_changes_no_diff() {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1)],
+            Options {
+                config: "[run]\ncard_review = \"by-risk\"\n",
+                ..Options::default()
+            },
+        );
+        w.start();
+        w.script(1, "implement", [files(&[("src/widget.py", "W = 1\n")])]);
+        act_through(&mut w, "implement");
+        let tip = text(&one(w.events("result_recorded"))["tip"]).to_string();
+        assert_eq!(run_git(&w.repo, &["rev-parse", CARD_BRANCH]), tip);
+        let outside = make_repo_named(&w.tmp, "outside repo", "main");
+        commit(&outside, &[("src/evil.py", "EVIL = 1\n")], "outside work");
+        let moved = run_git(&outside, &["rev-parse", "HEAD"]);
+        let from = outside.to_str().unwrap();
+        run_git(&w.repo, &["fetch", "--quiet", "--no-tags", from, "HEAD"]);
+        run_git(&w.repo, &["update-ref", CARD_BRANCH, &moved]);
+        let r = w.engine_cli(&os_args!["next", run_dir(&w)]);
+        assert_eq!(w.events("integration_started"), Vec::<Json>::new(), "{r}");
+        assert_eq!(one(w.events("accepted"))["sha"], tip.as_str(), "{r}");
+        assert_eq!(w.branch_tip("leadhand/demo"), tip);
+        let diff = ["diff", "--name-only", &w.base, "refs/heads/leadhand/demo"];
+        assert_eq!(run_git(&w.repo, &diff), "src/widget.py");
+        assert_eq!(r.code, 0, "{r}");
+    }
 }
 
 /// R13: leadhand's own copy of the history a run trusts (`<common>/leadhand/<run id>`) holds
@@ -671,6 +739,102 @@ mod r13_copy {
         assert_eq!(left, Vec::<PathBuf>::new());
         let listed = run_git(&w.repo, &["worktree", "list", "--porcelain"]);
         assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    }
+
+    /// Acts on every action up to and including the card's first `kind` dispatch.
+    #[track_caller]
+    fn drive_through(w: &mut FakeSupervisor, kind: &str) {
+        for _ in 0..30 {
+            let a = w.next();
+            w.act(&a);
+            if a.get("kind").is_some_and(|k| k == kind) {
+                return;
+            }
+        }
+        panic!("no {kind} dispatch");
+    }
+
+    /// Card 1's implementer commits a file whose blob, in the shared store, then holds another
+    /// blob's bytes: the card's tip is never taken for its review, no review is dispatched,
+    /// and the run ends `failed` with that reason.
+    #[test]
+    fn test_a_card_tip_whose_blob_does_not_match_its_id_is_never_taken_and_the_run_fails() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [files(&[("src/widget.py", "W = 1\n")])]);
+        drive_through(&mut w, "implement");
+        let tip = run_git(&w.repo, &["rev-parse", "refs/heads/leadhand/demo--card-1"]);
+        let blob = run_git(&w.repo, &["rev-parse", &format!("{tip}:src/widget.py")]);
+        let elsewhere = w.tmp.join("other blob.txt");
+        fs::write(&elsewhere, "W = 2\n").unwrap();
+        let other = run_git(&w.repo, &["hash-object", "-w", elsewhere.to_str().unwrap()]);
+        let file = loose(&w.repo, &blob);
+        fs::remove_file(&file).unwrap();
+        fs::copy(loose(&w.repo, &other), &file).unwrap();
+        let a = w.next();
+        assert_eq!(a["action"], "done", "{a}");
+        assert_eq!(a["outcome"], "failed", "{a}");
+        assert_eq!(common::strs(&a["reasons"]), [OBJECTS_CHANGED], "{a}");
+        let kinds: Vec<String> = w
+            .events("dispatch_requested")
+            .iter()
+            .map(|e| text(&e["dispatch_kind"]).to_string())
+            .collect();
+        assert_eq!(kinds, ["implement"]);
+        assert!(!copy_of(&w).exists());
+    }
+
+    /// Card 1's tip is taken into the copy for its review; then, once its fix is recorded,
+    /// the shared store's file for that tip's tree is overwritten with the base's tree. The
+    /// fix only touched a test, and leadhand reads that from the copy: the diff check, with
+    /// the true fix diff, not a re-review of a production change that isn't there.
+    #[test]
+    fn test_an_object_swapped_between_a_check_and_a_read_changes_nothing() {
+        const TEST_FILE: &str = "tests/test_widget.py";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [files(&[
+                ("src/widget.py", "W = 1\n"),
+                (TEST_FILE, "assert True\n"),
+            ])],
+        );
+        w.script(
+            1,
+            "review",
+            [Step {
+                verdict: Some("defects".into()),
+                findings: Some(common::str_vec(&[
+                    "[medium] tests/test_widget.py — weak — assert more",
+                ])),
+                ..Step::default()
+            }],
+        );
+        w.script(1, "fix", [files(&[(TEST_FILE, "assert more\n")])]);
+        drive_through(&mut w, "fix");
+        let pre = text(&one(w.events("fix_round"))["pre_tip"]).to_string();
+        let tip = run_git(&w.repo, &["rev-parse", "refs/heads/leadhand/demo--card-1"]);
+        let true_diff = run_git(
+            &w.repo,
+            &["diff", "--no-ext-diff", "--no-color", &pre, &tip, "--"],
+        );
+        let tree = run_git(&w.repo, &["rev-parse", &format!("{pre}^{{tree}}")]);
+        let base_tree = run_git(&w.repo, &["rev-parse", &format!("{}^{{tree}}", w.base)]);
+        let file = loose(&w.repo, &tree);
+        fs::remove_file(&file).unwrap();
+        fs::copy(loose(&w.repo, &base_tree), &file).unwrap();
+        // The shared store now reads the production file as the fix's too.
+        assert_eq!(
+            run_git(&w.repo, &["diff", "--name-only", &pre, &tip]),
+            format!("src/widget.py\n{TEST_FILE}")
+        );
+        let a = w.next();
+        assert_eq!(a["action"], "check_diff", "{a}");
+        assert_eq!(common::strs(&a["paths"]), [TEST_FILE], "{a}");
+        assert!(true_diff.contains("+assert more"), "{true_diff}");
+        assert_eq!(read_text(&os_path(&a["diff"])), format!("{true_diff}\n"));
     }
 
     /// `refs/replace/<base>` in the shared store at `start`: the copy holds the true base, and
