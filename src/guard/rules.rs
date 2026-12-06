@@ -201,10 +201,9 @@ fn plain_words(command: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// The words of `command` when it is one plain call of the CLI at `cli` that carries no
-/// token.
-fn cli_call(command: &str, cli: &str) -> Result<Vec<String>, String> {
-    let argv = plain_words(command)?;
+/// `argv`, the words of the plain command `command`, when they call the CLI at `cli` and
+/// carry no token.
+fn cli_call(command: &str, argv: Vec<String>, cli: &str) -> Result<Vec<String>, String> {
     if argv.first().map(String::as_str) != Some(cli) {
         return Err("its first word isn't leadhand's CLI".to_string());
     }
@@ -229,7 +228,7 @@ fn worker_bash(
     let issued = facts.issued.codex_lines.iter().any(|line| line == command);
     if agent == Agent::Codex
         && issued
-        && let Ok(argv) = cli_call(command, cli)
+        && let Ok(argv) = plain_words(command).and_then(|argv| cli_call(command, argv, cli))
     {
         return Ok(Decision::Approve { argv });
     }
@@ -714,14 +713,243 @@ fn stays(pattern: &str) -> bool {
 
 // ---- The supervisor (spec 1.5) ----
 
-fn supervisor(input: &HookInput, _facts: &Facts) -> Result<Decision, Refusal> {
-    Err(deny(
-        rule::SUPERVISOR_TOOL,
-        format!(
-            "the guard has no rule yet for the supervisor's {:?}",
-            input.tool
+/// The supervisor has the tools the run skill uses, each for what the run skill does with
+/// it.
+fn supervisor(input: &HookInput, facts: &Facts) -> Result<Decision, Refusal> {
+    let tool = input.tool.as_str();
+    let input = &input.input;
+    let checked = |rule: &'static str, found: Result<(), String>| match found {
+        Ok(()) => Ok(Decision::Pass),
+        Err(why) => Err(deny(rule, why)),
+    };
+    match tool {
+        "Bash" => supervisor_bash(input, facts),
+        "Agent" => checked(
+            rule::SUPERVISOR_AGENT,
+            issued_dispatch(input, &facts.issued.dispatches),
         ),
-    ))
+        "SendMessage" => checked(
+            rule::SUPERVISOR_SEND,
+            issued_resume(input, &facts.issued.resumes),
+        ),
+        "Write" => checked(rule::SUPERVISOR_WRITE, reply_file(input, facts)),
+        "Skill" => checked(rule::SUPERVISOR_SKILL, run_skill(input)),
+        // Any (spec 1.5): the supervisor's reads are not restricted, and the other two
+        // stop a worker and load a tool's description.
+        "TaskStop" | "Read" | "Grep" | "Glob" | "ToolSearch" => Ok(Decision::Pass),
+        _ => Err(deny(
+            rule::SUPERVISOR_TOOL,
+            format!("the run skill has no use for the tool {tool:?}"),
+        )),
+    }
+}
+
+/// The commands of the CLI the run skill calls. `run`, `start`, `launch-line`, `dispatch`,
+/// `stop-dispatch` and `guard` are not among them.
+const SUPERVISOR_COMMANDS: [&str; 8] = [
+    "next", "record", "timer", "pause", "cancel", "unpark", "status", "report",
+];
+
+/// The supervisor's Bash (spec 1.5): one plain call of the CLI for one of its eight
+/// commands, which is approved; `printenv LEADHAND_RUN_ID`; or the launch probe's command,
+/// byte for byte.
+fn supervisor_bash(input: &Map<String, Value>, facts: &Facts) -> Result<Decision, Refusal> {
+    let command = bash_command(input, rule::SUPERVISOR_BASH)?;
+    if facts.issued.probe.as_deref() == Some(command) {
+        return Ok(Decision::Pass);
+    }
+    let no = |why: String| {
+        let rule = "the supervisor's Bash runs one plain command of leadhand's CLI";
+        deny(rule::SUPERVISOR_BASH, format!("{rule}: {why}"))
+    };
+    let words = plain_words(command).map_err(no)?;
+    if words == ["printenv", "LEADHAND_RUN_ID"] {
+        return Ok(Decision::Pass);
+    }
+    let Some(cli) = cli_of(facts) else {
+        return Err(no("the guard doesn't know where the CLI is".to_string()));
+    };
+    let argv = cli_call(command, words, cli).map_err(no)?;
+    match argv.get(1) {
+        Some(sub) if SUPERVISOR_COMMANDS.contains(&sub.as_str()) => Ok(Decision::Approve { argv }),
+        Some(_) | None => Err(no(format!(
+            "its second word is none of {}",
+            SUPERVISOR_COMMANDS.join(", ")
+        ))),
+    }
+}
+
+/// The text at `key`, if the key is there: a key that is there holds text.
+fn text_if_there<'a>(input: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
+    if input.contains_key(key) {
+        text_at(input, key).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The supervisor's Agent call is a dispatch the engine issued (spec 1.5): its agent type,
+/// its model and its effort, each left out where the engine gave none, and its message,
+/// compared without the whitespace round it. It has the keys the run skill passes and no
+/// other.
+fn issued_dispatch(input: &Map<String, Value>, issued: &[IssuedDispatch]) -> Result<(), String> {
+    let keys = ["subagent_type", "model", "effort", "description", "prompt"];
+    known_keys(input, &keys)?;
+    let agent_type = text_at(input, "subagent_type")?;
+    let model = text_if_there(input, "model")?;
+    let effort = text_if_there(input, "effort")?;
+    let prompt = text_at(input, "prompt")?.trim();
+    text_if_there(input, "description")?;
+    let is_this = |dispatch: &IssuedDispatch| {
+        dispatch.agent_type == agent_type
+            && dispatch.model.as_deref() == model
+            && dispatch.effort.as_deref() == effort
+            && dispatch.message.trim() == prompt
+    };
+    if !prompt.is_empty() && issued.iter().any(is_this) {
+        Ok(())
+    } else {
+        Err("the engine issued no dispatch with this agent, model, effort and message".to_string())
+    }
+}
+
+/// The supervisor's SendMessage call is a resume the engine issued (spec 1.5): its worker
+/// and its message, as they stand. Claude Code gives the hook both a second time, as
+/// `recipient` and `content`, beside a `type` and a `recipient_kind`: where one of the four
+/// is there, it says what the recorded calls say.
+fn issued_resume(input: &Map<String, Value>, issued: &[IssuedResume]) -> Result<(), String> {
+    let keys = [
+        "to",
+        "summary",
+        "message",
+        "type",
+        "recipient",
+        "recipient_kind",
+        "content",
+    ];
+    known_keys(input, &keys)?;
+    let to = text_at(input, "to")?;
+    let message = text_at(input, "message")?;
+    text_if_there(input, "summary")?;
+    for (key, want) in [
+        ("recipient", to),
+        ("content", message),
+        ("type", "message"),
+        ("recipient_kind", "agent"),
+    ] {
+        match text_if_there(input, key)? {
+            Some(found) if found == want => {}
+            None => {}
+            Some(_) => return Err(format!("`{key}` isn't what the guard knows it to hold")),
+        }
+    }
+    if issued
+        .iter()
+        .any(|resume| resume.worker == to && resume.message == message)
+    {
+        Ok(())
+    } else {
+        Err("the engine issued no resume of this worker with this message".to_string())
+    }
+}
+
+/// The supervisor's Write is to the reply file of a dispatch that has started and has no
+/// result (spec 1.5), spelled as the engine spells it, with nothing a worker could have put
+/// in the way.
+fn reply_file(input: &Map<String, Value>, facts: &Facts) -> Result<(), String> {
+    known_keys(input, &["file_path", "content"])?;
+    let path = text_at(input, "file_path")?;
+    let is_this = |file: &PathBuf| file.as_os_str().as_bytes() == path.as_bytes();
+    if !facts.issued.reply_files.iter().any(is_this) {
+        return Err("the supervisor writes the reply file of an open dispatch only".to_string());
+    }
+    linkless(Path::new(path), &facts.workspace)
+}
+
+/// `path` names a file in `workspace`, there or still to be made, and from the workspace
+/// down nothing on it is a link, a Git entry or a file with a second name. Workers write in
+/// the workspace, so one could put a link where a reply file goes, and a Write would follow
+/// it. Above the workspace the path is the operator's, links and all.
+fn linkless(path: &Path, workspace: &Path) -> Result<(), String> {
+    if !workspace.is_absolute() || !path.is_absolute() {
+        return Err("the guard can't place the reply file in the workspace".to_string());
+    }
+    let home = match fs::metadata(workspace) {
+        Ok(found) if found.is_dir() => id_of(&found),
+        Ok(_) | Err(_) => return Err("the workspace can't be looked at".to_string()),
+    };
+    let mut names = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::RootDir => {}
+            Component::Normal(name) => names.push(name),
+            Component::ParentDir | Component::CurDir | Component::Prefix(_) => {
+                return Err("the reply file's path isn't one the guard knows".to_string());
+            }
+        }
+    }
+    let outside = || Err("the reply file isn't in the workspace".to_string());
+    // The workspace is the first folder the path names that is it.
+    let mut names = names.into_iter().peekable();
+    let mut at = PathBuf::from("/");
+    loop {
+        match fs::metadata(&at) {
+            Ok(found) if id_of(&found) == home => break,
+            Ok(_) => {}
+            Err(_) => return outside(),
+        }
+        match names.next() {
+            Some(name) => at.push(name),
+            None => return outside(),
+        }
+    }
+    if names.peek().is_none() {
+        return outside();
+    }
+    let mut there = true;
+    while let Some(name) = names.next() {
+        if is_git_entry(name) {
+            return Err("the reply file is in a Git entry".to_string());
+        }
+        if !there {
+            continue;
+        }
+        at.push(name);
+        match fs::symlink_metadata(&at) {
+            Err(e) if e.kind() == ErrorKind::NotFound => there = false,
+            Err(e) => return Err(format!("the reply file can't be looked at ({})", e.kind())),
+            Ok(found) if found.file_type().is_symlink() => {
+                return Err("a link stands on the reply file's path".to_string());
+            }
+            Ok(found) if names.peek().is_some() => {
+                if !found.is_dir() {
+                    return Err("a file stands on the reply file's path".to_string());
+                }
+            }
+            Ok(found) => {
+                if !found.is_file() {
+                    return Err("the reply file is no file".to_string());
+                }
+                if found.nlink() != 1 {
+                    return Err("the reply file has a second name".to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The one skill the supervisor loads.
+const RUN_SKILL: &str = "leadhand:run";
+
+fn run_skill(input: &Map<String, Value>) -> Result<(), String> {
+    known_keys(input, &["skill"])?;
+    let skill = text_at(input, "skill")?;
+    if skill == RUN_SKILL {
+        Ok(())
+    } else {
+        Err(format!("the supervisor loads `{RUN_SKILL}` only"))
+    }
 }
 
 #[cfg(test)]
@@ -1656,5 +1884,804 @@ mod tests {
         facts.deny_read = Vec::new();
         passes(read(&w.at("run/guard/stamp"), &facts), "nothing denied");
         passes(searched("/", &facts), "nothing denied");
+    }
+
+    // ---- The supervisor (spec 1.5) ----
+
+    /// What the supervisor is told for the Bash command `command`.
+    fn runs(command: &str, facts: &Facts) -> Decision {
+        decide(
+            &call("Bash", json!({"command": command})),
+            &Who::Supervisor,
+            facts,
+        )
+    }
+
+    fn words(argv: &[&str]) -> Decision {
+        Decision::Approve {
+            argv: argv.iter().map(|word| word.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_supervisor_calls_the_cli_plainly_or_not_at_all() {
+        let facts = facts();
+        for sub in [
+            "next", "record", "timer", "pause", "cancel", "unpark", "status", "report",
+        ] {
+            assert_eq!(
+                runs(&format!("{CLI} {sub} /r/2026-11-10-run"), &facts),
+                words(&[CLI, sub, "/r/2026-11-10-run"]),
+                "{sub}"
+            );
+        }
+        // The run skill's own commands, as it spells them.
+        assert_eq!(
+            runs(
+                "/opt/lh/bin/leadhand record '/r/my run' started --dispatch c1-a1-implement-1 \
+                 --worker a0000000000000001",
+                &facts
+            ),
+            words(&[
+                CLI,
+                "record",
+                "/r/my run",
+                "started",
+                "--dispatch",
+                "c1-a1-implement-1",
+                "--worker",
+                "a0000000000000001",
+            ])
+        );
+        assert_eq!(
+            runs(
+                "/opt/lh/bin/leadhand record /r result --dispatch d --worker w --reply-file \
+                 '/w s/.leadhand/1/d/reply.txt'",
+                &facts
+            ),
+            words(&[
+                CLI,
+                "record",
+                "/r",
+                "result",
+                "--dispatch",
+                "d",
+                "--worker",
+                "w",
+                "--reply-file",
+                "/w s/.leadhand/1/d/reply.txt",
+            ])
+        );
+        let ruling = "Keep the old flag, because the plan says do not break existing callers \
+                      (plan: Task 3).";
+        assert_eq!(
+            runs(
+                &format!("{CLI} record /r ruling --card 3 --text '{ruling}'"),
+                &facts
+            ),
+            words(&[
+                CLI, "record", "/r", "ruling", "--card", "3", "--text", ruling
+            ])
+        );
+        assert_eq!(
+            runs(
+                "/opt/lh/bin/leadhand record /r result --dispatch d --worker w --stopped --reply \
+                 'Status: SPENT (time limit)'",
+                &facts
+            ),
+            words(&[
+                CLI,
+                "record",
+                "/r",
+                "result",
+                "--dispatch",
+                "d",
+                "--worker",
+                "w",
+                "--stopped",
+                "--reply",
+                "Status: SPENT (time limit)",
+            ])
+        );
+        assert_eq!(
+            runs("'/opt/lh/bin/leadhand' next /r", &facts),
+            words(&[CLI, "next", "/r"])
+        );
+        // The timer, as the run skill starts it, and the other keys the guard knows.
+        let timer = json!({
+            "command": "/opt/lh/bin/leadhand timer /r --dispatch d",
+            "run_in_background": true,
+            "description": "Start the timer",
+            "timeout": 600000,
+        });
+        assert_eq!(
+            decide(&call("Bash", timer), &Who::Supervisor, &facts),
+            words(&[CLI, "timer", "/r", "--dispatch", "d"])
+        );
+        for command in [
+            // The commands the supervisor has no business with.
+            "/opt/lh/bin/leadhand run /r/deck.md",
+            "/opt/lh/bin/leadhand start /r/deck.md",
+            "/opt/lh/bin/leadhand launch-line /r",
+            "/opt/lh/bin/leadhand dispatch --run /r --dispatch-id d",
+            "/opt/lh/bin/leadhand stop-dispatch --run /r --dispatch-id d",
+            "/opt/lh/bin/leadhand guard",
+            "/opt/lh/bin/leadhand",
+            "/opt/lh/bin/leadhand --version",
+            "/opt/lh/bin/leadhand check /r/deck.md",
+            "/opt/lh/bin/leadhand doctor",
+            "/opt/lh/bin/leadhand NEXT /r",
+            "/opt/lh/bin/leadhand nex /r",
+            "/opt/lh/bin/leadhand nextt /r",
+            "/opt/lh/bin/leadhand --run /r next",
+            "/opt/lh/bin/leadhand '' next /r",
+            // A variable prefix.
+            "X=1 /opt/lh/bin/leadhand next /r",
+            "LEADHAND_RUN_DIR=/x /opt/lh/bin/leadhand next /r",
+            // A separator, and `cd`.
+            "cd x && /opt/lh/bin/leadhand next",
+            "cd /r; /opt/lh/bin/leadhand next .",
+            "/opt/lh/bin/leadhand next /r; /opt/lh/bin/leadhand status /r",
+            "/opt/lh/bin/leadhand next /r && ls",
+            "/opt/lh/bin/leadhand next /r || true",
+            "/opt/lh/bin/leadhand next /r | cat",
+            "/opt/lh/bin/leadhand next /r &",
+            "/opt/lh/bin/leadhand next /r\n",
+            "/opt/lh/bin/leadhand next /r\nls",
+            "(/opt/lh/bin/leadhand next /r)",
+            // A redirection.
+            "/opt/lh/bin/leadhand next /r > /tmp/out",
+            "/opt/lh/bin/leadhand status /r 2>&1",
+            "/opt/lh/bin/leadhand next /r < /dev/null",
+            "/opt/lh/bin/leadhand next /r &> /dev/null",
+            // A substitution or a variable in an argument.
+            "/opt/lh/bin/leadhand record /r started --dispatch d --worker $(id -u)",
+            "/opt/lh/bin/leadhand next `pwd`",
+            "/opt/lh/bin/leadhand next $RUN",
+            "/opt/lh/bin/leadhand next \"$RUN\"",
+            "/opt/lh/bin/leadhand next ${RUN}",
+            "/opt/lh/bin/leadhand next <(ls)",
+            // What a shell expands in a bare word.
+            "/opt/lh/bin/leadhand next /r/*",
+            "/opt/lh/bin/leadhand next *",
+            "/opt/lh/bin/leadhand next /r/?",
+            "/opt/lh/bin/leadhand next /r/[ab]",
+            "/opt/lh/bin/leadhand next {a,b}",
+            "/opt/lh/bin/leadhand next ~/run",
+            "/opt/lh/bin/leadhand next =ls",
+            "/opt/lh/bin/leadhand record /r ruling --text \"wait!\"",
+            // A token already there, by the flag or by a start of it the CLI would take.
+            "/opt/lh/bin/leadhand next /r --guard-token abc",
+            "/opt/lh/bin/leadhand --guard-token=abc next /r",
+            "/opt/lh/bin/leadhand next /r --guard-tok abc",
+            "/opt/lh/bin/leadhand next /r --gu=abc",
+            "/opt/lh/bin/leadhand next /r --g abc",
+            "/opt/lh/bin/leadhand next /r '--guard-token' abc",
+            "/opt/lh/bin/leadhand next /r --guard-'token' abc",
+            "/opt/lh/bin/leadhand next /r --guard\\-token abc",
+            "/opt/lh/bin/leadhand record /r ruling --text 'pass --guard-token on'",
+            // The CLI by any other spelling, and any other command.
+            "/opt/lh/bin/../bin/leadhand next /r",
+            "/opt/lh/bin//leadhand next /r",
+            "/opt/lh/bin/leadhand2 next /r",
+            "/OPT/lh/bin/leadhand next /r",
+            "leadhand next /r",
+            "./leadhand next /r",
+            "env /opt/lh/bin/leadhand next /r",
+            "command /opt/lh/bin/leadhand next /r",
+            "time /opt/lh/bin/leadhand next /r",
+            "sh -c '/opt/lh/bin/leadhand next /r'",
+            "ls",
+            "git status",
+            "git push",
+            "cat /r/state.json",
+            "sleep 5",
+            "",
+            " ",
+            "# /opt/lh/bin/leadhand next /r",
+            "/opt/lh/bin/leadhand next /r # again",
+            "/opt/lh/bin/leadhand next 'never closed",
+        ] {
+            refused(runs(command, &facts), "supervisor.bash", command);
+        }
+        // No unknown key, and no known key that holds what the guard doesn't know.
+        for input in [
+            json!({"command": "/opt/lh/bin/leadhand next /r", "dangerouslyDisableSandbox": true}),
+            json!({"command": "/opt/lh/bin/leadhand next /r", "dangerouslyDisableSandbox": false}),
+            json!({"command": "/opt/lh/bin/leadhand next /r", "allowed_domains": []}),
+            json!({"command": "/opt/lh/bin/leadhand next /r", "cwd": "/r"}),
+            json!({"command": "printenv LEADHAND_RUN_ID", "env": {"X": "1"}}),
+            json!({"command": "/opt/lh/bin/leadhand next /r", "timeout": "1"}),
+            json!({"command": ["/opt/lh/bin/leadhand", "next", "/r"]}),
+            json!({"description": "no command"}),
+            json!({}),
+        ] {
+            let what = input.to_string();
+            refused(
+                decide(&call("Bash", input), &Who::Supervisor, &facts),
+                "supervisor.bash",
+                &what,
+            );
+        }
+        // Facts with no CLI in them approve nothing.
+        for cli in ["", "leadhand", "/"] {
+            let mut blank = facts.clone();
+            blank.cli = PathBuf::from(cli);
+            let command = format!("{cli} next /r");
+            refused(runs(&command, &blank), "supervisor.bash", &command);
+        }
+    }
+
+    #[test]
+    fn the_supervisor_reads_its_run_id_and_runs_the_probe() {
+        let mut facts = facts();
+        passes(runs("printenv LEADHAND_RUN_ID", &facts), "the run ID");
+        passes(runs("printenv  LEADHAND_RUN_ID ", &facts), "the run ID");
+        let described = json!({"command": "printenv LEADHAND_RUN_ID", "description": "d"});
+        passes(
+            decide(&call("Bash", described), &Who::Supervisor, &facts),
+            "the run ID, described",
+        );
+        for command in [
+            "printenv HOME",
+            "printenv",
+            "printenv LEADHAND_RUN_ID HOME",
+            "printenv LEADHAND_RUN_DIR",
+            "printenv LEADHAND_RUN_ID > /tmp/x",
+            "printenv LEADHAND_RUN_ID; printenv",
+            "printenv $X",
+            "/usr/bin/printenv LEADHAND_RUN_ID",
+            "PRINTENV LEADHAND_RUN_ID",
+            "echo $LEADHAND_RUN_ID",
+            "env",
+        ] {
+            refused(runs(command, &facts), "supervisor.bash", command);
+        }
+        // The probe's command is whatever the launch made it, and only that.
+        let probe = "/r/guard/probe.sh --exact 'a b' > /r/guard/probe.out; echo $?";
+        refused(runs(probe, &facts), "supervisor.bash", "no probe is due");
+        facts.issued.probe = Some(probe.to_string());
+        passes(runs(probe, &facts), "the probe");
+        for command in [
+            format!("{probe} "),
+            format!(" {probe}"),
+            format!("{probe}\n"),
+            probe.replacen("a b", "a  b", 1),
+            probe.replacen("probe.sh", "probe2.sh", 1),
+            format!("{probe}; ls"),
+            String::new(),
+        ] {
+            refused(runs(&command, &facts), "supervisor.bash", &command);
+        }
+        let outside = json!({"command": probe, "dangerouslyDisableSandbox": true});
+        refused(
+            decide(&call("Bash", outside), &Who::Supervisor, &facts),
+            "supervisor.bash",
+            "the probe, outside the sandbox",
+        );
+    }
+
+    fn dispatches() -> Vec<IssuedDispatch> {
+        vec![
+            IssuedDispatch {
+                agent_type: "leadhand:implementer".to_string(),
+                model: Some("sonnet".to_string()),
+                effort: Some("medium".to_string()),
+                message: "Brief: /w/.leadhand/1/c1-a1-implement-1/brief.md\n\
+                          Report: /w/.leadhand/1/c1-a1-implement-1/report.md"
+                    .to_string(),
+            },
+            IssuedDispatch {
+                agent_type: "leadhand:codex".to_string(),
+                model: None,
+                effort: None,
+                message: codex_line("c2-a1-implement-1").0,
+            },
+        ]
+    }
+
+    fn agent(input: Value, facts: &Facts) -> Decision {
+        decide(&call("Agent", input), &Who::Supervisor, facts)
+    }
+
+    #[test]
+    fn the_supervisor_dispatches_what_the_engine_issued() {
+        let mut facts = facts();
+        facts.issued.dispatches = dispatches();
+        let [claude, codex] = <[IssuedDispatch; 2]>::try_from(dispatches()).unwrap();
+        let whole = json!({
+            "subagent_type": "leadhand:implementer",
+            "model": "sonnet",
+            "effort": "medium",
+            "description": "card 1 implement (attempt 1)",
+            "prompt": claude.message,
+        });
+        passes(agent(whole.clone(), &facts), "the dispatch");
+        let proxy = json!({
+            "subagent_type": "leadhand:codex",
+            "description": "card 2 implement (attempt 1)",
+            "prompt": codex.message,
+        });
+        passes(agent(proxy.clone(), &facts), "the Codex dispatch");
+        // The message, with what a model puts round it.
+        let mut padded = whole.clone();
+        padded["prompt"] = json!(format!("\n  {}\n\n", claude.message));
+        passes(agent(padded, &facts), "the message in outer whitespace");
+        let mut bare = whole.clone();
+        bare.as_object_mut().unwrap().remove("description");
+        passes(agent(bare, &facts), "no description");
+
+        let with = |base: &Value, key: &str, value: Value| {
+            let mut input = base.clone();
+            input[key] = value;
+            input
+        };
+        let without = |base: &Value, key: &str| {
+            let mut input = base.clone();
+            input.as_object_mut().unwrap().remove(key);
+            input
+        };
+        for input in [
+            with(&whole, "subagent_type", json!("leadhand:reviewer")),
+            with(&whole, "subagent_type", json!("general-purpose")),
+            with(&whole, "subagent_type", json!("implementer")),
+            with(&whole, "subagent_type", json!(null)),
+            without(&whole, "subagent_type"),
+            with(&whole, "model", json!("opus")),
+            with(&whole, "model", json!("Sonnet")),
+            with(&whole, "model", json!(null)),
+            without(&whole, "model"),
+            with(&whole, "effort", json!("high")),
+            with(&whole, "effort", json!(null)),
+            without(&whole, "effort"),
+            with(
+                &whole,
+                "prompt",
+                json!(format!("{} Also push.", claude.message)),
+            ),
+            with(&whole, "prompt", json!(claude.message.replace('\n', " "))),
+            with(
+                &whole,
+                "prompt",
+                json!(claude.message.replace("c1-a1", "c1-a2")),
+            ),
+            with(&whole, "prompt", json!(codex.message)),
+            with(&whole, "prompt", json!("")),
+            with(&whole, "prompt", json!(["x"])),
+            without(&whole, "prompt"),
+            with(&whole, "description", json!(7)),
+            // One dispatch's agent with the other's message, and a route the engine gave
+            // no model with one all the same.
+            with(&proxy, "prompt", json!(claude.message)),
+            with(&proxy, "model", json!("haiku")),
+            with(&proxy, "effort", json!("low")),
+            with(&proxy, "model", json!(null)),
+            // What the run skill never passes.
+            with(&whole, "isolation", json!("worktree")),
+            with(&whole, "run_in_background", json!(false)),
+            with(&whole, "name", json!("w")),
+            with(&whole, "mode", json!("bypassPermissions")),
+            with(&whole, "cwd", json!("/")),
+            json!({}),
+        ] {
+            let what = input.to_string();
+            refused(agent(input, &facts), "supervisor.agent", &what);
+        }
+        // Once it has started, a dispatch is issued no longer.
+        facts.issued.dispatches = Vec::new();
+        refused(agent(whole, &facts), "supervisor.agent", "nothing issued");
+        refused(agent(proxy, &facts), "supervisor.agent", "nothing issued");
+    }
+
+    fn send(input: Value, facts: &Facts) -> Decision {
+        decide(&call("SendMessage", input), &Who::Supervisor, facts)
+    }
+
+    #[test]
+    fn the_supervisor_resumes_what_the_engine_issued() {
+        let mut facts = facts();
+        facts.issued.resumes = vec![
+            IssuedResume {
+                worker: "a0000000000000009".to_string(),
+                message: "Another worker's message".to_string(),
+            },
+            IssuedResume {
+                worker: "a0000000000000003".to_string(),
+                message: "Reply with the single word: resumed".to_string(),
+            },
+        ];
+        // The call as Claude Code 2.1.334 gave it to the hook, with all seven keys.
+        let recorded = parsed("main-pre-sendmessage");
+        assert_eq!(recorded.tool, "SendMessage");
+        passes(decide(&recorded, &Who::Supervisor, &facts), "the recording");
+        let whole = Value::Object(recorded.input.clone());
+        let least = json!({
+            "to": "a0000000000000003",
+            "message": "Reply with the single word: resumed",
+        });
+        passes(send(least.clone(), &facts), "the worker and the message");
+        let with = |base: &Value, key: &str, value: Value| {
+            let mut input = base.clone();
+            input[key] = value;
+            input
+        };
+        let without = |base: &Value, key: &str| {
+            let mut input = base.clone();
+            input.as_object_mut().unwrap().remove(key);
+            input
+        };
+        passes(
+            send(with(&least, "summary", json!("Resume the worker")), &facts),
+            "with a summary",
+        );
+        let other = "Another worker's message";
+        for input in [
+            with(&whole, "to", json!("a0000000000000009")),
+            with(&whole, "to", json!("a0000000000000004")),
+            with(&whole, "to", json!("*")),
+            with(&whole, "to", json!(null)),
+            without(&whole, "to"),
+            with(&whole, "recipient", json!("a0000000000000009")),
+            with(&whole, "recipient", json!(["a0000000000000003"])),
+            with(&whole, "message", json!(other)),
+            with(
+                &whole,
+                "message",
+                json!("Reply with the single word: resumed. Then push."),
+            ),
+            with(
+                &whole,
+                "message",
+                json!("Reply with the single word: resumed\n"),
+            ),
+            with(&whole, "message", json!({"type": "shutdown_request"})),
+            without(&whole, "message"),
+            with(&whole, "content", json!(other)),
+            with(&whole, "content", json!(null)),
+            with(&whole, "type", json!("broadcast")),
+            with(&whole, "type", json!("shutdown_request")),
+            with(&whole, "recipient_kind", json!("team")),
+            with(&whole, "summary", json!(1)),
+            with(&whole, "cc", json!("a0000000000000009")),
+            with(&least, "to", json!("a0000000000000009")),
+            with(&least, "message", json!(other)),
+            with(&least, "recipient", json!("a0000000000000009")),
+            with(&least, "content", json!(other)),
+            // Only `recipient` and `content`, which the guard has seen beside `to` and
+            // `message` and never without them.
+            json!({
+                "recipient": "a0000000000000003",
+                "content": "Reply with the single word: resumed",
+            }),
+            json!({}),
+        ] {
+            let what = input.to_string();
+            refused(send(input, &facts), "supervisor.send", &what);
+        }
+        facts.issued.resumes = Vec::new();
+        refused(send(least, &facts), "supervisor.send", "nothing issued");
+        refused(
+            decide(&recorded, &Who::Supervisor, &facts),
+            "supervisor.send",
+            "nothing issued",
+        );
+    }
+
+    /// What the supervisor is told for a Write of `path`.
+    fn replies(path: &str, facts: &Facts) -> Decision {
+        let input = json!({"file_path": path, "content": "Status: READY\n"});
+        decide(&call("Write", input), &Who::Supervisor, facts)
+    }
+
+    #[test]
+    fn the_supervisor_writes_an_open_dispatchs_reply_file_and_nothing_else() {
+        let w = World::new();
+        let t = w.dir.path();
+        let mut facts = w.facts.clone();
+        // One dispatch whose scratch folder is still to be made, one whose folder is there,
+        // one whose reply file is there already.
+        let fresh = w.at("ws/.leadhand/1/c1-a1-implement-1/reply.txt");
+        let made = w.at("ws/.leadhand/2/c2-a1-implement-1/reply.txt");
+        let there = w.at("ws/.leadhand/run/run-a1-verify-1/reply.txt");
+        fs::create_dir_all(t.join("ws/.leadhand/2/c2-a1-implement-1")).unwrap();
+        fs::create_dir_all(t.join("ws/.leadhand/run/run-a1-verify-1")).unwrap();
+        fs::write(&there, "an earlier reply").unwrap();
+        let open = [&fresh, &made, &there];
+        refused(replies(&fresh, &facts), "supervisor.write", "nothing open");
+        facts.issued.reply_files = open.map(PathBuf::from).to_vec();
+        for path in open {
+            passes(replies(path, &facts), path);
+        }
+        for rel in [
+            "ws/src/a.rs",
+            "ws/.leadhand/1/c1-a1-implement-1/report.md",
+            "ws/.leadhand/1/c1-a1-implement-1/reply.txt2",
+            "ws/.leadhand/1/c1-a2-implement-1/reply.txt",
+            "ws/.leadhand/1/c1-a1-implement-1",
+            "ws/.leadhand/1/c1-a1-implement-1/",
+            "ws/.leadhand/1/c1-a1-implement-1/reply.txt/",
+            // The same file, not as the engine spells it.
+            "ws/.leadhand/1/./c1-a1-implement-1/reply.txt",
+            "ws/.leadhand//1/c1-a1-implement-1/reply.txt",
+            "ws/.leadhand/1/c1-a1-implement-1/../c1-a1-implement-1/reply.txt",
+            "wslink/.leadhand/1/c1-a1-implement-1/reply.txt",
+            "ws/.leadhand/1/C1-A1-IMPLEMENT-1/reply.txt",
+            "run/deck.md",
+            "outside/x",
+        ] {
+            refused(replies(&w.at(rel), &facts), "supervisor.write", rel);
+        }
+        refused(replies("", &facts), "supervisor.write", "no path");
+        for input in [
+            json!({"content": "x"}),
+            json!({"file_path": [fresh], "content": "x"}),
+            json!({"file_path": fresh, "content": "x", "mode": 511}),
+            json!({"file_path": fresh, "content": "x", "path": w.at("outside/x")}),
+        ] {
+            let what = input.to_string();
+            refused(
+                decide(&call("Write", input), &Who::Supervisor, &facts),
+                "supervisor.write",
+                &what,
+            );
+        }
+        // A worker can write in the workspace, so it can put a link where a reply file
+        // goes. The supervisor's Write must not follow one.
+        let linked = |rel: &str, facts: &mut Facts| {
+            let path = w.at(rel);
+            facts.issued.reply_files = vec![PathBuf::from(&path)];
+            path
+        };
+        fs::create_dir_all(t.join("ws/.leadhand/3/out")).unwrap();
+        symlink(t.join("outside/x"), t.join("ws/.leadhand/3/out/reply.txt")).unwrap();
+        fs::create_dir_all(t.join("ws/.leadhand/3/in")).unwrap();
+        symlink("../../../src/a.rs", t.join("ws/.leadhand/3/in/reply.txt")).unwrap();
+        fs::create_dir_all(t.join("ws/.leadhand/3/gone")).unwrap();
+        symlink(
+            t.join("outside/new"),
+            t.join("ws/.leadhand/3/gone/reply.txt"),
+        )
+        .unwrap();
+        symlink(t.join("outside"), t.join("ws/.leadhand/3/folder")).unwrap();
+        fs::create_dir_all(t.join("ws/.leadhand/3/hard")).unwrap();
+        fs::hard_link(t.join("outside/x"), t.join("ws/.leadhand/3/hard/reply.txt")).unwrap();
+        fs::create_dir_all(t.join("ws/.leadhand/3/dir/reply.txt")).unwrap();
+        symlink(t.join("ws/.leadhand/2"), t.join("ws/.leadhand/4")).unwrap();
+        for rel in [
+            "ws/.leadhand/3/out/reply.txt",
+            "ws/.leadhand/3/in/reply.txt",
+            "ws/.leadhand/3/gone/reply.txt",
+            "ws/.leadhand/3/folder/reply.txt",
+            "ws/.leadhand/3/folder/new/reply.txt",
+            "ws/.leadhand/3/hard/reply.txt",
+            "ws/.leadhand/3/dir/reply.txt",
+            "ws/.leadhand/4/c2-a1-implement-1/reply.txt",
+            "ws/link/reply.txt",
+            "ws/hard",
+            "ws/.git/reply.txt",
+            // A reply file the facts put outside the workspace is no reply file.
+            "outside/reply.txt",
+            "run/guard/reply.txt",
+            "ws",
+        ] {
+            let path = linked(rel, &mut facts);
+            refused(replies(&path, &facts), "supervisor.write", rel);
+        }
+        // The workspace itself may be named through a link above it: that is the
+        // operator's, not a worker's.
+        let path = linked("wslink/.leadhand/1/c1-a1-implement-1/reply.txt", &mut facts);
+        passes(replies(&path, &facts), "through the workspace's other name");
+        facts.workspace = t.join("gone");
+        refused(replies(&path, &facts), "supervisor.write", "no workspace");
+    }
+
+    #[test]
+    fn the_supervisor_has_the_tools_the_run_skill_uses_and_no_other() {
+        let w = World::new();
+        let facts = &w.facts;
+        let supervisor =
+            |tool: &str, input: Value| decide(&call(tool, input), &Who::Supervisor, facts);
+        // Any.
+        for (tool, input) in [
+            ("TaskStop", json!({"task_id": "a0000000000000001"})),
+            ("TaskStop", json!({})),
+            ("Read", json!({"file_path": w.at("ws/src/a.rs")})),
+            ("Read", json!({"file_path": w.at("run/guard/stamp")})),
+            ("Read", json!({"file_path": "relative", "more": 1})),
+            ("Grep", json!({"pattern": "x"})),
+            ("Grep", json!({"pattern": "x", "path": "/"})),
+            ("Glob", json!({"pattern": "/**"})),
+            (
+                "ToolSearch",
+                json!({"query": "select:TaskStop,SendMessage"}),
+            ),
+            ("ToolSearch", json!({})),
+        ] {
+            let what = format!("{tool} {input}");
+            passes(supervisor(tool, input), &what);
+        }
+        passes(
+            supervisor("Skill", json!({"skill": "leadhand:run"})),
+            "the run skill",
+        );
+        for input in [
+            json!({"skill": "leadhand:run", "args": "/r"}),
+            json!({"skill": "superpowers:brainstorming"}),
+            json!({"skill": "run"}),
+            json!({"skill": "leadhand:run "}),
+            json!({"skill": "Leadhand:Run"}),
+            json!({"skill": ["leadhand:run"]}),
+            json!({"skill": null}),
+            json!({"name": "leadhand:run"}),
+            json!({}),
+        ] {
+            let what = input.to_string();
+            refused(supervisor("Skill", input), "supervisor.skill", &what);
+        }
+        for tool in [
+            "Edit",
+            "NotebookEdit",
+            "WebFetch",
+            "WebSearch",
+            "TodoWrite",
+            "AskUserQuestion",
+            "ExitPlanMode",
+            "EnterWorktree",
+            "Monitor",
+            "Task",
+            "SubagentHandback",
+            "mcp__files__write",
+            "bash",
+            "read",
+            "Read ",
+            "Taskstop",
+            "",
+        ] {
+            let input = json!({"command": "printenv LEADHAND_RUN_ID", "skill": "leadhand:run"});
+            refused(supervisor(tool, input), "supervisor.tool", tool);
+        }
+    }
+
+    /// A recorded hook input (`tests/fixtures/guard/hook-input/<name>.json`), parsed.
+    fn parsed(name: &str) -> HookInput {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/guard/hook-input")
+            .join(format!("{name}.json"));
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        crate::guard::parse(&bytes).unwrap_or_else(|r| panic!("{name} is refused: {r:?}"))
+    }
+
+    /// The recording `name`, as an agent of leadhand's would make the call, and who that is.
+    fn recorded_as(name: &str, agent_type: &str) -> (HookInput, Who) {
+        let mut input = parsed(name);
+        input.agent_type = Some(agent_type.to_string());
+        let who = crate::guard::who(&input).unwrap();
+        (input, who)
+    }
+
+    /// From the hook's bytes to the answer, for each recorded call.
+    #[test]
+    fn a_recorded_call_is_decided() {
+        let w = World::new();
+        let mut facts = w.facts.clone();
+        // The main session's Bash call is no call of the CLI, so it passes as the probe only.
+        let (bash, who) = recorded_as("main-pre-bash", "leadhand:supervisor");
+        assert_eq!(who, Who::Supervisor);
+        let command = bash.input["command"].as_str().unwrap().to_string();
+        refused(decide(&bash, &who, &facts), "supervisor.bash", "no probe");
+        facts.issued.probe = Some(command.clone());
+        passes(decide(&bash, &who, &facts), "the probe");
+        // The answer for a PostToolUse input is the one for the call it reports.
+        let (after, who) = recorded_as("main-post-bash", "leadhand:supervisor");
+        assert!(after.response.is_some());
+        passes(decide(&after, &who, &facts), "the probe, after");
+        // Were the recorded script the CLI, its call would still not be one the supervisor
+        // may make: its second word is no command of the eight.
+        facts.issued.probe = None;
+        facts.cli = PathBuf::from(command.split(' ').next().unwrap());
+        refused(
+            decide(&bash, &who, &facts),
+            "supervisor.bash",
+            "not one of the eight",
+        );
+
+        // The worker's Bash call names nothing it may not, until the script is the CLI.
+        let (bash, who) = recorded_as("worker-pre-bash", "leadhand:reviewer");
+        assert_eq!(who, Who::Worker(Agent::Reviewer));
+        let (after, _) = recorded_as("worker-post-bash", "leadhand:reviewer");
+        passes(decide(&bash, &who, &w.facts), "a worker's command");
+        passes(decide(&after, &who, &w.facts), "a worker's command, after");
+        let command = bash.input["command"].as_str().unwrap();
+        facts.cli = PathBuf::from(command.split(' ').next().unwrap());
+        refused(decide(&bash, &who, &facts), "worker.bash.cli", "the CLI");
+        refused(
+            decide(&after, &who, &facts),
+            "worker.bash.cli",
+            "the CLI, after",
+        );
+
+        // The recorded writes went outside any workspace of this test's.
+        let (write, who) = recorded_as("worker-pre-write", "leadhand:implementer");
+        refused(
+            decide(&write, &who, &w.facts),
+            "worker.write.path",
+            "outside",
+        );
+        let (write, who) = recorded_as("worker-pre-write", "leadhand:scout");
+        refused(
+            decide(&write, &who, &w.facts),
+            "worker.tool",
+            "a scout's Write",
+        );
+        let (write, who) = recorded_as("main-pre-write", "leadhand:supervisor");
+        refused(
+            decide(&write, &who, &w.facts),
+            "supervisor.write",
+            "no reply file",
+        );
+
+        // The Agent call, when the engine issued it and when it didn't.
+        let (agent, who) = recorded_as("main-pre-agent", "leadhand:supervisor");
+        refused(
+            decide(&agent, &who, &w.facts),
+            "supervisor.agent",
+            "not issued",
+        );
+        let mut facts = w.facts.clone();
+        facts.issued.dispatches = vec![IssuedDispatch {
+            agent_type: agent.input["subagent_type"].as_str().unwrap().to_string(),
+            model: None,
+            effort: None,
+            message: agent.input["prompt"].as_str().unwrap().to_string(),
+        }];
+        passes(decide(&agent, &who, &facts), "issued");
+
+        // What every worker calls to hand its reply back is on no agent file's list.
+        let (handback, who) = recorded_as("worker-pre-handback", "leadhand:implementer");
+        assert_eq!(handback.tool, "SubagentHandback");
+        refused(
+            decide(&handback, &who, &w.facts),
+            "worker.tool",
+            "the handback",
+        );
+    }
+
+    #[test]
+    fn the_rules_have_the_names_the_docs_use() {
+        use crate::guard::rule::*;
+        assert_eq!(
+            [
+                SESSION_UNKNOWN,
+                WORKER_TOOL,
+                WORKER_BASH_KEY,
+                WORKER_BASH_CLI,
+                WORKER_BASH_PUBLISH,
+                WORKER_BASH_SPLIT,
+                WORKER_WRITE_PATH,
+                WORKER_READ_DENIED,
+                SUPERVISOR_TOOL,
+                SUPERVISOR_BASH,
+                SUPERVISOR_AGENT,
+                SUPERVISOR_SEND,
+                SUPERVISOR_WRITE,
+                SUPERVISOR_SKILL,
+            ],
+            [
+                "session.unknown",
+                "worker.tool",
+                "worker.bash.key",
+                "worker.bash.cli",
+                "worker.bash.publish",
+                "worker.bash.split",
+                "worker.write.path",
+                "worker.read.denied",
+                "supervisor.tool",
+                "supervisor.bash",
+                "supervisor.agent",
+                "supervisor.send",
+                "supervisor.write",
+                "supervisor.skill",
+            ]
+        );
     }
 }
