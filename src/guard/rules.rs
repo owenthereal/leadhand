@@ -457,6 +457,9 @@ struct Place {
     missing: Vec<OsString>,
     /// `real` and every folder above it, from the root down, each with its identity.
     chain: Vec<(PathBuf, Id)>,
+    /// The identity of everything the path went through to get to `real`: the folders above
+    /// it, and those on the roads of its links, which need not be above it.
+    through: Vec<Id>,
 }
 
 /// What tells one file from every other: its device and its inode.
@@ -466,9 +469,73 @@ fn id_of(file: &fs::Metadata) -> Id {
     (file.dev(), file.ino())
 }
 
+/// The most links one path is followed through. macOS follows 32 and Linux 40; past the
+/// smaller, one of them doesn't open the path either.
+const LINKS: usize = 32;
+
+/// A walk down a path, a name at a time, the way the system walks it.
+struct Walk {
+    /// Where it stands: a path with no link on it.
+    at: PathBuf,
+    /// What it stood on to get there, the roads of the links it followed included.
+    through: Vec<Id>,
+    /// How many links it has followed.
+    links: usize,
+}
+
+impl Walk {
+    /// Steps onto `found`, which stands at `next` and is no link.
+    fn onto(&mut self, next: PathBuf, found: &fs::Metadata) {
+        self.through.push(id_of(found));
+        self.at = next;
+    }
+
+    /// Follows the link at `link`, which stands in the folder the walk is in, a name of its
+    /// text at a time, and stands where it leads. A `..` in the text steps up from where the
+    /// walk stands by then, a path with no link on it. A link to nothing, one with no text
+    /// and one with more than `LINKS` links behind it lead nowhere.
+    fn follow(&mut self, link: &Path) -> Result<(), String> {
+        let cant = |e: std::io::Error| format!("a link in it can't be followed ({})", e.kind());
+        self.links += 1;
+        if self.links > LINKS {
+            return Err("a link in it leads on through too many links".to_string());
+        }
+        let text = fs::read_link(link).map_err(cant)?;
+        if text.as_os_str().is_empty() {
+            return Err("a link in it leads nowhere".to_string());
+        }
+        for part in text.components() {
+            match part {
+                Component::RootDir => self.at = PathBuf::from("/"),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    self.at.pop();
+                }
+                Component::Normal(name) => {
+                    let next = self.at.join(name);
+                    let found = fs::symlink_metadata(&next).map_err(cant)?;
+                    if found.file_type().is_symlink() {
+                        self.follow(&next)?;
+                    } else {
+                        self.onto(next, &found);
+                    }
+                }
+                Component::Prefix(_) => {
+                    return Err("a link in it isn't a path the guard knows".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Where `path` leads. It must be absolute and hold no `..`: what a `..` after a link means
 /// is for the file system to say, and a tool's caller has no need of one. A link that leads
 /// nowhere, or round in a ring, places nothing.
+///
+/// A link is followed here, a name at a time, and not by asking the system where the whole
+/// path ends: that answer leaves out the folders a link's road goes through, and `/dev` and
+/// `/proc` hold links that lead out of them again.
 ///
 /// Neither does a path on which a name is found below a name that isn't. From the first
 /// name not found, every longer part of the path must be not found too, down to the whole
@@ -480,22 +547,22 @@ fn place(path: &Path) -> Result<Place, String> {
     if !path.is_absolute() {
         return Err("it isn't an absolute path".to_string());
     }
-    let mut real = PathBuf::new();
+    let mut walk = Walk {
+        at: PathBuf::new(),
+        through: Vec::new(),
+        links: 0,
+    };
     let mut missing = Vec::new();
     // The path as far as it is read, from the first name not found on.
     let mut beyond = PathBuf::new();
     for part in path.components() {
         match part {
-            Component::RootDir => real.push(part),
+            Component::RootDir => walk.at.push(part),
             Component::Normal(name) if missing.is_empty() => {
-                let next = real.join(name);
+                let next = walk.at.join(name);
                 match fs::symlink_metadata(&next) {
-                    Ok(found) if found.file_type().is_symlink() => {
-                        real = fs::canonicalize(&next).map_err(|e| {
-                            format!("a link in it can't be followed ({})", e.kind())
-                        })?;
-                    }
-                    Ok(_) => real = next,
+                    Ok(found) if found.file_type().is_symlink() => walk.follow(&next)?,
+                    Ok(found) => walk.onto(next, &found),
                     Err(e) if e.kind() == ErrorKind::NotFound => {
                         missing.push(name.to_os_string());
                         beyond = next;
@@ -519,6 +586,7 @@ fn place(path: &Path) -> Result<Place, String> {
             }
         }
     }
+    let real = walk.at;
     let mut chain = Vec::new();
     let mut at = PathBuf::new();
     for part in real.components() {
@@ -531,6 +599,7 @@ fn place(path: &Path) -> Result<Place, String> {
         real,
         missing,
         chain,
+        through: walk.through,
     })
 }
 
@@ -650,8 +719,24 @@ const GREP_KEYS: [&str; 14] = [
     "multiline",
 ];
 
+/// Folders where a name leads to one file in the guard's process and to another in the
+/// session's: `/dev/fd/0`, `/dev/stdin`, `/proc/self`. The guard can't place a path in one or
+/// through one, so a worker reads and searches nothing there (ruling S1-R80).
+const PER_PROCESS: [&str; 2] = ["/dev", "/proc"];
+
+/// `path`, as it is spelled, is `folder` or below it, without regard to case.
+fn spelled_in(path: &Path, folder: &Path) -> bool {
+    let mut parts = path.components();
+    folder.components().all(|want| {
+        parts.next().is_some_and(|part| {
+            let (part, want) = (part.as_os_str().as_bytes(), want.as_os_str().as_bytes());
+            part.eq_ignore_ascii_case(want)
+        })
+    })
+}
+
 /// A worker's Read, Grep or Glob (spec 1.4, C29): nowhere the session's settings deny
-/// reading.
+/// reading, and nowhere in `/dev` or `/proc`.
 fn worker_read(
     input: &Map<String, Value>,
     tool: FileTool,
@@ -695,8 +780,32 @@ fn readable(
     if pattern.is_some_and(|pattern| !stays(pattern)) {
         return Err("its pattern may leave the folder it searches".to_string());
     }
-    let target =
-        place(Path::new(path)).map_err(|why| format!("the guard can't place its path: {why}"))?;
+    let path = Path::new(path);
+    let per_process = |folder: &str| {
+        format!(
+            "its path is in `{folder}` or goes through it, where a name leads to another file \
+             in the session's process than in the guard's"
+        )
+    };
+    if let Some(folder) = PER_PROCESS
+        .iter()
+        .find(|folder| spelled_in(path, Path::new(folder)))
+    {
+        return Err(per_process(folder));
+    }
+    let target = place(path).map_err(|why| format!("the guard can't place its path: {why}"))?;
+    for folder in PER_PROCESS {
+        let there = place(Path::new(folder))
+            .map_err(|why| format!("the guard can't place `{folder}`: {why}"))?;
+        let went_through = there.missing.is_empty()
+            && there
+                .chain
+                .last()
+                .is_some_and(|(_, id)| target.through.contains(id));
+        if went_through || target.within(&there) {
+            return Err(per_process(folder));
+        }
+    }
     for entry in deny_read {
         // A pattern is no path: placed as one, it would deny nothing.
         let is_pattern = entry
@@ -977,6 +1086,7 @@ fn run_skill(input: &Map<String, Value>) -> Result<(), String> {
 mod tests {
     use std::ffi::OsString;
     use std::fs;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::symlink;
 
     use serde_json::{Value, json};
@@ -2097,6 +2207,332 @@ mod tests {
             ] {
                 let path = at(rel);
                 refused(written(&path, &w.facts), "worker.write.path", &path);
+            }
+        }
+    }
+
+    // ---- `/dev` and `/proc` (ruling S1-R80) ----
+
+    /// A refusal of a read whose reason names `folder`.
+    #[track_caller]
+    fn refused_in(got: Decision, folder: &str, what: &str) {
+        match got {
+            Decision::Deny(refusal) if refusal.rule == "worker.read.denied" => {
+                assert!(
+                    refusal.reason.contains(&format!("`{folder}`")),
+                    "{what}: the reason doesn't name {folder}: {}",
+                    refusal.reason
+                );
+            }
+            other => panic!("{what}: want worker.read.denied for {folder}, got {other:?}"),
+        }
+    }
+
+    /// The world's facts, and the same with nothing denied: what is refused in `/dev` and
+    /// `/proc` is refused whatever the settings say.
+    fn denied_or_not(w: &World) -> [Facts; 2] {
+        let mut open = w.facts.clone();
+        open.deny_read = Vec::new();
+        [w.facts.clone(), open]
+    }
+
+    /// A name in `/dev` or `/proc` leads to one file in the guard's process and to another
+    /// in the session's: a descriptor by its number, `self`. The guard can't place a path
+    /// there, so a worker reads and searches nothing in them, by any spelling.
+    #[test]
+    fn a_worker_reads_and_searches_nothing_in_dev_or_proc() {
+        let w = World::new();
+        let t = w.dir.path();
+        // A descriptor this process is sure to hold, on a file a worker may read.
+        let held = fs::File::open(t.join("ws/src/a.rs")).unwrap();
+        let held_as = format!("/dev/fd/{}", held.as_raw_fd());
+        let spelled = [
+            ("/dev/fd/0", "/dev"),
+            (held_as.as_str(), "/dev"),
+            ("/dev/stdin", "/dev"),
+            ("/dev/null", "/dev"),
+            ("/dev/fd", "/dev"),
+            ("/dev", "/dev"),
+            ("/dev/", "/dev"),
+            ("/dev/nothing/there", "/dev"),
+            ("//dev/null", "/dev"),
+            ("/./dev/null", "/dev"),
+            ("/DEV/null", "/dev"),
+            ("/proc/self/environ", "/proc"),
+            ("/proc/1/root/x", "/proc"),
+            ("/proc/self/fd/0", "/proc"),
+            ("/proc", "/proc"),
+            ("/Proc/self/environ", "/proc"),
+        ];
+        // Where the path leads, however it is spelled: links a worker could have made with
+        // its shell.
+        symlink("/dev/fd", t.join("ws/fds")).unwrap();
+        symlink("/dev/null", t.join("ws/null")).unwrap();
+        symlink("/dev", t.join("ws/devs")).unwrap();
+        symlink("devs/null", t.join("ws/twice")).unwrap();
+        symlink("/", t.join("ws/root")).unwrap();
+        let held_through = format!("ws/fds/{}", held.as_raw_fd());
+        let linked = [
+            ("ws/fds", "/dev"),
+            (held_through.as_str(), "/dev"),
+            ("ws/null", "/dev"),
+            ("ws/devs", "/dev"),
+            ("ws/devs/null", "/dev"),
+            ("ws/devs/nothing/there", "/dev"),
+            ("ws/twice", "/dev"),
+            ("ws/root/dev/null", "/dev"),
+            ("ws/root/proc/self/environ", "/proc"),
+        ];
+        for facts in &denied_or_not(&w) {
+            for (path, folder) in spelled {
+                refused_in(read(path, facts), folder, path);
+                refused_in(searched(path, facts), folder, path);
+            }
+            for (rel, folder) in linked {
+                refused_in(read(&w.at(rel), facts), folder, rel);
+                refused_in(searched(&w.at(rel), facts), folder, rel);
+            }
+        }
+        drop(held);
+    }
+
+    /// A link can go into `/dev` or `/proc` and out again: by a `..`, and on Linux by the
+    /// links there that lead to a process's own folder and files. Where such a path ends for
+    /// the guard says nothing of where it ends for the session, so it reads nothing either.
+    #[test]
+    fn a_path_that_goes_through_dev_or_proc_and_out_again_reads_nothing() {
+        let w = World::new();
+        let t = w.dir.path();
+        let real = fs::canonicalize(t).unwrap();
+        let real = real.to_str().unwrap();
+        symlink("/dev/..", t.join("ws/out")).unwrap();
+        symlink(format!("/dev/..{real}/ws/src"), t.join("ws/back")).unwrap();
+        let through_dev = [
+            "ws/out".to_string(),
+            format!("ws/out{real}/ws/src/a.rs"),
+            format!("ws/out{real}/ws/src/new.rs"),
+            "ws/back".to_string(),
+            "ws/back/a.rs".to_string(),
+        ];
+        for facts in &denied_or_not(&w) {
+            for rel in &through_dev {
+                refused_in(read(&w.at(rel), facts), "/dev", rel);
+                refused_in(searched(&w.at(rel), facts), "/dev", rel);
+            }
+        }
+        if fs::symlink_metadata("/proc/self/cwd").is_err() {
+            eprintln!("skipped: this system has no /proc/self/cwd, so no link out of /proc");
+            return;
+        }
+        let held = fs::File::open(t.join("ws/src/a.rs")).unwrap();
+        symlink("/proc/self/cwd", t.join("ws/cwd")).unwrap();
+        symlink("/proc/self/fd", t.join("ws/pfds")).unwrap();
+        let through_proc = [
+            "ws/cwd".to_string(),
+            "ws/cwd/x".to_string(),
+            format!("ws/pfds/{}", held.as_raw_fd()),
+        ];
+        for facts in &denied_or_not(&w) {
+            for rel in &through_proc {
+                refused_in(read(&w.at(rel), facts), "/proc", rel);
+                refused_in(searched(&w.at(rel), facts), "/proc", rel);
+            }
+        }
+        drop(held);
+    }
+
+    /// macOS's roots that change how links are followed lead to `/dev` as well. Through
+    /// `/.nofollow` each folder is the folder itself, `/dev` too; `/.resolve/<flags>` can't
+    /// be looked at, so nothing below it is placed.
+    #[test]
+    fn dev_through_a_root_that_changes_how_links_are_followed_reads_nothing() {
+        let w = World::new();
+        let held = fs::File::open(w.dir.path().join("ws/src/a.rs")).unwrap();
+        let held_as = format!("/.nofollow/dev/fd/{}", held.as_raw_fd());
+        for facts in &denied_or_not(&w) {
+            if Path::new("/.nofollow").is_dir() {
+                for path in ["/.nofollow/dev/null", "/.nofollow/dev", held_as.as_str()] {
+                    refused_in(read(path, facts), "/dev", path);
+                    refused_in(searched(path, facts), "/dev", path);
+                }
+            } else {
+                eprintln!("skipped: this system has no /.nofollow");
+            }
+            if Path::new("/.resolve").is_dir() {
+                for path in ["/.resolve/1/dev/null", "/.resolve/1/dev"] {
+                    refused(read(path, facts), "worker.read.denied", path);
+                    refused(searched(path, facts), "worker.read.denied", path);
+                }
+            } else {
+                eprintln!("skipped: this system has no /.resolve");
+            }
+        }
+        drop(held);
+    }
+
+    /// A folder elsewhere that is only named `dev` or `proc`, and a name at the root that
+    /// only starts with those letters, is no concern of the rule.
+    #[test]
+    fn a_folder_that_only_shares_a_name_with_dev_or_proc_is_read() {
+        let w = World::new();
+        let t = w.dir.path();
+        for folder in ["ws/dev/fd", "ws/proc/self", "outside/dev"] {
+            fs::create_dir_all(t.join(folder)).unwrap();
+        }
+        let files = [
+            "ws/dev/x",
+            "ws/dev/null",
+            "ws/dev/fd/0",
+            "ws/proc/y",
+            "ws/proc/self/environ",
+            "outside/dev/x",
+        ];
+        for file in files {
+            fs::write(t.join(file), "x").unwrap();
+        }
+        for facts in &denied_or_not(&w) {
+            for rel in files.into_iter().chain(["ws/dev/new", "ws/proc/new/z"]) {
+                passes(read(&w.at(rel), facts), rel);
+                passes(searched(&w.at(rel), facts), rel);
+            }
+            for rel in [
+                "ws/dev",
+                "ws/proc",
+                "ws/dev/fd",
+                "ws/proc/self",
+                "outside/dev",
+            ] {
+                passes(searched(&w.at(rel), facts), rel);
+            }
+            for path in [
+                "/devices/x",
+                "/dev-x",
+                "/devfs/x",
+                "/process/y",
+                "/procfs",
+                "/pro/c",
+            ] {
+                let top: PathBuf = Path::new(path).components().take(2).collect();
+                if fs::symlink_metadata(&top).is_ok() {
+                    eprintln!("skipped: this system has a {}", top.display());
+                    continue;
+                }
+                passes(read(path, facts), path);
+                passes(searched(path, facts), path);
+            }
+        }
+        // A write in `/dev` or `/proc` was refused before, for leading out of the workspace,
+        // and still is; in a folder of the workspace that is named like them it passes.
+        for path in ["/dev/null", "/dev/fd/1", "/proc/self/mem", "/proc/x"] {
+            refused(written(path, &w.facts), "worker.write.path", path);
+        }
+        for rel in ["ws/dev/new.rs", "ws/proc/self/new.rs"] {
+            passes(written(&w.at(rel), &w.facts), rel);
+        }
+    }
+
+    /// A link is followed one name at a time to where the system takes it: the place is the
+    /// one the system's own answer gives, for a link of any shape.
+    #[test]
+    fn a_link_is_followed_to_where_the_system_takes_it() {
+        let w = World::new();
+        let t = w.dir.path();
+        let links = [
+            ("ws/a1", "a2".to_string()),
+            ("ws/a2", "a3".to_string()),
+            ("ws/a3", "src".to_string()),
+            ("ws/src/up", "../../outside".to_string()),
+            ("ws/src/back", "../../run/guard".to_string()),
+            ("ws/abs", w.at("ws/src")),
+            ("ws/dot", ".".to_string()),
+            ("ws/dots", "./src/./../src".to_string()),
+            ("ws/slash", "src/".to_string()),
+            ("ws/top", "/".to_string()),
+            ("ws/over", "/../..".to_string()),
+            ("ws/tofile", "src/a.rs".to_string()),
+            // A `..` after a link steps up from where the link leads, not from where it is.
+            ("ws/vialink", "link/../ws/inner".to_string()),
+        ];
+        for (link, text) in &links {
+            symlink(text, t.join(link)).unwrap();
+        }
+        // A row of 41 links, more than macOS (32) or Linux (40) follows; its last 8 are a
+        // row short enough for both.
+        for n in 0..41 {
+            let next = if n < 40 {
+                format!("c{}", n + 1)
+            } else {
+                "src".to_string()
+            };
+            symlink(next, t.join(format!("ws/c{n}"))).unwrap();
+        }
+        for rel in [
+            "ws/a1",
+            "ws/a1/a.rs",
+            "ws/src/up",
+            "ws/src/up/x",
+            "ws/src/back/stamp",
+            "ws/abs",
+            "ws/abs/a.rs",
+            "ws/dot",
+            "ws/dot/src/a.rs",
+            "ws/dots",
+            "ws/dots/a.rs",
+            "ws/slash",
+            "ws/top",
+            "ws/over",
+            "ws/tofile",
+            "ws/vialink",
+            "ws/vialink/a.rs",
+            "ws/c33",
+            "ws/c33/a.rs",
+            "ws/link",
+            "ws/link/x",
+            "ws/inner",
+            "ws/gitlink/config",
+            "ws/peek/stamp",
+            "ws/peekrun/guard",
+            "wslink/src/a.rs",
+        ] {
+            let path = t.join(rel);
+            let placed = place(&path).unwrap_or_else(|why| panic!("{rel}: {why}"));
+            assert_eq!(placed.real, fs::canonicalize(&path).unwrap(), "{rel}");
+            assert!(placed.missing.is_empty(), "{rel}");
+        }
+        // A ring, a link to nothing, and a row too long place nothing.
+        symlink("r2", t.join("ws/r1")).unwrap();
+        symlink("r1", t.join("ws/r2")).unwrap();
+        for rel in [
+            "ws/r1",
+            "ws/r1/x",
+            "ws/loop",
+            "ws/dangling",
+            "ws/dangling/x",
+            "ws/c0",
+            "ws/c0/a.rs",
+        ] {
+            assert!(place(&t.join(rel)).is_err(), "{rel} is placed");
+        }
+        // So the rules say of a path through a link what they say of where it leads.
+        for rel in [
+            "ws/a1/new.rs",
+            "ws/vialink/new.rs",
+            "ws/dots/new.rs",
+            "ws/tofile",
+        ] {
+            passes(written(&w.at(rel), &w.facts), rel);
+        }
+        for rel in ["ws/src/up/new", "ws/src/up/x", "ws/top/x"] {
+            refused(written(&w.at(rel), &w.facts), "worker.write.path", rel);
+        }
+        for rel in ["ws/src/back/stamp", "ws/src/back", "ws/src/back/new"] {
+            refused(read(&w.at(rel), &w.facts), "worker.read.denied", rel);
+            refused(searched(&w.at(rel), &w.facts), "worker.read.denied", rel);
+        }
+        // A link with no text leads nowhere, where the system lets one be made.
+        if symlink("", t.join("ws/empty")).is_ok() {
+            for rel in ["ws/empty", "ws/empty/x"] {
+                assert!(place(&t.join(rel)).is_err(), "{rel} is placed");
             }
         }
     }
