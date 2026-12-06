@@ -9,7 +9,8 @@
 //! Every diff, changed-path list, merge base and ancestry test the engine reads of a run's
 //! history comes from the run's copy (`git::copy`, C32), each commit taken into it first: a
 //! card's tip before its review, the commit an acceptance records, and any other commit read.
-//! A commit that can't be taken whole ends the run `failed` (`OBJECTS_CHANGED`).
+//! A commit that can't be taken whole (`OBJECTS_CHANGED`), or a copy that is missing, ends
+//! the run `failed` with that one reason.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -19,6 +20,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 use super::cards::{Dispatch, Log, Run, card_branch, current_session, heads, session_env};
+use super::finish::{self, copy_failure};
 use super::next::{Decision, DiffCheck, Ending, Need, Observations, Request, RunState, decide};
 use super::protocol::{
     Action, CHECK_KINDS, CheckDiffAction, IMPLEMENTER_KINDS, MAX_STEPS, REPLY_FILE, now, tag,
@@ -27,7 +29,7 @@ use super::record::{cancel_codex, store_result};
 use super::recover::{self, Flag};
 use super::report_text::read_text;
 use super::violations::{self, ensure_clean, find_violation};
-use super::{finish, gates, integrate};
+use super::{gates, integrate};
 use crate::briefs_write::{BriefSpec, remove_scratch_file, write_brief};
 use crate::config::{Route, limits_key};
 use crate::dispatch::{DispatchResult, ExitReason, load_result};
@@ -37,7 +39,7 @@ use crate::git::cards::{
     fast_forward, is_ancestor, merge_base, operation, ref_sha, ref_snapshot,
 };
 use crate::git::workspace::head;
-use crate::git::{Copy, OBJECTS_CHANGED, untracked_files};
+use crate::git::{Copy, untracked_files};
 use crate::pytext::path_text;
 use crate::state::events::{self, Opt, given};
 use crate::state::{CardRef, CardStage, Event, append_event, two_phase, two_phase_resume};
@@ -94,16 +96,19 @@ fn next_action_steps(run_dir: &Path) -> Result<Action> {
         match step(&st, &mut obs) {
             Ok(Some(action)) => return Ok(action),
             Ok(None) => {}
-            // A commit that can't be taken into the copy whole ends the run failed (C32).
-            Err(e) if e.message == OBJECTS_CHANGED && st.log.ended().is_none() => {
-                let ending = Ending {
-                    objects_changed: true,
-                    stop_codex: true,
-                    ..Ending::default()
-                };
-                finish::end(&st, &ending)?;
-            }
-            Err(e) => return Err(e),
+            Err(e) => match copy_failure(&e).filter(|_| st.log.ended().is_none()) {
+                // A commit that can't be taken into the copy whole, or a missing copy, ends
+                // the run failed with that one reason (C32).
+                Some(reason) => {
+                    let ending = Ending {
+                        copy_failure: Some(reason),
+                        stop_codex: true,
+                        ..Ending::default()
+                    };
+                    finish::end(&st, &ending)?;
+                }
+                None => return Err(e),
+            },
         }
     }
     Err(Error::msg(format!(

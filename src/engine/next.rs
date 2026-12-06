@@ -218,9 +218,11 @@ pub struct Ending {
     /// The operator's cancel, once every worker is stopped: the earlier supervisor sessions
     /// are charged first (`_cancel_step`'s end).
     pub cancelled: bool,
-    /// A commit could not be taken into leadhand's copy whole (`git::OBJECTS_CHANGED`): the run
-    /// fails with that reason, whatever else holds (spec 1.8, "What a difference means").
-    pub objects_changed: bool,
+    /// Why the run's copy can't serve the run (`finish::copy_failure`): a commit that could not
+    /// be taken into it whole (`git::OBJECTS_CHANGED`), or the copy missing. The run fails with
+    /// that one reason, whatever else holds, and the outcome reads nothing from the copy (spec
+    /// 1.8, "What a difference means").
+    pub copy_failure: Option<PyStr>,
 }
 
 /// A run-level dispatch to request (`engine._request_run`): a gate, or a fix wave's

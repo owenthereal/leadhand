@@ -30,7 +30,7 @@ use crate::dispatch::commit::UNTRACKED_AT_START;
 use crate::error::{Error, Result};
 use crate::git::workspace::head;
 use crate::git::{
-    Copy, Git, OBJECTS_CHANGED, RepoIdentity, Tree, default_base, prepare_worktree, repo_identity,
+    Copy, Git, RepoIdentity, Tree, default_base, objects_changed, prepare_worktree, repo_identity,
     untracked_files,
 };
 use crate::pytext::{py_splitlines_bytes, real_path};
@@ -512,7 +512,7 @@ fn ensure_copy(common: &Path, run_id: &str, base: &str) -> Result<()> {
         return if copy.has(base) {
             Ok(())
         } else {
-            Err(Error::msg(OBJECTS_CHANGED))
+            Err(objects_changed())
         };
     }
     Copy::create(common, run_id, base)?;

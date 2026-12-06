@@ -2631,4 +2631,104 @@ mod copy_lifetime {
         assert_eq!(again.json()["action"], "done", "{again}");
         assert_eq!(again.stderr_text(), "", "{again}");
     }
+
+    /// The reason a run without its copy fails with: the copy's path named, as `start`
+    /// recorded the repository (`named`: the copy's real path, read before it was deleted).
+    fn missing(named: &Path) -> String {
+        format!(
+            "leadhand's copy of this run's commits is missing: {}",
+            named.display()
+        )
+    }
+
+    /// `next` and `act` until `next` prints `done` or fails: the actions, and the last `next`.
+    #[track_caller]
+    fn drive(w: &mut FakeSupervisor) -> (Vec<Json>, Out) {
+        let mut actions = Vec::new();
+        for _ in 0..80 {
+            let out = w.cli(&os_args!["next", run_dir(w)]);
+            if out.code != 0 {
+                return (actions, out);
+            }
+            let a = out.json();
+            actions.push(a.clone());
+            if a["action"] == "done" {
+                return (actions, out);
+            }
+            w.act(&a);
+        }
+        panic!("the run did not finish in 80 actions");
+    }
+
+    /// The run's `done`, and those of the commands after it: each exits 0 with nothing on
+    /// stderr, and the run stays failed with its one reason.
+    #[track_caller]
+    fn assert_failed_for_good(w: &FakeSupervisor, last: &Out, reason: &str) {
+        assert_eq!(last.code, 0, "{last}");
+        assert_eq!(last.stderr_text(), "", "{last}");
+        let done = last.json();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome", "qualifier"]),
+            jv(r#"["done", "failed", ""]"#),
+            "{done}"
+        );
+        assert_eq!(strs(&done["reasons"]), [reason], "{done}");
+        let ended = w.events("outcome");
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0]["next_step"], "none", "{ended:?}");
+        assert_eq!(w.events("report_written").len(), 1);
+        let again = w.cli(&os_args!["next", run_dir(w)]);
+        assert_eq!(again.code, 0, "{again}");
+        assert_eq!(again.stderr_text(), "", "{again}");
+        assert_json_eq!(
+            pick(&again.json(), &["action", "outcome", "reasons"]),
+            pick(&done, &["action", "outcome", "reasons"]),
+            "{again}"
+        );
+        let status = w.cli(&os_args!["status", run_dir(w)]);
+        assert_eq!(status.code, 0, "{status}");
+        assert_eq!(w.events("report_written").len(), 1);
+    }
+
+    /// A run whose copy is deleted after `start` fails at the first step that needs it, with
+    /// that one reason and no next step; the wrap-up follows, with nothing said about the
+    /// copy it can't remove (S1-R74).
+    #[test]
+    fn test_a_run_whose_copy_is_deleted_fails_at_the_first_step_that_needs_it() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        let named = fs::canonicalize(&copy).unwrap();
+        fs::remove_dir_all(&copy).unwrap();
+        let (actions, last) = drive(&mut w);
+        assert_failed_for_good(&w, &last, &missing(&named));
+        // The implementer's result is the first step that reads a commit: nothing after it is
+        // dispatched, and nothing is accepted.
+        let kinds: Vec<&str> = actions
+            .iter()
+            .filter(|a| a["action"] == "dispatch")
+            .map(|a| text(&a["kind"]))
+            .collect();
+        assert_eq!(kinds, ["implement"], "{actions:?}");
+        assert_eq!(w.events("accepted").len(), 0);
+        assert!(!copy.exists());
+    }
+
+    /// A `cancel` on a run without its copy ends the run too: the outcome can't take the run
+    /// branch's tip into the copy, so the run fails with the missing copy as its one reason.
+    #[test]
+    fn test_a_cancel_on_a_run_without_its_copy_ends_the_run() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        let named = fs::canonicalize(&copy).unwrap();
+        fs::remove_dir_all(&copy).unwrap();
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        let (actions, last) = drive(&mut w);
+        assert_failed_for_good(&w, &last, &missing(&named));
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(!copy.exists());
+    }
 }

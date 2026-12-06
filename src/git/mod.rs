@@ -19,7 +19,7 @@ pub mod stage;
 pub(crate) mod tree;
 pub mod workspace;
 
-pub use copy::{COPY_MISSING, Copy, OBJECTS_CHANGED};
+pub use copy::{COPY_MISSING, Copy, OBJECTS_CHANGED, objects_changed};
 pub use preserve::unhide_index_entries;
 pub use repo::{
     LinkedWorktree, RepoIdentity, git_common_dir, linked_worktree, repo_identity, sparse_problem,

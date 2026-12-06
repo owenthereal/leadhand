@@ -5,7 +5,9 @@
 //! leadhand's own copy of the run's commits (complete, failed or cancelled); then `done`.
 //!
 //! The outcome reads the run branch's tip in the run's worktree, takes it into the run's copy,
-//! and reads from the copy whether every accepted commit is still in its history (C32).
+//! and reads from the copy whether every accepted commit is still in its history (C32). A run
+//! whose copy can't serve it (a commit not taken whole, or the copy missing) fails with that
+//! one reason, and its outcome reads nothing from the copy.
 //! Nothing here writes Git but those takes, the release, and the removal of the run's copy
 //! (leadhand's own repository, never the operator's).
 
@@ -25,7 +27,7 @@ use super::shell::holding;
 use crate::cli::human::shell_quote;
 use crate::config::docs_dir_for;
 use crate::dispatch::field;
-use crate::error::{Error, Result};
+use crate::error::{Error, Kind, Result};
 use crate::git::cards::{is_ancestor, ref_sha};
 use crate::git::workspace::head;
 use crate::git::{Copy, OBJECTS_CHANGED};
@@ -47,8 +49,8 @@ use crate::wire::PyStr;
 /// accepted card and fix must still be on the run branch; otherwise the state cannot be
 /// reconciled and the run fails (`unreconciled` names another mismatch). When everything left
 /// needs the operator's decision, the run ends blocked for it (R44). `cancelled`: the
-/// operator's cancel, after every worker stopped. `objects_changed`, or a commit the outcome
-/// can't take into the run's copy whole: the run fails with `OBJECTS_CHANGED` alone.
+/// operator's cancel, after every worker stopped. `copy_failure`, or a copy the outcome can't
+/// take its commits into (`copy_failure` of that error): the run fails with that reason alone.
 pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
     let run = st.run;
     if ending.stop_codex {
@@ -76,16 +78,15 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         .collect();
     // The outcome takes the commit it records, and every accepted one, and reads whether each
     // accepted commit is in its history from the run's copy (C32). One that can't be taken
-    // whole fails the run with that reason.
-    let mut objects_changed = ending.objects_changed;
+    // whole, or a missing copy, fails the run with that reason.
+    let mut failure = ending.copy_failure.clone();
     let mut copy = None;
-    if let (Some(tip), false) = (&run_tip, objects_changed) {
+    if let (Some(tip), None) = (&run_tip, &failure) {
         let mut commits = vec![tip.as_str()];
         commits.extend(accepted.iter().map(|(_, sha)| *sha));
         match holding(run, &commits) {
             Ok(held) => copy = Some(held),
-            Err(e) if e.message == OBJECTS_CHANGED => objects_changed = true,
-            Err(e) => return Err(e),
+            Err(e) => failure = Some(copy_failure(&e).ok_or(e)?),
         }
     }
     let mut unreconciled = ending
@@ -95,7 +96,7 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         .map(PyStr::from);
     // With no run branch at all, every accepted card's work is missing from it.
     let mut missing = Vec::new();
-    for (a, sha) in accepted.iter().filter(|_| !objects_changed) {
+    for (a, sha) in accepted.iter().filter(|_| failure.is_none()) {
         let on_branch = match (&copy, &run_tip) {
             (Some(c), Some(tip)) => is_ancestor(c.git(), os(sha), os(tip))?,
             _ => false,
@@ -123,7 +124,7 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         && !ending.cancelled
         && unreconciled.is_none()
         && !ending.verification_failed
-        && !objects_changed
+        && failure.is_none()
     {
         let waiting = waiting_on_decisions(run, &cards, &log)?;
         if !waiting.is_empty() {
@@ -143,8 +144,8 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
             why = all;
         }
     }
-    let decision = if objects_changed {
-        decide_failed(OBJECTS_CHANGED.into())
+    let decision = if let Some(reason) = &failure {
+        decide_failed(reason.clone())
     } else {
         decide_outcome(&OutcomeInput {
             cards: &cards,
@@ -159,7 +160,7 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         })
     };
     let mut reasons = decision.reasons.clone();
-    if !objects_changed {
+    if failure.is_none() {
         reasons.extend(why);
     }
     append_event(
@@ -174,6 +175,16 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         }),
     )?;
     Ok(())
+}
+
+/// The reason a run fails with when `e` is an error of the run's copy (C32): `OBJECTS_CHANGED`
+/// for a commit not taken whole, or the missing copy named; None for any other error.
+pub(super) fn copy_failure(e: &Error) -> Option<PyStr> {
+    match e.kind.as_deref() {
+        Some(Kind::ObjectsChanged) => Some(OBJECTS_CHANGED.into()),
+        Some(Kind::CopyMissing(text)) => Some(text.clone()),
+        None => None,
+    }
 }
 
 /// Before the run ends on a state that could not be matched: stops every Codex dispatch that

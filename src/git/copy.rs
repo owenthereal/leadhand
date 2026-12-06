@@ -51,13 +51,25 @@ use rustix::io::Errno;
 
 use super::{FETCH_TIMEOUT, Git, Tree};
 use crate::briefs::SCRATCH;
-use crate::error::{Error, Result};
+use crate::error::{Error, Kind, Result};
 use crate::wire::PyStr;
 
 /// Why a commit could not be taken whole (spec 1.8, "What a difference means").
 pub const OBJECTS_CHANGED: &str = "the repository's objects no longer match their IDs";
 /// A run whose copy is missing when one is needed: followed by `: <path>`.
 pub const COPY_MISSING: &str = "leadhand's copy of this run's commits is missing";
+
+/// `OBJECTS_CHANGED`, of its kind (`Kind::ObjectsChanged`).
+pub fn objects_changed() -> Error {
+    Error::msg(OBJECTS_CHANGED).with_kind(Kind::ObjectsChanged)
+}
+
+/// `COPY_MISSING` with the copy's path, of its kind (`Kind::CopyMissing`, the path's bytes kept).
+fn missing(path: &Path) -> Error {
+    let text =
+        PyStr::from_os_parts(&[OsStr::new(COPY_MISSING), OsStr::new(": "), path.as_os_str()]);
+    Error::msg(format!("{COPY_MISSING}: {}", path.display())).with_kind(Kind::CopyMissing(text))
+}
 
 /// The folder in `<common>` that holds every run's copy.
 const FOLDER: &str = "leadhand";
@@ -160,10 +172,7 @@ impl Copy {
     pub fn open(common: &Path, run_id: &str) -> Result<Copy> {
         match Copy::find(common, run_id)? {
             Some(copy) => Ok(copy),
-            None => Err(Error::msg(format!(
-                "{COPY_MISSING}: {}",
-                Copy::path(common, run_id)?.display()
-            ))),
+            None => Err(missing(&Copy::path(common, run_id)?)),
         }
     }
 
@@ -216,7 +225,7 @@ impl Copy {
             os(BASE_REF),
         ]);
         if !whole || !self.has(sha) {
-            return Err(Error::msg(OBJECTS_CHANGED));
+            return Err(objects_changed());
         }
         Ok(())
     }
@@ -253,8 +262,7 @@ impl Copy {
             )));
         }
         let path = Copy::path(&self.common, &self.run_id)?;
-        let parent = folder(&self.common, false)?
-            .ok_or_else(|| Error::msg(format!("{COPY_MISSING}: {}", path.display())))?;
+        let parent = folder(&self.common, false)?.ok_or_else(|| missing(&path))?;
         let dir = openat(&parent, self.run_id.as_str(), DIR_FLAGS, Mode::empty())
             .map_err(|e| refusal(&parent, &self.run_id, &path, e))?;
         let scratch = path.join(CHECKOUT);
@@ -384,7 +392,7 @@ fn build(common: &Path, dir: &OwnedFd, path: &Path, base: &str) -> Result<()> {
     let history = history(&shared, base)?;
     fetch(&git, common, base, BASE_REF, &history)?;
     if !reached(&git, base) {
-        return Err(Error::msg(OBJECTS_CHANGED));
+        return Err(objects_changed());
     }
     Ok(())
 }
@@ -404,7 +412,7 @@ fn history(shared: &Git, base: &str) -> Result<Vec<OsString>> {
             os("--format=%(refname)"),
             os(ORIGIN),
         ])
-        .map_err(|_| Error::msg(OBJECTS_CHANGED))?;
+        .map_err(|_| objects_changed())?;
     if !holders.trim_ascii().is_empty() {
         return Ok(vec![OsString::from("--depth=1")]);
     }
@@ -430,7 +438,7 @@ fn fetch(git: &Git, common: &Path, sha: &str, to: &str, extra: &[OsString]) -> R
     git.with_deadline(FETCH_TIMEOUT)
         .run(&args)
         .map(drop)
-        .map_err(|_| Error::msg(OBJECTS_CHANGED))
+        .map_err(|_| objects_changed())
 }
 
 /// Whether a ref of the copy reaches the commit `sha`.
@@ -952,6 +960,25 @@ mod tests {
         let e = Copy::open(&w.common, RUN).unwrap_err();
         assert_eq!(e.message, format!("{COPY_MISSING}: {}", path.display()));
         assert_eq!(names(&w.common.join(FOLDER)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_missing_copy_and_a_commit_not_taken_whole_are_errors_of_their_kinds() {
+        let w = world();
+        let copy = Copy::create(&w.common, RUN, &w.base).unwrap();
+        let unknown = "1234567890abcdef1234567890abcdef12345678";
+        let e = copy.take(unknown).unwrap_err();
+        assert_eq!(e.kind.as_deref(), Some(&Kind::ObjectsChanged));
+        // The missing copy's text keeps its path byte for byte, a path that isn't UTF-8 too.
+        let common = w.common.join(OsStr::from_bytes(b"gone-\xff"));
+        let path = Copy::path(&common, RUN).unwrap();
+        let e = Copy::open(&common, RUN).unwrap_err();
+        assert_eq!(e.message, format!("{COPY_MISSING}: {}", path.display()));
+        let Some(Kind::CopyMissing(text)) = e.kind.as_deref() else {
+            panic!("not CopyMissing: {e:?}");
+        };
+        let bytes = [COPY_MISSING.as_bytes(), b": ", path.as_os_str().as_bytes()].concat();
+        assert_eq!(text.to_os().unwrap().as_bytes(), bytes);
     }
 
     #[test]
