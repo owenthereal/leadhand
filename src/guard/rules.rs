@@ -678,12 +678,12 @@ fn readable(
         place(Path::new(path)).map_err(|why| format!("the guard can't place its path: {why}"))?;
     for entry in deny_read {
         // A pattern is no path: placed as one, it would deny nothing.
-        let pattern = entry
+        let is_pattern = entry
             .as_os_str()
             .as_bytes()
             .iter()
             .any(|b| b"*?[{".contains(b));
-        let denied = if pattern {
+        let denied = if is_pattern {
             Err("it is a pattern".to_string())
         } else {
             place(entry)
@@ -2644,6 +2644,40 @@ mod tests {
             "worker.tool",
             "the handback",
         );
+    }
+
+    /// A reason is shown to the caller and logged, so what it quotes of the call carries no
+    /// control character into either.
+    #[test]
+    fn a_reason_escapes_what_it_quotes_of_the_call() {
+        let facts = facts();
+        let odd = "Bash\u{1b}[31m\n\u{202e}";
+        let mut keyed = json!({"command": "ls"});
+        keyed[odd] = json!(1);
+        let mut written = json!({"file_path": "/x", "content": "x"});
+        written[odd] = json!(1);
+        let implementer = worker(Agent::Implementer);
+        let answers = [
+            decide(&call(odd, json!({})), &implementer, &facts),
+            decide(&call(odd, json!({})), &Who::Supervisor, &facts),
+            decide(&call("Bash", keyed.clone()), &implementer, &facts),
+            decide(&call("Bash", keyed.clone()), &Who::Supervisor, &facts),
+            decide(&call("Write", written.clone()), &implementer, &facts),
+            decide(&call("Write", written), &Who::Supervisor, &facts),
+            decide(&call("Agent", keyed.clone()), &Who::Supervisor, &facts),
+            decide(&call("Skill", keyed), &Who::Supervisor, &facts),
+        ];
+        for answer in answers {
+            let Decision::Deny(refusal) = answer else {
+                panic!("{answer:?}");
+            };
+            let unsafe_char = |c: char| c.is_control() || c == '\u{202e}';
+            assert!(
+                !refusal.reason.contains(unsafe_char),
+                "{:?}",
+                refusal.reason
+            );
+        }
     }
 
     #[test]

@@ -230,7 +230,7 @@ pub fn parse(bytes: &[u8]) -> Result<HookInput, Refusal> {
     let event = match text(&mut top, "hook_event_name")?.as_str() {
         "PreToolUse" => HookEvent::Pre,
         "PostToolUse" => HookEvent::Post,
-        other => return Err(unreadable(format!("`{other}` is no event the guard knows"))),
+        other => return Err(unreadable(format!("{other:?} is no event the guard knows"))),
     };
     let tool = text(&mut top, "tool_name")?;
     let input = match top.remove("tool_input") {
@@ -682,6 +682,27 @@ mod tests {
             assert!(
                 reason.starts_with("the hook input can't be read: "),
                 "{reason}"
+            );
+        }
+    }
+
+    /// A reason is shown to the caller and logged, so what it quotes of the input carries no
+    /// control character into either.
+    #[test]
+    fn a_reason_escapes_what_it_quotes_of_the_input() {
+        let whole = around(r#"{"command":"ls"}"#);
+        let unsafe_char = |c: char| c.is_control() || c == '\u{202e}';
+        // An event the guard doesn't know, and a key that stands twice.
+        let mut event: Value = serde_json::from_str(&whole).unwrap();
+        event["hook_event_name"] = json!("Stop\u{1b}[31m\n\u{202e}");
+        let key = r#""\u001b[31m\n\u202e""#;
+        let twice = whole.replacen('{', &format!("{{{key}:1,{key}:2,"), 1);
+        for text in [event.to_string(), twice] {
+            let refusal = parse(text.as_bytes()).unwrap_err();
+            assert!(
+                !refusal.reason.contains(unsafe_char),
+                "{:?}",
+                refusal.reason
             );
         }
     }
