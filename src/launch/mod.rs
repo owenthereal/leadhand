@@ -3,6 +3,8 @@
 //!
 //! Ownership before mutation. `run` takes the run lock first (`lock`: the flock on
 //! `run.lock`, and `holder.json`) and changes nothing in the run directory until it has it.
+//! Only a run started before 0.3.0, which neither `run` nor `launch-line` ever continues
+//! (`runsel::older_run`, spec 1.9), is refused before the lock is taken.
 //! A run whose latest outcome is complete, incomplete (cancelled included) or failed is
 //! refused: only a blocked or unfinished run continues. Only once it owns the run does it
 //! append `resumed`, and only when the run has events beyond `run_started`.
@@ -22,8 +24,9 @@
 //! `git::workspace::workspace_refusal`).
 //!
 //! `run` and `launch-line` are commands a person types: the run is found as
-//! `runsel::select_run` finds it, and `launch-line` names the binary bare (`leadhand`) when
-//! the `leadhand` on PATH is this same binary (spec, "Calls made in planning").
+//! `runsel::select_run` finds it, and named on standard error when it was not given as a path
+//! (spec 1.9), and `launch-line` names the binary bare (`leadhand`) when the `leadhand` on PATH
+//! is this same binary (spec, "Calls made in planning").
 
 pub mod argv;
 pub mod awake;
@@ -89,15 +92,18 @@ pub fn run_command(
     plugin_dir: Option<&OsStr>,
     print_mode: bool,
 ) -> Result<ExitCode> {
-    let target = run_target("run", arg)?;
+    let (target, _) = run_target("run", arg)?;
     let plugin = plugin_dir.filter(|p| !p.is_empty()).map(Path::new);
     Ok(ExitCode::from(run(&target, plugin, print_mode)?))
 }
 
-/// `launch-line`'s `--json` object: the same line.
+/// `launch-line`'s `--json` object: the same line, and the run directory when the run was not
+/// named by a path.
 #[derive(Serialize)]
 struct LaunchLineJson {
     command: PyStr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<PyStr>,
 }
 
 /// `leadhand launch-line [RUN] [--plugin-dir DIR] [--json]`: the line alone, or as one JSON
@@ -107,13 +113,14 @@ pub fn launch_line_command(
     plugin_dir: Option<&OsStr>,
     json: bool,
 ) -> Result<ExitCode> {
-    let target = run_target("launch-line", arg)?;
+    let (target, picked) = run_target("launch-line", arg)?;
     let plugin = plugin_dir.filter(|p| !p.is_empty()).map(Path::new);
     let line = launch_line(&target, plugin)?;
     let mut out = std::io::stdout().lock();
     if json {
         let value = LaunchLineJson {
             command: PyStr::from_os(&line),
+            run: picked.then(|| PyStr::from_os(target.as_os_str())),
         };
         writeln!(out, "{}", wire::to_output(&value)?)?;
     } else {
@@ -124,16 +131,26 @@ pub fn launch_line_command(
     Ok(ExitCode::SUCCESS)
 }
 
-/// What the run argument names: a path form as given (refused later, as the Python refuses
-/// it, when it is not a run), else the run `runsel` finds by ID, name or slug, or from the
-/// current directory.
-fn run_target(command: &str, arg: Option<&OsStr>) -> Result<PathBuf> {
+/// What the run argument names, and whether the run was picked rather than given as a path: a
+/// path form as given (refused later, as the Python refuses it, when it is not a run), else
+/// the run `runsel` finds by ID, name or slug, or from the current directory, which is then
+/// named on standard error (`leadhand: run <run dir>`, spec 1.9).
+fn run_target(command: &str, arg: Option<&OsStr>) -> Result<(PathBuf, bool)> {
     let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
     match arg {
         Some(arg) if matches!(RunArg::parse(arg, &cwd), RunArg::Dir(_) | RunArg::Deck(_)) => {
-            Ok(PathBuf::from(arg))
+            Ok((PathBuf::from(arg), false))
         }
-        _ => runsel::select_run(command, arg, &cwd),
+        _ => {
+            let dir = runsel::select_run(command, arg, &cwd)?;
+            let mut line = b"leadhand: run ".to_vec();
+            line.extend_from_slice(dir.as_os_str().as_bytes());
+            line.push(b'\n');
+            let mut err = std::io::stderr().lock();
+            err.write_all(&crate::display::shown_bytes(&line))?;
+            err.flush()?;
+            Ok((dir, true))
+        }
     }
 }
 
@@ -164,9 +181,14 @@ pub fn resolve_run_dir(path: &Path) -> Result<PathBuf> {
 /// kept, so a relaunch loads the plugin the same way.
 pub fn launch_line(run_dir: &Path, plugin_dir: Option<&Path>) -> Result<OsString> {
     let root = resolve_run_dir(run_dir)?;
+    let paths = run_paths(&root);
+    // A run started before 0.3.0 can't be continued, so there is no line that launches it.
+    if let Some(text) = runsel::older_run(&read_map(&paths)?, &testing::self_path()) {
+        return Err(Error::printed(text));
+    }
     let plugin = match plugin_dir {
         Some(dir) => Some(dir.to_path_buf()),
-        None => recorded_plugin_dir(&run_paths(&root))?,
+        None => recorded_plugin_dir(&paths)?,
     };
     let mut argv = vec![typed_cli(), "run".into(), root.join("deck.md").into()];
     if let Some(dir) = plugin {
@@ -204,15 +226,22 @@ struct Meta {
     run_id: PyStr,
 }
 
+/// `run.json`'s entries: an error when it is missing or is not JSON, none when it is JSON but
+/// not an object (`_read_meta`).
+fn read_map(paths: &RunPaths) -> Result<PyMap<Box<RawValue>>> {
+    let path = &paths.run_json;
+    let cannot = |why: String| Error::msg(format!("cannot read {}: {why}", path.display()));
+    let bytes = std::fs::read(path).map_err(|e| cannot(Failure::io(path, e).to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|e| cannot(e.to_string()))?;
+    let value: &RawValue = serde_json::from_str(&text).map_err(|e| cannot(e.to_string()))?;
+    Ok(serde_json::from_str(value.get()).unwrap_or_default())
+}
+
 impl Meta {
     /// `_read_meta`.
     fn read(paths: &RunPaths) -> Result<Meta> {
         let path = &paths.run_json;
-        let cannot = |why: String| Error::msg(format!("cannot read {}: {why}", path.display()));
-        let bytes = std::fs::read(path).map_err(|e| cannot(Failure::io(path, e).to_string()))?;
-        let text = String::from_utf8(bytes).map_err(|e| cannot(e.to_string()))?;
-        let value: &RawValue = serde_json::from_str(&text).map_err(|e| cannot(e.to_string()))?;
-        let map: PyMap<Box<RawValue>> = serde_json::from_str(value.get()).unwrap_or_default();
+        let map = read_map(paths)?;
         let no_run_id = || Error::msg(format!("{}: no run_id", path.display()));
         let run_id = field::<PyStr>(&map, "run_id")
             .filter(|id| !id.is_empty())
@@ -322,6 +351,10 @@ pub fn run(run_dir: &Path, plugin_dir: Option<&Path>, print_mode: bool) -> Resul
     let root = resolve_run_dir(run_dir)?;
     let paths = run_paths(&root);
     let meta = Meta::read(&paths)?;
+    // Before the lock: a run started before 0.3.0 is never continued, so nothing is taken.
+    if let Some(text) = runsel::older_run(&meta.map, &testing::self_path()) {
+        return refuse(&text);
+    }
     let lock = match RunLock::acquire(&paths, &meta.run_id) {
         Ok(lock) => lock,
         Err(e) if e.exit == EXIT_REFUSED => {

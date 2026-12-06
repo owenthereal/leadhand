@@ -172,7 +172,7 @@ there.
 | `cancel` | `cancel requested: … If no supervisor is running, <cli> run <run dir> finishes the cancel.` |
 | `unpark` | `card <n> unparked` |
 | `report` | Only the report's path. The branch release changes report.md's content, not this output, so it stays exact parity (S1-R15). |
-| `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json. Every word is shell-quoted. |
+| `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json. Every word is shell-quoted. With `--json`, one object: `command`, the line, and `run`, the run directory, when the run was not given as a path. |
 | `status` | The rendered status (headline, attention lines, card rows, usage). Without `RUN_DIR`, the run is the one the current directory belongs to (deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
 | `run` | On stderr, the attended-use warning naming the sandbox exclusion. When the CLI path contains whitespace, also `leadhand: warning: the leadhand CLI path contains whitespace (<cli>); the sandbox exclusion may not match; install leadhand under a path without spaces.` |
 
@@ -180,6 +180,9 @@ Other lines:
 
 - **Errors.** `error: <message>` on stderr, with exit 1, is the error form for every command
   except `check` (stdout, above) and `dispatch-runner` (`leadhand: <message>` on stderr).
+- **The run `run` and `launch-line` picked.** When the run is not given as a path (its
+  directory or its `deck.md`) but found by its run ID, name or slug, or from the current
+  directory, both print `leadhand: run <run dir>` on stderr before anything else.
 - **A failed `status.json` write.** `next` and `record` rewrite status.json at every
   checkpoint. When that fails, they print `leadhand: could not write status.json: <error>` on
   stderr and carry on. A contract test reads this line.
@@ -267,6 +270,13 @@ Run-owned Git commands use the registered checkout, admin and common directories
 selection is an error even when the alternate repository contains a branch of the same name.
 The registered paths and identity checks apply to ordinary attended runs. Guarded dispatch
 is unavailable until the runtime can verify the lifetime of the write boundary.
+
+A `run.json` with no `git_common` belongs to a run that a leadhand before 0.3.0 started. It
+records no Git paths, so nothing vouches for the ones its worktree names. `run`, `launch-line`
+and `next` refuse it before `run` takes the run lock and before anything reads the run's Git
+selection or its copy: `error: this run was started by a leadhand before 0.3.0 and can't be
+continued`, then `<cli> start <deck source> --repo <repo> --new` alone on the last line.
+`status` and `report` still read it, and start no Git process for it.
 
 ## 5. Files in each worker folder
 

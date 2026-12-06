@@ -492,6 +492,257 @@ mod c4_worktree_config {
     }
 }
 
+/// R4 (spec 1.9): the run a command acts for. A run started before 0.3.0 records no Git
+/// paths, so nothing vouches for the ones its worktree names: `run`, `launch-line` and `next`
+/// refuse to continue it, with the command that starts a new run of its deck, while `status`
+/// and `report` still read it. `run` and `launch-line` name a run they picked rather than were
+/// given as a path. Git children are observed as C3's are, through GIT_TRACE2_EVENT.
+mod r4_run_record {
+    use super::*;
+    use common::supervisor::CliOpts;
+
+    const OLDER_RUN: &str =
+        "this run was started by a leadhand before 0.3.0 and can't be continued";
+
+    /// The run's run.json without its `git_common`, every other entry kept: how a run that a
+    /// leadhand before 0.3.0 started looks to this one.
+    fn make_older(run_dir: &Path) {
+        let path = run_dir.join("run.json");
+        let Json::Obj(entries) = read_json(&path) else {
+            panic!("{} is not a JSON object", path.display())
+        };
+        assert!(entries.iter().any(|(key, _)| key == b"git_common"));
+        let kept: Vec<(Vec<u8>, Json)> = entries
+            .into_iter()
+            .filter(|(key, _)| key != b"git_common")
+            .collect();
+        write_text(&path, json::dumps(&Json::Obj(kept)));
+    }
+
+    /// Where the Git children of one command write their trace events.
+    fn trace(tmp: &Path, what: &str) -> PathBuf {
+        tmp.join(format!("git trace {what}.jsonl"))
+    }
+
+    fn traced(log: &Path) -> CliOpts<'static> {
+        CliOpts {
+            env: vec![("GIT_TRACE2_EVENT".into(), log.as_os_str().to_os_string())],
+            ..Default::default()
+        }
+    }
+
+    #[track_caller]
+    fn assert_no_git(log: &Path, r: &Out) {
+        assert!(
+            fs::read(log).unwrap_or_default().is_empty(),
+            "a Git child started: {r}"
+        );
+    }
+
+    /// `r` is the refusal of an older run: `error: OLDER_RUN`, then alone on the last line the
+    /// command that starts a new run of its deck (`meta` is its run.json), and nothing else.
+    #[track_caller]
+    fn assert_older_run_refused(r: &Out, meta: &Json) {
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(r.stdout_text(), "", "{r}");
+        let stderr = r.stderr_text();
+        let lines = lines(&stderr);
+        assert_eq!(lines.len(), 2, "{r}");
+        assert_eq!(lines[0], format!("error: {OLDER_RUN}"), "{r}");
+        let argv = common::shlex_split(&lines[1]).expect("a shell line");
+        assert!(common::names_bin(&argv[0]), "{r}");
+        assert_eq!(
+            argv[1..],
+            [
+                "start",
+                text(&meta["deck_source"]),
+                "--repo",
+                text(&meta["repo"]),
+                "--new"
+            ],
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn test_a_run_from_before_0_3_0_is_refused_with_its_new_run_command() {
+        let w = LaunchWorld::new();
+        let run_dir = w.run_dir.clone();
+        let status = w.sup.cli(&os_args!["status", run_dir]).ok().stdout;
+        w.sup.cli(&os_args!["report", run_dir]).ok();
+        let report = fs::read(&w.paths.report).unwrap();
+        make_older(&run_dir);
+        let meta = w.sup.meta();
+        let events = w.sup.events(None);
+
+        // `status` and `report` read it as they read it before, and start no Git child.
+        let log = trace(&w.tmp, "status");
+        let r = w
+            .sup
+            .cli_with(&os_args!["status", run_dir], traced(&log))
+            .ok();
+        assert_eq!(r.stdout, status, "{r}");
+        assert_no_git(&log, &r);
+        let log = trace(&w.tmp, "report");
+        let r = w
+            .sup
+            .cli_with(&os_args!["report", run_dir], traced(&log))
+            .ok();
+        assert_eq!(fs::read(&w.paths.report).unwrap(), report, "{r}");
+        assert_no_git(&log, &r);
+
+        // `run` refuses before it takes the run lock: no supervisor, no lock, no holder.
+        assert!(!w.paths.lock.exists() && !w.paths.holder.exists());
+        let log = trace(&w.tmp, "run");
+        let r = w.run_with(
+            &[],
+            RunOpts {
+                env: &[("GIT_TRACE2_EVENT", path_str(&log))],
+                ..RunOpts::default()
+            },
+        );
+        assert_older_run_refused(&r, &meta);
+        assert!(w.starts().is_empty(), "a supervisor was started");
+        assert!(!w.paths.lock.exists() && !w.paths.holder.exists(), "{r}");
+        assert_no_git(&log, &r);
+
+        // `launch-line` prints no line that would launch it, by its directory or its deck.
+        let log = trace(&w.tmp, "launch-line");
+        let env = w.env.with("GIT_TRACE2_EVENT", &log);
+        for target in [&run_dir, &w.paths.deck] {
+            for flags in [&[][..], &os_args!["--json"][..]] {
+                let mut args = os_args!["launch-line", target].to_vec();
+                args.extend_from_slice(flags);
+                let r = common::cli(&args, &env, &w.elsewhere);
+                assert_older_run_refused(&r, &meta);
+                assert_no_git(&log, &r);
+            }
+        }
+
+        // `next` refuses too (the order of its checks is pinned below).
+        let log = trace(&w.tmp, "next");
+        let r = w.sup.cli_with(&os_args!["next", run_dir], traced(&log));
+        assert_older_run_refused(&r, &meta);
+        assert_no_git(&log, &r);
+        assert_json_eq!(Json::Arr(w.sup.events(None)), Json::Arr(events));
+
+        // Once it has ended, `report`'s line about the run branch, which asks Git for a run
+        // that records its Git paths, still starts no Git child.
+        common::rundir::append_event(
+            &run_dir,
+            "outcome",
+            common::rundir::outcome("failed", "", &["an older run"]),
+        );
+        let log = trace(&w.tmp, "ended report");
+        let r = w
+            .sup
+            .cli_with(&os_args!["report", run_dir], traced(&log))
+            .ok();
+        assert_eq!(
+            r.stdout_text(),
+            format!("{}\n", w.paths.report.display()),
+            "{r}"
+        );
+        assert_no_git(&log, &r);
+    }
+
+    /// The order pin: with no `git_common` in run.json, `next` refuses before anything asks
+    /// for the run's tree (whose own refusal names the missing entry) or its copy (whose
+    /// absence ends a run `failed`). Here the copy is gone too.
+    #[test]
+    fn test_next_refuses_a_run_from_before_0_3_0_before_its_tree_or_its_copy() {
+        let mut sup = FakeSupervisor::new(&[card(1)]);
+        sup.start();
+        let root = run_dir(&sup);
+        let meta = sup.meta();
+        let copy = os_path(&meta["git_common"])
+            .join("leadhand")
+            .join(text(&meta["run_id"]));
+        assert!(copy.is_dir(), "{}", copy.display());
+        fs::remove_dir_all(&copy).unwrap();
+        make_older(&root);
+        let meta = sup.meta();
+        let events = sup.events(None);
+        let log = trace(&sup.tmp, "next");
+        let r = sup.cli_with(&os_args!["next", root], traced(&log));
+        assert_older_run_refused(&r, &meta);
+        assert_no_git(&log, &r);
+        assert_json_eq!(Json::Arr(sup.events(None)), Json::Arr(events));
+        assert!(sup.events("outcome").is_empty());
+    }
+
+    #[test]
+    fn test_run_and_launch_line_say_which_run_they_picked() {
+        let w = LaunchWorld::new();
+        let picked = format!("leadhand: run {}", w.run_dir.display());
+        let line = common::one_line(w.launch_line(&os_args![w.run_dir]));
+        let with_run = Json::object([
+            ("command", Json::from(line.as_str())),
+            ("run", Json::from(path_str(&w.run_dir))),
+        ]);
+        let only_command = Json::object([("command", Json::from(line.as_str()))]);
+
+        // Picked: from the repository (its only unfinished run), or by run ID, directory name
+        // or slug. The line on stderr, and under --json the `run` key too.
+        let meta = w.sup.meta();
+        let name = w.run_dir.file_name().unwrap().to_str().unwrap().to_string();
+        let named: [Vec<&OsStr>; 4] = [
+            vec![],
+            vec![OsStr::new(text(&meta["run_id"]))],
+            vec![OsStr::new(&name)],
+            vec![OsStr::new(text(&meta["slug"]))],
+        ];
+        for args in &named {
+            let r = w.launch_line_in(args, &w.repo).ok();
+            assert_eq!(r.stdout_text(), format!("{line}\n"), "{args:?}: {r}");
+            assert_eq!(r.stderr_text(), format!("{picked}\n"), "{args:?}: {r}");
+            let mut with_json = args.clone();
+            with_json.push(OsStr::new("--json"));
+            let r = w.launch_line_in(&with_json, &w.repo).ok();
+            assert_json_eq!(r.json(), with_run.clone(), "{args:?}: {r}");
+            assert_eq!(r.stderr_text(), format!("{picked}\n"), "{args:?}: {r}");
+        }
+        let r = cli_with(
+            &os_args!["run"],
+            &w.env,
+            &w.repo,
+            None,
+            Duration::from_secs(60),
+        );
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(
+            lines(&r.stderr_text()).first(),
+            Some(&picked),
+            "the line comes first: {r}"
+        );
+        assert_eq!(w.starts().len(), 1);
+
+        // Given as a path, the directory or its deck.md: neither line nor key.
+        for target in [&w.run_dir, &w.paths.deck] {
+            let r = w.launch_line(&os_args![target]).ok();
+            assert_eq!(r.stderr_text(), "", "{r}");
+            let r = w.launch_line(&os_args![target, "--json"]).ok();
+            assert_json_eq!(r.json(), only_command.clone(), "{r}");
+            assert_eq!(r.stderr_text(), "", "{r}");
+            let r = w.run_with(
+                &[],
+                RunOpts {
+                    target: Some(target),
+                    ..RunOpts::default()
+                },
+            );
+            assert_eq!(r.code, 0, "{r}");
+            assert!(
+                !r.stderr_text()
+                    .lines()
+                    .any(|l| l.starts_with("leadhand: run ")),
+                "{r}"
+            );
+        }
+        assert_eq!(w.starts().len(), 3);
+    }
+}
+
 /// R5: a replacement ref (`refs/replace/`) changes nothing leadhand reads from a commit.
 mod r5_replacement_refs {
     use super::*;

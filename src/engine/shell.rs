@@ -67,6 +67,11 @@ pub fn next_action(run_dir: &Path) -> Result<Action> {
 
 fn next_action_steps(run_dir: &Path) -> Result<Action> {
     let run = Run::load(run_dir)?;
+    // A run started before 0.3.0 records no Git paths: refused before anything asks for its
+    // tree or its copy (spec 1.9).
+    if let Some(text) = crate::runsel::older_run(&run.meta, &crate::testing::self_path()) {
+        return Err(Error::printed(text));
+    }
     // Every step acts on the workspace, so an in-place run, or a workspace that is not the
     // run's own worktree (S2-R54), is refused before the first.
     run.check_worktree()?;

@@ -19,16 +19,40 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use serde_json::value::RawValue;
+
 use crate::cli::human;
 use crate::config;
 use crate::error::{Error, Result};
+use crate::git::workspace::{fix_refusal, start_new_command};
 use crate::git::{self, LinkedWorktree};
 use crate::pytext::{pure_path, real_path};
 use crate::state::{Event, RunMeta, read_events, read_run_meta, run_paths};
 use crate::testing;
+use crate::wire::{PyMap, PyStr};
 
 /// The run record in a run worktree's admin folder: the run directory's path.
 pub const RUN_RECORD: &str = "leadhand-run-dir";
+
+/// Why `run`, `launch-line` and `next` refuse a run whose `run.json` records no `git_common`:
+/// it has no recorded Git paths, and nothing vouches for the ones its worktree names (spec
+/// 1.9, "Older runs").
+pub const OLDER_RUN: &str =
+    "this run was started by a leadhand before 0.3.0 and can't be continued";
+
+/// The refusal of a run started before 0.3.0 (`run.json` has no `git_common`): `error:
+/// OLDER_RUN`, then the command that starts a new run of its deck alone on the last line;
+/// `None` for a run that records its Git paths. `meta` is run.json's entries, `cli` the CLI's
+/// path.
+pub fn older_run(meta: &PyMap<Box<RawValue>>, cli: &Path) -> Option<Vec<u8>> {
+    if meta.get(&PyStr::from("git_common")).is_some() {
+        return None;
+    }
+    Some(fix_refusal(
+        OLDER_RUN.as_bytes(),
+        &start_new_command(meta, cli),
+    ))
+}
 
 /// How a run was named.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -609,9 +609,7 @@ fn worktree_refusal(
     let found = recorded_worktree_problem(meta, repo, ws)?;
     let mut head = found.problem.to_os_lossy().into_vec();
     head.extend_from_slice(b"; leadhand will not run Git there. Start a new run of the deck with:");
-    let mut argv = start_words(meta, cli);
-    argv.push("--new".into());
-    Some(fix_refusal(&head, &command_line(&argv)))
+    Some(fix_refusal(&head, &start_new_command(meta, cli)))
 }
 
 /// The refusal of an in-place run (deliberate change 1: the Python's checkout claim is gone),
@@ -652,6 +650,13 @@ pub fn fix_refusal(head: &[u8], fix: &OsStr) -> Vec<u8> {
 /// every word quoted: `meta` is run.json's entries, `cli` the CLI's path.
 pub fn start_command(meta: &PyMap<Box<RawValue>>, cli: &Path) -> OsString {
     command_line(&start_words(meta, cli))
+}
+
+/// `start_command` with `--new`: the new run starts even while this one is unfinished.
+pub fn start_new_command(meta: &PyMap<Box<RawValue>>, cli: &Path) -> OsString {
+    let mut argv = start_words(meta, cli);
+    argv.push("--new".into());
+    command_line(&argv)
 }
 
 fn start_words(meta: &PyMap<Box<RawValue>>, cli: &Path) -> Vec<OsString> {
