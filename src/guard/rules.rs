@@ -648,6 +648,9 @@ fn is_git_entry(name: &OsStr) -> bool {
 /// `path` leads to a file in `workspace`, there or still to be made, that is in no Git
 /// entry and has no second name. The part of the path that exists is compared by what it
 /// is, not by how it is spelled.
+///
+/// A path that went through `/dev` or `/proc` on its way leads nowhere the guard can say,
+/// though it end in the workspace: for the session it may end elsewhere (ruling S1-R81).
 fn in_workspace(path: &str, workspace: &Path) -> Result<(), String> {
     if !workspace.is_absolute() {
         return Err("the guard doesn't know the workspace".to_string());
@@ -656,7 +659,14 @@ fn in_workspace(path: &str, workspace: &Path) -> Result<(), String> {
         Ok(found) if found.is_dir() => id_of(&found),
         Ok(_) | Err(_) => return Err("the workspace can't be looked at".to_string()),
     };
-    let place = place(Path::new(path))?;
+    let path = Path::new(path);
+    if let Some(folder) = spelled_per_process(path) {
+        return Err(format!("the path {}", per_process(folder)));
+    }
+    let place = place(path)?;
+    if let Some(folder) = placed_per_process(&place)? {
+        return Err(format!("the path {}", per_process(folder)));
+    }
     let Some(top) = place.chain.iter().position(|(_, id)| *id == home) else {
         return Err("the path leads out of the workspace".to_string());
     };
@@ -721,7 +731,8 @@ const GREP_KEYS: [&str; 14] = [
 
 /// Folders where a name leads to one file in the guard's process and to another in the
 /// session's: `/dev/fd/0`, `/dev/stdin`, `/proc/self`. The guard can't place a path in one or
-/// through one, so a worker reads and searches nothing there (ruling S1-R80).
+/// through one, so a worker reads and searches nothing there (ruling S1-R80) and writes
+/// nothing there (ruling S1-R81).
 const PER_PROCESS: [&str; 2] = ["/dev", "/proc"];
 
 /// `path`, as it is spelled, is `folder` or below it, without regard to case.
@@ -733,6 +744,40 @@ fn spelled_in(path: &Path, folder: &Path) -> bool {
             part.eq_ignore_ascii_case(want)
         })
     })
+}
+
+/// The folder of `PER_PROCESS` that `path` is in, as it is spelled.
+fn spelled_per_process(path: &Path) -> Option<&'static str> {
+    PER_PROCESS
+        .into_iter()
+        .find(|folder| spelled_in(path, Path::new(folder)))
+}
+
+/// The folder of `PER_PROCESS` that the path placed at `target` went through on its way, or
+/// ends in. A folder that exists is told by its identity, one that doesn't by its name.
+fn placed_per_process(target: &Place) -> Result<Option<&'static str>, String> {
+    for folder in PER_PROCESS {
+        let there = place(Path::new(folder))
+            .map_err(|why| format!("the guard can't place `{folder}`: {why}"))?;
+        let went_through = there.missing.is_empty()
+            && there
+                .chain
+                .last()
+                .is_some_and(|(_, id)| target.through.contains(id));
+        if went_through || target.within(&there) {
+            return Ok(Some(folder));
+        }
+    }
+    Ok(None)
+}
+
+/// What is wrong with a path in `folder`, one of `PER_PROCESS`, or through it: the rest of a
+/// reason that starts with the path.
+fn per_process(folder: &str) -> String {
+    format!(
+        "is in `{folder}` or goes through it, where a name leads to another file in the \
+         session's process than in the guard's"
+    )
 }
 
 /// A worker's Read, Grep or Glob (spec 1.4, C29): nowhere the session's settings deny
@@ -781,30 +826,12 @@ fn readable(
         return Err("its pattern may leave the folder it searches".to_string());
     }
     let path = Path::new(path);
-    let per_process = |folder: &str| {
-        format!(
-            "its path is in `{folder}` or goes through it, where a name leads to another file \
-             in the session's process than in the guard's"
-        )
-    };
-    if let Some(folder) = PER_PROCESS
-        .iter()
-        .find(|folder| spelled_in(path, Path::new(folder)))
-    {
-        return Err(per_process(folder));
+    if let Some(folder) = spelled_per_process(path) {
+        return Err(format!("its path {}", per_process(folder)));
     }
     let target = place(path).map_err(|why| format!("the guard can't place its path: {why}"))?;
-    for folder in PER_PROCESS {
-        let there = place(Path::new(folder))
-            .map_err(|why| format!("the guard can't place `{folder}`: {why}"))?;
-        let went_through = there.missing.is_empty()
-            && there
-                .chain
-                .last()
-                .is_some_and(|(_, id)| target.through.contains(id));
-        if went_through || target.within(&there) {
-            return Err(per_process(folder));
-        }
+    if let Some(folder) = placed_per_process(&target)? {
+        return Err(format!("its path {}", per_process(folder)));
     }
     for entry in deny_read {
         // A pattern is no path: placed as one, it would deny nothing.
@@ -2535,6 +2562,139 @@ mod tests {
                 assert!(place(&t.join(rel)).is_err(), "{rel} is placed");
             }
         }
+    }
+
+    // ---- A write through `/dev` or `/proc` (ruling S1-R81) ----
+
+    /// A refusal of a write whose reason names `folder`.
+    #[track_caller]
+    fn write_refused_in(got: Decision, folder: &str, what: &str) {
+        match got {
+            Decision::Deny(refusal) if refusal.rule == "worker.write.path" => {
+                assert!(
+                    refusal.reason.contains(&format!("`{folder}`")),
+                    "{what}: the reason doesn't name {folder}: {}",
+                    refusal.reason
+                );
+            }
+            other => panic!("{what}: want worker.write.path for {folder}, got {other:?}"),
+        }
+    }
+
+    /// A path that goes through `/dev` and comes back into the workspace ends, for the guard,
+    /// where a worker may write. Where it ends for the session the guard can't say, so a
+    /// worker writes nothing through one.
+    #[test]
+    fn a_worker_writes_nothing_through_dev_or_proc() {
+        let w = World::new();
+        let t = w.dir.path();
+        let real = fs::canonicalize(t).unwrap();
+        let real = real.to_str().unwrap();
+        symlink("/dev/..", t.join("ws/out")).unwrap();
+        symlink(format!("/dev/..{real}/ws/src"), t.join("ws/back")).unwrap();
+        for rel in [
+            "ws/back/new.rs".to_string(),
+            "ws/back/a.rs".to_string(),
+            "ws/back/new/folder/b.rs".to_string(),
+            format!("ws/out{real}/ws/src/new.rs"),
+            format!("ws/out{real}/ws/src/a.rs"),
+            format!("ws/out{real}/ws/new/folder/b.rs"),
+        ] {
+            write_refused_in(written(&w.at(&rel), &w.facts), "/dev", &rel);
+        }
+        // What goes through neither is written as before: a new file in a new folder, and
+        // one through a link that stays in the workspace.
+        for rel in ["ws/new/folder/b.rs", "ws/src/new.rs", "ws/inner/new.rs"] {
+            passes(written(&w.at(rel), &w.facts), rel);
+        }
+    }
+
+    /// A pin, not a test that failed first on macOS: a write that ends in `/dev` or `/proc`
+    /// was refused before the rule above, for leading out of the workspace, and still is.
+    /// (On Linux a descriptor's name is a link that leads on to the file, so the two lines
+    /// that write through a held descriptor ended in the workspace there, and passed.)
+    #[test]
+    fn a_write_that_ends_in_dev_or_proc_is_refused_as_it_was() {
+        let w = World::new();
+        let t = w.dir.path();
+        // Descriptors this process is sure to hold, on a file and on a folder a worker may
+        // write in.
+        let file = fs::File::open(t.join("ws/src/a.rs")).unwrap();
+        let folder = fs::File::open(t.join("ws/src")).unwrap();
+        symlink("/dev/fd", t.join("ws/there")).unwrap();
+        symlink("/dev/null", t.join("ws/null")).unwrap();
+        symlink("/dev", t.join("ws/devs")).unwrap();
+        symlink("/", t.join("ws/root")).unwrap();
+        for rel in [
+            format!("ws/there/{}", file.as_raw_fd()),
+            format!("ws/there/{}/new.rs", folder.as_raw_fd()),
+            "ws/there/3".to_string(),
+            "ws/there".to_string(),
+            "ws/there/new".to_string(),
+            "ws/null".to_string(),
+            "ws/devs/null".to_string(),
+            "ws/devs/new".to_string(),
+            "ws/root/dev/null".to_string(),
+            "ws/root/proc/self/mem".to_string(),
+        ] {
+            refused(written(&w.at(&rel), &w.facts), "worker.write.path", &rel);
+        }
+        for path in [
+            "/dev/null".to_string(),
+            format!("/dev/fd/{}", file.as_raw_fd()),
+            format!("/dev/fd/{}/new.rs", folder.as_raw_fd()),
+            "/DEV/null".to_string(),
+            "/proc/self/mem".to_string(),
+            "/proc/x".to_string(),
+        ] {
+            refused(written(&path, &w.facts), "worker.write.path", &path);
+        }
+        drop((file, folder));
+    }
+
+    /// The reason for such a write names the folder: the rule answers before the workspace
+    /// is asked about.
+    #[test]
+    fn a_write_that_ends_in_dev_or_proc_is_told_which() {
+        let w = World::new();
+        let t = w.dir.path();
+        symlink("/dev/null", t.join("ws/null")).unwrap();
+        symlink("/", t.join("ws/root")).unwrap();
+        for (path, folder) in [
+            (w.at("ws/null"), "/dev"),
+            ("/dev/null".to_string(), "/dev"),
+            (w.at("ws/root/proc/self/mem"), "/proc"),
+            ("/proc/self/mem".to_string(), "/proc"),
+        ] {
+            write_refused_in(written(&path, &w.facts), folder, &path);
+        }
+    }
+
+    /// On Linux `/proc` holds links that lead out of it: to a process's own working folder,
+    /// and to each file it holds open. Through one, a path ends in the workspace for the
+    /// guard whenever the guard's own folder or file is there.
+    #[test]
+    fn a_worker_writes_nothing_through_a_link_out_of_proc() {
+        if fs::symlink_metadata("/proc/self/cwd").is_err() {
+            eprintln!("skipped: this system has no /proc/self/cwd, so no link out of /proc");
+            return;
+        }
+        let w = World::new();
+        let t = w.dir.path();
+        let file = fs::File::open(t.join("ws/src/a.rs")).unwrap();
+        let folder = fs::File::open(t.join("ws/src")).unwrap();
+        symlink("/proc/self/cwd", t.join("ws/there")).unwrap();
+        symlink("/proc/self/fd", t.join("ws/held")).unwrap();
+        for rel in [
+            "ws/there/x".to_string(),
+            "ws/there/new/folder/b.rs".to_string(),
+            format!("ws/held/{}", file.as_raw_fd()),
+            format!("ws/held/{}/new.rs", folder.as_raw_fd()),
+            format!("ws/held/{}/a.rs", folder.as_raw_fd()),
+        ] {
+            write_refused_in(written(&w.at(&rel), &w.facts), "/proc", &rel);
+        }
+        drop((file, folder));
     }
 
     // ---- The supervisor (spec 1.5) ----
