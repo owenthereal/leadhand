@@ -347,7 +347,17 @@ fn execute(st: &RunState, obs: &Observations, decision: Decision) -> Result<Opti
         Decision::FinishLeftovers => {
             violations::finish_leftovers(run, &st.log.pending_leftovers()).map(|()| None)
         }
-        Decision::Integrate { card } => integrate::integrate(run, card).map(|()| None),
+        Decision::Integrate { card } => {
+            // The run tip and the card's tip the run recorded (C5), as `NeedsIntegration` read
+            // them.
+            let c = st
+                .cards
+                .get(&card)
+                .ok_or_else(|| Error::msg(format!("KeyError: {card}")))?;
+            let onto = recorded(st, &run.run_ref())?;
+            let tip = recorded(st, &card_branch(run, c))?;
+            integrate::integrate(run, card, &onto, &tip).map(|()| None)
+        }
         Decision::Rebase { card } => integrate::rebase_again(run, card).map(|()| None),
         Decision::End(ending) => {
             if ending.cancelled {

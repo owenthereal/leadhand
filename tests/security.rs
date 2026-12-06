@@ -680,6 +680,82 @@ mod r5_replacement_refs {
         assert_eq!(run_git(&w.repo, &diff), "src/widget.py");
         assert_eq!(r.code, 0, "{r}");
     }
+
+    /// Card 1, low-risk under `card_review = "by-risk"`, waits, parked, while card 2 is
+    /// accepted, so card 1 must be integrated once its implementer's tip is recorded. Then,
+    /// before the `next` that integrates it, its branch's ref is moved, outside any dispatch,
+    /// to a commit with card 1's tree on the run tip, which Git would read as already
+    /// integrated. leadhand integrates only the tip it recorded: the moved branch is neither
+    /// rebased nor integrated, and each `next` refuses, naming the branch (C5).
+    #[test]
+    fn test_a_card_branch_moved_after_its_tip_is_recorded_is_not_integrated() {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1), card(2)],
+            Options {
+                config: "[run]\ncard_review = \"by-risk\"\n",
+                ..Options::default()
+            },
+        );
+        w.session("supervisor-1");
+        w.start();
+        let question = Step {
+            status: Some("QUESTION".into()),
+            ..Step::default()
+        };
+        w.script(1, "implement", [question]);
+        w.parks.insert(1, "product decision: storage format".into());
+        w.run();
+        w.parks.remove(&1);
+        let run_tip = w.branch_tip("leadhand/demo");
+        unpark(&w, 1, NOTE);
+        // Up to the recording of card 1's implementer's result, and no further.
+        let before = w.events("result_recorded").len();
+        while w.events("result_recorded").len() == before {
+            let a = w.next();
+            assert_eq!(a["card"], 1, "{a}");
+            w.act(&a);
+        }
+        let result = w.events("result_recorded").pop().unwrap();
+        assert_eq!(result["card"], 1, "{result}");
+        let tip = text(&result["tip"]).to_string();
+        assert_eq!(run_git(&w.repo, &["rev-parse", CARD_BRANCH]), tip);
+        let tree = format!("{tip}^{{tree}}");
+        let moved = run_git(
+            &w.repo,
+            &[
+                "commit-tree",
+                "-p",
+                &run_tip,
+                "-m",
+                "not card 1's tip",
+                &tree,
+            ],
+        );
+        run_git(&w.repo, &["update-ref", CARD_BRANCH, &moved]);
+        let card_1 = |kind: &str| -> Vec<Json> {
+            w.events(kind)
+                .into_iter()
+                .filter(|e| e["card"] == 1)
+                .collect()
+        };
+        for _ in 0..2 {
+            let r = w.engine_cli(&os_args!["next", run_dir(&w)]);
+            for kind in ["integration_started", "rebased", "conflict", "accepted"] {
+                assert_eq!(card_1(kind), Vec::<Json>::new(), "{kind}: {r}");
+            }
+            assert_eq!(run_git(&w.repo, &["rev-parse", CARD_BRANCH]), moved);
+            assert_eq!(w.branch_tip("leadhand/demo"), run_tip);
+            assert_eq!(r.code, 1, "{r}");
+            assert_eq!(
+                r.stderr_text(),
+                format!(
+                    "error: card 1: integration refused: the card branch leadhand/demo--card-1 \
+                     is at {moved}, not at the tip the run recorded for it, {tip}\n"
+                ),
+                "{r}"
+            );
+        }
+    }
 }
 
 /// R13: leadhand's own copy of the history a run trusts (`<common>/leadhand/<run id>`) holds
