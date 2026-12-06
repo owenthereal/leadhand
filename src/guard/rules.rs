@@ -836,9 +836,25 @@ fn mount_name(field: &[std::ffi::c_char]) -> Result<PathBuf, String> {
 /// S1-R83).
 #[cfg(target_os = "macos")]
 fn other_roads(file: &Path) -> Result<Vec<PathBuf>, String> {
-    let mounts = mount_points(file)?;
-    let roads = mounts.iter().flat_map(|mount| roads_by(mount, file));
-    Ok(roads.collect())
+    let mut roads = Vec::new();
+    for mount in mount_points(file)? {
+        roads.extend(roads_by(&mount, file));
+        // The settings may spell the mount point in other letters than the system does, for
+        // the volume takes a name in any letter case. So the mount point is found on the
+        // path's chain by what it is, not by how it is spelled (ruling S1-R84).
+        let at = fs::symlink_metadata(&mount)
+            .map_err(|e| format!("its mount point can't be looked at ({})", e.kind()))?;
+        let chain = place(file)
+            .map_err(|why| format!("it can't be placed a second time: {why}"))?
+            .chain;
+        if let Some(below) = names_below(&chain, id_of(&at)) {
+            let road = Path::new("/").join(below);
+            if road != file && !roads.contains(&road) {
+                roads.push(road);
+            }
+        }
+    }
+    Ok(roads)
 }
 
 /// The paths `file` may have besides its own on a volume mounted at `mount`: its path below
@@ -854,6 +870,15 @@ fn roads_by(mount: &Path, file: &Path) -> Vec<PathBuf> {
     }
     roads.retain(|road| road != file);
     roads
+}
+
+/// The names of the path whose chain is `chain` that stand below `folder`, where `folder` is
+/// on the chain. A folder is told by its identity, however the path spells it.
+#[cfg(any(target_os = "macos", test))]
+fn names_below(chain: &[(PathBuf, Id)], folder: Id) -> Option<&Path> {
+    let (whole, _) = chain.last()?;
+    let (above, _) = chain.iter().find(|(_, id)| *id == folder)?;
+    whole.strip_prefix(above).ok()
 }
 
 /// The number of the mount that holds `file`, and the system's list of mounts. `file`
@@ -3944,6 +3969,105 @@ mod tests {
             eprintln!("{NOT_ON_DATA}");
         }
         assert!(other_roads(&t.join("nowhere")).is_err(), "nowhere");
+    }
+
+    // ---- A denied path spelled in other letters (ruling S1-R84, the second finding) ----
+
+    /// The folder on a path's chain that is a mount point is told by its identity, however
+    /// the path spells it, and the names below it are the path's road from the root.
+    #[test]
+    fn the_names_below_a_folder_are_found_on_a_chain_by_identity() {
+        let chain: Vec<(PathBuf, Id)> = [
+            ("/", (1, 2)),
+            ("/system", (1, 10)),
+            ("/system/volumes", (1, 11)),
+            ("/system/volumes/data", (1, 12)),
+            ("/system/volumes/data/usr", (1, 20)),
+            ("/system/volumes/data/usr/local", (1, 21)),
+        ]
+        .into_iter()
+        .map(|(at, id)| (PathBuf::from(at), id))
+        .collect();
+        let below = |folder: Id| names_below(&chain, folder).map(Path::to_path_buf);
+        assert_eq!(below((1, 12)), Some(PathBuf::from("usr/local")));
+        assert_eq!(below((1, 20)), Some(PathBuf::from("local")));
+        // The root has the whole path below it, and the path itself has no name.
+        assert_eq!(
+            below((1, 2)),
+            Some(PathBuf::from("system/volumes/data/usr/local"))
+        );
+        assert_eq!(below((1, 21)), Some(PathBuf::new()));
+        // A folder that is not on the chain: another inode, and the inode of another device.
+        assert_eq!(below((1, 99)), None);
+        assert_eq!(below((2, 12)), None);
+        assert_eq!(names_below(&[], (1, 2)), None);
+    }
+
+    /// The data volume takes a name in any letter case, so the settings may spell its mount
+    /// point otherwise than the system does. The denied folder's road from the root is
+    /// found all the same, and a search from above it by that road is refused.
+    #[test]
+    fn a_denied_folder_spelled_through_the_data_volume_in_other_letters_has_its_road_from_the_root()
+    {
+        if let Some(why) = no_shared_folder() {
+            eprintln!("{why}");
+            return;
+        }
+        let id = |path: &str| fs::symlink_metadata(path).ok().map(|found| id_of(&found));
+        for data in [
+            "/system/volumes/data",
+            "/System/Volumes/DATA",
+            "/SYSTEM/VOLUMES/Data",
+        ] {
+            for shared in ["/usr/local", "/USR/Local"] {
+                if id(&format!("{data}{shared}")) != id(SHARED) {
+                    eprintln!(
+                        "skipped: {data}{shared} is not {SHARED}; the volume regards a name's case"
+                    );
+                    continue;
+                }
+                for denied in [
+                    format!("{data}{shared}"),
+                    format!("{data}{shared}/{MADE_UP}/guard"),
+                ] {
+                    let facts = denying(&[denied.as_str()]);
+                    let what = format!("/usr, with {denied} denied");
+                    refused_for_a_road(searched("/usr", &facts), &what);
+                    refused_for_a_road(searched_for("/usr", "local/**", &facts), &what);
+                }
+            }
+        }
+    }
+
+    /// A pin, not a test that failed first: with the shared folder denied by a spelling in
+    /// other letters, a search beside it passes as it did, and so does a Read of the folder
+    /// above it.
+    #[test]
+    fn a_search_beside_a_denied_folder_spelled_in_other_letters_passes_as_it_did() {
+        if let Some(why) = no_shared_folder() {
+            eprintln!("{why}");
+            return;
+        }
+        let id = |path: &str| fs::symlink_metadata(path).ok().map(|found| id_of(&found));
+        let denied = "/system/volumes/data/usr/local";
+        if id(denied) != id(SHARED) {
+            eprintln!("skipped: {denied} is not {SHARED}; the volume regards a name's case");
+            return;
+        }
+        let facts = denying(&[denied]);
+        for root in [
+            "/usr/share",
+            "/usr/bin",
+            "/usr/lib",
+            "/System/Library",
+            "/Library",
+        ] {
+            let what = format!("{root}, with {denied} denied");
+            passes(searched(root, &facts), &what);
+            passes(searched_for(root, "**", &facts), &what);
+        }
+        let what = format!("a Read of /usr, with {denied} denied");
+        passes(read("/usr", &facts), &what);
     }
 
     // ---- The supervisor (spec 1.5) ----
