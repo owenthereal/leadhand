@@ -826,14 +826,42 @@ fn mount_name(field: &[std::ffi::c_char]) -> Result<PathBuf, String> {
     Ok(PathBuf::from(OsString::from_vec(name)))
 }
 
-/// Every place the file system that holds `file` is mounted. `file` exists, and its path
-/// has no link on it.
+/// The paths besides its own that may lead to `file`. `file` exists, and its path has no
+/// link on it. Whether a path given here is found, and leads to the same file, is for the
+/// caller to see.
+///
+/// macOS keeps folders of its data volume in view from the root too: `/usr/local` is
+/// `/System/Volumes/Data/usr/local`, though the `usr` above each is another folder. A
+/// folder kept so under two names that differ below the volume is not found (ruling
+/// S1-R83).
+#[cfg(target_os = "macos")]
+fn other_roads(file: &Path) -> Result<Vec<PathBuf>, String> {
+    let mounts = mount_points(file)?;
+    let roads = mounts.iter().flat_map(|mount| roads_by(mount, file));
+    Ok(roads.collect())
+}
+
+/// The paths `file` may have besides its own on a volume mounted at `mount`: its path below
+/// the mount point and, where its path goes through the mount point, the path without it.
+#[cfg(any(target_os = "macos", test))]
+fn roads_by(mount: &Path, file: &Path) -> Vec<PathBuf> {
+    let mut roads = Vec::new();
+    if let Ok(from_root) = file.strip_prefix("/") {
+        roads.push(mount.join(from_root));
+    }
+    if let Ok(below) = file.strip_prefix(mount) {
+        roads.push(Path::new("/").join(below));
+    }
+    roads.retain(|road| road != file);
+    roads
+}
+
+/// The number of the mount that holds `file`, and the system's list of mounts. `file`
+/// exists, and its path has no link on it.
 ///
 /// Linux says which mount holds the file, and lists every mount in `/proc/self/mountinfo`.
-/// A file system may be mounted more than once there, a folder of it bound somewhere else
-/// too, and each mount of it is a road to its files.
 #[cfg(target_os = "linux")]
-fn mount_points(file: &Path) -> Result<Vec<PathBuf>, String> {
+fn mount_of(file: &Path) -> Result<(u64, Vec<u8>), String> {
     use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
     let unsaid = "the system doesn't say which mount holds it";
     let found = statx(CWD, file, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)
@@ -844,7 +872,30 @@ fn mount_points(file: &Path) -> Result<Vec<PathBuf>, String> {
     }
     let list = fs::read("/proc/self/mountinfo")
         .map_err(|e| format!("the system's list of mounts can't be read ({})", e.kind()))?;
-    mounts_listed(&list, found.stx_mnt_id)
+    Ok((found.stx_mnt_id, list))
+}
+
+/// Every place the file system that holds `file` is mounted. `file` exists, and its path
+/// has no link on it.
+///
+/// A file system may be mounted more than once on Linux, a folder of it bound somewhere
+/// else too, and each mount of it is a road to its files.
+#[cfg(target_os = "linux")]
+fn mount_points(file: &Path) -> Result<Vec<PathBuf>, String> {
+    let (mount, list) = mount_of(file)?;
+    mounts_listed(&list, mount)
+}
+
+/// The paths besides its own that may lead to `file`. `file` exists, and its path has no
+/// link on it. Whether a path given here is found, and leads to the same file, is for the
+/// caller to see.
+///
+/// Linux lists with each mount the folder of its file system that the mount shows, so the
+/// places a file shows are worked out from the list (ruling S1-R83).
+#[cfg(target_os = "linux")]
+fn other_roads(file: &Path) -> Result<Vec<PathBuf>, String> {
+    let (mount, list) = mount_of(file)?;
+    roads_listed(&list, mount, file)
 }
 
 /// One mount of the system's list.
@@ -853,16 +904,17 @@ struct Mount {
     id: u64,
     /// The device of its file system, which every mount of that file system has.
     device: (u32, u32),
+    /// The folder of its file system that it shows, as that file system has it.
+    root: PathBuf,
     at: PathBuf,
 }
 
-/// Every mount point of the file system that the mount numbered `mount` is of, from `list`,
-/// the text of `/proc/self/mountinfo`.
+/// Every mount in `list`, the text of `/proc/self/mountinfo`.
 ///
 /// Every line must read, those of other file systems too: a line the guard can't read may
-/// be a second mount of this one.
+/// be a second mount of the one it is asked about.
 #[cfg(any(target_os = "linux", test))]
-fn mounts_listed(list: &[u8], mount: u64) -> Result<Vec<PathBuf>, String> {
+fn mounts_read(list: &[u8]) -> Result<Vec<Mount>, String> {
     let mut mounts = Vec::new();
     for line in list.split(|&byte| byte == b'\n') {
         if line.is_empty() {
@@ -874,16 +926,60 @@ fn mounts_listed(list: &[u8], mount: u64) -> Result<Vec<PathBuf>, String> {
         };
         mounts.push(read);
     }
-    let Some(device) = mounts.iter().find(|m| m.id == mount).map(|m| m.device) else {
-        return Err("the mount that holds it isn't in the system's list of mounts".to_string());
-    };
+    Ok(mounts)
+}
+
+/// The mount numbered `mount` among `mounts`.
+#[cfg(any(target_os = "linux", test))]
+fn numbered(mounts: &[Mount], mount: u64) -> Result<&Mount, String> {
+    let found = mounts.iter().find(|m| m.id == mount);
+    found.ok_or_else(|| "the mount that holds it isn't in the system's list of mounts".to_string())
+}
+
+/// Every mount point of the file system that the mount numbered `mount` is of, from `list`,
+/// the text of `/proc/self/mountinfo`.
+#[cfg(any(target_os = "linux", test))]
+fn mounts_listed(list: &[u8], mount: u64) -> Result<Vec<PathBuf>, String> {
+    let mounts = mounts_read(list)?;
+    let device = numbered(&mounts, mount)?.device;
     let of_it = mounts.into_iter().filter(|m| m.device == device);
     Ok(of_it.map(|m| m.at).collect())
 }
 
+/// Every other place `file` shows, from `list`, the text of `/proc/self/mountinfo`. The
+/// mount numbered `mount` holds `file`, below its mount point.
+///
+/// A mount shows one folder of its file system, its root, and what is below that folder.
+/// So `file` shows below every mount of its file system whose root is `file` or a folder
+/// above it, as far below the mount point as it is below the root. A mount whose root is
+/// neither is no road to it.
+#[cfg(any(target_os = "linux", test))]
+fn roads_listed(list: &[u8], mount: u64, file: &Path) -> Result<Vec<PathBuf>, String> {
+    let mounts = mounts_read(list)?;
+    let holder = numbered(&mounts, mount)?;
+    let Ok(below) = file.strip_prefix(&holder.at) else {
+        return Err("the mount said to hold it isn't mounted above it".to_string());
+    };
+    // The file as its file system has it.
+    let inside = holder.root.join(below);
+    let mut roads = Vec::new();
+    for other in mounts.iter().filter(|m| m.device == holder.device) {
+        let Ok(below) = inside.strip_prefix(&other.root) else {
+            continue;
+        };
+        let road = other.at.join(below);
+        // The mount that holds it shows it at its own path, which is no other road.
+        if road != file {
+            roads.push(road);
+        }
+    }
+    Ok(roads)
+}
+
 /// One line of the list: fields parted by single blanks, of which the first is the mount's
-/// number, the third its device as `major:minor` and the fifth its mount point. After the
-/// sixth come fields that vary in number, and a lone `-` ends them.
+/// number, the third its device as `major:minor`, the fourth the folder of its file system
+/// that it shows and the fifth its mount point. After the sixth come fields that vary in
+/// number, and a lone `-` ends them.
 #[cfg(any(target_os = "linux", test))]
 fn mount_line(line: &[u8]) -> Option<Mount> {
     let fields: Vec<&[u8]> = line.split(|&byte| byte == b' ').collect();
@@ -899,6 +995,12 @@ fn mount_line(line: &[u8]) -> Option<Mount> {
     let (major, minor, None) = device else {
         return None;
     };
+    // A root need not be a path: a name space's mount has one like `net:[4026531840]`. A
+    // root with no name at all would stand above every folder, and is none.
+    let root = unescaped(fields[3])?;
+    if root.is_empty() {
+        return None;
+    }
     let at = unescaped(fields[4])?;
     if at.first() != Some(&b'/') {
         return None;
@@ -906,6 +1008,7 @@ fn mount_line(line: &[u8]) -> Option<Mount> {
     Some(Mount {
         id: number(fields[0])?,
         device: (major, minor),
+        root: PathBuf::from(OsString::from_vec(root)),
         at: PathBuf::from(OsString::from_vec(at)),
     })
 }
@@ -960,9 +1063,37 @@ fn mounted_below(mounts: &[PathBuf], target: &Place) -> Result<bool, String> {
     Ok(false)
 }
 
+/// The search's root at `target` is on the chain of one of `roads`, the other roads to the
+/// path at `denied`: a walk down from it reaches that path by a road that is not the path's
+/// own (ruling S1-R83).
+///
+/// A road counts where it is found and leads to the same file, by identity, as the denied
+/// path's deepest part that exists; the names of the denied path still to be made stand
+/// below a road as they stand below its own path. A road the guard can't place is an
+/// error, and the caller refuses the search.
+fn on_another_road(roads: &[PathBuf], denied: &Place, target: &Place) -> Result<bool, String> {
+    let same = denied.chain.last().map(|(_, id)| id);
+    for road in roads {
+        let there =
+            place(road).map_err(|why| format!("another road to it can't be placed: {why}"))?;
+        // Nothing there, or another file: no road to the denied path.
+        if !there.missing.is_empty() || there.chain.last().map(|(_, id)| id) != same {
+            continue;
+        }
+        let road = Place {
+            missing: denied.missing.clone(),
+            ..there
+        };
+        if road.within(target) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A worker's Read, Grep or Glob (spec 1.4, C29): nowhere the session's settings deny
 /// reading, and nowhere in `/dev` or `/proc`. Nor does a Grep or Glob start where a second
-/// road may lead to a path the settings deny reading (ruling S1-R82).
+/// road may lead to a path the settings deny reading (rulings S1-R82 and S1-R83).
 fn worker_read(
     input: &Map<String, Value>,
     tool: FileTool,
@@ -1064,6 +1195,24 @@ fn readable(
             return Err(
                 "the file system of a path the session's settings deny reading is mounted at \
                  its path or below it, so another road than that path's own may lead to it"
+                    .to_string(),
+            );
+        }
+        // Its file system may show the denied path in another place too, with folders
+        // above it there that are on no chain of its own (ruling S1-R83): a search from
+        // one of those is refused, and so is one for which the guard can't work out the
+        // places.
+        let unsure = |why: String| {
+            format!(
+                "the guard can't tell what its search would reach: a path the settings deny \
+                 reading may have another road to it below its path, and {why}"
+            )
+        };
+        let roads = other_roads(&denied.real).map_err(unsure)?;
+        if on_another_road(&roads, &denied, &target).map_err(unsure)? {
+            return Err(
+                "a path the session's settings deny reading is below its path by another \
+                 road than the one the settings name"
                     .to_string(),
             );
         }
@@ -3342,6 +3491,459 @@ mod tests {
                 other => panic!("{root}: want worker.read.denied, got {other:?}"),
             }
         }
+    }
+
+    // ---- Another road to a denied folder (ruling S1-R83) ----
+
+    /// A refusal of a search whose root is above a denied path by another road than the
+    /// path's own.
+    #[track_caller]
+    fn refused_for_a_road(got: Decision, what: &str) {
+        match got {
+            Decision::Deny(refusal) if refusal.rule == "worker.read.denied" => {
+                assert!(
+                    refusal.reason.contains("is below its path by another road"),
+                    "{what}: the reason is another: {}",
+                    refusal.reason
+                );
+            }
+            other => panic!("{what}: want worker.read.denied, got {other:?}"),
+        }
+    }
+
+    /// A folder macOS keeps on its data volume and shows from the root too, two names deep:
+    /// `/usr/local` and `/System/Volumes/Data/usr/local` are one folder, and the `usr`
+    /// above each is another. So the folders of neither road are on the other's chain.
+    const SHARED: &str = "/usr/local";
+
+    /// A name for a folder that `SHARED` doesn't hold.
+    const MADE_UP: &str = "leadhand-test-no-such-folder";
+
+    /// Why the tests of `SHARED`'s two roads can't run on this system, where they can't.
+    /// They make nothing and read nothing: the guard looks at `/usr`, at `SHARED` and at
+    /// the same two below `DATA`, and at no more.
+    fn no_shared_folder() -> Option<String> {
+        let id = |path: &str| fs::symlink_metadata(path).ok().map(|found| id_of(&found));
+        let Some(shared) = id(SHARED) else {
+            return Some(format!("skipped: this system has no {SHARED}"));
+        };
+        if id(&format!("{DATA}{SHARED}")) != Some(shared) {
+            return Some(format!(
+                "skipped: {SHARED} is not the same folder as {DATA}{SHARED}"
+            ));
+        }
+        if id(&format!("{DATA}/usr")) == id("/usr") {
+            return Some(format!(
+                "skipped: /usr is the same folder as {DATA}/usr, so {SHARED} has one chain"
+            ));
+        }
+        None
+    }
+
+    /// The facts of a session whose settings deny reading `paths`, with nothing made.
+    fn denying(paths: &[&str]) -> Facts {
+        let mut facts = facts();
+        facts.deny_read = paths.iter().map(PathBuf::from).collect();
+        facts
+    }
+
+    /// A denied folder that is shared two names deep: a search from the folder above it on
+    /// its other road reaches it, and is refused, whichever road the settings spell.
+    #[test]
+    fn a_search_from_above_a_denied_folder_by_its_other_road_is_refused() {
+        if let Some(why) = no_shared_folder() {
+            eprintln!("{why}");
+            return;
+        }
+        let by_data = format!("{DATA}{SHARED}");
+        let data_usr = format!("{DATA}/usr");
+        for (denied, root) in [(SHARED, data_usr.as_str()), (by_data.as_str(), "/usr")] {
+            let facts = denying(&[denied]);
+            let what = format!("{root}, with {denied} denied");
+            refused_for_a_road(searched(root, &facts), &what);
+            for pattern in ["local/**", "local/*/guard", "**", "*.rs"] {
+                let what = format!("{what}: {pattern}");
+                refused_for_a_road(searched_for(root, pattern, &facts), &what);
+            }
+            let spelled = format!("{root}/");
+            refused_for_a_road(searched(&spelled, &facts), &spelled);
+        }
+    }
+
+    /// A denied folder that isn't there yet, below one shared two names deep: its other
+    /// road is the shared folder's, with the missing names below it.
+    #[test]
+    fn a_search_from_above_a_denied_folder_still_to_be_made_by_its_other_road_is_refused() {
+        if let Some(why) = no_shared_folder() {
+            eprintln!("{why}");
+            return;
+        }
+        if fs::symlink_metadata(format!("{SHARED}/{MADE_UP}")).is_ok() {
+            eprintln!("skipped: {SHARED}/{MADE_UP} is there");
+            return;
+        }
+        let data_usr = format!("{DATA}/usr");
+        for down in [MADE_UP.to_string(), format!("{MADE_UP}/guard")] {
+            let by_root = format!("{SHARED}/{down}");
+            let by_data = format!("{DATA}{SHARED}/{down}");
+            for (denied, root) in [
+                (by_root.as_str(), data_usr.as_str()),
+                (by_data.as_str(), "/usr"),
+            ] {
+                let facts = denying(&[denied]);
+                let what = format!("{root}, with {denied} denied");
+                refused_for_a_road(searched(root, &facts), &what);
+                for pattern in [
+                    format!("local/{down}/**"),
+                    "**".to_string(),
+                    "*.rs".to_string(),
+                ] {
+                    let what = format!("{what}: {pattern}");
+                    refused_for_a_road(searched_for(root, &pattern, &facts), &what);
+                }
+            }
+        }
+    }
+
+    /// Pins, not tests that failed first: with a folder shared two names deep denied, by
+    /// either spelling, there or still to be made, a search beside it passes as it did, on
+    /// the system volume and on the data volume.
+    #[test]
+    fn a_search_beside_a_denied_folder_with_two_roads_passes_as_it_did() {
+        if let Some(why) = no_shared_folder() {
+            eprintln!("{why}");
+            return;
+        }
+        let by_data = format!("{DATA}{SHARED}");
+        let later = format!("{SHARED}/{MADE_UP}/guard");
+        let later_by_data = format!("{DATA}{later}");
+        let beside = [
+            "/usr/share",
+            "/usr/bin",
+            "/usr/lib",
+            "/System/Library",
+            "/Library",
+            "/System/Volumes/Data/usr/share",
+            "/System/Volumes/Data/usr/libexec",
+            "/System/Volumes/Data/Library",
+        ];
+        for denied in [
+            SHARED,
+            by_data.as_str(),
+            later.as_str(),
+            later_by_data.as_str(),
+        ] {
+            let facts = denying(&[denied]);
+            for root in beside {
+                let what = format!("{root}, with {denied} denied");
+                passes(searched(root, &facts), &what);
+                passes(searched_for(root, "**", &facts), &what);
+            }
+        }
+        // Beside a folder still to be made, in the shared folder itself.
+        for denied in [later.as_str(), later_by_data.as_str()] {
+            let facts = denying(&[denied]);
+            for root in ["/usr/local/bin", "/System/Volumes/Data/usr/local/bin"] {
+                let what = format!("{root}, with {denied} denied");
+                passes(searched(root, &facts), &what);
+            }
+        }
+    }
+
+    /// A pin, not a test that failed first: a Read is no search. Of the folder above a
+    /// denied one, by the denied folder's other road and by its own, it passes as it did.
+    #[test]
+    fn a_read_from_above_a_denied_folder_by_either_road_passes_as_it_did() {
+        if let Some(why) = no_shared_folder() {
+            eprintln!("{why}");
+            return;
+        }
+        let by_data = format!("{DATA}{SHARED}");
+        let data_usr = format!("{DATA}/usr");
+        for (denied, other, own) in [
+            (SHARED, data_usr.as_str(), "/usr"),
+            (by_data.as_str(), "/usr", data_usr.as_str()),
+        ] {
+            let facts = denying(&[denied]);
+            for path in [other, own] {
+                let what = format!("a Read of {path}, with {denied} denied");
+                passes(read(path, &facts), &what);
+            }
+        }
+    }
+
+    /// macOS shows a volume's folders below the place it is mounted and, for the data
+    /// volume, from the root too. So a folder's other road is its path below the mount
+    /// point or, for a path spelled through the mount point, the path without it.
+    #[test]
+    fn a_folders_other_roads_on_macos_are_its_path_with_and_without_the_mount_point() {
+        let by = |mount: &str, file: &str| roads_by(Path::new(mount), Path::new(file));
+        let are = |roads: &[&str]| roads.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            by(DATA, "/usr/local"),
+            are(&["/System/Volumes/Data/usr/local"])
+        );
+        assert_eq!(
+            by(DATA, "/System/Volumes/Data/usr/local"),
+            are(&[
+                "/System/Volumes/Data/System/Volumes/Data/usr/local",
+                "/usr/local"
+            ])
+        );
+        // The mount point itself.
+        assert_eq!(
+            by(DATA, DATA),
+            are(&["/System/Volumes/Data/System/Volumes/Data", "/"])
+        );
+        // A mount point is taken off by whole names, and may hold a blank.
+        assert_eq!(
+            by("/Volumes/disk", "/Volumes/disk2/x"),
+            are(&["/Volumes/disk/Volumes/disk2/x"])
+        );
+        assert_eq!(
+            by("/Volumes/my disk", "/Volumes/my disk/a b"),
+            are(&["/Volumes/my disk/Volumes/my disk/a b", "/a b"])
+        );
+        // A folder of the volume mounted at the root has its own path and no other.
+        assert_eq!(by("/", "/usr/local"), are(&[]));
+        assert_eq!(by("/", "/"), are(&[]));
+    }
+
+    /// A made-up list of mounts in which folders of one file system are bound in other
+    /// places. The file system mounted whole at `/home` shows its folder `/u/shared` at
+    /// `/srv/copy` too, a folder with a blank in its name at `/srv/files`, two folders
+    /// beside the first, one of them with a name that starts like its own, and its `/u`
+    /// at `/srv/u`. The last line is a mount whose root is no path.
+    const BINDS: &str = r"28 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+40 28 8:3 / /home rw,relatime shared:20 - ext4 /dev/sda3 rw
+44 28 8:21 / /media/my\040disk rw,relatime - ext4 /dev/sdb5 rw
+57 28 8:3 /u/shared /srv/copy rw,relatime shared:20 - ext4 /dev/sda3 rw
+58 28 8:3 /u/my\040files /srv/files rw,relatime - ext4 /dev/sda3 rw
+59 28 8:3 /u/other /srv/other rw,relatime - ext4 /dev/sda3 rw
+60 28 8:3 /u/share /srv/near rw,relatime - ext4 /dev/sda3 rw
+61 28 8:3 /u /srv/u rw,relatime - ext4 /dev/sda3 rw
+62 28 0:4 net:[4026531840] /run/netns/one rw shared:30 - nsfs nsfs rw
+";
+
+    /// The other roads `list` has to `file`, which its mount `mount` holds.
+    fn roads(list: &str, mount: u64, file: &str) -> Result<Vec<PathBuf>, String> {
+        roads_listed(list.as_bytes(), mount, Path::new(file))
+    }
+
+    /// Linux lists, with each mount, the folder of its file system that the mount shows.
+    /// A folder shows below every mount of its file system whose root is the folder or is
+    /// above it, and each such place is a road to it.
+    #[test]
+    fn a_folders_other_roads_are_worked_out_from_each_mounts_root() {
+        let are = |roads: &[&str]| Ok(roads.iter().map(PathBuf::from).collect::<Vec<_>>());
+        // A folder bound elsewhere shows below the whole mount too, and below a bind of the
+        // folder above it; asked by any of the three roads, the other two are given.
+        assert_eq!(
+            roads(BINDS, 57, "/srv/copy/guard"),
+            are(&["/home/u/shared/guard", "/srv/u/shared/guard"])
+        );
+        assert_eq!(
+            roads(BINDS, 40, "/home/u/shared/guard"),
+            are(&["/srv/copy/guard", "/srv/u/shared/guard"])
+        );
+        assert_eq!(
+            roads(BINDS, 61, "/srv/u/shared/guard"),
+            are(&["/home/u/shared/guard", "/srv/copy/guard"])
+        );
+        // The folder a mount shows, itself.
+        assert_eq!(
+            roads(BINDS, 57, "/srv/copy"),
+            are(&["/home/u/shared", "/srv/u/shared"])
+        );
+        // A root with a blank in its name, written as a backslash and its number.
+        assert_eq!(
+            roads(BINDS, 40, "/home/u/my files/notes"),
+            are(&["/srv/files/notes", "/srv/u/my files/notes"])
+        );
+        assert_eq!(
+            roads(BINDS, 58, "/srv/files/notes"),
+            are(&["/home/u/my files/notes", "/srv/u/my files/notes"])
+        );
+        // A mount whose root is not above the folder is no road to it: the mounts of the
+        // folders beside it, and of one whose name only starts like the folder's.
+        assert_eq!(
+            roads(BINDS, 59, "/srv/other/x"),
+            are(&["/home/u/other/x", "/srv/u/other/x"])
+        );
+        assert_eq!(
+            roads(BINDS, 60, "/srv/near/x"),
+            are(&["/home/u/share/x", "/srv/u/share/x"])
+        );
+        assert_eq!(roads(BINDS, 40, "/home/v/guard"), are(&[]));
+        // A file system mounted once has one road to each folder, and so has a mount whose
+        // root is no path.
+        assert_eq!(roads(BINDS, 44, "/media/my disk/x"), are(&[]));
+        assert_eq!(roads(BINDS, 28, "/etc/x"), are(&[]));
+        assert_eq!(roads(BINDS, 62, "/run/netns/one"), are(&[]));
+    }
+
+    /// Where the roads can't be worked out the guard is given none, and an error: the
+    /// caller refuses the search.
+    #[test]
+    fn roads_the_guard_cannot_work_out_are_an_error() {
+        // The mount isn't in the list.
+        assert!(roads(BINDS, 99, "/srv/copy/guard").is_err(), "mount 99");
+        assert!(roads("", 57, "/srv/copy/guard").is_err(), "an empty list");
+        // The mount said to hold the file isn't mounted above it.
+        for file in ["/srv/elsewhere/guard", "/srv/copying/guard", "/srv"] {
+            assert!(roads(BINDS, 57, file).is_err(), "{file} is below /srv/copy");
+        }
+        // A line that doesn't read, another file system's too, and a root that is no name
+        // or is written with a sign the list doesn't have.
+        for line in [
+            "nonsense",
+            "63 28 8:9 / h rw - ext4 /dev/sdd1 rw",
+            "63 28 8:3  /srv/x rw - ext4 /dev/sda3 rw",
+            r"63 28 8:3 /u\04 /srv/x rw - ext4 /dev/sda3 rw",
+            r"63 28 8:3 /u\777 /srv/x rw - ext4 /dev/sda3 rw",
+        ] {
+            let list = format!("{BINDS}{line}\n");
+            let got = roads(&list, 57, "/srv/copy/guard");
+            assert!(got.is_err(), "{line:?} is read");
+        }
+        // Such a root makes the list one the guard can't read for mount points either.
+        for line in [
+            "63 28 8:3  /srv/x rw - ext4 /dev/sda3 rw",
+            r"63 28 8:3 /u\04 /srv/x rw - ext4 /dev/sda3 rw",
+        ] {
+            let list = format!("{BINDS}{line}\n");
+            assert!(listed(&list, 40).is_err(), "{line:?} is read");
+        }
+    }
+
+    /// With the other roads to a denied folder known, a search's root has a second road to
+    /// it when the root is on the chain of a road that leads to the same folder.
+    #[test]
+    fn a_root_on_the_chain_of_another_road_to_a_denied_folder_has_a_second_road() {
+        let w = World::new();
+        let t = fs::canonicalize(w.dir.path()).unwrap();
+        for folder in [
+            "srv/copy/guard",
+            "whole/u/shared/guard/deep",
+            "whole/u/other",
+            "whole/v",
+        ] {
+            fs::create_dir_all(t.join(folder)).unwrap();
+        }
+        // A file system is mounted whole at `whole`, say, and its folder `/u/shared` is
+        // bound at `srv/copy`: the denied folder `srv/copy/guard` has this other road.
+        let roads = [t.join("whole/u/shared/guard")];
+        // No folder is bound in the temp folder, so the two `guard` folders are two. The
+        // denied place is given the identity of the one below `whole`, as a bound folder
+        // has it: one folder at the end of both roads.
+        let bound = |missing: &[&str]| {
+            let mut denied = place(&t.join("srv/copy/guard")).unwrap();
+            let other = fs::symlink_metadata(t.join("whole/u/shared/guard")).unwrap();
+            denied.chain.last_mut().unwrap().1 = id_of(&other);
+            denied.missing = missing.iter().map(OsString::from).collect();
+            denied
+        };
+        let root = |rel: &str| place(&t.join(rel)).unwrap_or_else(|why| panic!("{rel}: {why}"));
+        let denied = bound(&[]);
+        // The root is inside the whole mount, on the other road's chain: refused.
+        for rel in ["whole", "whole/u", "whole/u/shared", "whole/u/shared/guard"] {
+            let got = on_another_road(&roads, &denied, &root(rel));
+            assert_eq!(got, Ok(true), "{rel}");
+        }
+        let above = place(&t).unwrap();
+        assert_eq!(on_another_road(&roads, &denied, &above), Ok(true));
+        // The root is beside every road, or below the folder: passes.
+        for rel in [
+            "ws",
+            "outside",
+            "whole/v",
+            "whole/u/other",
+            "whole/new",
+            "whole/u/shared/guard/deep",
+        ] {
+            let got = on_another_road(&roads, &denied, &root(rel));
+            assert_eq!(got, Ok(false), "{rel}");
+        }
+        // A road that isn't there, though its deepest part that is be the denied folder,
+        // and one that leads to another folder, is no road.
+        for road in [
+            "whole/u/shared/gone",
+            "whole/gone/shared/guard",
+            "whole/u/shared/guard/absent",
+            "whole/u/other",
+            "whole/u/shared",
+        ] {
+            let roads = [t.join(road)];
+            let got = on_another_road(&roads, &denied, &root("whole/u"));
+            assert_eq!(got, Ok(false), "{road}");
+        }
+        // A denied folder still to be made: its road is that of its deepest part that is
+        // there, with the missing names below it.
+        let later = bound(&["new", "deeper"]);
+        for rel in [
+            "whole",
+            "whole/u/shared/guard",
+            "whole/u/shared/guard/new",
+            "whole/u/shared/guard/new/deeper",
+        ] {
+            let got = on_another_road(&roads, &later, &root(rel));
+            assert_eq!(got, Ok(true), "{rel}");
+        }
+        for rel in [
+            "whole/v",
+            "whole/u/shared/guard/deep",
+            "whole/u/shared/guard/newer",
+            "whole/u/shared/guard/new/deeper/still",
+        ] {
+            let got = on_another_road(&roads, &later, &root(rel));
+            assert_eq!(got, Ok(false), "{rel}");
+        }
+        // A road the guard can't place tells it nothing: refused.
+        for unplaced in [t.join("ws/loop/x"), PathBuf::from("whole/u/shared/guard")] {
+            let roads = [t.join("whole/u/shared/guard"), unplaced.clone()];
+            let got = on_another_road(&roads, &denied, &root("ws"));
+            assert!(got.is_err(), "{} is a road", unplaced.display());
+        }
+        // That road is the one a list of mounts gives for the two mounts said above.
+        let at = t.to_str().unwrap();
+        let list = format!(
+            "28 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n\
+             40 28 8:3 / {at}/whole rw shared:20 - ext4 /dev/sda3 rw\n\
+             57 28 8:3 /u/shared {at}/srv/copy rw shared:20 - ext4 /dev/sda3 rw\n"
+        );
+        let from_list = roads_listed(list.as_bytes(), 57, &t.join("srv/copy/guard"));
+        assert_eq!(from_list, Ok(roads.to_vec()));
+    }
+
+    /// The system says what other roads lead to a file, and of a file that isn't there it
+    /// says nothing. On macOS the temp folder's volume shows it below its mount point too.
+    #[test]
+    fn the_system_says_what_other_roads_lead_to_a_file() {
+        let w = World::new();
+        let t = fs::canonicalize(w.dir.path()).unwrap();
+        let file = t.join("run/guard");
+        let roads = other_roads(&file).unwrap();
+        for road in &roads {
+            assert!(road.is_absolute(), "{} is no path", road.display());
+            assert_ne!(road, &file, "its own path is no other road");
+        }
+        if let Some(t) = on_the_data_volume(&w) {
+            assert_eq!(roads, [PathBuf::from(format!("{DATA}{t}/run/guard"))]);
+            let denied = place(&file).unwrap();
+            let from = |root: &str| {
+                let root = place(Path::new(root)).unwrap_or_else(|why| panic!("{root}: {why}"));
+                on_another_road(&roads, &denied, &root)
+            };
+            for root in [DATA, "/System/Volumes", "/System"] {
+                assert_eq!(from(root), Ok(true), "{root}");
+            }
+            for root in ["/usr", "/System/Library", w.at("ws").as_str()] {
+                assert_eq!(from(root), Ok(false), "{root}");
+            }
+        } else {
+            eprintln!("{NOT_ON_DATA}");
+        }
+        assert!(other_roads(&t.join("nowhere")).is_err(), "nowhere");
     }
 
     // ---- The supervisor (spec 1.5) ----
