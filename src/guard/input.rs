@@ -68,6 +68,47 @@ impl Agent {
             Agent::Codex => "leadhand:codex",
         }
     }
+
+    /// The tools this worker's agent file lists (spec 1.4), read from the file itself at
+    /// compile time, so the two can't differ. A file with no `tools:` line in its front
+    /// matter lists nothing here, where Claude Code would give that agent every tool.
+    pub fn tools(self) -> Vec<&'static str> {
+        tools_of(match self {
+            Agent::Implementer => include_str!("../../agents/implementer.md"),
+            Agent::Reviewer => include_str!("../../agents/reviewer.md"),
+            Agent::Verifier => include_str!("../../agents/verifier.md"),
+            Agent::Scout => include_str!("../../agents/scout.md"),
+            Agent::Codex => include_str!("../../agents/codex.md"),
+        })
+    }
+}
+
+/// The tools an agent file's front matter lists on its `tools:` line: names parted by
+/// commas. No front matter, no such line, two of them or a line in any other form is no
+/// tool at all.
+fn tools_of(file: &str) -> Vec<&str> {
+    let front_matter = file
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(front_matter, _)| front_matter);
+    let Some(front_matter) = front_matter else {
+        return Vec::new();
+    };
+    let mut lines = front_matter
+        .lines()
+        .filter_map(|line| line.strip_prefix("tools:"));
+    let (Some(list), None) = (lines.next(), lines.next()) else {
+        return Vec::new();
+    };
+    let names: Vec<&str> = list.split(',').map(str::trim).collect();
+    let is_name = |name: &&str| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if names.iter().all(is_name) {
+        names
+    } else {
+        Vec::new()
+    }
 }
 
 /// Who makes a call.
@@ -676,5 +717,51 @@ mod tests {
         );
         assert_eq!(parse(more.as_bytes()), parse(whole.as_bytes()));
         assert!(parse(more.as_bytes()).is_ok());
+    }
+
+    /// Spec 1.4's table. The tools come from the agent files, so this fails when a file's
+    /// `tools:` line and the table differ, whichever of the two was changed.
+    #[test]
+    fn each_worker_has_the_tools_its_agent_file_lists() {
+        let reads = ["Bash", "Glob", "Grep", "Read"];
+        let table: [(Agent, &[&str]); 5] = [
+            (
+                Agent::Implementer,
+                &["Bash", "Edit", "Glob", "Grep", "Read", "Write"],
+            ),
+            (Agent::Reviewer, &reads),
+            (Agent::Verifier, &reads),
+            (Agent::Scout, &reads),
+            (Agent::Codex, &["Bash"]),
+        ];
+        assert_eq!(table.map(|(agent, _)| agent), Agent::ALL);
+        for (agent, want) in table {
+            let mut got = agent.tools();
+            got.sort_unstable();
+            assert_eq!(got, want, "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn a_tools_line_is_read_from_the_front_matter_only() {
+        let tools = tools_of;
+        assert_eq!(
+            tools("---\nname: x\ntools: Read, Bash\n---\nbody\n"),
+            ["Read", "Bash"]
+        );
+        assert_eq!(tools("---\ntools:  Bash \n---\n"), ["Bash"]);
+        // No list is no tool, whatever Claude Code makes of it.
+        let none: [&str; 0] = [];
+        assert_eq!(tools("---\nname: x\n---\ntools: Bash\n"), none);
+        assert_eq!(tools("tools: Bash\n"), none);
+        assert_eq!(tools("---\nname: x\ntools: Bash\n"), none);
+        assert_eq!(tools("---\ntools:\n---\n"), none);
+        assert_eq!(tools("---\n tools: Bash\n---\n"), none);
+        // A list in a form this reader doesn't know, and a line that stands twice.
+        assert_eq!(tools("---\ntools: [Bash, Read]\n---\n"), none);
+        assert_eq!(tools("---\ntools: Bash, \"Read\"\n---\n"), none);
+        assert_eq!(tools("---\ntools: Bash Read\n---\n"), none);
+        assert_eq!(tools("---\ntools: Bash,, Read\n---\n"), none);
+        assert_eq!(tools("---\ntools: Bash\ntools: Read\n---\n"), none);
     }
 }

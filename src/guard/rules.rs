@@ -1,0 +1,1660 @@
+//! Whether a tool call may go on (spec 1.4 for a worker, 1.5 for the supervisor).
+//!
+//! [`decide`] reads nothing but its arguments, with one exception: where a file tool's path
+//! leads is asked of the file system, so that a link, another spelling or a second name
+//! can't pass for what it isn't. It writes nothing, and it has no answer that lets through
+//! a tool, a key or a shape of input it doesn't know.
+
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+use super::{Agent, HookInput, Refusal, Who, rule, split};
+
+/// What a decision rests on beside the call itself: the run's state and the launch's
+/// settings, as the caller read them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Facts {
+    /// The absolute path of leadhand's CLI, as the run's commands spell it.
+    pub cli: PathBuf,
+    /// The checkout the run's workers write in.
+    pub workspace: PathBuf,
+    /// The paths the session's settings deny reading.
+    pub deny_read: Vec<PathBuf>,
+    pub issued: Issued,
+}
+
+/// What the engine has issued and not yet seen done.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Issued {
+    /// The dispatches the engine issued that have not started.
+    pub dispatches: Vec<IssuedDispatch>,
+    /// The resumes the engine issued that have not started.
+    pub resumes: Vec<IssuedResume>,
+    /// The dispatch line of each Codex dispatch that is still open.
+    pub codex_lines: Vec<String>,
+    /// The reply file of each dispatch that has started and has no result.
+    pub reply_files: Vec<PathBuf>,
+    /// The launch probe's command, while the probe is due.
+    pub probe: Option<String>,
+}
+
+/// A dispatch action, as far as the supervisor's Agent call repeats it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuedDispatch {
+    /// The action's `agent`.
+    pub agent_type: String,
+    /// The action's `agent_model`.
+    pub model: Option<String>,
+    /// The action's `agent_effort`.
+    pub effort: Option<String>,
+    /// The action's `message`.
+    pub message: String,
+}
+
+/// A dispatch action with a resume, as far as the supervisor's SendMessage call repeats it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuedResume {
+    /// The action's `resume.worker_id`.
+    pub worker: String,
+    /// The action's `message`.
+    pub message: String,
+}
+
+/// The guard's answer for one call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// The guard has no objection: the call goes on to Claude Code's own permission flow.
+    Pass,
+    Deny(Refusal),
+    /// A call of leadhand's CLI that the guard has checked, as its words. The caller
+    /// rewrites the command to carry the call's token, and allows it outright.
+    Approve {
+        argv: Vec<String>,
+    },
+}
+
+/// Whether `who` may make the call `input`, given `facts`. Which hook the call reached makes
+/// no difference to the answer: a PostToolUse input is judged as the call it reports.
+pub fn decide(input: &HookInput, who: &Who, facts: &Facts) -> Decision {
+    let answer = match who {
+        Who::Worker(agent) => worker(input, *agent, facts),
+        Who::Supervisor => supervisor(input, facts),
+    };
+    match answer {
+        Ok(decision) => decision,
+        Err(refusal) => Decision::Deny(refusal),
+    }
+}
+
+fn deny(rule: &'static str, reason: impl Into<String>) -> Refusal {
+    Refusal {
+        rule,
+        reason: reason.into(),
+    }
+}
+
+/// Every key of `input` is one of `known`.
+fn known_keys(input: &Map<String, Value>, known: &[&str]) -> Result<(), String> {
+    match input.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(format!("the guard doesn't know the key {key:?}")),
+        None => Ok(()),
+    }
+}
+
+/// The text at `key`, which must be there.
+fn text_at<'a>(input: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
+    match input.get(key) {
+        Some(Value::String(text)) => Ok(text),
+        Some(_) => Err(format!("`{key}` isn't text")),
+        None => Err(format!("it has no `{key}`")),
+    }
+}
+
+// ---- A worker (spec 1.4) ----
+
+/// A worker has the tools its agent file lists, each under the rule for it.
+fn worker(input: &HookInput, agent: Agent, facts: &Facts) -> Result<Decision, Refusal> {
+    let tool = input.tool.as_str();
+    if !agent.tools().contains(&tool) {
+        return Err(deny(
+            rule::WORKER_TOOL,
+            format!("{} has no tool {tool:?}", agent.agent_type()),
+        ));
+    }
+    let input = &input.input;
+    match tool {
+        "Bash" => worker_bash(input, agent, facts),
+        "Write" => worker_write(input, &["file_path", "content"], facts),
+        "Edit" => {
+            let keys = ["file_path", "old_string", "new_string", "replace_all"];
+            worker_write(input, &keys, facts)
+        }
+        "Read" => worker_read(input, FileTool::Read, facts),
+        "Grep" => worker_read(input, FileTool::Grep, facts),
+        "Glob" => worker_read(input, FileTool::Glob, facts),
+        // A tool an agent file lists and the guard has no rule for.
+        _ => Err(deny(
+            rule::WORKER_TOOL,
+            format!("the guard has no rule for a worker's {tool:?}"),
+        )),
+    }
+}
+
+/// The command of a Bash call whose keys are all ones the guard knows (spec 1.4: the command,
+/// its description, its timeout and the background flag), each holding what that key holds.
+/// Anything else is refused under `rule`: `dangerouslyDisableSandbox`, extra network hosts,
+/// and whatever Claude Code adds later, until the guard learns it.
+fn bash_command<'a>(input: &'a Map<String, Value>, rule: &'static str) -> Result<&'a str, Refusal> {
+    for (key, value) in input {
+        let fits = match key.as_str() {
+            "command" | "description" => value.is_string(),
+            "timeout" => value.is_number(),
+            "run_in_background" => value.is_boolean(),
+            _ => {
+                let why = format!("the guard doesn't know the Bash key {key:?}");
+                return Err(deny(rule, why));
+            }
+        };
+        if !fits {
+            let why = format!("the Bash key `{key}` holds what the guard doesn't know");
+            return Err(deny(rule, why));
+        }
+    }
+    match input.get("command") {
+        Some(Value::String(command)) => Ok(command),
+        Some(_) | None => Err(deny(rule, "the Bash call has no command")),
+    }
+}
+
+/// leadhand's CLI as the facts spell it: an absolute path, as text. Without one the guard
+/// can't tell a call of the CLI from any other command.
+fn cli_of(facts: &Facts) -> Option<&str> {
+    let cli = &facts.cli;
+    cli.to_str()
+        .filter(|_| cli.is_absolute() && cli.file_name().is_some())
+}
+
+/// The flag that carries a CLI call's token, which the guard alone adds.
+const TOKEN_FLAG: &str = "--guard-token";
+
+/// `word` is the token's flag, or a start of it that the CLI would take for it.
+fn names_token(word: &str) -> bool {
+    let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
+    flag.len() > 2 && TOKEN_FLAG.starts_with(flag)
+}
+
+/// The words of `command` when it is exactly one plain command.
+fn plain_words(command: &str) -> Result<Vec<String>, String> {
+    let words = split(command).map_err(|refusal| refusal.reason)?;
+    let not_plain = "it isn't one plain command: a variable, a separator, a redirection, a \
+                     substitution or a pattern stands in it";
+    match <[Vec<String>; 1]>::try_from(words.commands) {
+        Ok([argv]) if words.plain => Ok(argv),
+        Ok(_) | Err(_) => Err(not_plain.to_string()),
+    }
+}
+
+/// The words of `command` when it is one plain call of the CLI at `cli` that carries no
+/// token.
+fn cli_call(command: &str, cli: &str) -> Result<Vec<String>, String> {
+    let argv = plain_words(command)?;
+    if argv.first().map(String::as_str) != Some(cli) {
+        return Err("its first word isn't leadhand's CLI".to_string());
+    }
+    if command.contains(TOKEN_FLAG) || argv.iter().any(|word| names_token(word)) {
+        return Err(format!("it already has `{TOKEN_FLAG}`"));
+    }
+    Ok(argv)
+}
+
+fn worker_bash(
+    input: &Map<String, Value>,
+    agent: Agent,
+    facts: &Facts,
+) -> Result<Decision, Refusal> {
+    let command = bash_command(input, rule::WORKER_BASH_KEY)?;
+    let Some(cli) = cli_of(facts) else {
+        let why = "the guard doesn't know where leadhand's CLI is";
+        return Err(deny(rule::WORKER_BASH_CLI, why));
+    };
+    // The one exception (spec 1.4): the Codex proxy runs the dispatch line the engine
+    // issued, byte for byte.
+    let issued = facts.issued.codex_lines.iter().any(|line| line == command);
+    if agent == Agent::Codex
+        && issued
+        && let Ok(argv) = cli_call(command, cli)
+    {
+        return Ok(Decision::Approve { argv });
+    }
+    let names_cli = || {
+        deny(
+            rule::WORKER_BASH_CLI,
+            "a worker's command names leadhand's CLI",
+        )
+    };
+    // The text holds the path anywhere, quoted or in a comment; or it does once its quote
+    // signs are gone, as in `lead''hand` and `lead\hand`, which a shell reads as the path
+    // wherever they stand.
+    let bare = |text: &str| text.replace(['\'', '"', '\\'], "");
+    if command.contains(cli) || bare(command).contains(&bare(cli)) {
+        return Err(names_cli());
+    }
+    for words in commands_of(command)? {
+        if let Some(why) = publishes(&words) {
+            return Err(deny(rule::WORKER_BASH_PUBLISH, why));
+        }
+    }
+    Ok(Decision::Pass)
+}
+
+/// How many texts the guard reads for one command: the command, and each word in it that
+/// could be a command of its own.
+const TEXTS: usize = 256;
+
+/// Every command the guard can see in `command`: those [`split`] reads, and those in the
+/// text of a word that holds more than one bare word, since `sh -c 'git push'` runs what its
+/// quoted word says. Such a word is read like the command; when the reader refuses it, it is
+/// read roughly instead, because a refusal there would refuse every quoted sentence.
+fn commands_of(command: &str) -> Result<Vec<Vec<String>>, Refusal> {
+    let mut commands = Vec::new();
+    let mut seen = HashSet::new();
+    let mut texts = vec![command.to_string()];
+    while let Some(text) = texts.pop() {
+        if seen.contains(&text) {
+            continue;
+        }
+        if seen.len() == TEXTS {
+            let why = "the guard can't read this command: it holds too many quoted commands";
+            return Err(deny(rule::WORKER_BASH_SPLIT, why));
+        }
+        let found = match split(&text) {
+            Ok(words) => words.commands,
+            // Nothing is seen yet, so this is the command itself.
+            Err(refusal) if seen.is_empty() => return Err(refusal),
+            Err(_) => roughly(&text),
+        };
+        for word in found.iter().flatten() {
+            if *word != text && !is_token(word) {
+                texts.push(word.clone());
+            }
+        }
+        commands.extend(found);
+        seen.insert(text);
+    }
+    Ok(commands)
+}
+
+/// `word` is one bare word of the plainest kind: every shell reads it as it stands, and it
+/// holds no second command.
+fn is_token(word: &str) -> bool {
+    word.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_-./:,+@%=".contains(c))
+}
+
+/// The commands of a text [`split`] refuses, read roughly: parted where a shell parts
+/// commands, each part's words parted by blanks with their quote signs dropped, and what a
+/// shell reads before a command word (its own words, an assignment) left out.
+fn roughly(text: &str) -> Vec<Vec<String>> {
+    let before = |word: &String| {
+        let own = [
+            "!", "coproc", "do", "elif", "else", "if", "then", "time", "until", "while",
+        ];
+        let assigns = word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        own.contains(&word.as_str()) || assigns
+    };
+    text.split([';', '|', '&', '(', ')', '{', '}', '`', '\n'])
+        .map(|part| {
+            part.split_whitespace()
+                .map(|word| word.replace(['\'', '"', '\\'], ""))
+                .filter(|word| !word.is_empty())
+                .skip_while(before)
+                .collect::<Vec<String>>()
+        })
+        .filter(|words| !words.is_empty())
+        .collect()
+}
+
+/// The name a command word runs by: what follows its last `/`, in lower case, since a volume
+/// that ignores case runs `GIT` as `git`.
+fn name_of(word: &str) -> String {
+    word.rsplit_once('/')
+        .map_or(word, |(_, name)| name)
+        .to_ascii_lowercase()
+}
+
+/// Commands that run their own words as a command, so that a command word may stand after
+/// them. The list is short on purpose: it is no fence (spec 1.14), only the commands a
+/// worker reaches for without meaning to get round anything.
+const RUNNERS: [&str; 13] = [
+    "bash", "command", "env", "eval", "exec", "nice", "nohup", "sh", "sudo", "time", "timeout",
+    "xargs", "zsh",
+];
+
+/// Why the command `words` publishes, if it does (spec 1.4): `git` with a `push` subcommand,
+/// or `gh` as a command word.
+fn publishes(words: &[String]) -> Option<String> {
+    let first = words.first()?;
+    let command_words = if RUNNERS.contains(&name_of(first).as_str()) {
+        words.len()
+    } else {
+        1
+    };
+    for (at, word) in words.iter().enumerate().take(command_words) {
+        let name = name_of(word);
+        if name == "gh" {
+            return Some("it runs `gh`, which a worker may not".to_string());
+        }
+        if name == "git"
+            && let Some(why) = git_pushes(&words[at + 1..])
+        {
+            return Some(why);
+        }
+    }
+    let pushes = |word: &String| word.eq_ignore_ascii_case("push");
+    if !is_token(first) && words[1..].iter().any(pushes) {
+        let why = "it may be a `git push`: only a shell can tell its command word";
+        return Some(why.to_string());
+    }
+    None
+}
+
+/// git's options before its subcommand that take the next word as their value.
+const GIT_VALUE_OPTIONS: [&str; 8] = [
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--super-prefix",
+    "--attr-source",
+];
+
+/// git's options before its subcommand that take no word after them.
+const GIT_OPTIONS: [&str; 20] = [
+    "-v",
+    "--version",
+    "-h",
+    "--help",
+    "--html-path",
+    "--man-path",
+    "--info-path",
+    "-p",
+    "--paginate",
+    "-P",
+    "--no-pager",
+    "--no-replace-objects",
+    "--no-lazy-fetch",
+    "--no-optional-locks",
+    "--no-advice",
+    "--bare",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+];
+
+/// Why `args`, the words after `git`, make a push, if they do or may: the subcommand is
+/// `push`, or the guard can't tell what the subcommand is.
+fn git_pushes(args: &[String]) -> Option<String> {
+    let pushes = |word: &String| word.eq_ignore_ascii_case("push");
+    let alias = |value: &str| value.to_ascii_lowercase().starts_with("alias.");
+    let mut rest = args.iter();
+    while let Some(word) = rest.next() {
+        if !word.starts_with('-') {
+            return if pushes(word) {
+                Some("it runs `git push`, which a worker may not".to_string())
+            } else if !is_token(word) {
+                Some("it may be a `git push`: only a shell can tell its subcommand".to_string())
+            } else {
+                None
+            };
+        }
+        let (flag, joined) = match word.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (word.as_str(), None),
+        };
+        let value = if GIT_VALUE_OPTIONS.contains(&word.as_str()) {
+            // Its value is the next word; with none, git runs nothing.
+            Some(rest.next()?.as_str())
+        } else if GIT_VALUE_OPTIONS.contains(&flag) && flag.starts_with("--") {
+            joined
+        } else if GIT_OPTIONS.contains(&word.as_str())
+            || matches!(flag, "--exec-path" | "--list-cmds")
+        {
+            None
+        } else {
+            // An option the guard doesn't know may take the next word or not.
+            let later = rest.as_slice();
+            let may_push = later.iter().any(pushes) || !later.iter().all(|word| is_token(word));
+            return may_push.then(|| {
+                "it may be a `git push`: the guard doesn't know this git option".to_string()
+            });
+        };
+        if matches!(flag, "-c" | "--config-env") && value.is_some_and(alias) {
+            return Some("it gives git an alias, which may be a push".to_string());
+        }
+        // Should a git take no value where this reader gives it one.
+        if value.is_some_and(|value| value.eq_ignore_ascii_case("push")) {
+            return Some("it may be a `git push`: `push` stands as an option's value".to_string());
+        }
+    }
+    None
+}
+
+/// A path as the file system has it: its deepest part that exists, with every link in it
+/// followed, and the names below that part, which don't exist.
+struct Place {
+    real: PathBuf,
+    missing: Vec<OsString>,
+    /// `real` and every folder above it, from the root down, each with its identity.
+    chain: Vec<(PathBuf, Id)>,
+}
+
+/// What tells one file from every other: its device and its inode.
+type Id = (u64, u64);
+
+fn id_of(file: &fs::Metadata) -> Id {
+    (file.dev(), file.ino())
+}
+
+/// Where `path` leads. It must be absolute and hold no `..`: what a `..` after a link means
+/// is for the file system to say, and a tool's caller has no need of one. A link that leads
+/// nowhere, or round in a ring, places nothing.
+fn place(path: &Path) -> Result<Place, String> {
+    if !path.is_absolute() {
+        return Err("it isn't an absolute path".to_string());
+    }
+    let mut real = PathBuf::new();
+    let mut missing = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::RootDir => real.push(part),
+            Component::Normal(name) if missing.is_empty() => {
+                let next = real.join(name);
+                match fs::symlink_metadata(&next) {
+                    Ok(found) if found.file_type().is_symlink() => {
+                        real = fs::canonicalize(&next).map_err(|e| {
+                            format!("a link in it can't be followed ({})", e.kind())
+                        })?;
+                    }
+                    Ok(_) => real = next,
+                    Err(e) if e.kind() == ErrorKind::NotFound => missing.push(name.to_os_string()),
+                    Err(e) => return Err(format!("it can't be looked at ({})", e.kind())),
+                }
+            }
+            Component::Normal(name) => missing.push(name.to_os_string()),
+            Component::ParentDir => return Err("it holds a `..`".to_string()),
+            Component::CurDir | Component::Prefix(_) => {
+                return Err("it isn't a path the guard knows".to_string());
+            }
+        }
+    }
+    let mut chain = Vec::new();
+    let mut at = PathBuf::new();
+    for part in real.components() {
+        at.push(part);
+        let found = fs::symlink_metadata(&at)
+            .map_err(|e| format!("it can't be looked at ({})", e.kind()))?;
+        chain.push((at.clone(), id_of(&found)));
+    }
+    Ok(Place {
+        real,
+        missing,
+        chain,
+    })
+}
+
+impl Place {
+    /// This place is `outer` or lies in it. For an `outer` that exists, that is told by
+    /// identity: one of this place's folders, or the place itself, is `outer`. For one that
+    /// doesn't, both stand on the same folder, and this one's missing names start with
+    /// `outer`'s (compared without regard to case, since the volume may not regard it).
+    fn within(&self, outer: &Place) -> bool {
+        let Some((_, outer_id)) = outer.chain.last() else {
+            return true;
+        };
+        if outer.missing.is_empty() {
+            return self.chain.iter().any(|(_, id)| id == outer_id);
+        }
+        let same_name =
+            |(a, b): (&OsString, &OsString)| a.as_bytes().eq_ignore_ascii_case(b.as_bytes());
+        self.chain.last().is_some_and(|(_, id)| id == outer_id)
+            && self.missing.len() >= outer.missing.len()
+            && outer.missing.iter().zip(&self.missing).all(same_name)
+    }
+}
+
+/// A worker's Write or Edit (spec 1.4): in the workspace, and not in a Git entry.
+fn worker_write(
+    input: &Map<String, Value>,
+    keys: &[&str],
+    facts: &Facts,
+) -> Result<Decision, Refusal> {
+    let placed = known_keys(input, keys)
+        .and_then(|()| text_at(input, "file_path"))
+        .and_then(|path| in_workspace(path, &facts.workspace));
+    match placed {
+        Ok(()) => Ok(Decision::Pass),
+        Err(why) => Err(deny(
+            rule::WORKER_WRITE_PATH,
+            format!("a worker writes in its workspace only, and not in its Git entry: {why}"),
+        )),
+    }
+}
+
+fn is_git_entry(name: &OsStr) -> bool {
+    name.as_bytes().eq_ignore_ascii_case(b".git")
+}
+
+/// `path` leads to a file in `workspace`, there or still to be made, that is in no Git
+/// entry and has no second name. The part of the path that exists is compared by what it
+/// is, not by how it is spelled.
+fn in_workspace(path: &str, workspace: &Path) -> Result<(), String> {
+    if !workspace.is_absolute() {
+        return Err("the guard doesn't know the workspace".to_string());
+    }
+    let home = match fs::metadata(workspace) {
+        Ok(found) if found.is_dir() => id_of(&found),
+        Ok(_) | Err(_) => return Err("the workspace can't be looked at".to_string()),
+    };
+    let place = place(Path::new(path))?;
+    let Some(top) = place.chain.iter().position(|(_, id)| *id == home) else {
+        return Err("the path leads out of the workspace".to_string());
+    };
+    let below = &place.chain[top + 1..];
+    if below.is_empty() && place.missing.is_empty() {
+        return Err("the path is the workspace itself".to_string());
+    }
+    let in_git = || Err("the path leads into a Git entry".to_string());
+    let names = below.iter().filter_map(|(at, _)| at.file_name());
+    if names
+        .chain(place.missing.iter().map(OsString::as_os_str))
+        .any(is_git_entry)
+    {
+        return in_git();
+    }
+    // A Git entry under a name the volume takes for `.git` and this text doesn't.
+    for (at, id) in below {
+        match fs::symlink_metadata(at.with_file_name(".git")) {
+            Ok(git) if id_of(&git) == *id => return in_git(),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("the path can't be looked at ({})", e.kind())),
+        }
+    }
+    if place.missing.is_empty() {
+        let found = fs::symlink_metadata(&place.real)
+            .map_err(|e| format!("the path can't be looked at ({})", e.kind()))?;
+        if !found.is_file() {
+            return Err("the path is no file".to_string());
+        }
+        if found.nlink() != 1 {
+            return Err("the file has a second name, which may be outside the workspace".into());
+        }
+    }
+    Ok(())
+}
+
+/// The file tools that read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileTool {
+    Read,
+    Grep,
+    Glob,
+}
+
+const GREP_KEYS: [&str; 14] = [
+    "pattern",
+    "path",
+    "glob",
+    "output_mode",
+    "-A",
+    "-B",
+    "-C",
+    "context",
+    "-n",
+    "-i",
+    "type",
+    "head_limit",
+    "offset",
+    "multiline",
+];
+
+/// A worker's Read, Grep or Glob (spec 1.4, C29): nowhere the session's settings deny
+/// reading.
+fn worker_read(
+    input: &Map<String, Value>,
+    tool: FileTool,
+    facts: &Facts,
+) -> Result<Decision, Refusal> {
+    match readable(input, tool, &facts.deny_read) {
+        Ok(()) => Ok(Decision::Pass),
+        Err(why) => Err(deny(rule::WORKER_READ_DENIED, why)),
+    }
+}
+
+fn readable(
+    input: &Map<String, Value>,
+    tool: FileTool,
+    deny_read: &[PathBuf],
+) -> Result<(), String> {
+    let (keys, at): (&[&str], &str) = match tool {
+        FileTool::Read => (
+            &["file_path", "offset", "limit", "pages", "allow_large"],
+            "file_path",
+        ),
+        FileTool::Grep => (&GREP_KEYS, "path"),
+        FileTool::Glob => (&["pattern", "path"], "path"),
+    };
+    known_keys(input, keys)?;
+    if tool != FileTool::Read && !input.contains_key(at) {
+        return Err(
+            "it names no folder to search, and the guard isn't told where it would start"
+                .to_string(),
+        );
+    }
+    let path = text_at(input, at)?;
+    let pattern = match tool {
+        FileTool::Read => None,
+        FileTool::Grep => match input.get("glob") {
+            Some(_) => Some(text_at(input, "glob")?),
+            None => None,
+        },
+        FileTool::Glob => Some(text_at(input, "pattern")?),
+    };
+    if pattern.is_some_and(|pattern| !stays(pattern)) {
+        return Err("its pattern may leave the folder it searches".to_string());
+    }
+    let target =
+        place(Path::new(path)).map_err(|why| format!("the guard can't place its path: {why}"))?;
+    for entry in deny_read {
+        // A pattern is no path: placed as one, it would deny nothing.
+        let pattern = entry
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|b| b"*?[{".contains(b));
+        let denied = if pattern {
+            Err("it is a pattern".to_string())
+        } else {
+            place(entry)
+        };
+        let denied = denied.map_err(|why| {
+            format!("the guard can't place a path the settings deny reading: {why}")
+        })?;
+        if target.within(&denied) {
+            return Err("its path is in one the session's settings deny reading".to_string());
+        }
+        if tool != FileTool::Read && denied.within(&target) {
+            return Err("a path the session's settings deny reading is below its path".into());
+        }
+    }
+    Ok(())
+}
+
+/// A glob pattern stays below the folder it is given: no part of it starts at the root or at
+/// a home folder, and none steps up.
+fn stays(pattern: &str) -> bool {
+    !pattern.starts_with(['/', '~'])
+        && !["{/", "{~", ",/", ",~"]
+            .iter()
+            .any(|start| pattern.contains(start))
+        && !pattern.split(['/', '{', '}', ',']).any(|part| part == "..")
+}
+
+// ---- The supervisor (spec 1.5) ----
+
+fn supervisor(input: &HookInput, _facts: &Facts) -> Result<Decision, Refusal> {
+    Err(deny(
+        rule::SUPERVISOR_TOOL,
+        format!(
+            "the guard has no rule yet for the supervisor's {:?}",
+            input.tool
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::cli::human::command_line;
+    use crate::guard::{Agent, HookEvent};
+
+    const CLI: &str = "/opt/lh/bin/leadhand";
+
+    /// A workspace in the test's own temp folder, and beside it what a run keeps from its
+    /// workers. Nothing in it is a repository: `.git` is a folder with a file in it.
+    struct World {
+        dir: tempfile::TempDir,
+        facts: Facts,
+        /// The temp folder's volume takes `WS` for `ws`.
+        folds_case: bool,
+    }
+
+    impl World {
+        fn new() -> World {
+            let dir = tempfile::tempdir().unwrap();
+            let t = dir.path();
+            let folders = [
+                "ws/src",
+                "ws/.git/hooks",
+                "ws/.claude",
+                "ws/sub/.git",
+                "run/guard",
+                "records",
+                "outside",
+            ];
+            for folder in folders {
+                fs::create_dir_all(t.join(folder)).unwrap();
+            }
+            let files = [
+                "ws/src/a.rs",
+                "ws/.git/config",
+                "ws/sub/.git/config",
+                "run/guard/stamp",
+                "run/deck.md",
+                "records/session.jsonl",
+                "outside/x",
+            ];
+            for file in files {
+                fs::write(t.join(file), "x").unwrap();
+            }
+            // Links a worker could have made with its shell: out of the workspace, within
+            // it, to its Git entry, to nothing, to itself, and into what it may not read.
+            symlink(t.join("outside"), t.join("ws/link")).unwrap();
+            symlink("src", t.join("ws/inner")).unwrap();
+            symlink(".git", t.join("ws/gitlink")).unwrap();
+            symlink(t.join("nowhere/at/all"), t.join("ws/dangling")).unwrap();
+            symlink("loop", t.join("ws/loop")).unwrap();
+            symlink(t.join("run/guard"), t.join("ws/peek")).unwrap();
+            symlink(t.join("run"), t.join("ws/peekrun")).unwrap();
+            symlink(t.join("ws"), t.join("wslink")).unwrap();
+            fs::hard_link(t.join("outside/x"), t.join("ws/hard")).unwrap();
+            fs::hard_link(t.join("records/session.jsonl"), t.join("ws/hardrec")).unwrap();
+            let folds_case = t.join("WS").exists();
+            let facts = Facts {
+                cli: PathBuf::from(CLI),
+                workspace: t.join("ws"),
+                deny_read: vec![
+                    t.join("run/guard"),
+                    t.join("records/session.jsonl"),
+                    t.join("later"),
+                ],
+                issued: Issued::default(),
+            };
+            World {
+                dir,
+                facts,
+                folds_case,
+            }
+        }
+
+        /// The path of `rel` in the temp folder, as text.
+        fn at(&self, rel: &str) -> String {
+            format!("{}/{rel}", self.dir.path().to_str().unwrap())
+        }
+    }
+
+    fn facts() -> Facts {
+        Facts {
+            cli: PathBuf::from(CLI),
+            workspace: PathBuf::from("/nowhere/ws"),
+            deny_read: Vec::new(),
+            issued: Issued::default(),
+        }
+    }
+
+    fn call(tool: &str, input: Value) -> HookInput {
+        let Value::Object(input) = input else {
+            panic!("a tool's input is an object: {input}");
+        };
+        HookInput {
+            event: HookEvent::Pre,
+            tool: tool.to_string(),
+            input,
+            tool_use_id: "toolu_01".to_string(),
+            session_id: "s".to_string(),
+            agent_id: None,
+            agent_type: None,
+            response: None,
+        }
+    }
+
+    #[track_caller]
+    fn refused(got: Decision, rule: &str, what: &str) {
+        match got {
+            Decision::Deny(refusal) if refusal.rule == rule => {
+                assert!(!refusal.reason.is_empty(), "{what}");
+            }
+            other => panic!("{what}: want {rule}, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn passes(got: Decision, what: &str) {
+        assert_eq!(got, Decision::Pass, "{what}");
+    }
+
+    fn worker(agent: Agent) -> Who {
+        Who::Worker(agent)
+    }
+
+    /// What `agent` is told for the Bash command `command`.
+    fn bash(agent: Agent, command: &str, facts: &Facts) -> Decision {
+        decide(
+            &call("Bash", json!({"command": command})),
+            &worker(agent),
+            facts,
+        )
+    }
+
+    #[test]
+    fn a_worker_has_the_tools_of_its_agent_file_and_no_other() {
+        let w = World::new();
+        let file = w.at("ws/src/a.rs");
+        let ws = w.at("ws");
+        let calls = [
+            ("Bash", json!({"command": "ls"})),
+            ("Read", json!({"file_path": file})),
+            ("Grep", json!({"pattern": "x", "path": ws})),
+            ("Glob", json!({"pattern": "*.rs", "path": ws})),
+            (
+                "Edit",
+                json!({"file_path": file, "old_string": "a", "new_string": "b"}),
+            ),
+            ("Write", json!({"file_path": file, "content": "x"})),
+        ];
+        let reads = ["Bash", "Read", "Grep", "Glob"];
+        // Spec 1.4's table.
+        let table: [(Agent, &[&str]); 5] = [
+            (
+                Agent::Implementer,
+                &["Bash", "Read", "Grep", "Glob", "Edit", "Write"],
+            ),
+            (Agent::Reviewer, &reads),
+            (Agent::Verifier, &reads),
+            (Agent::Scout, &reads),
+            (Agent::Codex, &["Bash"]),
+        ];
+        for (agent, tools) in table {
+            for (tool, input) in &calls {
+                let got = decide(&call(tool, input.clone()), &worker(agent), &w.facts);
+                let what = format!("{agent:?} {tool}");
+                if tools.contains(tool) {
+                    passes(got, &what);
+                } else {
+                    refused(got, "worker.tool", &what);
+                }
+            }
+            // What no agent file lists, the tools Claude Code gives every subagent among
+            // them, and names that only look like a tool's.
+            for tool in [
+                "Agent",
+                "SendMessage",
+                "TaskStop",
+                "Skill",
+                "ToolSearch",
+                "SubagentHandback",
+                "NotebookEdit",
+                "WebFetch",
+                "mcp__files__write",
+                "bash",
+                "Bash ",
+                "",
+            ] {
+                let got = decide(
+                    &call(tool, json!({"command": "ls"})),
+                    &worker(agent),
+                    &w.facts,
+                );
+                refused(got, "worker.tool", &format!("{agent:?} {tool:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_bash_key_the_guard_does_not_know_is_refused() {
+        let facts = facts();
+        let who = worker(Agent::Reviewer);
+        let known = json!({
+            "command": "ls",
+            "description": "List the files",
+            "timeout": 120000,
+            "run_in_background": true,
+        });
+        passes(decide(&call("Bash", known), &who, &facts), "the four keys");
+        for (key, value) in [
+            ("dangerouslyDisableSandbox", json!(true)),
+            ("dangerouslyDisableSandbox", json!(false)),
+            ("allowed_domains", json!(["example.com"])),
+            ("allowed_domains", json!([])),
+            ("Command", json!("ls")),
+            ("command ", json!("ls")),
+            ("cwd", json!("/")),
+            ("", json!(null)),
+        ] {
+            let mut input = json!({"command": "ls"});
+            input[key] = value;
+            let what = input.to_string();
+            refused(
+                decide(&call("Bash", input), &who, &facts),
+                "worker.bash.key",
+                &what,
+            );
+        }
+        // A key the guard knows, holding what it doesn't.
+        for input in [
+            json!({}),
+            json!({"description": "no command"}),
+            json!({"command": null}),
+            json!({"command": 5}),
+            json!({"command": ["ls"]}),
+            json!({"command": {"text": "ls"}}),
+            json!({"command": "ls", "description": 7}),
+            json!({"command": "ls", "timeout": "120000"}),
+            json!({"command": "ls", "timeout": null}),
+            json!({"command": "ls", "run_in_background": "true"}),
+            json!({"command": "ls", "run_in_background": 1}),
+        ] {
+            let what = input.to_string();
+            refused(
+                decide(&call("Bash", input), &who, &facts),
+                "worker.bash.key",
+                &what,
+            );
+        }
+        // The key is refused before the command is read.
+        let both = json!({"command": "git push", "dangerouslyDisableSandbox": true});
+        refused(
+            decide(&call("Bash", both), &who, &facts),
+            "worker.bash.key",
+            "a push outside the sandbox",
+        );
+    }
+
+    #[test]
+    fn a_command_that_names_the_cli_is_refused() {
+        let facts = facts();
+        for command in [
+            "/opt/lh/bin/leadhand next /r",
+            "/opt/lh/bin/leadhand",
+            "echo /opt/lh/bin/leadhand",
+            "ls '/opt/lh/bin/leadhand'",
+            "echo \"run /opt/lh/bin/leadhand status\"",
+            "ls # /opt/lh/bin/leadhand",
+            "cat /opt/lh/bin/leadhand.bak",
+            "cat x/opt/lh/bin/leadhand",
+            "cd /r && /opt/lh/bin/leadhand record /r started",
+            "echo $(/opt/lh/bin/leadhand status /r)",
+            "echo `/opt/lh/bin/leadhand status /r`",
+            "ls > /opt/lh/bin/leadhand",
+            "X=/opt/lh/bin/leadhand ls",
+            "if true; then /opt/lh/bin/leadhand next /r; fi",
+            "cat <<EOF\n/opt/lh/bin/leadhand\nEOF",
+            // Spelled so that the text doesn't hold the path and the word does.
+            "/opt/lh/bin/lead''hand next /r",
+            "/opt/lh/bin/lead\\hand next /r",
+            "\"/opt/lh/bin\"/leadhand next /r",
+            "'/opt'/lh/bin/leadhand next /r",
+            "sh -c '/opt/lh/bin/lead\"\"hand next /r'",
+            "sh -c \"sh -c '/opt/lh/bin/lead\\\\hand next /r'\"",
+            "sh -c 'if true; then /opt/lh/bin/lead\"\"hand next; fi'",
+            // And where no word of a command stands.
+            "X=/opt/lh/bin/lead''hand; $X next /r",
+            "ls > /opt/lh/bin/lead\\hand",
+            "X=\"/opt/lh\"/bin/leadhand sh -c '$X next'",
+        ] {
+            for agent in Agent::ALL {
+                refused(
+                    bash(agent, command, &facts),
+                    "worker.bash.cli",
+                    &format!("{agent:?}: {command}"),
+                );
+            }
+        }
+        // The folder the CLI is in is not the CLI.
+        passes(
+            bash(Agent::Scout, "ls /opt/lh/bin", &facts),
+            "ls /opt/lh/bin",
+        );
+        // Facts with no CLI in them can't tell, so nothing passes.
+        let mut blank = facts.clone();
+        blank.cli = PathBuf::new();
+        refused(
+            bash(Agent::Scout, "ls", &blank),
+            "worker.bash.cli",
+            "no CLI",
+        );
+        blank.cli = PathBuf::from("leadhand");
+        refused(
+            bash(Agent::Scout, "ls", &blank),
+            "worker.bash.cli",
+            "a CLI by name only",
+        );
+    }
+
+    /// A Codex dispatch line, as the engine writes it, and its words.
+    fn codex_line(dispatch: &str) -> (String, Vec<String>) {
+        let argv: Vec<String> = [
+            CLI,
+            "dispatch",
+            "--run",
+            "/r/my run",
+            "--dispatch-id",
+            dispatch,
+            "--card",
+            "1",
+            "--attempt",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "",
+            "--effort",
+            "",
+            "--brief",
+            "/w s/.leadhand/1/c1-a1-implement-1/brief.md",
+            "--cwd",
+            "/w s",
+            "--kind",
+            "implement",
+            "--branch",
+            "lh/it's",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let os: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        (command_line(&os).into_string().unwrap(), argv)
+    }
+
+    #[test]
+    fn the_codex_proxy_runs_the_line_it_was_issued_and_no_other() {
+        let (line, argv) = codex_line("c1-a1-implement-1");
+        let (other, _) = codex_line("c2-a1-implement-1");
+        let mut facts = facts();
+        facts.issued.codex_lines = vec![other.clone(), line.clone()];
+        assert_eq!(
+            bash(Agent::Codex, &line, &facts),
+            Decision::Approve { argv: argv.clone() }
+        );
+        // With the keys the guard knows, and with none it doesn't.
+        let more = json!({"command": line, "description": "d", "timeout": 600000});
+        assert_eq!(
+            decide(&call("Bash", more), &worker(Agent::Codex), &facts),
+            Decision::Approve { argv }
+        );
+        let outside = json!({"command": line, "dangerouslyDisableSandbox": true});
+        refused(
+            decide(&call("Bash", outside), &worker(Agent::Codex), &facts),
+            "worker.bash.key",
+            "the line, outside the sandbox",
+        );
+        // Byte for byte.
+        let (never, _) = codex_line("c3-a1-implement-1");
+        for command in [
+            format!("{line} "),
+            format!(" {line}"),
+            format!("{line}\n"),
+            line.replacen(' ', "  ", 1),
+            line.replacen("dispatch", "'dispatch'", 1),
+            format!("{line} --resume x"),
+            format!("{line}; {other}"),
+            never,
+        ] {
+            refused(
+                bash(Agent::Codex, &command, &facts),
+                "worker.bash.cli",
+                &command,
+            );
+        }
+        // The proxy alone.
+        for agent in [
+            Agent::Implementer,
+            Agent::Reviewer,
+            Agent::Verifier,
+            Agent::Scout,
+        ] {
+            refused(
+                bash(agent, &line, &facts),
+                "worker.bash.cli",
+                &format!("{agent:?}"),
+            );
+        }
+        // Once the dispatch has its result the line is issued no longer.
+        facts.issued.codex_lines = vec![other];
+        refused(
+            bash(Agent::Codex, &line, &facts),
+            "worker.bash.cli",
+            "a line of a dispatch that is over",
+        );
+        // A line that is no plain call of the CLI is approved for no one, issued or not.
+        for odd in [
+            "ls".to_string(),
+            format!("ls; {line}"),
+            format!("X=1 {line}"),
+            format!("{line} > /r/out"),
+            format!("{line} --note $(id)"),
+            format!("{line} --guard-token t"),
+            "/opt/lh/bin/leadhand2 dispatch".to_string(),
+            "/opt/lh/bin/leadhand dispatch --run *".to_string(),
+        ] {
+            facts.issued.codex_lines = vec![odd.clone()];
+            let got = bash(Agent::Codex, &odd, &facts);
+            assert!(!matches!(got, Decision::Approve { .. }), "{odd}: approved");
+            if odd != "ls" {
+                refused(got, "worker.bash.cli", &odd);
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_that_publishes_is_refused() {
+        let facts = facts();
+        for command in [
+            "git push",
+            "git -c a=b push",
+            "sh -c \"git push\"",
+            "gh pr create",
+            // `git` with a `push` subcommand, wherever its options put it.
+            "git push origin main",
+            "git push --dry-run",
+            "git -C /x push",
+            "git -C /x -c a=b --no-pager push origin",
+            "git --git-dir=/x/.git push",
+            "git --git-dir /x/.git --work-tree /x push",
+            "git --exec-path=/x -p -P --bare push",
+            "/usr/bin/git push",
+            "./git push",
+            "GIT push",
+            "Git Push",
+            "/opt/homebrew/bin/GH pr create",
+            "'git' push",
+            "g\\it push",
+            "git 'push'",
+            "git \"pu\"sh",
+            // An option the guard doesn't know may or may not take the next word.
+            "git --new-option x push",
+            "git --new-option push",
+            "git -c alias.p=push p",
+            "git --config-env alias.p=P p",
+            "git --config-env=ALIAS.p=P p",
+            "git --attr-source push log",
+            // A subcommand, or a command word, only a shell can tell.
+            "git $SUB origin",
+            "git pu* origin",
+            "git \"$(echo push)\"",
+            "$GIT push origin",
+            "g?t push",
+            // `gh` as a command word.
+            "gh",
+            "gh api repos/x/y/pulls",
+            "/opt/homebrew/bin/gh pr merge 1",
+            "\"gh\" pr edit 1",
+            "g\\h pr view",
+            // In any command of the text.
+            "cd /x && git push",
+            "git status; git push",
+            "ls | gh pr create -F -",
+            "true || gh pr create",
+            "git push &",
+            "echo $(git push)",
+            "echo `gh pr list`",
+            "echo \"$(gh pr view)\"",
+            "(gh pr view)",
+            "cat <(gh pr diff 1)",
+            "x=1 gh pr create",
+            "GIT_DIR=/x git push",
+            "gh pr create > /dev/null",
+            "x=$(gh pr create)",
+            "ls > \"$(git push)\"",
+            "ls 2> >(gh pr comment 1 -F -)",
+            "ls\ngit push",
+            // In the text a quoted word holds.
+            "sh -c 'gh pr create'",
+            "sh -c 'cd /x; git push'",
+            "bash -c \"sh -c 'git push'\"",
+            "bash -lc \"cd /x && gh pr merge 1 --squash\"",
+            "eval \"gh pr merge 1\"",
+            "sh -c 'if true; then git push; fi'",
+            "sh -c 'git push # now'",
+            "sh -c 'for r in a b; do gh pr create; done'",
+            "ssh host 'git push'",
+            // The guard can't tell a command that runs its words from one that only reads
+            // them, so a mention is refused too.
+            "grep -rn 'git push' docs",
+            "git commit -m \"git push now retries\"",
+            // After a command that runs its words as a command.
+            "env git push",
+            "env GH_TOKEN=x gh pr create",
+            "command gh pr create",
+            "exec git push",
+            "eval git push",
+            "nohup git push",
+            "nice -n 5 git push",
+            "timeout 60 gh pr create",
+            "xargs gh pr comment 1 -b",
+            "xargs -n 1 git push origin",
+            "sudo -u x git push",
+            "/usr/bin/env git push",
+            "sh -c gh",
+            "'time' git push",
+        ] {
+            for agent in [Agent::Implementer, Agent::Codex] {
+                refused(
+                    bash(agent, command, &facts),
+                    "worker.bash.publish",
+                    &format!("{agent:?}: {command}"),
+                );
+            }
+        }
+        for command in [
+            "git log --grep push",
+            "echo gh",
+            "git status",
+            "git -C /x status",
+            "git log --oneline -- push",
+            "git stash push",
+            "git config push.default simple",
+            "git commit -m \"add the feature\"",
+            "git commit -m 'explain what gh does'",
+            "git -c a=b commit -m push",
+            "git diff HEAD~1 -- docs/push.md",
+            "ls gh",
+            "cat docs/gh.md push",
+            "grep -rn \"gh\" src",
+            "echo \"see the gh docs\"",
+            "ghc Main.hs",
+            "ls gh-pages",
+            "cargo test push",
+            "env FOO=1 make push",
+            "sh -c 'make test'",
+            "printf '%s\\n' \"it's done\"",
+        ] {
+            passes(bash(Agent::Implementer, command, &facts), command);
+        }
+    }
+
+    #[test]
+    fn a_command_the_guard_cannot_split_is_refused() {
+        let facts = facts();
+        for command in [
+            "echo 'never closed",
+            "echo $'a'",
+            "cat <<EOF\nx\nEOF",
+            "ls \\\n-l",
+            "ls # a comment",
+            "if true; then ls; fi",
+            "echo $((1 + 1))",
+            "ls a\0b",
+        ] {
+            refused(
+                bash(Agent::Implementer, command, &facts),
+                "worker.bash.split",
+                command,
+            );
+        }
+        for command in ["", "  ", "ls -l | wc -l", "cd src && cargo test 2>&1"] {
+            passes(bash(Agent::Implementer, command, &facts), command);
+        }
+    }
+
+    /// What an implementer is told for a Write and for an Edit of `path`, which are the
+    /// same.
+    #[track_caller]
+    fn written(path: &str, facts: &Facts) -> Decision {
+        let who = worker(Agent::Implementer);
+        let write = json!({"file_path": path, "content": "x"});
+        let edit = json!({
+            "file_path": path,
+            "old_string": "a",
+            "new_string": "b",
+            "replace_all": false,
+        });
+        let got = decide(&call("Write", write), &who, facts);
+        assert_eq!(decide(&call("Edit", edit), &who, facts), got, "{path}");
+        got
+    }
+
+    #[test]
+    fn a_worker_writes_in_its_workspace_and_not_in_its_git_entry() {
+        let w = World::new();
+        for rel in [
+            "ws/src/a.rs",
+            "ws/src/new.rs",
+            "ws/new/folder/b.rs",
+            "ws/.claude/x",
+            "ws/.claude/settings.json",
+            "ws/.gitignore",
+            "ws/.github/workflows/ci.yml",
+            "ws/src/.gitkeep",
+            "ws/.leadhand/1/c1-a1-implement-1/report.md",
+            // A link that stays in the workspace, and the workspace by its other name.
+            "ws/inner/a.rs",
+            "ws/inner/new.rs",
+            "wslink/src/a.rs",
+            "ws//src/./a.rs",
+        ] {
+            passes(written(&w.at(rel), &w.facts), rel);
+        }
+        for rel in [
+            "ws/.git/config",
+            "ws/.git",
+            "ws/.git/hooks/pre-commit",
+            "ws/.git/new/folder/x",
+            "ws/.GIT/config",
+            "ws/.Git/hooks/pre-commit",
+            "ws/sub/.git/config",
+            "ws/sub/.GIT/new",
+            "ws/new/.git/config",
+            "ws/gitlink/config",
+            "ws/gitlink",
+            "wslink/.git/config",
+            // Out of the workspace.
+            "ws/../x",
+            "ws/../ws/src/a.rs",
+            "ws/src/../a.rs",
+            "ws/src/../.git/config",
+            "ws/new/../../x",
+            "outside/x",
+            "outside/new",
+            "ws2/src/a.rs",
+            "ws",
+            "ws/",
+            "",
+            // Through a link.
+            "ws/link/x",
+            "ws/link/new/y",
+            "ws/link",
+            "ws/dangling",
+            "ws/dangling/x",
+            "ws/loop",
+            "ws/loop/x",
+            "ws/peek/stamp",
+            // A second name of a file that has one outside.
+            "ws/hard",
+            // Below a file.
+            "ws/src/a.rs/x",
+        ] {
+            refused(written(&w.at(rel), &w.facts), "worker.write.path", rel);
+        }
+        for path in [
+            "/tmp/x",
+            "/",
+            "",
+            "src/a.rs",
+            "./src/a.rs",
+            "~/x",
+            "ws/src/a.rs",
+            "/dev/null",
+            "/tmp/a\0b",
+        ] {
+            refused(written(path, &w.facts), "worker.write.path", path);
+        }
+        // The workspace spelled in another case is the workspace where the volume says so,
+        // and nowhere else.
+        let shouted = written(&w.at("WS/src/a.rs"), &w.facts);
+        if w.folds_case {
+            passes(shouted, "WS/src/a.rs");
+        } else {
+            refused(shouted, "worker.write.path", "WS/src/a.rs");
+        }
+        for rel in ["WS/.git/config", "WS/.GIT/config", "WSLINK/.git/x"] {
+            refused(written(&w.at(rel), &w.facts), "worker.write.path", rel);
+        }
+    }
+
+    #[test]
+    fn a_write_the_guard_cannot_place_is_refused() {
+        let w = World::new();
+        let who = worker(Agent::Implementer);
+        let file = w.at("ws/src/a.rs");
+        for (tool, input) in [
+            ("Write", json!({"content": "x"})),
+            ("Write", json!({"file_path": null, "content": "x"})),
+            ("Write", json!({"file_path": [file], "content": "x"})),
+            (
+                "Write",
+                json!({"file_path": file, "content": "x", "mode": 511}),
+            ),
+            (
+                "Write",
+                json!({"file_path": file, "content": "x", "path": "/tmp/x"}),
+            ),
+            ("Edit", json!({"old_string": "a", "new_string": "b"})),
+            (
+                "Edit",
+                json!({"file_path": file, "old_string": "a", "new_string": "b", "to": "/tmp/x"}),
+            ),
+        ] {
+            let what = format!("{tool} {input}");
+            refused(
+                decide(&call(tool, input), &who, &w.facts),
+                "worker.write.path",
+                &what,
+            );
+        }
+        // Facts whose workspace is nowhere, or is no absolute path, place nothing.
+        for workspace in [w.at("gone"), "ws".to_string(), String::new()] {
+            let mut facts = w.facts.clone();
+            facts.workspace = PathBuf::from(&workspace);
+            refused(written(&file, &facts), "worker.write.path", &workspace);
+        }
+        // A workspace whose Git entry is a file, as a linked worktree's is.
+        fs::create_dir_all(w.dir.path().join("wt/src")).unwrap();
+        fs::write(
+            w.dir.path().join("wt/.git"),
+            "gitdir: /x/.git/worktrees/wt\n",
+        )
+        .unwrap();
+        let mut facts = w.facts.clone();
+        facts.workspace = w.dir.path().join("wt");
+        passes(written(&w.at("wt/src/a.rs"), &facts), "wt/src/a.rs");
+        refused(
+            written(&w.at("wt/.git"), &facts),
+            "worker.write.path",
+            "wt/.git",
+        );
+        refused(
+            written(&w.at("wt/.GIT"), &facts),
+            "worker.write.path",
+            "wt/.GIT",
+        );
+        // The first workspace is now outside.
+        refused(written(&file, &facts), "worker.write.path", "ws/src/a.rs");
+    }
+
+    /// What a scout is told for a Read of `path`.
+    fn read(path: &str, facts: &Facts) -> Decision {
+        decide(
+            &call("Read", json!({"file_path": path})),
+            &worker(Agent::Scout),
+            facts,
+        )
+    }
+
+    /// What a scout is told for a Grep and for a Glob below `path`, which are the same.
+    #[track_caller]
+    fn searched(path: &str, facts: &Facts) -> Decision {
+        let who = worker(Agent::Scout);
+        let grep = json!({"pattern": "x", "path": path, "output_mode": "content", "-n": true});
+        let glob = json!({"pattern": "**/*.rs", "path": path});
+        let got = decide(&call("Grep", grep), &who, facts);
+        assert_eq!(decide(&call("Glob", glob), &who, facts), got, "{path}");
+        got
+    }
+
+    #[test]
+    fn a_worker_reads_nothing_the_settings_deny() {
+        let w = World::new();
+        for rel in [
+            "run/guard/stamp",
+            "run/guard",
+            "run/guard/",
+            "run/guard/new/x",
+            "records/session.jsonl",
+            "later",
+            "later/x/y",
+            // By another spelling.
+            "ws/peek/stamp",
+            "ws/peek",
+            "ws/peekrun/guard/stamp",
+            "ws/peekrun/guard/new",
+            "ws/hardrec",
+            "run/guard/../guard/stamp",
+            "run/../run/guard/stamp",
+            "ws/../run/guard/stamp",
+            "run//guard/./stamp",
+        ] {
+            refused(read(&w.at(rel), &w.facts), "worker.read.denied", rel);
+            refused(searched(&w.at(rel), &w.facts), "worker.read.denied", rel);
+        }
+        if w.folds_case {
+            for rel in ["RUN/guard/stamp", "run/GUARD/stamp", "run/Guard", "LATER/x"] {
+                refused(read(&w.at(rel), &w.facts), "worker.read.denied", rel);
+                refused(searched(&w.at(rel), &w.facts), "worker.read.denied", rel);
+            }
+        }
+        for rel in [
+            "ws/src/a.rs",
+            "ws/src/none.rs",
+            "ws/.git/config",
+            "ws/link/x",
+            "outside/x",
+            "run/deck.md",
+            "run/guardian",
+            "records/session.jsonl.bak",
+            "records/other.jsonl",
+            "laterx",
+        ] {
+            passes(read(&w.at(rel), &w.facts), rel);
+        }
+        for path in ["src/a.rs", "", "~/x", "./x", "/tmp/a\0b"] {
+            refused(read(path, &w.facts), "worker.read.denied", path);
+        }
+        // A search reads everything below where it starts.
+        for rel in [
+            "ws",
+            "ws/src",
+            "ws/inner",
+            "outside",
+            "ws/link",
+            "run/guardian",
+        ] {
+            passes(searched(&w.at(rel), &w.facts), rel);
+        }
+        for rel in ["run", "records", "ws/peekrun", ""] {
+            refused(searched(&w.at(rel), &w.facts), "worker.read.denied", rel);
+        }
+        for path in ["/", "src", ".", "", "~"] {
+            refused(searched(path, &w.facts), "worker.read.denied", path);
+        }
+    }
+
+    #[test]
+    fn a_read_the_guard_cannot_place_is_refused() {
+        let w = World::new();
+        let who = worker(Agent::Scout);
+        let file = w.at("ws/src/a.rs");
+        let ws = w.at("ws");
+        let whole = [
+            (
+                "Read",
+                json!({"file_path": file, "offset": 1, "limit": 20, "pages": "1-2"}),
+            ),
+            (
+                "Grep",
+                json!({
+                    "pattern": "x", "path": ws, "glob": "*.rs", "output_mode": "content",
+                    "-A": 1, "-B": 1, "-C": 1, "context": 1, "-n": true, "-i": true,
+                    "type": "rust", "head_limit": 5, "offset": 0, "multiline": false,
+                }),
+            ),
+            ("Glob", json!({"pattern": "src/**/*.rs", "path": ws})),
+        ];
+        for (tool, input) in whole {
+            let what = format!("{tool} {input}");
+            passes(decide(&call(tool, input), &who, &w.facts), &what);
+        }
+        for (tool, input) in [
+            ("Read", json!({})),
+            ("Read", json!({"file_path": null})),
+            ("Read", json!({"file_path": 7})),
+            ("Read", json!({"file_path": file, "also": "/x"})),
+            (
+                "Read",
+                json!({"file_path": file, "path": w.at("run/guard/stamp")}),
+            ),
+            // The folder a search starts in when it names none is not among the facts.
+            ("Grep", json!({"pattern": "x"})),
+            ("Glob", json!({"pattern": "*.rs"})),
+            ("Grep", json!({"pattern": "x", "path": null})),
+            ("Grep", json!({"pattern": "x", "path": ["/"]})),
+            ("Grep", json!({"pattern": "x", "path": ws, "paths": ["/"]})),
+            ("Grep", json!({"pattern": "x", "path": ws, "glob": 1})),
+            ("Glob", json!({"path": ws})),
+            ("Glob", json!({"pattern": 1, "path": ws})),
+            ("Glob", json!({"pattern": "*.rs", "path": ws, "root": "/"})),
+            // A pattern that leaves the folder it is given.
+            ("Glob", json!({"pattern": "/etc/**", "path": ws})),
+            ("Glob", json!({"pattern": "../run/guard/*", "path": ws})),
+            ("Glob", json!({"pattern": "src/../../run/**", "path": ws})),
+            ("Glob", json!({"pattern": "~/**", "path": ws})),
+            ("Glob", json!({"pattern": "{src,/etc}/**", "path": ws})),
+            (
+                "Grep",
+                json!({"pattern": "x", "path": ws, "glob": "../run/**"}),
+            ),
+            (
+                "Grep",
+                json!({"pattern": "x", "path": ws, "glob": "/etc/**"}),
+            ),
+        ] {
+            let what = format!("{tool} {input}");
+            refused(
+                decide(&call(tool, input), &who, &w.facts),
+                "worker.read.denied",
+                &what,
+            );
+        }
+        // A denied path the guard can't place denies everything.
+        let mut facts = w.facts.clone();
+        facts.deny_read = vec![PathBuf::from("run/guard")];
+        refused(
+            read(&file, &facts),
+            "worker.read.denied",
+            "a relative entry",
+        );
+        facts.deny_read = vec![w.dir.path().join("ws/loop/guard")];
+        refused(
+            read(&file, &facts),
+            "worker.read.denied",
+            "an entry in a loop",
+        );
+        // So does a pattern, which is no path: read as one it would deny nothing.
+        for pattern in ["run/guard/**", "run/gu?rd", "run/[g]uard", "run/{guard,x}"] {
+            facts.deny_read = vec![w.dir.path().join(pattern)];
+            refused(read(&file, &facts), "worker.read.denied", pattern);
+            refused(searched(&ws, &facts), "worker.read.denied", pattern);
+        }
+        // With nothing denied, nothing is refused that the guard can place.
+        facts.deny_read = Vec::new();
+        passes(read(&w.at("run/guard/stamp"), &facts), "nothing denied");
+        passes(searched("/", &facts), "nothing denied");
+    }
+}
