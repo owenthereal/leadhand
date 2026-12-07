@@ -3164,15 +3164,19 @@ mod tests {
     /// A pin, not a test that failed first on macOS: a write that ends in `/dev` or `/proc`
     /// was refused before the rule above, for leading out of the workspace, and still is.
     /// (On Linux a descriptor's name is a link that leads on to the file, so the two lines
-    /// that write through a held descriptor ended in the workspace there, and passed.)
+    /// that write through a descriptor held in the workspace ended in the workspace there,
+    /// and passed.)
     #[test]
     fn a_write_that_ends_in_dev_or_proc_is_refused_as_it_was() {
         let w = World::new();
         let t = w.dir.path();
         // Descriptors this process is sure to hold, on a file and on a folder a worker may
-        // write in.
+        // write in, and on a file outside the workspace. Each is this test's own until it
+        // ends: a number written here is whatever another test's thread has open by it, or
+        // nothing, and that changes between a Write and an Edit.
         let file = fs::File::open(t.join("ws/src/a.rs")).unwrap();
         let folder = fs::File::open(t.join("ws/src")).unwrap();
+        let outside = fs::File::open(t.join("outside/x")).unwrap();
         symlink("/dev/fd", t.join("ws/there")).unwrap();
         symlink("/dev/null", t.join("ws/null")).unwrap();
         symlink("/dev", t.join("ws/devs")).unwrap();
@@ -3180,7 +3184,7 @@ mod tests {
         for rel in [
             format!("ws/there/{}", file.as_raw_fd()),
             format!("ws/there/{}/new.rs", folder.as_raw_fd()),
-            "ws/there/3".to_string(),
+            format!("ws/there/{}", outside.as_raw_fd()),
             "ws/there".to_string(),
             "ws/there/new".to_string(),
             "ws/null".to_string(),
@@ -3201,7 +3205,7 @@ mod tests {
         ] {
             refused(written(&path, &w.facts), "worker.write.path", &path);
         }
-        drop((file, folder));
+        drop((file, folder, outside));
     }
 
     /// The reason for such a write names the folder: the rule answers before the workspace
