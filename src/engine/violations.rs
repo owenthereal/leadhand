@@ -40,7 +40,7 @@ use super::cards::{Dispatch, Log, Run, by, heads, os};
 use crate::dispatch::untracked_to_take;
 use crate::error::{Error, Result};
 use crate::git::cards::{
-    branch_ref, card_branch_name, operation, ref_snapshot, symbolic, symbolic_target,
+    branch_ref, card_branch_name, keep_ref, operation, ref_snapshot, symbolic_target,
 };
 use crate::git::preserve::{
     checkout_top, detect_violation, lexists, preserve_and_restore, violation_paths,
@@ -572,49 +572,6 @@ fn put_back(
         };
     }
     Ok(())
-}
-
-/// Keeps `value` on `keep` (S1-R91): the ref is made only where no ref is, with `--no-deref` and
-/// the empty old value Git reads as "none there". On a retry after a crash, one already direct
-/// and holding `value` is left as it is. A symbolic ref there, dangling or not, or one holding
-/// another value, is an error naming it: nothing is written through one or over one.
-fn keep_ref(git: &Git, keep: &PyStr, value: &str, why: &str) -> Result<()> {
-    let keep_os = keep.to_os()?;
-    if let Some(target) = symbolic(git, &keep_os)? {
-        return Err(Error::msg(format!(
-            "{} is a symbolic ref to {target}, where leadhand keeps {value}; it writes nothing \
-             through one: remove it by hand",
-            keep.shown()
-        )));
-    }
-    let listed = git.run(&[
-        os("for-each-ref"),
-        os("--format=%(objectname)%00%(refname)"),
-        &keep_os,
-    ])?;
-    let held = listed.split(|b| *b == b'\n').find_map(|line| {
-        let at = line.iter().position(|b| *b == 0)?;
-        (line[at + 1..] == *keep_os.as_bytes()).then(|| String::from_utf8_lossy(&line[..at]))
-    });
-    match held {
-        Some(held) if held == value => Ok(()),
-        Some(held) => Err(Error::msg(format!(
-            "{} holds {held}, where leadhand keeps {value}; it overwrites no ref: remove it by \
-             hand",
-            keep.shown()
-        ))),
-        None => git
-            .run(&[
-                os("update-ref"),
-                os("-m"),
-                os(why),
-                os("--no-deref"),
-                &keep_os,
-                os(value),
-                os(""),
-            ])
-            .map(drop),
-    }
 }
 
 // --------------------------------------------------------------------------

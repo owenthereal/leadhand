@@ -132,7 +132,9 @@ pub fn current_branch(git: &Git) -> Result<Option<PyStr>> {
 ///
 /// `recorded` says whether the run's events record cutting this branch: an existing branch
 /// they do not record is not the run's and is refused (R54'), unless it is exactly at the run
-/// tip (a cut whose record a crash lost: it holds nothing of its own).
+/// tip (a cut whose record a crash lost: it holds nothing of its own). A card branch that is a
+/// symbolic ref, dangling or not, is refused, naming it, and nothing is made or checked out
+/// (S1-R94).
 pub fn cut_card_branch(
     git: &Git,
     run_branch: &PyStr,
@@ -143,6 +145,8 @@ pub fn cut_card_branch(
     check_branch_name(git, &branch)?;
     let card_ref = branch_ref(&branch)?;
     let run_ref = branch_ref(run_branch)?;
+    // Before the existence check, which a dangling one passes as no branch (S1-R94).
+    refuse_symbolic(git, &card_ref)?;
     let base = if ref_exists(git, &card_ref)? {
         if !recorded && head(git, &card_ref)? != head(git, &run_ref)? {
             return Err(Error::msg(format!(
@@ -154,11 +158,12 @@ pub fn cut_card_branch(
         merge_base(git, &run_ref, &card_ref)?
     } else {
         let base = head(git, &run_ref)?;
-        // Empty old value: create only.
+        // Empty old value: create only, and never through a symbolic ref made meanwhile.
         git.run(&[
             os("update-ref"),
             os("-m"),
             os("leadhand: cut card branch"),
+            os("--no-deref"),
             &card_ref,
             os(&base),
             os(""),
@@ -199,7 +204,9 @@ pub fn needs_integration(git: &Git, run_branch: &PyStr, card_branch: &PyStr) -> 
 /// Rebases `card_branch` onto `onto` (`gitops.rebase_onto` in a worktree run): `[]` once it
 /// has; on a conflict the rebase is aborted, which leaves the branch as it was, and the
 /// conflicted paths are returned, sorted. Any other failure is an error. The rebase's commits
-/// are never signed, never update other branches, and never autostash.
+/// are never signed, never update other branches, and never autostash. A card branch or an
+/// `ORIG_HEAD` that is a symbolic ref is refused, naming it, before anything is written
+/// (S1-R94).
 pub fn rebase_onto(git: &Git, card_branch: &PyStr, onto: &str) -> Result<Vec<PyStr>> {
     if let Some(op) = operation(git)? {
         return Err(Error::msg(format!(
@@ -207,6 +214,9 @@ pub fn rebase_onto(git: &Git, card_branch: &PyStr, onto: &str) -> Result<Vec<PyS
         )));
     }
     let branch = card_branch.to_os()?;
+    // The rebase writes ORIG_HEAD through a symbolic one (S1-R94).
+    refuse_symbolic(git, &branch_ref(card_branch)?)?;
+    refuse_symbolic(git, os("ORIG_HEAD"))?;
     let mut args: Vec<&OsStr> = NO_SIGN.iter().map(|a| os(a)).collect();
     args.extend([
         os("-c"),
@@ -246,9 +256,12 @@ pub fn rebase_onto(git: &Git, card_branch: &PyStr, onto: &str) -> Result<Vec<PyS
 
 /// Moves the run branch forward to `to_sha` and returns the run tip (`gitops.fast_forward`).
 /// Idempotent: a run branch that already contains `to_sha` is left where it is. An error when
-/// it is not a fast-forward, or when the run branch is checked out in another worktree.
+/// it is not a fast-forward, or when the run branch is checked out in another worktree. A run
+/// branch that is a symbolic ref, or where the run branch is checked out an `ORIG_HEAD` that is
+/// one, is refused, naming it, and nothing is moved (S1-R94).
 pub fn fast_forward(git: &Git, run_branch: &PyStr, to_sha: &str) -> Result<String> {
     let run_ref = branch_ref(run_branch)?;
+    refuse_symbolic(git, &run_ref)?;
     let target = head(git, os(to_sha))?;
     let current = head(git, &run_ref)?;
     if current == target || is_ancestor(git, os(&target), os(&current))? {
@@ -261,6 +274,8 @@ pub fn fast_forward(git: &Git, run_branch: &PyStr, to_sha: &str) -> Result<Strin
         )));
     }
     if checked_out_branch(git)?.as_ref() == Some(run_branch) {
+        // The merge writes ORIG_HEAD through a symbolic one (S1-R94).
+        refuse_symbolic(git, os("ORIG_HEAD"))?;
         git.run(&[os("merge"), os("--quiet"), os("--ff-only"), os(&target)])?;
         return head(git, &run_ref);
     }
@@ -279,6 +294,7 @@ pub fn fast_forward(git: &Git, run_branch: &PyStr, to_sha: &str) -> Result<Strin
         os("update-ref"),
         os("-m"),
         os("leadhand: fast-forward"),
+        os("--no-deref"),
         &run_ref,
         os(&target),
         os(&current),
@@ -463,13 +479,86 @@ pub fn symbolic(git: &Git, name: &OsStr) -> Result<Option<String>> {
     }
 }
 
+/// Refuses `name` when it is a symbolic ref, a dangling one included (S1-R94): leadhand writes
+/// and deletes no ref through one, since Git would write to the ref it names, which a worker
+/// can point at an operator's branch, or make the branch a dangling one names. An error naming
+/// it and the ref it names (and, for a worktree's own ref such as `ORIG_HEAD`, the worktree);
+/// nothing is changed.
+pub fn refuse_symbolic(git: &Git, name: &OsStr) -> Result<()> {
+    let Some(target) = symbolic(git, name)? else {
+        return Ok(());
+    };
+    let place = if name.as_bytes().starts_with(b"refs/") {
+        String::new()
+    } else {
+        format!(" in the worktree {}", git.cwd().display())
+    };
+    Err(Error::msg(format!(
+        "{} is a symbolic ref to {target}{place}; leadhand writes and deletes no ref through \
+         one: remove it by hand",
+        text(name.as_bytes()).shown()
+    )))
+}
+
+/// The object direct ref `name` (a full name under `refs/`) holds, read exactly: `None` when
+/// there is no ref of that name. A symbolic one is to be refused first (`refuse_symbolic`):
+/// `for-each-ref` lists it with the object of the ref it names.
+pub fn direct_value(git: &Git, name: &OsStr) -> Result<Option<String>> {
+    let listed = git.run(&[
+        os("for-each-ref"),
+        os("--format=%(objectname)%00%(refname)"),
+        name,
+    ])?;
+    Ok(listed.split(|b| *b == b'\n').find_map(|line| {
+        let at = line.iter().position(|b| *b == 0)?;
+        (line[at + 1..] == *name.as_bytes())
+            .then(|| String::from_utf8_lossy(&line[..at]).into_owned())
+    }))
+}
+
+/// Keeps `value` on `keep` (S1-R91, S1-R94): the ref is made only where no ref is, with
+/// `--no-deref` and the empty old value Git reads as "none there". On a retry after a crash,
+/// one already direct and holding `value` is left as it is. A symbolic ref there, dangling or
+/// not, or one holding another value, is an error naming it: nothing is written through one or
+/// over one.
+pub fn keep_ref(git: &Git, keep: &PyStr, value: &str, why: &str) -> Result<()> {
+    let keep_os = keep.to_os()?;
+    if let Some(target) = symbolic(git, &keep_os)? {
+        return Err(Error::msg(format!(
+            "{} is a symbolic ref to {target}, where leadhand keeps {value}; it writes nothing \
+             through one: remove it by hand",
+            keep.shown()
+        )));
+    }
+    match direct_value(git, &keep_os)? {
+        Some(held) if held == value => Ok(()),
+        Some(held) => Err(Error::msg(format!(
+            "{} holds {held}, where leadhand keeps {value}; it overwrites no ref: remove it by \
+             hand",
+            keep.shown()
+        ))),
+        None => git
+            .run(&[
+                os("update-ref"),
+                os("-m"),
+                os(why),
+                os("--no-deref"),
+                &keep_os,
+                os(value),
+                os(""),
+            ])
+            .map(drop),
+    }
+}
+
 /// ref → value for every ref `patterns` match, as `for-each-ref` matches them, and every ref
 /// under `bases` that `own` takes (S1-R91, S1-R92): a direct ref's object, or a symbolic one's
 /// `ref:<target>`, read by `symbolic` without following it. `for-each-ref` leaves out a
 /// symbolic ref whose target does not exist; `git replace -l`, with `GIT_REPLACE_REF_BASE` set
 /// to a base (which ends in `/`), lists every ref under it by name, so such a ref is found
-/// there and listed after the others. A ref only `git replace -l` lists that is not symbolic is
-/// one Git cannot read: an error naming it, so no ref goes unseen.
+/// there and listed after the others. A name only `git replace -l` lists that is not a valid
+/// ref name and a symbolic ref is one Git cannot read: an error naming its folder, so no ref
+/// goes unseen. A symbolic ref whose target is not a valid ref name is an error naming it.
 pub fn refs_with_symbolic(
     git: &Git,
     patterns: &[&OsStr],
@@ -483,7 +572,8 @@ pub fn refs_with_symbolic(
     argv.extend_from_slice(patterns);
     let out = git.run(&argv)?;
     let mut refs = PyMap::default();
-    // A ref's name holds no newline and no NUL: Git's lines are split at `\n` alone.
+    // `for-each-ref` lists no ref whose name Git does not take (one holding a newline among
+    // them), so its lines are split at `\n` alone.
     for line in trim_newlines(&out).split(|b| *b == b'\n') {
         if line.is_empty() {
             continue;
@@ -507,20 +597,41 @@ pub fn refs_with_symbolic(
             &[os("replace"), os("--list")],
             &[("GIT_REPLACE_REF_BASE", os(base))],
         )?;
+        // A name holding a newline is listed in parts, each read as a name of its own (H2's
+        // re-review, gap 2). A part that names a ref already listed is that ref, so it is not
+        // listed twice; any other must be a valid ref name and a symbolic ref, or it is an
+        // error naming `base`. So a part is never read as some other ref's value.
         for rest in trim_newlines(&listed).split(|b| *b == b'\n') {
             let name = [base.as_bytes(), rest].concat();
             if rest.is_empty() || !own(&name) || refs.get(&text(&name)).is_some() {
                 continue;
             }
-            let value = symbolic_value(git, &name)?;
-            refs.0.push((text(&name), value));
+            let unlisted = || {
+                Error::msg(format!(
+                    "{}, a ref under {base} that Git lists as {}, cannot be read or is not a \
+                     valid ref name (Git lists a name holding a newline in parts): find it \
+                     under {base} and remove it by hand",
+                    text(&name).shown(),
+                    text(rest).repr()
+                ))
+            };
+            let target = if valid_ref_name(git, &name)? {
+                symbolic(git, OsStr::from_bytes(&name)).ok().flatten()
+            } else {
+                None
+            };
+            let Some(target) = target else {
+                return Err(unlisted());
+            };
+            refs.0
+                .push((text(&name), symbolic_record(git, &name, target)?));
         }
     }
     Ok(refs)
 }
 
-/// `ref:<target>` for symbolic ref `name`; an error naming it when it is not one, or Git cannot
-/// read it.
+/// `ref:<target>` for symbolic ref `name`, as `symbolic_record` takes it; an error naming it
+/// when it is not one, or Git cannot read it.
 fn symbolic_value(git: &Git, name: &[u8]) -> Result<String> {
     let cannot_read = |why: String| {
         Error::msg(format!(
@@ -529,10 +640,33 @@ fn symbolic_value(git: &Git, name: &[u8]) -> Result<String> {
         ))
     };
     match symbolic(git, OsStr::from_bytes(name)) {
-        Ok(Some(target)) => Ok(format!("{SYMBOLIC}{target}")),
+        Ok(Some(target)) => symbolic_record(git, name, target),
         Ok(None) => Err(cannot_read(String::new())),
         Err(e) => Err(cannot_read(format!(" ({e})"))),
     }
+}
+
+/// `ref:<target>` for symbolic ref `name`; an error naming it when `target` is not a valid ref
+/// name (H2's re-review, gap 1): a record of it could not be read back.
+fn symbolic_record(git: &Git, name: &[u8], target: String) -> Result<String> {
+    if !valid_ref_name(git, target.as_bytes())? {
+        return Err(Error::msg(format!(
+            "{} holds {SYMBOLIC}{target}, which is not a valid ref name; leadhand records no \
+             such ref: remove it by hand",
+            text(name).shown()
+        )));
+    }
+    Ok(format!("{SYMBOLIC}{target}"))
+}
+
+/// Whether `name` is a full ref name Git takes (`git check-ref-format`); one that starts with
+/// `-` is not, and is never given to Git as an option.
+fn valid_ref_name(git: &Git, name: &[u8]) -> Result<bool> {
+    if name.starts_with(b"-") {
+        return Ok(false);
+    }
+    let argv = [os("check-ref-format"), OsStr::from_bytes(name)];
+    Ok(git.output(&argv)?.status.success())
 }
 
 /// `<object> <ref>` lines, as `for-each-ref --format='%(objectname) %(refname)'` prints them, as
@@ -1137,5 +1271,359 @@ mod tests {
         assert!(!is_test_or_doc_path(&PyStr::from_os(OsStr::from_bytes(
             b"src/\xff.py"
         ))));
+    }
+
+    // S1-R94: what a symbolic ref's name, an operator's branch `topic`, and a branch that does
+    // not exist, `not-yet`, must hold after leadhand wrote nowhere through them.
+
+    const TOPIC: &str = "refs/heads/topic";
+    const NOT_YET: &str = "refs/heads/not-yet";
+
+    /// What `name` holds, read without following it: `ref:<target>`, its object, or `None`.
+    fn held(git: &Git, name: &str) -> Option<String> {
+        if let Some(target) = symbolic(git, os(name)).unwrap() {
+            return Some(format!("ref:{target}"));
+        }
+        let out = git
+            .run(&[
+                os("for-each-ref"),
+                os("--format=%(refname) %(objectname)"),
+                os(name),
+            ])
+            .unwrap();
+        let prefix = format!("{name} ");
+        String::from_utf8_lossy(&out)
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()).map(str::to_string))
+    }
+
+    /// The operator's `topic`, at a commit of its own with no parent; that commit.
+    fn topic(f: &Fixture, repo: &Path) -> String {
+        let tip = f.git(
+            repo,
+            &["commit-tree", "-m", "the operator's topic", "HEAD^{tree}"],
+        );
+        f.git(repo, &["update-ref", TOPIC, &tip]);
+        tip
+    }
+
+    /// The worktree's own `name` (`ORIG_HEAD`, `AUTO_MERGE`, …) written as a symbolic ref to
+    /// `target`, as a worker can write it in the worktree's admin folder.
+    fn plant(f: &Fixture, ws: &Path, name: &str, target: &str) {
+        let admin = PathBuf::from(f.git(ws, &["rev-parse", "--absolute-git-dir"]));
+        std::fs::write(admin.join(name), format!("ref: {target}\n")).unwrap();
+    }
+
+    // S1-R94, moved from the violation path unchanged: a keep ref is made only where no ref is;
+    // on a retry one direct and holding the value is left; a symbolic one, dangling or not, or
+    // one holding another commit, is refused, naming it, and nothing is written.
+    #[test]
+    fn keep_ref_makes_only_where_none_is_and_refuses_anything_else() {
+        let f = Fixture::new();
+        let (_, ws, base) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let operator = topic(&f, &ws);
+        let keep = "refs/leadhand/abc123/keep";
+        let why = "leadhand: keep";
+        keep_ref(&git, &keep.into(), &base, why).unwrap();
+        assert_eq!(held(&git, keep), Some(base.clone()));
+        keep_ref(&git, &keep.into(), &base, why).unwrap();
+        assert_eq!(held(&git, keep), Some(base.clone()));
+        let e = keep_ref(&git, &keep.into(), &operator, why).unwrap_err();
+        let want = format!("{keep} holds {base}, where leadhand keeps {operator}");
+        assert!(e.message.contains(&want), "{e}");
+        assert_eq!(held(&git, keep), Some(base.clone()));
+        for target in [TOPIC, NOT_YET] {
+            f.git(&ws, &["symbolic-ref", keep, target]);
+            let e = keep_ref(&git, &keep.into(), &base, why).unwrap_err();
+            let want = format!("{keep} is a symbolic ref to {target}, where leadhand keeps {base}");
+            assert!(e.message.contains(&want), "{e}");
+            assert_eq!(held(&git, keep), Some(format!("ref:{target}")));
+        }
+        assert_eq!(held(&git, TOPIC), Some(operator));
+        assert_eq!(held(&git, NOT_YET), None);
+    }
+
+    // S1-R94: a symbolic ref, dangling or not, is refused, naming it and the ref it names, and
+    // a worktree's own one names the worktree too; a direct ref or none passes. `direct_value`
+    // reads exactly the name given, never a ref under it as a folder.
+    #[test]
+    fn refuse_symbolic_and_direct_value_read_without_following() {
+        let f = Fixture::new();
+        let (_, ws, base) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let name = "refs/leadhand/abc123/x";
+        refuse_symbolic(&git, os(name)).unwrap();
+        assert_eq!(direct_value(&git, os(name)).unwrap(), None);
+        f.git(&ws, &["update-ref", &format!("{name}/under"), &base]);
+        assert_eq!(direct_value(&git, os(name)).unwrap(), None);
+        f.git(&ws, &["update-ref", "-d", &format!("{name}/under")]);
+        f.git(&ws, &["update-ref", name, &base]);
+        refuse_symbolic(&git, os(name)).unwrap();
+        assert_eq!(direct_value(&git, os(name)).unwrap(), Some(base.clone()));
+        f.git(&ws, &["update-ref", "-d", name]);
+        for target in [TOPIC, NOT_YET] {
+            f.git(&ws, &["symbolic-ref", name, target]);
+            let e = refuse_symbolic(&git, os(name)).unwrap_err();
+            let want = format!("{name} is a symbolic ref to {target}; leadhand writes");
+            assert!(e.message.contains(&want), "{e}");
+        }
+        plant(&f, &ws, "ORIG_HEAD", TOPIC);
+        let e = refuse_symbolic(&git, os("ORIG_HEAD")).unwrap_err();
+        let want = format!(
+            "ORIG_HEAD is a symbolic ref to {TOPIC} in the worktree {}",
+            ws.display()
+        );
+        assert!(e.message.contains(&want), "{e}");
+        assert_eq!(held(&git, NOT_YET), None);
+    }
+
+    // S1-R94: the next card's branch, left as a symbolic ref to a branch that does not exist,
+    // is never cut through: Git would make that branch. The cut is refused, naming it, and
+    // nothing is made or checked out.
+    #[test]
+    fn cut_card_branch_refuses_a_dangling_symbolic_card_branch() {
+        let f = Fixture::new();
+        let (_, ws, _) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let card = "refs/heads/leadhand/run-1--card-1";
+        f.git(&ws, &["symbolic-ref", card, NOT_YET]);
+        let r = cut_card_branch(&git, &RUN.into(), "1", false);
+        assert_eq!(held(&git, NOT_YET), None);
+        assert_eq!(held(&git, card), Some(format!("ref:{NOT_YET}")));
+        let e = r.unwrap_err();
+        assert!(
+            e.message
+                .contains(&format!("{card} is a symbolic ref to {NOT_YET}")),
+            "{e}"
+        );
+        assert_eq!(
+            f.git(&ws, &["symbolic-ref", "HEAD"]),
+            format!("refs/heads/{RUN}")
+        );
+    }
+
+    // S1-R94: a card branch that is a symbolic ref to an operator's branch at the run tip is
+    // never checked out, so nothing a later commit or reset writes through HEAD reaches that
+    // branch: the cut is refused, naming it.
+    #[test]
+    fn cut_card_branch_refuses_a_symbolic_card_branch() {
+        let f = Fixture::new();
+        let (_, ws, base) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let card = "refs/heads/leadhand/run-1--card-1";
+        f.git(&ws, &["update-ref", TOPIC, &base]);
+        f.git(&ws, &["symbolic-ref", card, TOPIC]);
+        let r = cut_card_branch(&git, &RUN.into(), "1", true);
+        assert!(
+            r.as_ref().is_err_and(|e| e
+                .message
+                .contains(&format!("{card} is a symbolic ref to {TOPIC}"))),
+            "{r:?}"
+        );
+        assert_eq!(
+            f.git(&ws, &["symbolic-ref", "HEAD"]),
+            format!("refs/heads/{RUN}")
+        );
+        assert_eq!(held(&git, TOPIC), Some(base));
+    }
+
+    // S1-R94: a run branch made a symbolic ref to an operator's branch at the run tip is never
+    // moved through: the fast-forward is refused, naming it, and the branch it names stays.
+    #[test]
+    fn fast_forward_refuses_a_symbolic_run_branch() {
+        let f = Fixture::new();
+        let (_, ws, base) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let (_, _, tip) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
+        let run_ref = format!("refs/heads/{RUN}");
+        f.git(&ws, &["update-ref", TOPIC, &base]);
+        f.git(&ws, &["symbolic-ref", &run_ref, TOPIC]);
+        let r = fast_forward(&git, &RUN.into(), &tip);
+        assert_eq!(held(&git, TOPIC), Some(base));
+        assert_eq!(held(&git, &run_ref), Some(format!("ref:{TOPIC}")));
+        let e = r.unwrap_err();
+        assert!(
+            e.message
+                .contains(&format!("{run_ref} is a symbolic ref to {TOPIC}")),
+            "{e}"
+        );
+    }
+
+    // S1-R94: `git merge` writes ORIG_HEAD through a symbolic one. With the run branch checked
+    // out, the fast-forward is refused, naming ORIG_HEAD, and the branch it names stays.
+    #[test]
+    fn fast_forward_refuses_a_symbolic_orig_head_where_it_merges() {
+        let f = Fixture::new();
+        let (_, ws, _) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let (_, _, tip) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
+        f.git(&ws, &["checkout", "--quiet", RUN]);
+        let operator = topic(&f, &ws);
+        plant(&f, &ws, "ORIG_HEAD", TOPIC);
+        let r = fast_forward(&git, &RUN.into(), &tip);
+        assert_eq!(held(&git, TOPIC), Some(operator));
+        let e = r.unwrap_err();
+        assert!(
+            e.message
+                .contains(&format!("ORIG_HEAD is a symbolic ref to {TOPIC}")),
+            "{e}"
+        );
+    }
+
+    // S1-R94: `git rebase` writes ORIG_HEAD through a symbolic one. The rebase is refused,
+    // naming ORIG_HEAD, and the branch it names stays.
+    #[test]
+    fn rebase_onto_refuses_a_symbolic_orig_head() {
+        let f = Fixture::new();
+        let (_, ws, _) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let (a, _, _) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
+        let (_, _, tip_b) = card(&f, &ws, 2, &[("b.txt", "b\n")]);
+        fast_forward(&git, &RUN.into(), &tip_b).unwrap();
+        let operator = topic(&f, &ws);
+        plant(&f, &ws, "ORIG_HEAD", TOPIC);
+        let r = rebase_onto(&git, &a, RUN);
+        assert_eq!(held(&git, TOPIC), Some(operator));
+        let e = r.unwrap_err();
+        assert!(
+            e.message
+                .contains(&format!("ORIG_HEAD is a symbolic ref to {TOPIC}")),
+            "{e}"
+        );
+    }
+
+    // S1-R94: a card branch that is a symbolic ref is never rebased: the rebase is refused,
+    // naming it, and the branch it names stays. (Git's rebase writes the branch itself, not
+    // through it, which `rebase_onto` does not rely on.)
+    #[test]
+    fn rebase_onto_refuses_a_symbolic_card_branch() {
+        let f = Fixture::new();
+        let (_, ws, _) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let (a, _, tip_a) = card(&f, &ws, 1, &[("a.txt", "a\n")]);
+        let (_, _, tip_b) = card(&f, &ws, 2, &[("b.txt", "b\n")]);
+        fast_forward(&git, &RUN.into(), &tip_b).unwrap();
+        f.git(&ws, &["update-ref", TOPIC, &tip_a]);
+        let card_ref = format!("refs/heads/{}", a.lossy());
+        f.git(&ws, &["symbolic-ref", &card_ref, TOPIC]);
+        let r = rebase_onto(&git, &a, RUN);
+        assert!(
+            r.as_ref().is_err_and(|e| e
+                .message
+                .contains(&format!("{card_ref} is a symbolic ref to {TOPIC}"))),
+            "{r:?}"
+        );
+        assert_eq!(held(&git, TOPIC), Some(tip_a));
+        assert_eq!(held(&git, &card_ref), Some(format!("ref:{TOPIC}")));
+    }
+
+    // Pin (S1-R94): the rebase and its abort write and delete AUTO_MERGE and REBASE_HEAD
+    // themselves, never through a symbolic one a worker left, so `rebase_onto` checks only
+    // ORIG_HEAD and the card branch. Git 2.56.1, re-checked under $TMPDIR.
+    #[test]
+    fn rebase_onto_writes_no_other_pseudoref_through_a_symbolic_one() {
+        let f = Fixture::new();
+        let (_, ws, _) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let (a, _, _) = card(&f, &ws, 1, &[("shared.txt", "card one\n")]);
+        let (_, _, tip_b) = card(&f, &ws, 2, &[("shared.txt", "card two\n")]);
+        fast_forward(&git, &RUN.into(), &tip_b).unwrap();
+        let operator = topic(&f, &ws);
+        for name in ["AUTO_MERGE", "REBASE_HEAD"] {
+            plant(&f, &ws, name, TOPIC);
+        }
+        assert_eq!(
+            rebase_onto(&git, &a, RUN).unwrap(),
+            [PyStr::from("shared.txt")]
+        );
+        assert_eq!(held(&git, TOPIC), Some(operator));
+    }
+
+    // S1-R94: `checkout` writes no ORIG_HEAD, so cutting and checking out a card branch writes
+    // nothing through a symbolic one. Pinned: Git 2.56.1, re-checked under $TMPDIR.
+    #[test]
+    fn cut_card_branch_writes_nothing_through_a_symbolic_orig_head() {
+        let f = Fixture::new();
+        let (_, ws, _) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let operator = topic(&f, &ws);
+        plant(&f, &ws, "ORIG_HEAD", TOPIC);
+        cut_card_branch(&git, &RUN.into(), "1", false).unwrap();
+        assert_eq!(held(&git, TOPIC), Some(operator));
+    }
+
+    // Gap 1 of H2's re-review: a symbolic ref whose target is not a valid ref name (a loose ref
+    // file naming `refs/heads/a b`, which Git's own commands never make) is refused when it is
+    // read, naming it, so no record of it that can't be read back is ever made.
+    #[test]
+    fn a_symbolic_ref_to_an_invalid_name_is_refused_when_read() {
+        let f = Fixture::new();
+        let (repo, ws, _) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        for (folder, name) in [
+            ("refs/leadhand/abc123", "refs/leadhand/abc123/x"),
+            ("refs/replace", "refs/replace/x"),
+        ] {
+            let dir = repo.join(".git").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("x"), "ref: refs/heads/a b\n").unwrap();
+            let r = if folder == "refs/replace" {
+                refs_with_symbolic(&git, &[os("refs/replace/")], &["refs/replace/"], |_| true)
+            } else {
+                ref_snapshot(&git, &RUN.into(), "abc123")
+            };
+            let want = format!("{name} holds ref:refs/heads/a b, which is not a valid ref name");
+            assert!(
+                r.as_ref().is_err_and(|e| e.message.contains(&want)),
+                "{want}: {r:?}"
+            );
+            std::fs::remove_file(dir.join("x")).unwrap();
+        }
+    }
+
+    // Gap 2 of H2's re-review: `git replace --list` lists a ref name holding a newline in
+    // parts, and a name Git does not take (one holding a space) as it is. The error names the
+    // folder the name is in, so a person can find it from a part; and a part is never read as
+    // another ref's name: one that names a ref of its own is that ref, listed once, and one that
+    // names none is the error.
+    #[test]
+    fn a_listed_name_that_cannot_be_read_is_refused_naming_its_folder() {
+        let f = Fixture::new();
+        let (repo, ws, base) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        for (folder, base_name, file) in [
+            ("refs/replace", "refs/replace/", "a\nb"),
+            ("refs/replace", "refs/replace/", "a b"),
+            ("refs/leadhand/abc123", "refs/leadhand/abc123/", "a\nb"),
+        ] {
+            let dir = repo.join(".git").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), format!("{base}\n")).unwrap();
+            let r = if folder == "refs/replace" {
+                refs_with_symbolic(&git, &[os("refs/replace/")], &["refs/replace/"], |_| true)
+            } else {
+                ref_snapshot(&git, &RUN.into(), "abc123")
+            };
+            let want = format!("a ref under {base_name} that Git lists as ");
+            assert!(
+                r.as_ref().is_err_and(|e| e.message.contains(&want)),
+                "{file:?}: {r:?}"
+            );
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        // Each part names a ref of its own: listed once each, with its own object.
+        let dir = repo.join(".git/refs/replace");
+        for name in ["a", "b"] {
+            f.git(&ws, &["update-ref", &format!("refs/replace/{name}"), &base]);
+        }
+        std::fs::write(dir.join("a\nb"), format!("{base}\n")).unwrap();
+        let listed =
+            refs_with_symbolic(&git, &[os("refs/replace/")], &["refs/replace/"], |_| true).unwrap();
+        let want = [("refs/replace/a", &base), ("refs/replace/b", &base)];
+        assert_eq!(
+            listed.0,
+            want.map(|(k, v)| (PyStr::from(k), v.clone())).to_vec()
+        );
     }
 }
