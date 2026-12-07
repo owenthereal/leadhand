@@ -1621,6 +1621,300 @@ mod r5_replacement_refs {
             "{done}"
         );
     }
+
+    // S1-R91 and S1-R92: a symbolic ref among the refs the check compares is drift, a dangling
+    // one included, and nothing ever follows it. Each world has an operator's branch, `topic`,
+    // at a commit of its own, which the symbolic refs below name and which must never move.
+
+    /// The operator's branch.
+    const TOPIC: &str = "refs/heads/topic";
+    /// A branch that does not exist, which a dangling symbolic ref names.
+    const NOT_YET: &str = "refs/heads/not-yet";
+    /// The run branch.
+    const RUN_BRANCH: &str = "refs/heads/leadhand/demo";
+
+    /// What `name` holds, read without following it: `ref:<target>` for a symbolic ref, its
+    /// object for a direct one, `None` for no ref.
+    #[track_caller]
+    fn held(repo: &Path, name: &str) -> Option<String> {
+        let target = common::git::run_git_unchecked(
+            repo,
+            &["symbolic-ref", "--quiet", "--no-recurse", name],
+        );
+        if !target.is_empty() {
+            return Some(format!("ref:{target}"));
+        }
+        let listed = run_git(
+            repo,
+            &["for-each-ref", "--format=%(refname) %(objectname)", name],
+        );
+        let prefix = format!("{name} ");
+        listed
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()).map(str::to_string))
+    }
+
+    /// A world with card 1 and the operator's branch `topic` at a loose commit, started.
+    /// Returns the world and `topic`'s commit.
+    #[track_caller]
+    fn started_with_a_topic() -> (FakeSupervisor, String) {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tree = format!("{}^{{tree}}", w.base);
+        let tip = loose(&w.repo, &tree, "the operator's topic");
+        run_git(&w.repo, &["update-ref", TOPIC, &tip]);
+        w.start();
+        (w, tip)
+    }
+
+    /// A review step whose worker runs `git <args>` in the workspace, each command in turn, and
+    /// reports defects, which would cost the card a fix round if the review counted.
+    fn review_running(commands: &[&[&str]]) -> Step {
+        let commands: Vec<Vec<String>> = commands
+            .iter()
+            .map(|c| c.iter().map(|a| a.to_string()).collect())
+            .collect();
+        Step {
+            verdict: Some("defects".into()),
+            ..tampering(move |_w, ws, _a| {
+                for c in &commands {
+                    run_git(ws, &c.iter().map(String::as_str).collect::<Vec<_>>());
+                }
+            })
+        }
+    }
+
+    /// The `refs` a `violation` records for the run branch alone: moved from `old` to `new`.
+    fn run_branch_moved(old: &str, new: &str) -> Json {
+        Json::object([(
+            RUN_BRANCH,
+            Json::object([("old", old.into()), ("new", new.into())]),
+        )])
+    }
+
+    /// A reviewer makes `refs/replace/<base>` a symbolic ref to the operator's `topic`. After
+    /// the step the symbolic ref is gone and `topic` still names its commit: the ref was removed
+    /// as the symbolic ref it was, not through it. The `violation` names it by its target
+    /// (`<zeros> ref:<target> <ref>`) and keeps nothing for it, and the review is void.
+    #[test]
+    fn test_a_symbolic_replacement_ref_is_removed_without_following_it() {
+        let (mut w, tip) = started_with_a_topic();
+        let name = format!("refs/replace/{}", w.base);
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[&["symbolic-ref", &name, TOPIC]]),
+                Step::default(),
+            ],
+        );
+        w.run();
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_eq!(held(&w.repo, &name), None);
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        let line = format!("{} ref:{TOPIC} {name}", "0".repeat(40));
+        assert_json_eq!(
+            v["replace_refs"],
+            Json::Arr(vec![line.as_str().into()]),
+            "{v}"
+        );
+        assert_json_eq!(v["preserved"], jv("{}"), "{v}");
+        assert_first_review_voided(&w);
+    }
+
+    /// A reviewer makes `refs/replace/<base>` a symbolic ref to `refs/heads/not-yet`, which
+    /// does not exist, so `for-each-ref` leaves the ref out. After the step it is gone and
+    /// `not-yet` was never made; the `violation` names it by its target and the review is void.
+    #[test]
+    fn test_a_dangling_symbolic_replacement_ref_is_seen_and_removed() {
+        let (mut w, _) = started_with_a_topic();
+        let name = format!("refs/replace/{}", w.base);
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[&["symbolic-ref", &name, NOT_YET]]),
+                Step::default(),
+            ],
+        );
+        w.run();
+        assert_eq!(held(&w.repo, &name), None);
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        let line = format!("{} ref:{NOT_YET} {name}", "0".repeat(40));
+        assert_json_eq!(
+            v["replace_refs"],
+            Json::Arr(vec![line.as_str().into()]),
+            "{v}"
+        );
+        assert_first_review_voided(&w);
+    }
+
+    /// A reviewer makes the run branch a symbolic ref to the operator's `topic`. Right after
+    /// the step `topic` still names its commit, and the run branch is a plain ref again at the
+    /// commit it was at: the symbolic ref was removed as what it was, and the run branch made
+    /// again where no ref was. The `violation` records the move to `ref:refs/heads/topic` and
+    /// keeps nothing for it; the review is void and the card accepted.
+    #[test]
+    fn test_a_run_branch_made_symbolic_is_put_back_without_following_it() {
+        let (mut w, tip) = started_with_a_topic();
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[&["symbolic-ref", RUN_BRANCH, TOPIC]]),
+                Step::default(),
+            ],
+        );
+        act_through(&mut w, "review");
+        let a = w.next();
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_eq!(held(&w.repo, RUN_BRANCH), Some(w.base.clone()));
+        assert_eq!(a["dispatch_id"], "c1-a1-review-2", "{a}");
+        w.act(&a);
+        w.run();
+        let v = one(common::engine::found(&w));
+        assert_json_eq!(
+            v["refs"],
+            run_branch_moved(&w.base, &format!("ref:{TOPIC}")),
+            "{v}"
+        );
+        assert_json_eq!(v["preserved"], jv("{}"), "{v}");
+        assert_first_review_voided(&w);
+    }
+
+    /// A reviewer makes the run branch a symbolic ref to `refs/heads/not-yet`, which does not
+    /// exist, so `for-each-ref` leaves the run branch out. Right after the step `not-yet` was
+    /// never made and the run branch is a plain ref again at the commit it was at; the
+    /// `violation` records the move to `ref:refs/heads/not-yet` and the review is void.
+    #[test]
+    fn test_a_run_branch_made_a_dangling_symbolic_ref_is_put_back_without_following_it() {
+        let (mut w, _) = started_with_a_topic();
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[&["symbolic-ref", RUN_BRANCH, NOT_YET]]),
+                Step::default(),
+            ],
+        );
+        act_through(&mut w, "review");
+        let a = w.next();
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        assert_eq!(held(&w.repo, RUN_BRANCH), Some(w.base.clone()));
+        assert_eq!(a["dispatch_id"], "c1-a1-review-2", "{a}");
+        w.act(&a);
+        w.run();
+        let v = one(common::engine::found(&w));
+        assert_json_eq!(
+            v["refs"],
+            run_branch_moved(&w.base, &format!("ref:{NOT_YET}")),
+            "{v}"
+        );
+        assert_first_review_voided(&w);
+    }
+
+    /// The ref the run's first violation keeps `name`'s new commit on, worked out as a worker
+    /// can: the run's ID (run.json holds it), the violation's number, 1, and `name` with
+    /// `refs/` dropped and each run of characters other than ASCII letters, digits and `_` a `-`.
+    fn first_keep(run_id: &str, name: &str) -> String {
+        let mut slug = String::new();
+        for c in name.trim_start_matches("refs/").chars() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                slug.push(c);
+            } else if !slug.ends_with('-') {
+                slug.push('-');
+            }
+        }
+        format!(
+            "refs/leadhand/{run_id}/violations/1-{}",
+            slug.trim_matches('-')
+        )
+    }
+
+    /// Acts on every action until `next` fails or the run ends (within 80 actions): the failing
+    /// `next`, or `None` when the run ended.
+    #[track_caller]
+    fn drive_to_refusal(w: &mut FakeSupervisor) -> Option<Out> {
+        let rd = run_dir(w);
+        for _ in 0..80 {
+            let r = w.cli(&[OsStr::new("next"), rd.as_os_str()]);
+            if r.code != 0 {
+                return Some(r);
+            }
+            let a = r.json();
+            if a["action"] == "done" {
+                return None;
+            }
+            w.act(&a);
+        }
+        panic!("the run neither ended nor was refused in 80 actions");
+    }
+
+    /// A reviewer adds `refs/leadhand/<run id>/note`, having first made the ref the run will keep
+    /// the note's commit on a symbolic ref to the operator's `topic`. leadhand keeps nothing
+    /// through it: `next` fails naming that ref, which still names `topic`, and `topic` still
+    /// names its own commit.
+    #[test]
+    fn test_a_symbolic_ref_where_a_kept_ref_goes_is_refused() {
+        let (mut w, tip) = started_with_a_topic();
+        let id = common::engine::run_id(&w);
+        let note = format!("refs/leadhand/{id}/note");
+        let keep = first_keep(&id, &note);
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[
+                    &["symbolic-ref", &keep, TOPIC],
+                    &["update-ref", &note, "HEAD"],
+                ]),
+                Step::default(),
+            ],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_eq!(held(&w.repo, &keep), Some(format!("ref:{TOPIC}")));
+        let r = refused.expect("`next` refused");
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text()
+                .contains(&format!("{keep} is a symbolic ref to {TOPIC}")),
+            "{r}"
+        );
+    }
+
+    /// As above, with the ref the run will keep the note's commit on made first as a plain ref
+    /// at the base: leadhand overwrites nothing. `next` fails naming that ref, which still holds
+    /// the base.
+    #[test]
+    fn test_a_ref_holding_another_commit_where_a_kept_ref_goes_is_refused() {
+        let (mut w, _) = started_with_a_topic();
+        let id = common::engine::run_id(&w);
+        let note = format!("refs/leadhand/{id}/note");
+        let keep = first_keep(&id, &note);
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[
+                    &["update-ref", &keep, &w.base],
+                    &["update-ref", &note, "HEAD"],
+                ]),
+                Step::default(),
+            ],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, &keep), Some(w.base.clone()));
+        let r = refused.expect("`next` refused");
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text()
+                .contains(&format!("{keep} holds {}", w.base)),
+            "{r}"
+        );
+    }
 }
 
 /// R6: the evidence base worktree's reset forces Git's clean twice, so a folder holding a
