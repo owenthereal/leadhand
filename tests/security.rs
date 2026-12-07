@@ -1570,6 +1570,57 @@ mod r5_replacement_refs {
         assert_empty!(w.events("accepted"));
         assert_empty!(replacements(&w.repo));
     }
+
+    /// A step whose worker runs `git replace <args>` in the workspace, and reports as a plain
+    /// step does.
+    fn planting(args: &[&str]) -> Step {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        tampering(move |_w, ws, _a| {
+            let mut argv = vec!["replace"];
+            argv.extend(args.iter().map(String::as_str));
+            run_git(ws, &argv);
+        })
+    }
+
+    /// S1-R90: a card parked at the violation cap for replacement refs alone names them in its
+    /// reason, as it names the refs a worker moved, not an empty list after "move refs:".
+    #[test]
+    fn test_a_card_parked_for_replacement_refs_names_them() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let tree = format!("{}^{{tree}}", w.base);
+        let planted = loose(&w.repo, &tree, "the reviewer's replacement");
+        let steps: Vec<Step> = (0..3).map(|_| planting(&[&w.base, &planted])).collect();
+        w.script(1, "review", steps);
+        w.run();
+        let parked = one(w.events("parked"));
+        assert_eq!(
+            parked["reason"],
+            format!("review workers move refs: refs/replace/{}", w.base).as_str(),
+            "{parked}"
+        );
+    }
+
+    /// S1-R90: a run ended blocked at the run-level violation cap for replacement refs alone
+    /// names them in its reason, as it names the refs a worker moved.
+    #[test]
+    fn test_a_run_ended_at_the_cap_for_replacement_refs_names_them() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let tree = format!("{}^{{tree}}", w.base);
+        let planted = loose(&w.repo, &tree, "the verifier's replacement");
+        let steps: Vec<Step> = (0..3).map(|_| planting(&[&w.base, &planted])).collect();
+        w.script(None, "verify", steps);
+        let done = w.run().pop().expect("an action");
+        assert_eq!(done["outcome"], "blocked", "{done}");
+        let why = format!("verify workers move refs: refs/replace/{}", w.base);
+        assert!(
+            common::strs(&done["reasons"])
+                .iter()
+                .any(|r| r.contains(&why)),
+            "{done}"
+        );
+    }
 }
 
 /// R6: the evidence base worktree's reset forces Git's clean twice, so a folder holding a

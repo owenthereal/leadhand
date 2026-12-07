@@ -12,6 +12,7 @@ use crate::engine::cards::{
     Dispatch, accepted_cards, final_branch, final_card, is_final, report_copy,
 };
 use crate::engine::protocol::{VIOLATION_CAP, voided_notes};
+use crate::engine::violations::replace_ref_names;
 use crate::state::events::{self, given};
 use crate::state::{Blocked, Event};
 use crate::wire::{PyMap, PyStr};
@@ -330,10 +331,12 @@ fn after_void(st: &RunState, d: &Dispatch, accepted: &[&Card]) -> Step<Decision>
             .collect();
         paths.sort();
         paths.dedup();
+        // The replacement refs a worker added or changed are named with the refs it moved.
         let mut refs: Vec<PyStr> = count
             .iter()
             .flat_map(|v| given(&v.refs).into_iter().flat_map(|r| r.0.iter()))
             .map(|(name, _)| name.clone())
+            .chain(count.iter().flat_map(|v| replace_ref_names(v)))
             .collect();
         refs.sort();
         refs.dedup();

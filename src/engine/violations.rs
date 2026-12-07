@@ -242,6 +242,18 @@ fn parse_replace_line(line: &PyStr) -> Option<(PyStr, RefMove)> {
     under.then_some((name, RefMove { old, new }))
 }
 
+/// The refs a `found` record's `replace_refs` names, for the reason a person reads when the cap
+/// is reached (S1-R90); a line that is not one is left out.
+pub(super) fn replace_ref_names(v: &events::Violation) -> Vec<PyStr> {
+    given(&v.replace_refs)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(parse_replace_line)
+        .map(|(name, _)| name)
+        .collect()
+}
+
 /// The replacement refs a `found` record lists, read back: an error for a line that is not
 /// one, so nothing is put back from a record leadhand did not write.
 fn recorded_replacements(found: &events::Violation) -> Result<PyMap<RefMove>> {
