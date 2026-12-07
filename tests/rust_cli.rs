@@ -390,7 +390,7 @@ mod release_build {
 
     /// The crash points `next` itself passes: the rest are a runner's
     /// (before/after_worker_launch) and the harness's workers' (before/after_commit).
-    const NEXT_POINTS: [&str; 9] = [
+    const NEXT_POINTS: [&str; 10] = [
         "before_rebase",
         "after_rebase",
         "before_fast_forward",
@@ -400,6 +400,7 @@ mod release_build {
         "after_charge_before_attempt",
         "after_cancel_request",
         "before_gate_record",
+        "after_base_worktree_add",
     ];
 
     /// A process group that LEADHAND_CRASH_KILL_PGID names: it survives only if the hook is

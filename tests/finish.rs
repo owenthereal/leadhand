@@ -8,8 +8,8 @@
 //! `gates: true` plays the run skill through the real end of run. A refusal is exit code 1
 //! with `error: ...` on stderr. A run is relaunched with `run`, which records `resumed`. A
 //! crash inside a Git call is injected by making that call fail (a held ref lock); a crash
-//! right after `git worktree add` is set up as the state it leaves (the
-//! `base_worktree_added` event and the worktree, without its marker).
+//! right after the evidence base worktree's `git worktree add` is the testing build's crash
+//! point `after_base_worktree_add`.
 //!
 //! Gate outcomes are judged from Git and the filesystem: the run branch's tip and tree, the
 //! refs under refs/leadhand/<run id>/, the evidence base worktree at
@@ -30,7 +30,7 @@
 mod common;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -1876,20 +1876,26 @@ mod base_worktree_ownership {
         }};
     }
 
-    /// The state a crash right after the run's `git worktree add` leaves: the add recorded,
-    /// the worktree detached at the base, without the run's marker.
+    /// The state a crash right after the run's `git worktree add` leaves, made by the crash
+    /// point there (`after_base_worktree_add`) as `next` requests the evidence gate: the add
+    /// recorded, the creation record saved, the worktree detached at the base and locked with
+    /// the record's reason, without the run's marker.
     #[track_caller]
-    fn crash_window(w: &FakeSupervisor) -> PathBuf {
+    fn crash_window(w: &mut FakeSupervisor) -> PathBuf {
+        let a = drive_to_run(w, |a| a["gate"] == "final_review");
+        w.act(&a);
+        let r = next_crashing(w, "after_base_worktree_add");
+        assert_eq!(r.code, 97, "{r}");
         let path = base_wt(w);
-        append_event(
-            &run_dir(w),
-            "base_worktree_added",
-            [("path", Json::from(s(&path)))],
+        assert_eq!(w.events("base_worktree_added").len(), 1);
+        assert_empty!(w.events("base_worktree_ready"));
+        let creation = common::read_json(&run_dir(w).join("git-creation.json"));
+        let admin = PathBuf::from(run_git(&path, &["rev-parse", "--absolute-git-dir"]));
+        assert_eq!(
+            read_text(&admin.join("locked")).trim_end(),
+            text(&creation["reason"])
         );
-        run_git(
-            &w.repo,
-            &["worktree", "add", "--quiet", "--detach", s(&path), &w.base],
-        );
+        assert_eq!(run_git(&path, &["rev-parse", "HEAD"]), w.base);
         assert!(!marker(&path).exists());
         path
     }
@@ -1960,7 +1966,7 @@ mod base_worktree_ownership {
     fn test_a_base_worktree_left_by_a_crash_is_refused_once_it_holds_work() {
         let mut w = gated(&[card(1)]);
         w.start();
-        let path = crash_window(&w);
+        let path = crash_window(&mut w);
         git::write(
             &path,
             &[("valuable.txt", "written there while the run was down\n")],
@@ -1981,7 +1987,7 @@ mod base_worktree_ownership {
         for flag in ["--assume-unchanged", "--skip-worktree"] {
             let mut w = gated(&[card(1)]);
             w.start();
-            let path = crash_window(&w);
+            let path = crash_window(&mut w);
             git::write(&path, &[("README.md", "an edit someone hid from status\n")]);
             run_git(&path, &["update-index", flag, "README.md"]);
             assert_eq!(
@@ -2012,7 +2018,7 @@ mod base_worktree_ownership {
     fn test_a_base_worktree_added_before_a_crash_is_still_the_runs() {
         let mut w = gated(&[card(1)]);
         w.start();
-        let path = crash_window(&w);
+        let path = crash_window(&mut w);
         assert_eq!(finish_run(&mut w)["outcome"], "complete");
         assert_eq!(run_git(&path, &["rev-parse", "HEAD"]), w.base);
         assert_eq!(read_text(&marker(&path)).trim(), run_id(&w));
@@ -2025,6 +2031,51 @@ mod base_worktree_ownership {
             field(&passed, "gate"),
             jv(r#"["final_review", "evidence", "verify"]"#)
         );
+    }
+
+    #[test]
+    fn test_a_crash_window_worktree_without_a_creation_record_is_refused_untouched() {
+        // S1-R62: the add recorded and a clean checkout detached at the base, but made by a
+        // plain `git worktree add`, so no creation record was saved for it: never the run's.
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let path = base_wt(&w);
+        append_event(
+            &run_dir(&w),
+            "base_worktree_added",
+            [("path", Json::from(s(&path)))],
+        );
+        run_git(
+            &w.repo,
+            &["worktree", "add", "--quiet", "--detach", s(&path), &w.base],
+        );
+        let admin = PathBuf::from(run_git(&path, &["rev-parse", "--absolute-git-dir"]));
+        let files = |dir: &Path| -> BTreeMap<PathBuf, Vec<u8>> {
+            walk(dir)
+                .into_iter()
+                .filter(|p| p.is_file())
+                .map(|p| {
+                    let bytes = fs::read(&p).unwrap();
+                    (p, bytes)
+                })
+                .collect()
+        };
+        let before = (files(&path), files(&admin));
+        let r = drive_until_refused(&mut w);
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(
+            r.stderr_text(),
+            format!(
+                "error: {} is a worktree this run did not add; it is never reset for the \
+                 evidence gate; no attributable saved creation record exists. Move it aside \
+                 (git worktree move or remove), then run next again\n",
+                path.display()
+            ),
+            "{r}"
+        );
+        assert_eq!((files(&path), files(&admin)), before);
+        assert!(!marker(&path).exists());
+        assert_empty!(w.events("base_worktree_ready"));
     }
 
     #[test]
