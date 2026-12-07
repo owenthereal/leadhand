@@ -37,10 +37,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use super::cards::{Dispatch, Log, Run, by, heads, os};
+use super::next::RunState;
+use super::shell::recorded_tip;
 use crate::dispatch::untracked_to_take;
 use crate::error::{Error, Result};
 use crate::git::cards::{
-    branch_ref, card_branch_name, keep_ref, operation, ref_snapshot, symbolic_target,
+    branch_ref, card_branch_name, keep_ref, operation, ref_snapshot, refuse_symbolic_at,
+    symbolic_target,
 };
 use crate::git::preserve::{
     checkout_top, detect_violation, lexists, preserve_and_restore, violation_paths,
@@ -712,7 +715,9 @@ fn present_siblings(saved_ref: &PyStr, now: &PyMap<String>) -> Vec<PyStr> {
 /// `untracked` (before the engine switches cards or rebases), the untracked files Git does not
 /// ignore count too, but for a nested repository's and those the operator had at start (R48'):
 /// they are kept in the leftovers commit and removed, so no later card's commit sweeps them in
-/// (I3). Whether anything was found.
+/// (I3). A `branch` that is a symbolic ref is neither read nor recorded through: it is refused
+/// first, with the command that makes it a branch again at the tip the run recorded for it,
+/// where there is one (S1-R99). Whether anything was found.
 pub(super) fn ensure_clean(
     run: &Run,
     branch: &PyStr,
@@ -726,7 +731,10 @@ pub(super) fn ensure_clean(
     if operations_only && op.is_none() {
         return Ok(false);
     }
-    let tip = head(&git, &branch_ref(branch)?)?;
+    let branch_os = branch_ref(branch)?;
+    let recorded = recorded_tip(&RunState::new(run, Log::read(&run.paths)?), branch);
+    refuse_symbolic_at(&git, &branch_os, recorded.as_deref())?;
+    let tip = head(&git, &branch_os)?;
     let v = detect_violation(&git, &tip, branch)?;
     let loose = if untracked {
         let paths = untracked_files(&run.git()?).map_err(Error::from)?;

@@ -36,10 +36,10 @@ use crate::dispatch::{DispatchResult, ExitReason, load_result};
 use crate::error::{Error, Result};
 use crate::git::cards::{
     branch_ref, card_branch_name, changed_paths, current_branch, cut_card_branch, diff_text,
-    fast_forward, is_ancestor, merge_base, operation, ref_sha, ref_snapshot, refuse_symbolic,
+    fast_forward, is_ancestor, merge_base, operation, ref_sha, ref_snapshot, refuse_symbolic_at,
 };
 use crate::git::workspace::head;
-use crate::git::{Copy, untracked_files};
+use crate::git::{Copy, Git, untracked_files};
 use crate::pytext::path_text;
 use crate::state::events::{self, Opt, given};
 use crate::state::{CardRef, CardStage, Event, append_event, two_phase, two_phase_resume};
@@ -228,31 +228,44 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
 /// the run accepted, else its base; a card's branch is the tip the run recorded for the card.
 /// Only a name the run recorded no commit for is read from its ref.
 fn recorded(st: &RunState, name: &PyStr) -> Result<String> {
-    let run = st.run;
     if is_commit_id(name.as_wtf8()) {
         return Ok(name.lossy().into_owned());
     }
-    if *name == run.run_ref() || *name == run.branch {
-        let accepted = st.log.events.iter().rev().find_map(|e| match e {
-            Event::Accepted(a) => a.sha.clone().filter(|s| !s.is_empty()),
-            _ => None,
-        });
-        return Ok(accepted.unwrap_or_else(|| run.base_sha.clone()));
-    }
-    for c in st.cards.values() {
-        let branch = card_branch(run, c);
-        if (*name == branch || *name == heads(&branch))
-            && let Some(tip) = c.tip.as_ref().filter(|t| !t.is_empty())
-        {
-            return Ok(tip.clone());
-        }
+    if let Some(tip) = recorded_tip(st, name) {
+        return Ok(tip);
     }
     let full = if name.starts_with("refs/") {
         name.to_os()?
     } else {
         branch_ref(name)?
     };
-    head(&run.git()?, &full)
+    head(&st.run.git()?, &full)
+}
+
+/// The tip the run recorded for branch `name`, short or full (C5): for the run branch, the
+/// last commit it accepted, else its base; for a card's branch, the tip it recorded for the
+/// card, once there is one. `None` for any other branch.
+pub(super) fn recorded_tip(st: &RunState, name: &PyStr) -> Option<String> {
+    let run = st.run;
+    if *name == run.run_ref() || *name == run.branch {
+        return Some(accepted_tip(run, &st.log));
+    }
+    st.cards.values().find_map(|c| {
+        let branch = card_branch(run, c);
+        (*name == branch || *name == heads(&branch))
+            .then(|| c.tip.clone().filter(|t| !t.is_empty()))
+            .flatten()
+    })
+}
+
+/// The tip the run recorded for the run branch (C5): the last commit it accepted, else its
+/// base.
+fn accepted_tip(run: &Run, log: &Log) -> String {
+    let accepted = log.events.iter().rev().find_map(|e| match e {
+        Event::Accepted(a) => a.sha.clone().filter(|s| !s.is_empty()),
+        _ => None,
+    });
+    accepted.unwrap_or_else(|| run.base_sha.clone())
 }
 
 /// A full object ID: 40 or 64 lowercase hex digits.
@@ -456,7 +469,9 @@ pub(super) fn no_open_dispatch(st: &RunState, card: Option<u32>) -> Result<()> {
 /// Puts the workspace on `branch` (the card's, or for the run the run or final branch) when
 /// HEAD is on another one (`_check_out`): never while another card has a dispatch open;
 /// leftovers in the way are kept and cleared first (R30). Never creates the branch, and never
-/// checks out one that is a symbolic ref: that is an error naming it (S1-R94).
+/// checks out one that is a symbolic ref: that is an error naming it (S1-R94), with the command
+/// that makes it a branch again at the tip the run recorded for it, where there is one
+/// (S1-R99).
 pub(super) fn check_out(st: &RunState, card: Option<u32>, branch: &PyStr) -> Result<()> {
     let git = st.run.git()?;
     let current = current_branch(&git)?;
@@ -476,7 +491,8 @@ pub(super) fn check_out(st: &RunState, card: Option<u32>, branch: &PyStr) -> Res
     )?;
     if current_branch(&git)?.as_ref() != Some(branch) {
         // HEAD on a symbolic ref would have later writes through HEAD follow it (S1-R94).
-        refuse_symbolic(&git, &heads(branch).to_os()?)?;
+        let tip = recorded_tip(st, branch);
+        refuse_symbolic_at(&git, &heads(branch).to_os()?, tip.as_deref())?;
         git.run(&[
             OsStr::new("checkout"),
             OsStr::new("--quiet"),
@@ -753,7 +769,7 @@ fn accept(run: &Run, card: u32, target: Option<String>) -> Result<()> {
         &run.paths,
         intent,
         "before_fast_forward",
-        || fast_forward(&git, &run.branch, &target),
+        || fast_forward_run(run, &git, &target),
         "after_fast_forward",
         |_| accepted(card, &target),
     )?;
@@ -779,11 +795,21 @@ pub(super) fn finish_accept(run: &Run, card: u32, target: Option<String>) -> Res
     let git = run.git()?;
     two_phase_resume(
         &run.paths,
-        || fast_forward(&git, &run.branch, &target),
+        || fast_forward_run(run, &git, &target),
         "after_fast_forward",
         |_| accepted(card, &target),
     )?;
     Ok(())
+}
+
+/// Moves the run branch forward to `target` and returns the run tip (`fast_forward`). A run
+/// branch that is a symbolic ref is refused first with the command that makes it a branch
+/// again at the tip the run recorded for it (S1-R99): removing it would leave the run with no
+/// run branch.
+pub(super) fn fast_forward_run(run: &Run, git: &Git, target: &str) -> Result<String> {
+    let tip = accepted_tip(run, &Log::read(&run.paths)?);
+    refuse_symbolic_at(git, &run.run_ref().to_os()?, Some(&tip))?;
+    fast_forward(git, &run.branch, target)
 }
 
 /// Writes a test-only fix's diff (`fix.diff` in the card folder) and returns `check_diff`

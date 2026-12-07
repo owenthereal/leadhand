@@ -2016,6 +2016,57 @@ mod r_symbolic_refs {
         assert!(r.stderr_text().contains(&want), "{want}\n{r}");
     }
 
+    /// `r` is a refusal, exit 1, whose error names `name` as a symbolic ref to `target` and,
+    /// instead of "remove it by hand", the command that makes it a branch again at `tip`
+    /// (S1-R99).
+    #[track_caller]
+    fn assert_put_back(r: Option<Out>, name: &str, target: &str, tip: &str) {
+        let r = r.expect("a refusal");
+        assert_eq!(r.code, 1, "{r}");
+        let error = r.stderr_text();
+        let named = format!("{name} is a symbolic ref to {target}");
+        assert!(error.contains(&named), "{named}\n{r}");
+        let command = format!("git update-ref --no-deref {name} {tip}");
+        assert!(error.contains(&command), "{command}\n{r}");
+        assert!(!error.contains("remove it by hand"), "{r}");
+    }
+
+    /// The tip the run recorded from dispatch `id`'s result.
+    #[track_caller]
+    fn result_tip(w: &FakeSupervisor, id: &str) -> String {
+        let results = w.events("result_recorded");
+        let r = results
+            .iter()
+            .find(|e| e["dispatch_id"] == id)
+            .unwrap_or_else(|| panic!("no result of {id}"));
+        r["tip"].as_str().expect("a tip").to_string()
+    }
+
+    /// Cards 1 and 2, low-risk under `card_review = "by-risk"`, started: card 1's implementer
+    /// asks a question, so card 1 waits, parked, while card 2 is accepted; then card 1 is
+    /// unparked, so its acceptance integrates it.
+    fn card_1_waits_while_card_2_is_accepted() -> FakeSupervisor {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1), card(2)],
+            Options {
+                config: BY_RISK,
+                ..Options::default()
+            },
+        );
+        w.session("supervisor-1");
+        w.start();
+        let question = Step {
+            status: Some("QUESTION".into()),
+            ..Step::default()
+        };
+        w.script(1, "implement", [question]);
+        w.parks.insert(1, "product decision: storage format".into());
+        w.run();
+        w.parks.remove(&1);
+        unpark(&w, 1, NOTE);
+        w
+    }
+
     /// A reviewer leaves README.md edited and makes `<saved ref>-branch`, the sibling the
     /// violation's restore sets or deletes, a symbolic ref to `topic`. The restore keeps
     /// nothing through it and deletes nothing through it: `next` fails naming the sibling,
@@ -2266,6 +2317,165 @@ mod r_symbolic_refs {
             refusal.contains("ref:refs/heads/a b, which is not a valid ref name"),
             "{refusal}"
         );
+    }
+
+    /// A reviewer makes its own card's branch, which the run's worktree has checked out, a
+    /// symbolic ref to `topic`. Putting the worktree back writes nothing through it: `next`
+    /// fails naming it with the command that makes it a branch again at the tip the run
+    /// recorded for it, the implementer's, since removing it would leave HEAD naming no branch
+    /// and every later `next` failing (S1-R99). Once a person runs that command, the run goes
+    /// on: the violation is restored, the review voided and dispatched again, and card 1
+    /// accepted at that tip, with `topic` never moved.
+    #[test]
+    fn test_the_handbacks_own_branch_made_symbolic_is_refused_with_the_put_back_command() {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let operator = topic(&w);
+        w.start();
+        w.script(
+            1,
+            "review",
+            [tampering(|_w, ws, _a| {
+                run_git(ws, &["symbolic-ref", CARD_1, TOPIC]);
+            })],
+        );
+        let refused = drive_to_refusal(&mut w);
+        let tip = result_tip(&w, "c1-a1-implement-1");
+        assert_eq!(held(&w.repo, TOPIC), Some(operator.clone()));
+        assert_put_back(refused, CARD_1, TOPIC, &tip);
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        let violations = w.events("violation");
+        assert_json_eq!(field(&violations, "stage"), jv(r#"["found", "restored"]"#));
+        assert_json_eq!(
+            field(&violations, "dispatch_id"),
+            jv(r#"["c1-a1-review-1", "c1-a1-review-1"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-2"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("accepted"), "sha"),
+            jv(&format!(r#"["{tip}"]"#))
+        );
+        assert_eq!(held(&w.repo, CARD_1), Some(tip));
+        assert_eq!(held(&w.repo, TOPIC), Some(operator));
+    }
+
+    /// `next` stops after recording that card 1's acceptance started and before the run branch
+    /// moves (the crash point `before_fast_forward`). The run branch is then made a symbolic
+    /// ref to `topic`, which is at the acceptance's target. `next` fails naming it with the
+    /// command that makes it a branch again at the tip the run recorded for it, the base, as
+    /// it has accepted nothing yet, not at the commit `topic` names; removing it would leave
+    /// the run with no run branch (S1-R99). Once a person runs that command, the acceptance
+    /// completes from there: the run ends with card 1 accepted and the run branch a branch at
+    /// card 1's tip.
+    #[test]
+    fn test_a_symbolic_run_branch_at_its_fast_forward_is_refused_with_the_put_back_command() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        for _ in 0..2 {
+            let a = w.next();
+            w.act(&a); // implement, review (clean)
+        }
+        let crashed = w.cli_with(
+            &os_args!["next", run_dir(&w)],
+            common::supervisor::CliOpts {
+                crash: Some("before_fast_forward"),
+                ..common::supervisor::CliOpts::default()
+            },
+        );
+        assert_eq!(crashed.code, 97, "{crashed}");
+        let target = one(w.events("accept_started"))["target"]
+            .as_str()
+            .expect("a target")
+            .to_string();
+        run_git(&w.repo, &["update-ref", TOPIC, &target]);
+        run_git(&w.repo, &["symbolic-ref", RUN_BRANCH, TOPIC]);
+        let refused = drive_to_refusal(&mut w);
+        assert_empty!(w.events("accepted"));
+        assert_put_back(refused, RUN_BRANCH, TOPIC, &w.base);
+        run_git(&w.repo, &["update-ref", "--no-deref", RUN_BRANCH, &w.base]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(
+            field(&w.events("accepted"), "sha"),
+            jv(&format!(r#"["{target}"]"#))
+        );
+        assert_eq!(held(&w.repo, RUN_BRANCH), Some(target.clone()));
+        assert_eq!(held(&w.repo, TOPIC), Some(target));
+    }
+
+    /// Card 1 waits, parked, while card 2 is accepted, and meanwhile its branch is made a
+    /// symbolic ref to `topic`, at a commit of the operator's own. When card 1's answer is
+    /// dispatched, switching to its branch checks out nothing through it: `next` fails naming
+    /// it with the command that makes it a branch again at the tip the run recorded for card
+    /// 1, its implementer's, not at the commit `topic` names (S1-R99). Once a person runs that
+    /// command, the run goes on and ends with both cards accepted, and `topic` never moved.
+    #[test]
+    fn test_a_symbolic_parked_card_branch_at_checkout_is_refused_with_the_put_back_command() {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = card_1_waits_while_card_2_is_accepted();
+        let operator = topic(&w);
+        run_git(&w.repo, &["symbolic-ref", CARD_1, TOPIC]);
+        let refused = drive_to_refusal(&mut w);
+        let tip = result_tip(&w, "c1-a1-implement-1");
+        assert_ne!(tip, operator);
+        assert_put_back(refused, CARD_1, TOPIC, &tip);
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[2, 1]"));
+        assert_eq!(held(&w.repo, TOPIC), Some(operator));
+    }
+
+    /// Card 1 waits, parked, while card 2 is accepted, so its acceptance integrates it. `next`
+    /// stops after keeping card 1's tip for the integration and before the rebase (the crash
+    /// point `before_rebase`), with the run's worktree on card 1's branch. That branch is then
+    /// made a symbolic ref to `topic`, at a commit of the operator's own. Clearing the worktree
+    /// before the rebase reads and records nothing through it: `next` fails naming it with the
+    /// command that makes it a branch again at the tip the run recorded for card 1, not at the
+    /// commit `topic` names (S1-R99). Once a person runs that command, the run goes on and ends
+    /// with both cards accepted, and `topic` never moved.
+    #[test]
+    fn test_a_symbolic_card_branch_before_its_rebase_is_refused_with_the_put_back_command() {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = card_1_waits_while_card_2_is_accepted();
+        let rd = run_dir(&w);
+        let mut crashed = false;
+        for _ in 0..40 {
+            let r = w.cli_with(
+                &[OsStr::new("next"), rd.as_os_str()],
+                common::supervisor::CliOpts {
+                    crash: Some("before_rebase"),
+                    ..common::supervisor::CliOpts::default()
+                },
+            );
+            if r.code == 97 {
+                crashed = true;
+                break;
+            }
+            assert_eq!(r.code, 0, "{r}");
+            let a = r.json();
+            assert_ne!(a["action"], "done", "{a}");
+            w.act(&a);
+        }
+        assert!(crashed, "no crash before the rebase in 40 actions");
+        let tip = one(w.events("integration_started"))["tip"]
+            .as_str()
+            .expect("a tip")
+            .to_string();
+        let operator = topic(&w);
+        run_git(&w.repo, &["symbolic-ref", CARD_1, TOPIC]);
+        let refused = drive_to_refusal(&mut w);
+        assert_put_back(refused, CARD_1, TOPIC, &tip);
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[2, 1]"));
+        assert_eq!(held(&w.repo, TOPIC), Some(operator));
     }
 }
 

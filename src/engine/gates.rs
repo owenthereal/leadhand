@@ -24,13 +24,15 @@ use std::path::PathBuf;
 use super::cards::{Dispatch, Log, Run, final_branch, final_card, heads, os};
 use super::next::{RunRequest, RunState};
 use super::protocol::RUN_CHECK_KINDS;
-use super::shell::{Guard, NewDispatch, append_request, check_out, checked_commits, holding};
+use super::shell::{
+    Guard, NewDispatch, append_request, check_out, checked_commits, fast_forward_run, holding,
+};
 use super::violations::{ensure_clean, run_id};
 use crate::briefs_write::{BriefSpec, write_brief};
 use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::git::base_worktree::{BaseWorktree, Record, prepare};
-use crate::git::cards::{branch_ref, fast_forward, keep_ref, ref_snapshot, refuse_symbolic};
+use crate::git::cards::{branch_ref, keep_ref, ref_snapshot, refuse_symbolic};
 use crate::git::untracked_files;
 use crate::git::workspace::head;
 use crate::pytext::{path_text, pure_path};
@@ -313,7 +315,7 @@ pub(super) fn accept_fix(
     // The commit the acceptance records is taken first (C32).
     holding(run, &[target])?;
     let git = run.git()?;
-    let act = || fast_forward(&git, &run.branch, target);
+    let act = || fast_forward_run(run, &git, target);
     let done = |_: &String| {
         Event::Accepted(events::Accepted {
             card: Some(final_card()),
