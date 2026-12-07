@@ -261,7 +261,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | File | Owner (who writes) | Format |
 |---|---|---|
 | `deck.md` | `start` | The deck's bytes as they were when the run started. |
-| `run.json` | `start`, worktree creation and supervisor session registration | JSON: `run_id` (12 hex digits), `repo`, `git_common` (absolute common Git directory), `git_dirs` (absolute worktree paths mapped to their Git admin directories), `git_identities` (filesystem identities and expected selectors recorded at registration), `replace_refs` (each ref under `refs/replace/` at `start`, mapped to the object it names, or to `ref:<target>` for a symbolic one; `{}` when there were none), `deck_source`, `deck_digest` (sha256 hex), `base_ref`, `base_sha`, `branch`, `branch_requested`, `workspace` (absolute), `slug`, `created_at`, `supervisor_sessions` (a list of Claude session IDs). |
+| `run.json` | `start`, worktree creation and supervisor session registration | JSON: `run_id` (12 hex digits), `repo`, `git_common` (absolute common Git directory), `git_dirs` (absolute worktree paths mapped to their Git admin directories), `git_identities` (filesystem identities and expected selectors recorded at registration), `replace_refs` (each ref under `refs/replace/` at `start`, mapped to the object it names, or to `ref:<target>` for a symbolic one; `{}` when there were none. A symbolic one recorded here is still removed at the first handback, and that attempt voided: see `violation` in section 8), `deck_source`, `deck_digest` (sha256 hex), `base_ref`, `base_sha`, `branch`, `branch_requested`, `workspace` (absolute), `slug`, `created_at`, `supervisor_sessions` (a list of Claude session IDs). |
 | `config.json` | `start` | JSON: the effective configuration, snapshotted, so the run never reads the live files again (S1-R8). See below. |
 | `events.jsonl` | every command that changes state | JSON lines, the source of truth. See "Run state". |
 | `status.json` | `next` and `record` (each checkpoint) | JSON: `run_id`, `deck`, `state`, `headline`, `activity`, `progress` (`{accepted, total}`), `attention` (a list of strings), `cards` (rows), `usage` (`{estimated_usd, unknown_attempts, by_role, codex_meter: {percent, observed_at}}`), `updated_at`. |
@@ -442,6 +442,18 @@ run ends again (a resumed blocked run):
   An unmerged index (a conflicted merge, rebase or cherry-pick) gives a commit whose tree holds
   the conflict markers and whose second parent is the merged-in commit. The `restored` event
   lists the sibling refs it made under `siblings`. `refs/stash` is never touched.
+- **Symbolic refs.** leadhand never creates, updates or deletes a ref through a symbolic ref
+  (S1-R94): every `update-ref` passes `--no-deref` and the value it expects (empty to create), and a
+  ref that keeps a tip (`final/<wave>`, `violations/<n>-final`, `integration/<card>-<k>`) is made
+  only where no ref is. Before each write a worker could have reached (the run branch at `start`, a
+  card or final branch before it is cut, checked out, rebased or moved, the run branch before a
+  fast-forward, a saved ref and its siblings, `MERGE_AUTOSTASH` before it is taken, and the
+  worktree's own `ORIG_HEAD`, which a reset, rebase or merge writes through), a symbolic ref there,
+  dangling or not, stops the step with an error naming it and the ref it names, `<ref> is a symbolic
+  ref to <target>…: remove it by hand`; nothing is written and nothing falls back. A symbolic ref
+  leadhand records (section 8) whose target is not a valid ref name, and a name Git lists under
+  `refs/replace/` or the run's refs but cannot read (Git lists a name holding a newline in parts),
+  stop `next` the same way, naming the ref, or the folder it is under.
 - **The scratch folder** is `<ws>/.leadhand/<card or run>/<dispatch id>/`. It holds
   `brief.md`, `report.md` and `reply.txt`. It is never reached through a symlink (L2).
 - **Excludes.** `.worktrees/` and `.leadhand/` are each added once to
