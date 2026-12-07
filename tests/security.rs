@@ -1917,6 +1917,358 @@ mod r5_replacement_refs {
     }
 }
 
+/// S1-R94: leadhand creates, moves and deletes no ref through a symbolic ref, wherever it writes
+/// one whose name a worker can predict or make first. Each world has an operator's branch,
+/// `topic`, which the symbolic refs below name and which must never be moved or deleted, or a
+/// branch that does not exist, `not-yet`, which must never be made. Where a symbolic ref stands
+/// at a name leadhand writes, the step stops with an error naming it, and it is left as it is
+/// for a person to remove.
+mod r_symbolic_refs {
+    use super::*;
+
+    /// The operator's branch.
+    const TOPIC: &str = "refs/heads/topic";
+    /// A branch that does not exist, which a dangling symbolic ref names.
+    const NOT_YET: &str = "refs/heads/not-yet";
+    /// The run branch.
+    const RUN_BRANCH: &str = "refs/heads/leadhand/demo";
+    /// A low-risk card is accepted at its implementer's tip, with no review in between.
+    const BY_RISK: &str = "[run]\ncard_review = \"by-risk\"\n";
+
+    /// What `name` holds, read without following it: `ref:<target>` for a symbolic ref, its
+    /// object for a direct one, `None` for no ref.
+    #[track_caller]
+    fn held(repo: &Path, name: &str) -> Option<String> {
+        let target = common::git::run_git_unchecked(
+            repo,
+            &["symbolic-ref", "--quiet", "--no-recurse", name],
+        );
+        if !target.is_empty() {
+            return Some(format!("ref:{target}"));
+        }
+        let listed = run_git(
+            repo,
+            &["for-each-ref", "--format=%(refname) %(objectname)", name],
+        );
+        let prefix = format!("{name} ");
+        listed
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()).map(str::to_string))
+    }
+
+    /// Makes the operator's `topic` at a commit of its own, with no parent, which no other
+    /// branch names; returns that commit.
+    #[track_caller]
+    fn topic(w: &FakeSupervisor) -> String {
+        let tree = format!("{}^{{tree}}", w.base);
+        let tip = run_git(
+            &w.repo,
+            &["commit-tree", "-m", "the operator's topic", &tree],
+        );
+        run_git(&w.repo, &["update-ref", TOPIC, &tip]);
+        tip
+    }
+
+    /// The admin folder of the worktree at `ws`, where its own refs (`ORIG_HEAD`,
+    /// `MERGE_AUTOSTASH`, …) are kept.
+    #[track_caller]
+    fn admin(ws: &Path) -> PathBuf {
+        PathBuf::from(run_git(ws, &["rev-parse", "--absolute-git-dir"]))
+    }
+
+    /// A review step whose worker edits README.md, a violation that is kept and undone, runs
+    /// `plant` in the workspace, and reports defects.
+    fn editing_review(plant: impl Fn(&Path) + 'static) -> Step {
+        Step {
+            verdict: Some("defects".into()),
+            ..tampering(move |_w, ws, _a| {
+                write(ws, &[("README.md", "changed by the reviewer\n")]);
+                plant(ws);
+            })
+        }
+    }
+
+    /// Acts on every action until `next` fails or the run ends (within 80 actions): the failing
+    /// `next`, or `None` when the run ended.
+    #[track_caller]
+    fn drive_to_refusal(w: &mut FakeSupervisor) -> Option<Out> {
+        let rd = run_dir(w);
+        for _ in 0..80 {
+            let r = w.cli(&[OsStr::new("next"), rd.as_os_str()]);
+            if r.code != 0 {
+                return Some(r);
+            }
+            let a = r.json();
+            if a["action"] == "done" {
+                return None;
+            }
+            w.act(&a);
+        }
+        panic!("the run neither ended nor was refused in 80 actions");
+    }
+
+    /// `r` is a refusal, exit 1, whose error names `name` as a symbolic ref to `target`.
+    #[track_caller]
+    fn assert_refused(r: Option<Out>, name: &str, target: &str) {
+        let r = r.expect("a refusal");
+        assert_eq!(r.code, 1, "{r}");
+        let want = format!("{name} is a symbolic ref to {target}");
+        assert!(r.stderr_text().contains(&want), "{want}\n{r}");
+    }
+
+    /// A reviewer leaves README.md edited and makes `<saved ref>-branch`, the sibling the
+    /// violation's restore sets or deletes, a symbolic ref to `topic`. The restore keeps
+    /// nothing through it and deletes nothing through it: `next` fails naming the sibling,
+    /// which still names `topic`, and `topic` still names its commit.
+    #[test]
+    fn test_a_symbolic_branch_sibling_is_refused_and_its_target_kept() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tip = topic(&w);
+        w.start();
+        let sibling = format!(
+            "refs/leadhand/{}/violations/1-branch",
+            common::engine::run_id(&w)
+        );
+        let planted = sibling.clone();
+        w.script(
+            1,
+            "review",
+            [
+                editing_review(move |ws| {
+                    run_git(ws, &["symbolic-ref", &planted, TOPIC]);
+                }),
+                Step::default(),
+            ],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_eq!(held(&w.repo, &sibling), Some(format!("ref:{TOPIC}")));
+        assert_refused(refused, &sibling, TOPIC);
+    }
+
+    /// A reviewer leaves README.md edited and writes `MERGE_AUTOSTASH` in the run worktree's
+    /// admin folder as a symbolic ref to `topic`. The restore, which takes an autostash out of
+    /// the way, deletes nothing through it: `next` fails naming it, it still names `topic`,
+    /// and `topic` still names its commit.
+    #[test]
+    fn test_a_symbolic_merge_autostash_is_refused_and_its_target_kept() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tip = topic(&w);
+        w.start();
+        let line = format!("ref: {TOPIC}\n");
+        let planted = line.clone();
+        w.script(
+            1,
+            "review",
+            [
+                editing_review(move |ws| {
+                    write_text(&admin(ws).join("MERGE_AUTOSTASH"), &planted);
+                }),
+                Step::default(),
+            ],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        let ws = w.workspace();
+        assert_eq!(read_text(&admin(&ws).join("MERGE_AUTOSTASH")), line);
+        assert_refused(refused, "MERGE_AUTOSTASH", TOPIC);
+    }
+
+    /// A reviewer leaves README.md edited and writes `ORIG_HEAD` in the run worktree's admin
+    /// folder as a symbolic ref to `topic`. The restore's hard reset, which writes `ORIG_HEAD`,
+    /// writes nothing through it: `next` fails naming it, and `topic` still names its commit.
+    #[test]
+    fn test_a_symbolic_orig_head_is_refused_before_the_restore_and_its_target_kept() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tip = topic(&w);
+        w.start();
+        let planted = format!("ref: {TOPIC}\n");
+        w.script(
+            1,
+            "review",
+            [
+                editing_review(move |ws| {
+                    write_text(&admin(ws).join("ORIG_HEAD"), &planted);
+                }),
+                Step::default(),
+            ],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_refused(refused, "ORIG_HEAD", TOPIC);
+    }
+
+    /// Card 2 depends on card 1, which is low-risk under `card_review = "by-risk"`, so it is
+    /// accepted at its implementer's tip with no check in between. That implementer, whose
+    /// dispatch guards only the run branch, leaves card 2's branch as a symbolic ref to
+    /// `not-yet`, a branch that does not exist. Cutting card 2 makes nothing through it:
+    /// `not-yet` is never made, and `next` fails naming card 2's branch, with card 1 accepted.
+    /// Once a person removes that ref, the run goes on: card 2 is cut and accepted, and
+    /// `not-yet` is still never made.
+    #[test]
+    fn test_a_dangling_symbolic_card_branch_is_refused_and_never_followed() {
+        const CARD_2: &str = "refs/heads/leadhand/demo--card-2";
+        let after_1 = card_with(
+            2,
+            CardOpts {
+                depends: &[1],
+                ..CardOpts::default()
+            },
+        );
+        let mut w = FakeSupervisor::with_options(
+            &[card(1), after_1],
+            Options {
+                config: BY_RISK,
+                ..Options::default()
+            },
+        );
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [tampering(|_w, ws, _a| {
+                run_git(ws, &["symbolic-ref", CARD_2, NOT_YET]);
+            })],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        assert_eq!(held(&w.repo, CARD_2), Some(format!("ref:{NOT_YET}")));
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+        assert_refused(refused, CARD_2, NOT_YET);
+        run_git(&w.repo, &["symbolic-ref", "--delete", CARD_2]);
+        w.run();
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1, 2]"));
+        assert_eq!(held(&w.repo, NOT_YET), None);
+    }
+
+    /// Card 1, low-risk under `card_review = "by-risk"`, waits, parked, while card 2 is
+    /// accepted, so its acceptance integrates it, keeping its tip first on
+    /// `refs/leadhand/<run id>/integration/1-1`. Its implementer, answering the question it
+    /// parked on in a dispatch that guards only the run branch, makes that ref a symbolic ref
+    /// to `topic`. The integration keeps nothing
+    /// through it: `next` fails naming it, it still names `topic`, and `topic` still names its
+    /// commit.
+    #[test]
+    fn test_a_symbolic_integration_keep_ref_is_refused_and_its_target_kept() {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1), card(2)],
+            Options {
+                config: BY_RISK,
+                ..Options::default()
+            },
+        );
+        let tip = topic(&w);
+        w.session("supervisor-1");
+        w.start();
+        let question = Step {
+            status: Some("QUESTION".into()),
+            ..Step::default()
+        };
+        w.script(1, "implement", [question]);
+        w.parks.insert(1, "product decision: storage format".into());
+        w.run();
+        w.parks.remove(&1);
+        unpark(&w, 1, NOTE);
+        let keep = format!(
+            "refs/leadhand/{}/integration/1-1",
+            common::engine::run_id(&w)
+        );
+        let planted = keep.clone();
+        w.script(
+            1,
+            "answer",
+            [tampering(move |_w, ws, _a| {
+                run_git(ws, &["symbolic-ref", &planted, TOPIC]);
+            })],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_eq!(held(&w.repo, &keep), Some(format!("ref:{TOPIC}")));
+        assert_refused(refused, &keep, TOPIC);
+    }
+
+    /// `next` stops after recording that card 1's acceptance started and before the run branch
+    /// moves (the crash point `before_fast_forward`), after the review's result counted. The
+    /// run branch is then made a symbolic ref to `topic`, which is at the base, so the run
+    /// branch read through it is still the run tip. Completing the acceptance moves nothing
+    /// through it: `next` fails naming the run branch, which still names `topic`, and `topic`
+    /// is still at the base.
+    #[test]
+    fn test_a_run_branch_made_symbolic_before_its_fast_forward_is_refused_and_never_followed() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["update-ref", TOPIC, &w.base]);
+        w.start();
+        for _ in 0..2 {
+            let a = w.next();
+            w.act(&a); // implement, review (clean)
+        }
+        let crashed = w.cli_with(
+            &os_args!["next", run_dir(&w)],
+            common::supervisor::CliOpts {
+                crash: Some("before_fast_forward"),
+                ..common::supervisor::CliOpts::default()
+            },
+        );
+        assert_eq!(crashed.code, 97, "{crashed}");
+        assert_eq!(one(w.events("accept_started"))["card"], 1);
+        run_git(&w.repo, &["symbolic-ref", RUN_BRANCH, TOPIC]);
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(w.base.clone()));
+        assert_eq!(held(&w.repo, RUN_BRANCH), Some(format!("ref:{TOPIC}")));
+        assert_empty!(w.events("accepted"));
+        assert_refused(refused, RUN_BRANCH, TOPIC);
+    }
+
+    /// Before `start`, the deck's branch is a symbolic ref to `not-yet`, a branch that does not
+    /// exist (which a listing of branches leaves out, so the run takes the name). Making the
+    /// run branch makes nothing through it: `not-yet` is never made, and `start` fails naming
+    /// the run branch.
+    #[test]
+    fn test_a_dangling_symbolic_run_branch_at_start_is_refused_and_never_followed() {
+        let w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["symbolic-ref", RUN_BRANCH, NOT_YET]);
+        let r = w.engine_cli(&os_args!["start", w.deck_path, "--repo", w.repo]);
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        assert_eq!(held(&w.repo, RUN_BRANCH), Some(format!("ref:{NOT_YET}")));
+        assert_refused(Some(r), RUN_BRANCH, NOT_YET);
+    }
+
+    /// A reviewer writes `refs/replace/<base>` as a loose ref file naming `refs/heads/a b`,
+    /// which is not a valid ref name (Git's own commands refuse to make one), so no record of
+    /// it could be read back. `next` fails naming it. Once a person removes it, the run goes
+    /// on and ends with the card accepted: it was refused when it was read, before anything was
+    /// recorded, so no violation names it and nothing is left to put back.
+    #[test]
+    fn test_an_invalid_symbolic_replacement_ref_is_refused_when_read_and_the_run_recovers() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let name = format!("refs/replace/{}", w.base);
+        let loose = w.repo.join(".git").join(&name);
+        let file = loose.clone();
+        w.script(
+            1,
+            "review",
+            [tampering(move |_w, _ws, _a| {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                write_text(&file, "ref: refs/heads/a b\n");
+            })],
+        );
+        let r = drive_to_refusal(&mut w).expect("a refusal");
+        assert_eq!(r.code, 1, "{r}");
+        let refusal = r.stderr_text();
+        assert!(refusal.contains(&name), "{r}");
+        fs::remove_file(&loose).unwrap();
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+        assert_empty!(common::engine::found(&w));
+        assert!(
+            refusal.contains("ref:refs/heads/a b, which is not a valid ref name"),
+            "{refusal}"
+        );
+    }
+}
+
 /// R6: the evidence base worktree's reset forces Git's clean twice, so a folder holding a
 /// repository of its own does not survive it. The first evidence worker leaves something in the
 /// base worktree and ends BLOCKED, so the gate is requested again and the base worktree reset a

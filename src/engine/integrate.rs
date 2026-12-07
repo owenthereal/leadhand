@@ -6,7 +6,8 @@
 //! The rebase runs in the run's worktree, on the card branch only: its commits are never signed,
 //! it never updates other branches and never autostashes (`git::cards::rebase_onto`). The
 //! card's tip before integration is kept first on the integration's `keep` ref
-//! (`refs/leadhand/<run id>/integration/<card>-<k>`), and whatever an implementer left in the
+//! (`refs/leadhand/<run id>/integration/<card>-<k>`, made only where no ref is, never through a
+//! symbolic one: `git::cards::keep_ref`, S1-R94), and whatever an implementer left in the
 //! worktree is kept and cleared before the rebase (R30). In-place runs are gone (deliberate
 //! change 1), so nothing here looks for ignored files a rebase could overwrite.
 //!
@@ -22,7 +23,7 @@ use super::cards::{Log, Run, card_branch, is_card, os};
 use super::violations::{ensure_clean, run_id};
 use crate::error::{Error, Result};
 use crate::git::Git;
-use crate::git::cards::{branch_ref, is_ancestor, rebase_onto};
+use crate::git::cards::{branch_ref, is_ancestor, keep_ref, rebase_onto};
 use crate::git::workspace::head;
 use crate::state::events::{self, IntegrationStarted};
 use crate::state::{CardRef, Event, append_event};
@@ -114,13 +115,8 @@ fn rebase(run: &Run, card: u32, branch: &PyStr, integ: &IntegrationStarted) -> R
         .clone()
         .ok_or_else(|| Error::msg("KeyError: 'tip'"))?;
     if let Some(keep) = integ.keep.as_ref().filter(|k| !k.is_empty()) {
-        git.run(&[
-            os("update-ref"),
-            os("-m"),
-            os("leadhand: card tip before integration"),
-            &keep.to_os()?,
-            os(&tip),
-        ])?;
+        // Made only where no ref is; on a retry one already holding the tip is left (S1-R94).
+        keep_ref(&git, keep, &tip, "leadhand: card tip before integration")?;
     }
     crash_point("before_rebase");
     let why = PyStr::from(format!("before rebasing card {card}"));

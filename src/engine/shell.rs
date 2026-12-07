@@ -36,7 +36,7 @@ use crate::dispatch::{DispatchResult, ExitReason, load_result};
 use crate::error::{Error, Result};
 use crate::git::cards::{
     branch_ref, card_branch_name, changed_paths, current_branch, cut_card_branch, diff_text,
-    fast_forward, is_ancestor, merge_base, operation, ref_sha, ref_snapshot,
+    fast_forward, is_ancestor, merge_base, operation, ref_sha, ref_snapshot, refuse_symbolic,
 };
 use crate::git::workspace::head;
 use crate::git::{Copy, untracked_files};
@@ -455,7 +455,8 @@ pub(super) fn no_open_dispatch(st: &RunState, card: Option<u32>) -> Result<()> {
 
 /// Puts the workspace on `branch` (the card's, or for the run the run or final branch) when
 /// HEAD is on another one (`_check_out`): never while another card has a dispatch open;
-/// leftovers in the way are kept and cleared first (R30). Never creates the branch.
+/// leftovers in the way are kept and cleared first (R30). Never creates the branch, and never
+/// checks out one that is a symbolic ref: that is an error naming it (S1-R94).
 pub(super) fn check_out(st: &RunState, card: Option<u32>, branch: &PyStr) -> Result<()> {
     let git = st.run.git()?;
     let current = current_branch(&git)?;
@@ -474,6 +475,8 @@ pub(super) fn check_out(st: &RunState, card: Option<u32>, branch: &PyStr) -> Res
         true,
     )?;
     if current_branch(&git)?.as_ref() != Some(branch) {
+        // HEAD on a symbolic ref would have later writes through HEAD follow it (S1-R94).
+        refuse_symbolic(&git, &heads(branch).to_os()?)?;
         git.run(&[
             OsStr::new("checkout"),
             OsStr::new("--quiet"),
