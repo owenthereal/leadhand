@@ -2711,16 +2711,20 @@ mod copy_lifetime {
         assert!(!copy.exists(), "{} is still there", copy.display());
     }
 
-    /// A run with no copy (one started before leadhand kept copies, or whose copy was deleted)
-    /// ends as any other, and nothing is said about it.
+    /// A run whose copy was deleted ends failed, with the missing copy as its one reason: every
+    /// step reads the copy and none falls back to the shared store. Its report is written once,
+    /// and a later `next` gives `done` with nothing on stderr.
     #[test]
-    fn test_a_run_without_its_copy_ends_without_a_word_about_it() {
+    fn test_a_run_without_its_copy_ends_failed_with_the_missing_copy_as_its_reason() {
         let mut w = gated(&[card(1)]);
         w.start();
         let copy = copy_of(&w);
         assert!(holds_commit(&copy, &w.base));
+        let named = fs::canonicalize(&copy).unwrap();
         fs::remove_dir_all(&copy).unwrap();
-        assert_eq!(finish_run(&mut w)["outcome"], "complete");
+        let done = finish_run(&mut w);
+        assert_eq!(done["outcome"], "failed", "{done}");
+        assert_eq!(strs(&done["reasons"]), [missing(&named)], "{done}");
         assert_eq!(w.events("report_written").len(), 1);
         assert!(!copy.exists());
         let again = w.cli(&os_args!["next", run_dir(&w)]).ok();
