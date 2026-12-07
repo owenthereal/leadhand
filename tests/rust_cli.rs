@@ -410,7 +410,7 @@ mod release_build {
     impl Decoy {
         pub(super) fn start() -> Decoy {
             let child = Command::new("sleep")
-                .arg("60")
+                .arg("600")
                 .process_group(0)
                 .stdin(Stdio::null())
                 .spawn()
