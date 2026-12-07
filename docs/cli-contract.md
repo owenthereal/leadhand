@@ -447,13 +447,24 @@ run ends again (a resumed blocked run):
   ref that keeps a tip (`final/<wave>`, `violations/<n>-final`, `integration/<card>-<k>`) is made
   only where no ref is. Before each write a worker could have reached (the run branch at `start`, a
   card or final branch before it is cut, checked out, rebased or moved, the run branch before a
-  fast-forward, a saved ref and its siblings, `MERGE_AUTOSTASH` before it is taken, and the
-  worktree's own `ORIG_HEAD`, which a reset, rebase or merge writes through), a symbolic ref there,
-  dangling or not, stops the step with an error naming it and the ref it names, `<ref> is a symbolic
-  ref to <target>…: remove it by hand`; nothing is written and nothing falls back. A symbolic ref
-  leadhand records (section 8) whose target is not a valid ref name, and a name Git lists under
-  `refs/replace/` or the run's refs but cannot read (Git lists a name holding a newline in parts),
-  stop `next` the same way, naming the ref, or the folder it is under.
+  fast-forward, the branch a check's handback or a leftovers clearing puts the worktree back on,
+  which for a check is the one its own worker had checked out, a saved ref and its siblings,
+  `MERGE_AUTOSTASH` before it is taken, and the worktree's own `ORIG_HEAD`, which a reset, rebase
+  or merge writes through), a symbolic ref there, dangling or not, stops the step with an error
+  naming it and the ref it names, `<ref> is a symbolic ref to <target>…`, and what to do; nothing is
+  written and nothing falls back. For a branch the run recorded a tip for (S1-R99), the error gives
+  the command that makes it a branch again at that tip, `…: make it a branch again by hand at the
+  tip the run recorded for it (git update-ref --no-deref <ref> <tip>)`: the run branch, at the last
+  commit the run accepted, else its base; a card's branch, at the tip recorded for the card; and the
+  branch a handback or a leftovers clearing puts the worktree back on, at the head it recorded.
+  Removing one of these would leave the run with no run branch, or a worktree that has it checked
+  out naming no branch, and every later `next` failing. Any other ref (the run branch at `start`, a
+  card's branch before a result records its tip, the final branch outside a handback, a saved ref, a
+  sibling, a keep ref, `MERGE_AUTOSTASH`, `ORIG_HEAD`) is to be removed: `…: remove it by hand`. A
+  symbolic ref leadhand records (section 8) whose target is not a valid ref name, and a name Git
+  lists under `refs/replace/` or the run's refs but cannot read (Git lists a name holding a newline
+  in parts), stop `next` the same way, naming the ref, or the folder it is under; the same read of
+  `refs/replace/` stops `start` too.
 - **The scratch folder** is `<ws>/.leadhand/<card or run>/<dispatch id>/`. It holds
   `brief.md`, `report.md` and `reply.txt`. It is never reached through a symlink (L2).
 - **Excludes.** `.worktrees/` and `.leadhand/` are each added once to
@@ -506,7 +517,7 @@ only in some cases.
 | `parked` | `card`, `reason`; *opt* `decision`, `cap_dispatch`, `cap_kind` |
 | `unparked` | `card`, `note` |
 | `ruling` | `card`, `dispatch_id`, `text` |
-| `violation` | `stage` (`found` or `restored`), `by` (`check`, `implementer`, …), `dispatch_id`, `card`, `n`, `ref`. `found` adds `dispatch_kind`, `paths`, `head_moved`, `index_dirty`, `expected_head`, `expected_branch`, `refs` (`{ref: {old, new}}`), `preserved` (`{ref: kept ref}`), and *opt* `hidden`, `untracked`, `operation`, `after_dispatch`, `why`, `base_worktree`, `base_head`, `replace_refs`. `replace_refs` lists each ref under `refs/replace/` that the step left different from `run.json`'s `replace_refs`, added or pointed elsewhere, as Git's line for a ref update, `<old> <new> <ref>`: the object recorded at `start` (all zeros when there was none), then the one the ref named after the step. Each is removed or put back to the recorded object, its object kept under `preserved`, and the attempt voided as for any violation. A recorded one that is gone is left as it is. A `git replace` made by hand while a run is under way is found at the next handback and charged to that dispatch, as a worker's would be. A symbolic ref among the refs compared (the run's own and those under `refs/replace/`), a dangling one included, is always a change, and nothing follows it: its value is `ref:<target>` (in `refs`, the `new`; in a `replace_refs` line, the `<new>`, with 40 zeros for `<old>` when no side is an object ID). It is removed only while it names that target, the ref it took the place of is made again at its old value only where no ref is, and nothing is kept for it. Every `update-ref` on this path passes `--no-deref`. A kept ref is made only where no ref is (a retry leaves one that already holds its object); a symbolic ref there, or one holding another object, stops `next` with an error naming it. `restored` adds `saved`, `siblings` and `preserved`. |
+| `violation` | `stage` (`found` or `restored`), `by` (`check`, `implementer`, …), `dispatch_id`, `card`, `n`, `ref`. `found` adds `dispatch_kind`, `paths`, `head_moved`, `index_dirty`, `expected_head`, `expected_branch`, `refs` (`{ref: {old, new}}`), `preserved` (`{ref: kept ref}`), and *opt* `hidden`, `untracked`, `operation`, `after_dispatch`, `why`, `base_worktree`, `base_head`, `replace_refs`. `replace_refs` lists each ref under `refs/replace/` that the step left different from `run.json`'s `replace_refs`, added or pointed elsewhere, as Git's line for a ref update, `<old> <new> <ref>`: the object recorded at `start` (all zeros when there was none), then the one the ref named after the step. Each is removed or put back to the recorded object, its object kept under `preserved`, and the attempt voided as for any violation. A recorded one that is gone is left as it is. A `git replace` made by hand while a run is under way is found at the next handback and charged to that dispatch, as a worker's would be. A symbolic ref among the refs compared (the run's own and those under `refs/replace/`), a dangling one included, is always a change, and nothing follows it: its value is `ref:<target>` (in `refs`, the `new`; in a `replace_refs` line, the `<new>`, with 40 zeros for `<old>` when no side is an object ID). It is removed only while it names that target, the ref it took the place of is made again at its old value only where no ref is, and nothing is kept for it. The exception is the branch the dispatch's own worker had checked out, its `expected_branch`: putting the worktree back comes first, and stops `next` while that branch is a symbolic ref, with the command that makes it a branch again at `expected_head` (section 7). Every `update-ref` on this path passes `--no-deref`. A kept ref is made only where no ref is (a retry leaves one that already holds its object); a symbolic ref there, or one holding another object, stops `next` with an error naming it. `restored` adds `saved`, `siblings` and `preserved`. |
 | `gate_started` | `gate`, `examined_sha`, `dispatch_id` |
 | `gate_result` | `gate`, `examined_sha`, `passed`, `findings`, `dispatch_id` |
 | `outcome` | `outcome`, `qualifier`, `reasons`, `next_step`, `head` |
