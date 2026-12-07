@@ -113,6 +113,41 @@ Hidden forms that work today, and so are contract:
   before the first message. It is for end-to-end drivers.
 - **`dispatch-runner WORKER_DIR`** is the detached runner that `dispatch` spawns.
 
+### The repository and the run, from where a command is typed
+
+`check` and `start` take their repository from `--repo` or the current directory. `status`,
+`report`, `pause`, `cancel`, `unpark`, `run` and `launch-line`, given no run, take it from
+the current directory. Both find it this way (spec 1.9):
+
+1. **Under a `.worktrees` folder, no Git runs there.** With symlinks resolved, the repository
+   is the parent of the outermost folder of that name in the path. It must be a main working
+   tree: its `.git` opens as a folder without following a symlink. Otherwise the command fails
+   with `<parent> holds the .worktrees folder but is not a main working tree: <why>`.
+2. **Anywhere else, Git finds the repository.** From a linked worktree, that is its main
+   working tree.
+3. **The configuration and `<docs_dir>` are the main working tree's**, with the user file.
+4. **The run is one in `<docs_dir>/runs` whose worktree holds the current directory.** That
+   worktree is the run's recorded workspace (unless it is the repository itself) or its
+   evidence base worktree, compared with symlinks resolved. Of nested worktrees, the innermost
+   counts.
+5. **The run record only chooses among those runs.**
+   - It is read from the admin folder that those runs' `git_dirs` record for the worktree,
+     never from where the worktree's own `.git` points.
+   - It is believed only when it names one of them, with symlinks resolved. The run is then
+     named as `<docs_dir>/runs` names it, never as the record does.
+   - A record there that names anything else, or is not a regular file, chooses nothing. It
+     gets one line on stderr (see "Output"), and its path is in no command printed.
+
+With several runs and no choice, the run is the only unfinished one. Otherwise the command
+fails with `<n> runs use the worktree <worktree>; name the one you mean:`, then each run's
+command on its own line.
+
+When no run's worktree holds the current directory, the run is the repository's only
+unfinished run. Otherwise the command fails with `no unfinished run of <repo> under
+<docs_dir>/runs`, or with `<n> unfinished runs of <repo>; name the one you mean:` and each
+run's command. A run named by its ID, its directory's name or its slug is looked for in the
+same `<docs_dir>/runs`.
+
 ## 2. Output
 
 Text a person reads uses visible escapes for C0 controls except newline and tab
@@ -173,7 +208,7 @@ there.
 | `unpark` | `card <n> unparked` |
 | `report` | Only the report's path. The branch release changes report.md's content, not this output, so it stays exact parity (S1-R15). |
 | `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json. Every word is shell-quoted. With `--json`, one object: `command`, the line, and `run`, the run directory, when the run was not given as a path. |
-| `status` | The rendered status (headline, attention lines, card rows, usage). Without `RUN_DIR`, the run is the one the current directory belongs to (deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
+| `status` | The rendered status (headline, attention lines, card rows, usage). Without `RUN_DIR`, the run is the one the current directory belongs to (section 1; deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
 | `run` | On stderr, the attended-use warning naming the sandbox exclusion. When the CLI path contains whitespace, also `leadhand: warning: the leadhand CLI path contains whitespace (<cli>); the sandbox exclusion may not match; install leadhand under a path without spaces.` |
 
 Other lines:
@@ -182,7 +217,13 @@ Other lines:
   except `check` (stdout, above) and `dispatch-runner` (`leadhand: <message>` on stderr).
 - **The run `run` and `launch-line` picked.** When the run is not given as a path (its
   directory or its `deck.md`) but found by its run ID, name or slug, or from the current
-  directory, both print `leadhand: run <run dir>` on stderr before anything else.
+  directory, both print `leadhand: run <run dir>` on stderr. Only the ignored-record line
+  below comes before it.
+- **An ignored run record.** A command that finds its run from the current directory, in a
+  worktree whose run record names none of the worktree's runs (section 1, rule 5), prints
+  `leadhand: ignored this worktree's run record: it isn't under <docs_dir>/runs` on stderr,
+  once, before anything else. The record chooses nothing, and the command carries on without
+  it.
 - **A failed `status.json` write.** `next` and `record` rewrite status.json at every
   checkpoint. When that fails, they print `leadhand: could not write status.json: <error>` on
   stderr and carry on. A contract test reads this line.
@@ -237,6 +278,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `pause`, `cancel` | `pause`, `cancel` | Flag files, JSON `{requested_at, by_pid}`. Their existence is the request. |
 | `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. `fix.diff` is Git's diff of the fix's two commits read from leadhand's copy of the run's commits, with no attributes, so a `.gitattributes` in a worker's commit (`-diff`, `binary`, a diff driver) never shortens it. Run-level dispatches use `cards/run/<dispatch id>/`. |
 | `workers/<dispatch id>/` | `dispatch` and the runner | The Codex worker folder. See item 5. |
+| `leadhand-run-dir`, outside the run directory: in the admin folder of each worktree the run makes (`<git common dir>/worktrees/<name>`, as `git_dirs` records it) | `start` for the run's worktree; the step that adds the evidence base worktree for that one | The run record: the run directory's path, its bytes, then a newline. A worker can write it, so it is untrusted: it only chooses among the runs whose worktree holds the current directory (section 1, rule 5). It is a file of its own, beside the evidence base worktree's marker `leadhand-run`, which selection never reads. |
 
 `config.json` keys, values and types (S1-R8):
 
