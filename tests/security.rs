@@ -1347,6 +1347,137 @@ mod r5_replacement_refs {
     }
 }
 
+/// R6: the evidence base worktree's reset forces Git's clean twice, so a folder holding a
+/// repository of its own does not survive it. The first evidence worker leaves something in the
+/// base worktree and ends BLOCKED, so the gate is requested again and the base worktree reset a
+/// second time; the second evidence worker looks at the base worktree before its report. The
+/// nested repository is inert: `git init` in a subfolder, one ordinary commit and one untracked
+/// file, all under the test's temp folder.
+mod r6_nested_repository {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    /// What the second evidence worker found in the base worktree: which of the paths it was
+    /// asked about are there, its HEAD, and `git status --porcelain --ignored
+    /// --untracked-files=all` there.
+    #[derive(Debug)]
+    struct Seen {
+        present: Vec<String>,
+        head: String,
+        status: String,
+    }
+
+    /// Runs `w`, started, to its end with two evidence workers: the first runs `leave` on the
+    /// base worktree and ends BLOCKED; the second looks for `paths` there. Returns the run's last
+    /// action and what the second worker saw.
+    #[track_caller]
+    fn reset_twice(
+        w: &mut FakeSupervisor,
+        leave: impl Fn(&Path) + 'static,
+        paths: &'static [&'static str],
+    ) -> (Json, Seen) {
+        let seen: Rc<RefCell<Option<Seen>>> = Rc::new(RefCell::new(None));
+        let look = {
+            let seen = Rc::clone(&seen);
+            move |world: &FakeSupervisor, _ws: &Path, _a: &Json| {
+                let bw = base_wt(world);
+                *seen.borrow_mut() = Some(Seen {
+                    present: paths
+                        .iter()
+                        .filter(|p| bw.join(p).symlink_metadata().is_ok())
+                        .map(|p| p.to_string())
+                        .collect(),
+                    head: run_git(&bw, &["rev-parse", "HEAD"]),
+                    status: run_git(
+                        &bw,
+                        &[
+                            "status",
+                            "--porcelain",
+                            "--ignored",
+                            "--untracked-files=all",
+                        ],
+                    ),
+                });
+            }
+        };
+        w.script(
+            None,
+            "evidence",
+            [
+                Step {
+                    status: Some("BLOCKED".into()),
+                    ..tampering(move |world, _ws, _a| leave(&base_wt(world)))
+                },
+                tampering(look),
+            ],
+        );
+        let done = w.run().pop().expect("an action");
+        let evidence: Vec<String> = w
+            .run_dispatch_ids()
+            .into_iter()
+            .filter(|i| i.contains("evidence"))
+            .collect();
+        assert_eq!(evidence, ["run-evidence-1", "run-evidence-2"], "{done}");
+        let seen = seen
+            .borrow_mut()
+            .take()
+            .expect("the second evidence worker looked");
+        (done, seen)
+    }
+
+    #[test]
+    fn test_the_evidence_reset_removes_an_untracked_nested_repository() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let nest = |bw: &Path| {
+            let nested = make_repo_named(bw, "nested", "main");
+            write(
+                &nested,
+                &[("notes.txt", "untracked in the nested repository\n")],
+            );
+            // Git sees the folder as a repository of its own, not as files of the base's.
+            assert_eq!(
+                run_git(bw, &["status", "--porcelain", "--untracked-files=all"]),
+                "?? nested/"
+            );
+        };
+        let (done, seen) = reset_twice(&mut w, nest, &["nested"]);
+        assert!(
+            seen.present.is_empty(),
+            "the nested repository survived the reset: {seen:?}"
+        );
+        assert_eq!(seen.head, w.base, "{seen:?}");
+        assert_eq!(seen.status, "", "{seen:?}");
+        assert_eq!(done["outcome"], "complete", "{done}");
+    }
+
+    /// Pin: the reset still removes an ignored file (the clean's `-x`). That it removes an
+    /// ordinary untracked file is pinned by `tests/finish.rs`'s
+    /// `fix_round2::test_evidence_rerun_after_a_worker_failure_gets_a_reset_base`.
+    #[test]
+    fn test_the_evidence_reset_still_removes_an_ignored_file() {
+        let mut w = gated(&[card(1)]);
+        let repo = w.repo.clone();
+        w.base = commit(&repo, &[(".gitignore", "*.o\n")], "ignore object files");
+        w.write_deck(&[card(1)]);
+        w.start();
+        let leave = |bw: &Path| {
+            write(bw, &[("build/cache.o", "an ignored file\n")]);
+            run_git(bw, &["check-ignore", "--quiet", "build/cache.o"]);
+        };
+        let (done, seen) = reset_twice(&mut w, leave, &["build/cache.o"]);
+        assert!(
+            seen.present.is_empty(),
+            "the ignored file survived the reset: {seen:?}"
+        );
+        assert_eq!(seen.head, w.base, "{seen:?}");
+        assert_eq!(seen.status, "", "{seen:?}");
+        assert_eq!(done["outcome"], "complete", "{done}");
+    }
+}
+
 /// R13: leadhand's own copy of the history a run trusts (`<common>/leadhand/<run id>`) holds
 /// only objects fetched from the shared store, each under its own ID. `start` fetches the base
 /// into it, so each attack is made on the shared store before `start`, and judged from the
@@ -2740,7 +2871,7 @@ macro_rules! assert_other_untouched {
 }
 
 /// M3: a symlink at the evidence base worktree's path, or at a folder above it, must never
-/// turn the evidence reset (checkout --force, reset --hard, clean -fdx) on another worktree;
+/// turn the evidence reset (checkout --force, reset --hard, clean -ffdx) on another worktree;
 /// nor may `start` take a symlink at the run worktree's path. The other worktree holds the
 /// operator's uncommitted and untracked work on its own branch.
 mod m3_symlinked_base_worktree {

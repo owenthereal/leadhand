@@ -141,7 +141,15 @@ pub fn prepare(b: &BaseWorktree, record: &mut dyn FnMut(Record) -> Result<()>) -
         os("--"),
     ])?;
     git.run(&[os("reset"), os("--quiet"), os("--hard"), os(b.base)])?;
-    git.run(&[os("clean"), os("-q"), os("-f"), os("-d"), os("-x")])?;
+    // Forced twice, or an untracked nested repository would survive the clean (R6).
+    git.run(&[
+        os("clean"),
+        os("-q"),
+        os("-f"),
+        os("-f"),
+        os("-d"),
+        os("-x"),
+    ])?;
     Ok(path.to_path_buf())
 }
 
