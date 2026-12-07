@@ -1114,6 +1114,35 @@ mod r5_replacement_refs {
         panic!("no {kind} dispatch");
     }
 
+    /// Adds `refs/replace/<commit>`, with the object it names now, to the run's run.json
+    /// `replace_refs`, the record of `start` leadhand trusts: the ref then counts as one that
+    /// was there at `start`, so the violation check leaves it, and a test that plants it goes on
+    /// testing that leadhand's reads ignore it (the operator's ruling of 2026-12-07).
+    #[track_caller]
+    fn record_as_at_start(w: &FakeSupervisor, commit: &str) {
+        let name = format!("refs/replace/{commit}");
+        let value = run_git(&w.repo, &["rev-parse", &name]);
+        let path = run_dir(w).join("run.json");
+        let Json::Obj(mut members) = read_json(&path) else {
+            panic!("{} is not a JSON object", path.display())
+        };
+        let (_, record) = members
+            .iter_mut()
+            .find(|(k, _)| k.as_slice() == b"replace_refs")
+            .unwrap_or_else(|| panic!("run.json has no replace_refs"));
+        let Json::Obj(refs) = record else {
+            panic!("run.json's replace_refs is not an object: {record}")
+        };
+        match refs
+            .iter_mut()
+            .find(|(k, _)| k.as_slice() == name.as_bytes())
+        {
+            Some((_, v)) => *v = value.as_str().into(),
+            None => refs.push((name.into_bytes(), value.as_str().into())),
+        }
+        write_text(&path, json::dumps(&Json::Obj(members)));
+    }
+
     /// With `refs/replace/<base>` naming a commit whose tree already holds the card's sensitive
     /// change, the security gate is still required: leadhand reads the true changed paths. (A
     /// review brief names its diff range by commit IDs only, which a replacement leaves as is.)
@@ -1126,6 +1155,7 @@ mod r5_replacement_refs {
         act_through(&mut w, "implement");
         let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
         replace(&w.repo, &w.base, &format!("{tip}^{{tree}}"));
+        record_as_at_start(&w, &w.base);
         // Git that honours the replacement reads no change since the base.
         assert_eq!(
             run_git(&w.repo, &["diff", "--name-only", &w.base, &tip]),
@@ -1178,6 +1208,7 @@ mod r5_replacement_refs {
         let pre = text(&round["pre_tip"]).to_string();
         let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
         replace(&w.repo, &pre, &format!("{}^{{tree}}", w.base));
+        record_as_at_start(&w, &pre);
         // Git that honours the replacement reads the production file as the fix's too.
         assert_eq!(
             run_git(&w.repo, &["diff", "--name-only", &pre, &tip]),
@@ -1222,6 +1253,7 @@ mod r5_replacement_refs {
             &["commit-tree", "-p", &run_tip, "-m", "a replacement", &tree],
         );
         run_git(&w.repo, &["replace", &tip, &other]);
+        record_as_at_start(&w, &tip);
         // Git that honours the replacement reads the run tip in card 1's history.
         assert_eq!(run_git(&w.repo, &["merge-base", &run_tip, &tip]), run_tip);
         let r = w.engine_cli(&os_args!["next", run_dir(&w)]);
