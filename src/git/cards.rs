@@ -10,7 +10,7 @@
 //! (`PyStr`), given to Git as their OS bytes.
 
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use super::workspace::{head, ref_exists, worktrees};
@@ -393,43 +393,146 @@ pub fn operation(git: &Git) -> Result<Option<&'static str>> {
     Ok(None)
 }
 
-/// ref → object for the run branch, its card branches and the run's `refs/leadhand/<run_id>/`
-/// (`engine._ref_snapshot`, R14').
+/// ref → value for the run branch, its card branches and the run's `refs/leadhand/<run_id>/`
+/// (`engine._ref_snapshot`, R14'): a ref's object, or for a symbolic ref, a dangling one
+/// included, `ref:` and the ref it names (S1-R91), as `refs_with_symbolic` reads them.
 pub fn ref_snapshot(git: &Git, run_branch: &PyStr, run_id: &str) -> Result<PyMap<String>> {
-    let out = git.run(&[
-        os("for-each-ref"),
-        os("--format=%(objectname) %(refname)"),
-        &branch_ref(run_branch)?,
-        &joined("refs/heads/", &{
-            let mut cards = run_branch.clone();
-            cards.push_str("--card-*");
-            cards
-        })?,
-        os(&format!("refs/leadhand/{run_id}/")),
-    ])?;
-    Ok(ref_listing(&out, |_| true))
+    let store = format!("refs/leadhand/{run_id}/");
+    refs_with_symbolic(
+        git,
+        &[
+            &branch_ref(run_branch)?,
+            &joined("refs/heads/", &{
+                let mut cards = run_branch.clone();
+                cards.push_str("--card-*");
+                cards
+            })?,
+            os(&store),
+        ],
+        &["refs/heads/", &store],
+        run_own(run_branch, run_id)?,
+    )
 }
 
 /// ref → object for every ref outside the run's own (spec 1.8, "External ref changes"): one
 /// `for-each-ref` over the whole store, less the refs `ref_snapshot` lists, matched as Git
 /// matches its patterns there.
 pub fn outside_refs(git: &Git, run_branch: &PyStr, run_id: &str) -> Result<PyMap<String>> {
-    let branch = branch_ref(run_branch)?;
-    let branch = branch.as_bytes();
-    let cards = [branch, CARD_INFIX.as_bytes()].concat();
+    let own = run_own(run_branch, run_id)?;
+    let out = git.run(&[os("for-each-ref"), os("--format=%(objectname) %(refname)")])?;
+    Ok(ref_listing(&out, |name| !own(name)))
+}
+
+/// Whether a ref is one of the run's own, as `ref_snapshot`'s `for-each-ref` patterns match
+/// it: a name is the pattern or under it as a folder, and the card glob's `*` takes no `/`.
+fn run_own(run_branch: &PyStr, run_id: &str) -> Result<impl Fn(&[u8]) -> bool> {
+    let branch = branch_ref(run_branch)?.into_vec();
+    let cards = [branch.as_slice(), CARD_INFIX.as_bytes()].concat();
     let own_store = format!("refs/leadhand/{run_id}/");
-    // `for-each-ref`'s patterns: a name is the pattern or under it as a folder, and the card
-    // glob's `*` takes no `/`.
-    let own = |name: &[u8]| {
-        name.strip_prefix(branch)
+    Ok(move |name: &[u8]| {
+        name.strip_prefix(branch.as_slice())
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
             || name
                 .strip_prefix(cards.as_slice())
                 .is_some_and(|rest| !rest.contains(&b'/'))
             || name.starts_with(own_store.as_bytes())
+    })
+}
+
+/// How a symbolic ref's value is written where leadhand records a ref's value (S1-R91): `ref:`
+/// and the ref it names, read without following it.
+pub const SYMBOLIC: &str = "ref:";
+
+/// The ref a recorded value names when it is a symbolic ref's (`ref:<target>`), else `None`.
+pub fn symbolic_target(value: &str) -> Option<&str> {
+    value.strip_prefix(SYMBOLIC)
+}
+
+/// The ref `name` names when it is a symbolic ref, read without following it
+/// (`symbolic-ref --no-recurse`, so a chain's first link only); `None` for a direct ref or no
+/// ref. Any other answer from Git is an error.
+pub fn symbolic(git: &Git, name: &OsStr) -> Result<Option<String>> {
+    let argv = [os("symbolic-ref"), os("--quiet"), os("--no-recurse"), name];
+    let out = git.output(&argv)?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(trim_newlines(&out.stdout)).into_owned(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(git.failure(&argv, &out)),
+    }
+}
+
+/// ref → value for every ref `patterns` match, as `for-each-ref` matches them, and every ref
+/// under `bases` that `own` takes (S1-R91, S1-R92): a direct ref's object, or a symbolic one's
+/// `ref:<target>`, read by `symbolic` without following it. `for-each-ref` leaves out a
+/// symbolic ref whose target does not exist; `git replace -l`, with `GIT_REPLACE_REF_BASE` set
+/// to a base (which ends in `/`), lists every ref under it by name, so such a ref is found
+/// there and listed after the others. A ref only `git replace -l` lists that is not symbolic is
+/// one Git cannot read: an error naming it, so no ref goes unseen.
+pub fn refs_with_symbolic(
+    git: &Git,
+    patterns: &[&OsStr],
+    bases: &[&str],
+    own: impl Fn(&[u8]) -> bool,
+) -> Result<PyMap<String>> {
+    let mut argv = vec![
+        os("for-each-ref"),
+        os("--format=%(objectname)%00%(refname)%00%(symref)"),
+    ];
+    argv.extend_from_slice(patterns);
+    let out = git.run(&argv)?;
+    let mut refs = PyMap::default();
+    // A ref's name holds no newline and no NUL: Git's lines are split at `\n` alone.
+    for line in trim_newlines(&out).split(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&[u8]> = line.split(|b| *b == 0).collect();
+        let [sha, name, symref] = fields[..] else {
+            return Err(Error::msg(format!(
+                "unexpected ref listing: {}",
+                String::from_utf8_lossy(line)
+            )));
+        };
+        let value = if symref.is_empty() {
+            String::from_utf8_lossy(sha).into_owned()
+        } else {
+            symbolic_value(git, name)?
+        };
+        *refs.entry(&text(name), String::new) = value;
+    }
+    for base in bases {
+        let listed = git.run_env(
+            &[os("replace"), os("--list")],
+            &[("GIT_REPLACE_REF_BASE", os(base))],
+        )?;
+        for rest in trim_newlines(&listed).split(|b| *b == b'\n') {
+            let name = [base.as_bytes(), rest].concat();
+            if rest.is_empty() || !own(&name) || refs.get(&text(&name)).is_some() {
+                continue;
+            }
+            let value = symbolic_value(git, &name)?;
+            refs.0.push((text(&name), value));
+        }
+    }
+    Ok(refs)
+}
+
+/// `ref:<target>` for symbolic ref `name`; an error naming it when it is not one, or Git cannot
+/// read it.
+fn symbolic_value(git: &Git, name: &[u8]) -> Result<String> {
+    let cannot_read = |why: String| {
+        Error::msg(format!(
+            "{}: a ref Git lists but cannot read{why}; remove it by hand",
+            text(name).shown()
+        ))
     };
-    let out = git.run(&[os("for-each-ref"), os("--format=%(objectname) %(refname)")])?;
-    Ok(ref_listing(&out, |name| !own(name)))
+    match symbolic(git, OsStr::from_bytes(name)) {
+        Ok(Some(target)) => Ok(format!("{SYMBOLIC}{target}")),
+        Ok(None) => Err(cannot_read(String::new())),
+        Err(e) => Err(cannot_read(format!(" ({e})"))),
+    }
 }
 
 /// `<object> <ref>` lines, as `for-each-ref --format='%(objectname) %(refname)'` prints them, as
@@ -905,6 +1008,78 @@ mod tests {
             Some(&tip)
         );
         assert_eq!(outside.get(&PyStr::from("refs/tags/v1")), Some(&tip));
+    }
+
+    // S1-R91: a symbolic ref among the run's refs is listed as `ref:` and the ref it names,
+    // read without following it (a chain's first link only), a dangling one included; one
+    // outside the run's refs is left out; nothing is followed, moved or made.
+    #[test]
+    fn ref_snapshot_names_a_symbolic_ref_by_its_target() {
+        let f = Fixture::new();
+        let (_, ws, base) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        f.git(&ws, &["update-ref", "refs/heads/topic", &base]);
+        for (name, target) in [
+            ("refs/leadhand/abc123/to-topic", "refs/heads/topic"),
+            (
+                "refs/leadhand/abc123/chain",
+                "refs/leadhand/abc123/to-topic",
+            ),
+            ("refs/heads/leadhand/run-1--card-2", "refs/heads/not-yet"),
+            ("refs/leadhand/abc123/a/dangling", "refs/heads/not-yet"),
+            // Outside the run's refs.
+            ("refs/heads/leadhand/run-10", "refs/heads/not-yet"),
+            ("refs/heads/leadhand/run-1--card-x/y", "refs/heads/not-yet"),
+            ("refs/leadhand/other/x", "refs/heads/topic"),
+        ] {
+            f.git(&ws, &["symbolic-ref", name, target]);
+        }
+        let snap = ref_snapshot(&git, &RUN.into(), "abc123").unwrap();
+        let want = [
+            ("refs/heads/leadhand/run-1", base.clone()),
+            (
+                "refs/leadhand/abc123/chain",
+                "ref:refs/leadhand/abc123/to-topic".to_string(),
+            ),
+            (
+                "refs/leadhand/abc123/to-topic",
+                "ref:refs/heads/topic".to_string(),
+            ),
+            (
+                "refs/heads/leadhand/run-1--card-2",
+                "ref:refs/heads/not-yet".to_string(),
+            ),
+            (
+                "refs/leadhand/abc123/a/dangling",
+                "ref:refs/heads/not-yet".to_string(),
+            ),
+        ];
+        assert_eq!(snap.0, want.map(|(k, v)| (PyStr::from(k), v)).to_vec());
+        assert_eq!(f.git(&ws, &["rev-parse", "refs/heads/topic"]), base);
+        let made = f.git(
+            &ws,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/not-yet"],
+        );
+        assert_eq!(made, "");
+    }
+
+    // S1-R91: a ref among the run's that Git lists by name but cannot read (a loose ref file
+    // holding neither an object ID nor a symbolic ref's target) is an error naming it, not a
+    // ref left unseen.
+    #[test]
+    fn ref_snapshot_refuses_a_ref_git_cannot_read() {
+        let f = Fixture::new();
+        let (repo, ws, _) = workspace(&f);
+        let git = git_at(&ws).unwrap();
+        let folder = repo.join(".git/refs/leadhand/abc123");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("junk"), "not a ref\n").unwrap();
+        let r = ref_snapshot(&git, &RUN.into(), "abc123");
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.message.contains("refs/leadhand/abc123/junk")),
+            "{r:?}"
+        );
     }
 
     #[test]

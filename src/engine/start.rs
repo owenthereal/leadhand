@@ -28,7 +28,7 @@ use crate::config::{
 use crate::deck::{Deck, Level, check_deck, parse_deck};
 use crate::dispatch::commit::UNTRACKED_AT_START;
 use crate::error::{Error, Result};
-use crate::git::cards::outside_refs;
+use crate::git::cards::{outside_refs, refs_with_symbolic};
 use crate::git::workspace::head;
 use crate::git::{
     Copy, Git, RepoIdentity, Tree, default_base, objects_changed, prepare_worktree, untracked_files,
@@ -283,26 +283,17 @@ fn free_branch(docs: &Path, git: &Git, top: &Path, requested: &str) -> Result<St
 }
 
 /// Each ref under `refs/replace/` and the object it names, as `run.json` records them at
-/// `start` (spec 1.8, C32), and as each step's violation check compares them with that record.
-/// A line that is not `<object> <name>` is an error.
+/// `start` (spec 1.8, C32), and as each step's violation check compares them with that record:
+/// `for-each-ref`'s listing and `git replace -l`'s together (S1-R92), so a symbolic one,
+/// recorded as `ref:<target>` (S1-R91), is seen even when its target does not exist. A ref Git
+/// lists but cannot read is an error.
 pub(super) fn replace_refs(git: &Git) -> Result<PyMap<String>> {
-    let listing = git.run(&[
-        OsStr::new("for-each-ref"),
-        OsStr::new("--format=%(objectname) %(refname)"),
-        OsStr::new("refs/replace/"),
-    ])?;
-    let mut refs = PyMap::default();
-    for line in py_splitlines_bytes(&listing) {
-        let Some(at) = line.iter().position(|b| *b == b' ') else {
-            return Err(Error::msg(format!(
-                "unexpected replacement ref listing: {}",
-                String::from_utf8_lossy(line)
-            )));
-        };
-        let name = PyStr::from_os(OsStr::from_bytes(&line[at + 1..]));
-        *refs.entry(&name, String::new) = String::from_utf8_lossy(&line[..at]).into_owned();
-    }
-    Ok(refs)
+    refs_with_symbolic(
+        git,
+        &[OsStr::new("refs/replace/")],
+        &["refs/replace/"],
+        |_| true,
+    )
 }
 
 /// The run's slug from its title (`engine._slug`): lowercase, each run of characters other
