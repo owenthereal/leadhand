@@ -229,7 +229,7 @@ mod start {
     }
 
     #[test]
-    fn test_status_inside_worktree_uses_record_after_docs_dir_changes() {
+    fn test_status_inside_worktree_finds_no_run_after_docs_dir_changes() {
         let mut w = FakeSupervisor::new(&[crate::common::supervisor::card_with(
             1,
             crate::common::supervisor::CardOpts {
@@ -239,9 +239,11 @@ mod start {
         )]);
         let run_dir = w.start();
         let ws = w.workspace();
-        let named = cli(&os_args!["status", run_dir], &w.env, &w.tmp).ok();
-        // docs_dir moves after the start: a scan of the runs under it finds nothing, so only
-        // the record leads from the worktree to the run.
+        cli(&os_args!["status", run_dir], &w.env, &w.tmp).ok();
+        // docs_dir moves after the start: no run under it names the worktree, so there is no
+        // candidate, and the worktree's record, which only chooses among candidates, is not
+        // read (spec 1.9). `status` says it found no unfinished run under the new runs folder,
+        // and nothing more.
         fs::write(
             &w.config_file,
             format!("docs_dir = \"{}\"\n", s(&w.tmp.join("other docs"))),
@@ -249,16 +251,22 @@ mod start {
         .unwrap();
         let deep = ws.join("deep dir");
         fs::create_dir(&deep).unwrap();
+        let want = format!(
+            "error: no unfinished run of {} under {}\n",
+            s(&realpath(&w.repo)),
+            s(&w.tmp.join("other docs").join("runs"))
+        );
         for cwd in [&ws, &deep] {
-            let r = cli(&os_args!["status"], &w.env, cwd).ok();
-            assert_eq!(r.stdout, named.stdout, "cwd={}: {r}", cwd.display());
-            assert!(
-                r.stdout_text().contains("Card 1: Recorded run · "),
+            let r = cli(&os_args!["status"], &w.env, cwd);
+            assert_eq!(
+                (r.code, r.stdout_text(), r.stderr_text()),
+                (1, String::new(), want.clone()),
                 "cwd={}: {r}",
                 cwd.display()
             );
         }
-        // Without the record, the worktree's run is not found.
+        // The record was there all along (start wrote it); without it, the run is not found
+        // either.
         let record = admin_dir(&ws).join(RUN_RECORD);
         fs::remove_file(&record).unwrap_or_else(|e| panic!("removing {}: {e}", record.display()));
         let r = cli(&os_args!["status"], &w.env, &ws);
