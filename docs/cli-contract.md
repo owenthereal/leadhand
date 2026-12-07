@@ -427,7 +427,7 @@ run ends again (a resumed blocked run):
   | `violations/<n>` | A check's violation: the worktree as the worker left it. |
   | `violations/<n>-branch` | The card branch's moved tip, when HEAD was elsewhere. |
   | `violations/<n>-autostash` | An operation's autostash. |
-  | `violations/<n>-<slug>` | Each ref the worker moved (for example `violations/1-heads-leadhand-demo-card-1`). The slug is the ref name without `refs/`, with every run of characters other than `[A-Za-z0-9_]` turned into `-`; a clash gets `-2`, `-3`. |
+  | `violations/<n>-<slug>` | Each ref the worker moved, and the object of each replacement ref it added or changed (for example `violations/1-heads-leadhand-demo-card-1`). The slug is the ref name without `refs/`, with every run of characters other than `[A-Za-z0-9_]` turned into `-`; a clash gets `-2`, `-3`. |
   | `violations/<n>-base` | The evidence base worktree's state, when a gate worker changed it. |
   | `violations/<n>-final` | Work kept off the fix review. |
   | `leftovers/<n>` | An implementer's uncommitted leftovers, kept before the next check. |
@@ -494,7 +494,7 @@ only in some cases.
 | `parked` | `card`, `reason`; *opt* `decision`, `cap_dispatch`, `cap_kind` |
 | `unparked` | `card`, `note` |
 | `ruling` | `card`, `dispatch_id`, `text` |
-| `violation` | `stage` (`found` or `restored`), `by` (`check`, `implementer`, …), `dispatch_id`, `card`, `n`, `ref`. `found` adds `dispatch_kind`, `paths`, `head_moved`, `index_dirty`, `expected_head`, `expected_branch`, `refs` (`{ref: {old, new}}`), `preserved` (`{ref: kept ref}`), and *opt* `hidden`, `untracked`, `operation`, `after_dispatch`, `why`, `base_worktree`, `base_head`. `restored` adds `saved`, `siblings` and `preserved`. |
+| `violation` | `stage` (`found` or `restored`), `by` (`check`, `implementer`, …), `dispatch_id`, `card`, `n`, `ref`. `found` adds `dispatch_kind`, `paths`, `head_moved`, `index_dirty`, `expected_head`, `expected_branch`, `refs` (`{ref: {old, new}}`), `preserved` (`{ref: kept ref}`), and *opt* `hidden`, `untracked`, `operation`, `after_dispatch`, `why`, `base_worktree`, `base_head`, `replace_refs`. `replace_refs` lists each ref under `refs/replace/` that the step left different from `run.json`'s `replace_refs`, added or pointed elsewhere, as Git's line for a ref update, `<old> <new> <ref>`: the object recorded at `start` (all zeros when there was none), then the one the ref named after the step. Each is removed or put back to the recorded object, its object kept under `preserved`, and the attempt voided as for any violation. A recorded one that is gone is left as it is. `restored` adds `saved`, `siblings` and `preserved`. |
 | `gate_started` | `gate`, `examined_sha`, `dispatch_id` |
 | `gate_result` | `gate`, `examined_sha`, `passed`, `findings`, `dispatch_id` |
 | `outcome` | `outcome`, `qualifier`, `reasons`, `next_step`, `head` |

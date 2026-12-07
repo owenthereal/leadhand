@@ -537,6 +537,11 @@ event!(
         untracked: Opt<Vec<PyStr>>,
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         hidden: Opt<Vec<PyStr>>,
+        /// Each replacement ref the worker added or changed, as Git's line for a ref update,
+        /// `<old> <new> <ref>`: the object `start` recorded for the ref (zeros when it had
+        /// none) and the one it named after the step. Left out when there is none.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        replace_refs: Opt<Vec<PyStr>>,
     }
 );
 

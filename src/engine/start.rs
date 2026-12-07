@@ -283,8 +283,9 @@ fn free_branch(docs: &Path, git: &Git, top: &Path, requested: &str) -> Result<St
 }
 
 /// Each ref under `refs/replace/` and the object it names, as `run.json` records them at
-/// `start` (spec 1.8, C32). A line that is not `<object> <name>` is an error.
-fn replace_refs(git: &Git) -> Result<PyMap<String>> {
+/// `start` (spec 1.8, C32), and as each step's violation check compares them with that record.
+/// A line that is not `<object> <name>` is an error.
+pub(super) fn replace_refs(git: &Git) -> Result<PyMap<String>> {
     let listing = git.run(&[
         OsStr::new("for-each-ref"),
         OsStr::new("--format=%(objectname) %(refname)"),

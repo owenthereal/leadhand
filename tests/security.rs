@@ -1345,6 +1345,199 @@ mod r5_replacement_refs {
             );
         }
     }
+
+    /// A commit of `tree` with no parent, which no branch names: what a replacement ref points
+    /// at, or the object one replaces, outside the run's history. `message` tells them apart.
+    #[track_caller]
+    fn loose(repo: &Path, tree: &str, message: &str) -> String {
+        run_git(repo, &["commit-tree", "-m", message, tree])
+    }
+
+    /// Every ref under `refs/replace/` with the object it names, as `for-each-ref` lists them.
+    #[track_caller]
+    fn replacements(repo: &Path) -> Vec<String> {
+        run_git(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/replace/",
+            ],
+        )
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+
+    /// A world with card 1, started, whose repository had one replacement ref when `start` ran:
+    /// `refs/replace/<unrelated>` naming `<kept>`, both loose commits. Returns the world, the
+    /// listing of `refs/replace/` at `start`, `<unrelated>` and `<kept>`.
+    #[track_caller]
+    fn started_with_a_replacement() -> (FakeSupervisor, Vec<String>, String, String) {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tree = format!("{}^{{tree}}", w.base);
+        let unrelated = loose(&w.repo, &tree, "an object outside the run's history");
+        let kept = loose(&w.repo, &tree, "the operator's replacement");
+        run_git(&w.repo, &["replace", &unrelated, &kept]);
+        let at_start = replacements(&w.repo);
+        assert_eq!(at_start, [format!("refs/replace/{unrelated} {kept}")]);
+        w.start();
+        (w, at_start, unrelated, kept)
+    }
+
+    /// A review step whose worker runs `git replace <args>` in the workspace and reports
+    /// defects, which would cost the card a fix round if the review counted.
+    fn replacing_review(args: &[&str]) -> Step {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        Step {
+            verdict: Some("defects".into()),
+            ..tampering(move |_w, ws, _a| {
+                let mut argv = vec!["replace"];
+                argv.extend(args.iter().map(String::as_str));
+                run_git(ws, &argv);
+            })
+        }
+    }
+
+    /// The review `c1-a1-review-1` is void: its defects verdict never counted (no fix round),
+    /// a fresh review ran in its place and decided, and the card was accepted.
+    #[track_caller]
+    fn assert_first_review_voided(w: &FakeSupervisor) {
+        assert_eq!(
+            w.dispatch_ids(),
+            ["c1-a1-implement-1", "c1-a1-review-1", "c1-a1-review-2"]
+        );
+        assert_empty!(w.events("fix_round"));
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-2"]"#)
+        );
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+    }
+
+    /// A reviewer adds `refs/replace/<base>`, naming another commit. After the step the ref is
+    /// gone; the `violation` names it with the commit it named (`<old> <new> <ref>`, the old
+    /// side zeros: it had none at `start`) and keeps that commit on a ref of the run's; the
+    /// review is void; and the replacement ref made before `start` is untouched.
+    #[test]
+    fn test_a_new_replacement_ref_is_removed_and_voids_the_attempt() {
+        let (mut w, at_start, _, _) = started_with_a_replacement();
+        let tree = format!("{}^{{tree}}", w.base);
+        let planted = loose(&w.repo, &tree, "the reviewer's replacement");
+        w.script(
+            1,
+            "review",
+            [replacing_review(&[&w.base, &planted]), Step::default()],
+        );
+        w.run();
+        assert_eq!(replacements(&w.repo), at_start);
+        let name = format!("refs/replace/{}", w.base);
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        let zeros = "0".repeat(planted.len());
+        assert_json_eq!(
+            v["replace_refs"],
+            Json::Arr(vec![format!("{zeros} {planted} {name}").as_str().into()]),
+            "{v}"
+        );
+        let keep = text(&v["preserved"][name.as_str()]);
+        assert_eq!(run_git(&w.repo, &["rev-parse", keep]), planted, "{v}");
+        assert_first_review_voided(&w);
+    }
+
+    /// A reviewer points the replacement ref made before `start` at another commit. After the
+    /// step it names what it named at `start` again; the `violation` records both commits
+    /// (`<old> <new> <ref>`) and keeps the reviewer's on a ref of the run's; the review is void.
+    #[test]
+    fn test_a_changed_replacement_ref_is_put_back_and_voids_the_attempt() {
+        let (mut w, at_start, unrelated, kept) = started_with_a_replacement();
+        let tree = format!("{}^{{tree}}", w.base);
+        let planted = loose(&w.repo, &tree, "the reviewer's replacement");
+        w.script(
+            1,
+            "review",
+            [
+                replacing_review(&["-f", &unrelated, &planted]),
+                Step::default(),
+            ],
+        );
+        w.run();
+        assert_eq!(replacements(&w.repo), at_start);
+        let name = format!("refs/replace/{unrelated}");
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        assert_json_eq!(
+            v["replace_refs"],
+            Json::Arr(vec![format!("{kept} {planted} {name}").as_str().into()]),
+            "{v}"
+        );
+        let keep = text(&v["preserved"][name.as_str()]);
+        assert_eq!(run_git(&w.repo, &["rev-parse", keep]), planted, "{v}");
+        assert_first_review_voided(&w);
+    }
+
+    /// Pin: a run whose workers add no replacement ref records none. The replacement ref made
+    /// before `start` is not new: the implementer's step and both reviews leave it alone, so
+    /// the run's one violation, a review that edits README.md, has no `replace_refs`, and the
+    /// ref names what it named at `start`.
+    #[test]
+    fn test_a_violation_with_no_new_replacement_ref_has_no_replace_refs() {
+        let (mut w, at_start, _, _) = started_with_a_replacement();
+        let edit = tampering(|_w, ws, _a| {
+            write(ws, &[("README.md", "changed by the reviewer\n")]);
+        });
+        w.script(1, "review", [edit, Step::default()]);
+        w.run();
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        assert!(v.get("replace_refs").is_none(), "{v}");
+        assert_eq!(replacements(&w.repo), at_start);
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+    }
+
+    /// Pin: a review that adds a replacement ref each time counts toward `VIOLATION_CAP` as any
+    /// violation does. After the cap's two voided re-runs, the third violation parks the card,
+    /// and nothing is left under `refs/replace/`.
+    #[test]
+    fn test_replacement_ref_violations_count_toward_the_cap() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let tree = format!("{}^{{tree}}", w.base);
+        let planted = loose(&w.repo, &tree, "the reviewer's replacement");
+        let steps: Vec<Step> = (0..5)
+            .map(|_| replacing_review(&[&w.base, &planted]))
+            .collect();
+        w.script(1, "review", steps);
+        w.run();
+        let found = common::engine::found(&w);
+        assert_eq!(found.len(), 3, "{found:?}");
+        let line = format!(
+            "{} {planted} refs/replace/{}",
+            "0".repeat(planted.len()),
+            w.base
+        );
+        for v in &found {
+            assert_json_eq!(
+                v["replace_refs"],
+                Json::Arr(vec![line.as_str().into()]),
+                "{v}"
+            );
+        }
+        let reviews: Vec<String> = w
+            .dispatch_ids()
+            .into_iter()
+            .filter(|i| i.contains("review"))
+            .collect();
+        assert_eq!(
+            reviews,
+            ["c1-a1-review-1", "c1-a1-review-2", "c1-a1-review-3"]
+        );
+        let parked = one(w.events("parked"));
+        assert_eq!(parked["cap_kind"], "review", "{parked}");
+        assert_eq!(parked["cap_dispatch"], "c1-a1-review-3", "{parked}");
+        assert_empty!(w.events("accepted"));
+        assert_empty!(replacements(&w.repo));
+    }
 }
 
 /// R6: the evidence base worktree's reset forces Git's clean twice, so a folder holding a
