@@ -1841,21 +1841,12 @@ mod h2_confined_dispatch {
 
     #[test]
     fn test_the_runs_evidence_base_worktree_is_accepted_as_cwd() {
-        let s = Anchored::in_session();
+        let mut s = Anchored::in_session();
         let mut name = s.ws.file_name().unwrap().to_os_string();
         name.push("--base");
         let base = s.repo.join(".worktrees").join(name);
-        run_git(
-            &s.repo,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "--detach",
-                path_str(&base),
-                "HEAD",
-            ],
-        );
+        // The run puts it in place itself, at its evidence gate.
+        s.w.drive_to_evidence_gate();
         let r = s.dispatch(
             DispatchArgs {
                 cwd: Some(&base),

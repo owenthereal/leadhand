@@ -6,9 +6,11 @@
 //! and Codex installed, so the workspace is a worktree and config.json is the run's
 //! snapshot), with the Rust fake Codex as Codex (LEADHAND_TEST_CODEX_BIN): the world is
 //! `common::dispatch_world::World`. It calls only `dispatch ...`, `stop-dispatch RUN_DIR
-//! --dispatch ID` and `dispatch-runner WORKER_DIR`, and reads what they leave: stdout, stderr
-//! and exit codes, `workers/<dispatch id>/`, charges.jsonl, attempts.jsonl, the fake's log
-//! (its argv, environment, prompt and processes) and Git.
+//! --dispatch ID` and `dispatch-runner WORKER_DIR` (and, for a test that needs the run's
+//! evidence base worktree, the run's own commands up to its evidence gate,
+//! `World::drive_to_evidence_gate`), and reads what they leave: stdout, stderr and exit codes,
+//! `workers/<dispatch id>/`, charges.jsonl, attempts.jsonl, the fake's log (its argv,
+//! environment, prompt and processes) and Git.
 //!
 //! Waits poll for a condition with a bound; a check that something does not happen watches
 //! for it over a stated window (`holds`). Processes a test starts are identity-checked before
@@ -248,19 +250,8 @@ mod codex_command_line {
             "{}--base",
             w.ws.file_name().unwrap().to_string_lossy()
         ));
-        let base_sha = w.git(&["rev-parse", "HEAD"]);
-        leadhand::git::base_worktree::prepare(
-            &leadhand::git::base_worktree::BaseWorktree {
-                repo: &w.repo,
-                path: &base,
-                base: &base_sha,
-                run_id: &w.run_id,
-                run_dir: &w.run_dir,
-                crash_window: false,
-            },
-            &mut |_| Ok(()),
-        )
-        .unwrap();
+        // The run puts it in place itself, at its evidence gate.
+        w.drive_to_evidence_gate();
         w.scenario("ready", &[]);
         let run_level = |kind| Req {
             role: "verifier",
