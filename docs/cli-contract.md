@@ -546,6 +546,7 @@ A testing build exits 97 at a crash point when `LEADHAND_CRASH_AT` names it:
 | `after_charge_before_attempt` | after the usage charge, before the attempt record |
 | `after_cancel_request` | a runner asked to stop, its stop not yet confirmed |
 | `before_gate_record` | before a gate's result is recorded |
+| `after_base_worktree_add` | the evidence base worktree, after its `git worktree add`, before its registration |
 
 The contract tests' harness (`tests/common`) adds two of its own, `before_commit` and `after_commit`, in the
 fake workers. They follow the same protocol.

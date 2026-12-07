@@ -121,6 +121,7 @@ pub fn prepare(b: &BaseWorktree, record: &mut dyn FnMut(Record) -> Result<()>) -
             path.as_os_str(),
             os(b.base),
         ])?;
+        crate::testing::crash_point("after_base_worktree_add");
         pending.register(b.run_dir)?;
         claim(b, record)?;
     }
