@@ -493,17 +493,91 @@ mod c4_worktree_config {
     }
 }
 
-/// R4 (spec 1.9): the run a command acts for. A run started before 0.3.0 records no Git
-/// paths, so nothing vouches for the ones its worktree names: `run`, `launch-line` and `next`
-/// refuse to continue it, with the command that starts a new run of its deck, while `status`
-/// and `report` still read it. `run` and `launch-line` name a run they picked rather than were
-/// given as a path. Git children are observed as C3's are, through GIT_TRACE2_EVENT.
+/// R4 (spec 1.9): the run a command acts for. Typed with no run named, a command finds it
+/// from where it is typed: under a `.worktrees` folder the repository is that folder's parent,
+/// taken by path with no Git run there; the run is one in `<docs_dir>/runs` whose worktree
+/// holds the current directory; and the worktree's run record (`leadhand-run-dir`) only
+/// chooses among those runs. A run started before 0.3.0 records no Git paths, so nothing
+/// vouches for the ones its worktree names: `run`, `launch-line` and `next` refuse to continue
+/// it, with the command that starts a new run of its deck, while `status` and `report` still
+/// read it. `run` and `launch-line` name a run they picked rather than were given as a path.
+/// Git children are observed as C3's are, through GIT_TRACE2_EVENT.
 mod r4_run_record {
+    use std::os::unix::ffi::OsStrExt;
+
     use super::*;
+    use common::launch_world::snapshot;
     use common::supervisor::CliOpts;
+    use common::{is_bin_command, one_line, realpath, shlex_quote};
 
     const OLDER_RUN: &str =
         "this run was started by a leadhand before 0.3.0 and can't be continued";
+    const RUN_RECORD: &str = "leadhand-run-dir";
+
+    /// The worktree's admin folder, as Git names it (`<common>/worktrees/<name>`).
+    #[track_caller]
+    fn admin_dir(ws: &Path) -> PathBuf {
+        PathBuf::from(run_git(ws, &["rev-parse", "--absolute-git-dir"]))
+    }
+
+    /// Writes the worktree's run record into its admin folder, as `start` writes it: `dir`'s
+    /// bytes and a newline.
+    #[track_caller]
+    fn write_record(admin: &Path, dir: &Path) {
+        let mut data = dir.as_os_str().as_bytes().to_vec();
+        data.push(b'\n');
+        write_text(&admin.join(RUN_RECORD), data);
+    }
+
+    /// A copy of the run directory `from` at `to` (its files), with run.json's `entries`
+    /// replaced: another run of the same worktree, or, given another `workspace`, of another.
+    #[track_caller]
+    fn copy_run(from: &Path, to: &Path, entries: &[(&str, Json)]) -> PathBuf {
+        mkdir_new(to);
+        for entry in fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let path = to.join("run.json");
+        let Json::Obj(mut members) = read_json(&path) else {
+            panic!("{} is not a JSON object", path.display())
+        };
+        for (key, value) in entries {
+            let member = members
+                .iter_mut()
+                .find(|(k, _)| k == key.as_bytes())
+                .unwrap_or_else(|| panic!("run.json has no {key}"));
+            member.1 = value.clone();
+        }
+        write_text(&path, json::dumps(&Json::Obj(members)));
+        to.to_path_buf()
+    }
+
+    /// Points the user configuration's `docs_dir` at `docs`, keeping the rest of the file.
+    #[track_caller]
+    fn set_docs_dir(w: &LaunchWorld, docs: &Path) {
+        let text = read_text(&w.sup.config_file);
+        let (first, rest) = text.split_once('\n').unwrap();
+        assert!(first.starts_with("docs_dir = "), "{text}");
+        write_text(
+            &w.sup.config_file,
+            format!("docs_dir = \"{}\"\n{rest}", path_str(docs)),
+        );
+    }
+
+    /// The line a command prints when it ignores the worktree's run record.
+    fn ignored_line(runs: &Path) -> String {
+        format!(
+            "leadhand: ignored this worktree's run record: it isn't under {}",
+            runs.display()
+        )
+    }
+
+    fn picked_line(run_dir: &Path) -> String {
+        format!("leadhand: run {}", run_dir.display())
+    }
 
     /// The run's run.json without its `git_common`, every other entry kept: how a run that a
     /// leadhand before 0.3.0 started looks to this one.
@@ -741,6 +815,269 @@ mod r4_run_record {
             );
         }
         assert_eq!(w.starts().len(), 3);
+    }
+
+    /// Rules 1 to 3: typed in a run's worktree with no run named, `status`, `launch-line` and
+    /// `run` take the repository from the `.worktrees` folder's parent and start no Git child,
+    /// however the worktree's `.git` points elsewhere. Here it names an inert decoy repository
+    /// whose `.leadhand.toml` puts `docs_dir` where a copy of the run waits, so a command that
+    /// asked Git there would pick that copy. `run` then refuses at the run's own admission,
+    /// before any Git too.
+    #[test]
+    fn test_a_command_typed_in_a_worktree_never_asks_git_there() {
+        let w = LaunchWorld::new();
+        let (ws, run_dir) = (w.workspace.clone(), w.run_dir.clone());
+        let decoy = make_repo_named(&w.tmp, "other repository", "main");
+        let other = commit(
+            &decoy,
+            &[("other.txt", "a different repository\n")],
+            "distinct repository state",
+        );
+        run_git(&decoy, &["branch", "leadhand/demo", &other]);
+        let forged_docs = w.tmp.join("forged docs");
+        write_text(
+            &decoy.join(".leadhand.toml"),
+            format!("docs_dir = \"{}\"\n", path_str(&forged_docs)),
+        );
+        let forged = forged_docs.join("runs").join(run_dir.file_name().unwrap());
+        copy_run(&run_dir, &forged, &[]);
+        let decoy_ws = w.tmp.join("other worktree");
+        run_git(
+            &decoy,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                path_str(&decoy_ws),
+            ],
+        );
+        // The workspace's selector now names the decoy's worktree.
+        fs::copy(decoy_ws.join(".git"), ws.join(".git")).unwrap();
+        let status = common::cli(&os_args!["status", run_dir], &w.env, &w.elsewhere).ok();
+        let line = one_line(w.launch_line(&os_args![run_dir]));
+        let (original, decoy_git) = (w.repo.join(".git"), decoy.join(".git"));
+        let (before_original, before_decoy) = (snapshot(&original), snapshot(&decoy_git));
+        let before_forged = snapshot(&forged);
+
+        let log = trace(&w.tmp, "status in the worktree");
+        let r = common::cli(
+            &os_args!["status"],
+            &w.env.with("GIT_TRACE2_EVENT", &log),
+            &ws,
+        );
+        assert_no_git(&log, &r);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(r.stdout, status.stdout, "{r}");
+
+        let log = trace(&w.tmp, "launch-line in the worktree");
+        let env = w.env.with("GIT_TRACE2_EVENT", &log);
+        let r = common::cli(&os_args!["launch-line"], &env, &ws);
+        assert_no_git(&log, &r);
+        assert_eq!(
+            r.stderr_text(),
+            format!("{}\n", picked_line(&run_dir)),
+            "{r}"
+        );
+        assert_eq!(r.stdout_text(), format!("{line}\n"), "{r}");
+
+        let log = trace(&w.tmp, "run in the worktree");
+        let env = w.env.with("GIT_TRACE2_EVENT", &log);
+        let r = cli_with(&os_args!["run"], &env, &ws, None, Duration::from_secs(60));
+        assert_no_git(&log, &r);
+        assert_eq!(r.code, 1, "{r}");
+        let stderr = lines(&r.stderr_text());
+        assert_eq!(stderr.first(), Some(&picked_line(&run_dir)), "{r}");
+        assert!(stderr[1].starts_with("error: "), "{r}");
+        assert!(stderr[1].contains("Git selection refused"), "{r}");
+        let argv = common::shlex_split(stderr.last().unwrap()).expect("a shell line");
+        let meta = w.sup.meta();
+        assert_eq!(
+            argv[1..],
+            [
+                "start",
+                text(&meta["deck_source"]),
+                "--repo",
+                text(&meta["repo"]),
+                "--new"
+            ],
+            "{r}"
+        );
+        assert!(w.starts().is_empty(), "a supervisor was started");
+
+        assert_eq!(
+            snapshot(&original),
+            before_original,
+            "original Git state changed"
+        );
+        assert_eq!(
+            snapshot(&decoy_git),
+            before_decoy,
+            "decoy Git state changed"
+        );
+        assert_eq!(
+            snapshot(&forged),
+            before_forged,
+            "the decoy's copy of the run changed"
+        );
+    }
+
+    /// Rule 5: a record naming a folder outside `<docs_dir>/runs` is ignored, even one holding
+    /// a well-formed run.json that names this worktree; the run is the one under docs_dir.
+    #[test]
+    fn test_a_record_naming_a_run_outside_docs_dir_is_ignored() {
+        let w = LaunchWorld::new();
+        let ws = w.workspace.clone();
+        let line = one_line(w.launch_line(&os_args![w.run_dir]));
+        let forged = copy_run(&w.run_dir, &w.tmp.join("forged run"), &[]);
+        write_record(&admin_dir(&ws), &forged);
+        let stderr = [
+            ignored_line(&w.sup.docs.join("runs")),
+            picked_line(&w.run_dir),
+        ];
+
+        let r = w.launch_line_in(&[], &ws);
+        assert_eq!(r.stdout_text(), format!("{line}\n"), "{r}");
+        assert_eq!(lines(&r.stderr_text()), stderr, "{r}");
+        let r = w.launch_line_in(&os_args!["--json"], &ws).ok();
+        assert_json_eq!(
+            r.json(),
+            Json::object([
+                ("command", Json::from(line.as_str())),
+                ("run", Json::from(path_str(&w.run_dir))),
+            ]),
+            "{r}"
+        );
+        assert_eq!(lines(&r.stderr_text()), stderr, "{r}");
+        // The forged path is in no command, nor anywhere else.
+        for r in [w.launch_line_in(&[], &ws), r] {
+            for out in [r.stdout_text(), r.stderr_text()] {
+                assert!(!out.contains(path_str(&forged)), "{r}");
+            }
+        }
+    }
+
+    /// Rule 5: two runs of one worktree under docs_dir, and the record chooses between them;
+    /// a record naming a third run, of another worktree, is ignored, and the two are listed as
+    /// they are with no record.
+    #[test]
+    fn test_a_record_is_believed_only_for_a_run_that_names_this_worktree() {
+        let w = LaunchWorld::new();
+        let ws = w.workspace.clone();
+        let admin = admin_dir(&ws);
+        let first = w.run_dir.clone();
+        let runs = first.parent().unwrap().to_path_buf();
+        let name = first.file_name().unwrap().to_str().unwrap();
+        let second = copy_run(
+            &first,
+            &runs.join(format!("{name}-twin")),
+            &[("run_id", Json::from("0123456789ab"))],
+        );
+        let elsewhere = w.repo.join(".worktrees").join("another worktree");
+        let third = copy_run(
+            &first,
+            &runs.join(format!("{name}-other")),
+            &[
+                ("run_id", Json::from("ba9876543210")),
+                ("workspace", Json::from(path_str(&elsewhere))),
+            ],
+        );
+
+        for run in [&first, &second, &first] {
+            write_record(&admin, run);
+            let r = w.launch_line_in(&[], &ws).ok();
+            let line = one_line(w.launch_line(&os_args![run]));
+            assert_eq!(r.stdout_text(), format!("{line}\n"), "{r}");
+            assert_eq!(r.stderr_text(), format!("{}\n", picked_line(run)), "{r}");
+        }
+
+        // With no record, both are listed, each with its command.
+        fs::remove_file(admin.join(RUN_RECORD)).unwrap();
+        let r = w.launch_line_in(&[], &ws);
+        assert_eq!((r.code, r.stdout_text()), (1, String::new()), "{r}");
+        let listed = lines(&r.stderr_text());
+        assert_eq!(listed.len(), 3, "{r}");
+        assert_eq!(
+            listed[0],
+            format!(
+                "error: 2 runs use the worktree {}; name the one you mean:",
+                realpath(&ws).display()
+            ),
+            "{r}"
+        );
+        for (line, run) in listed[1..].iter().zip([&first, &second]) {
+            let after = format!(" launch-line {}", shlex_quote(path_str(run)));
+            assert!(is_bin_command(line, "", &after), "{line}\n{r}");
+        }
+
+        write_record(&admin, &third);
+        let r = w.launch_line_in(&[], &ws);
+        assert_eq!((r.code, r.stdout_text()), (1, String::new()), "{r}");
+        let mut want = vec![ignored_line(&w.sup.docs.join("runs"))];
+        want.extend(listed);
+        assert_eq!(lines(&r.stderr_text()), want, "{r}");
+        assert!(!r.stderr_text().contains(path_str(&third)), "{r}");
+    }
+
+    /// Rule 5: `<docs_dir>` reached through a symlink, in the configuration or in the record,
+    /// is still the same folder: the record is believed, and the run is named as docs_dir
+    /// names it, never as the record does.
+    #[test]
+    fn test_docs_dir_and_the_record_are_compared_with_symlinks_resolved() {
+        let w = LaunchWorld::new();
+        let ws = w.workspace.clone();
+        let admin = admin_dir(&ws);
+        let name = w.run_dir.file_name().unwrap().to_str().unwrap().to_string();
+        let twin = format!("{name}-twin");
+        let second = copy_run(
+            &w.run_dir,
+            &w.sup.docs.join("runs").join(&twin),
+            &[("run_id", Json::from("0123456789ab"))],
+        );
+        let link = w.tmp.join("docs link");
+        symlink(&w.sup.docs, &link);
+        let through_link = link.join("runs").join(&twin);
+
+        // docs_dir through the symlink, the record by the folder's own path; then the other
+        // way round.
+        for (docs, recorded, want) in [
+            (&link, &second, &through_link),
+            (&w.sup.docs, &through_link, &second),
+        ] {
+            set_docs_dir(&w, docs);
+            write_record(&admin, recorded);
+            let r = w.launch_line_in(&[], &ws);
+            assert_eq!(r.stderr_text(), format!("{}\n", picked_line(want)), "{r}");
+            let line = one_line(w.launch_line(&os_args![want]));
+            assert_eq!(r.stdout_text(), format!("{line}\n"), "{r}");
+        }
+    }
+
+    /// Rule 1: of nested `.worktrees` folders, the outermost decides. A repository a worker
+    /// makes inside the workspace, with a `.worktrees` folder of its own, is not the
+    /// repository.
+    #[test]
+    fn test_a_worktrees_folder_inside_the_workspace_changes_nothing() {
+        let w = LaunchWorld::new();
+        let inner = make_repo_named(&w.workspace, "a", "main");
+        let typed = inner.join(".worktrees").join("b");
+        fs::create_dir_all(&typed).unwrap();
+        let line = one_line(w.launch_line(&os_args![w.run_dir]));
+
+        let log = trace(&w.tmp, "launch-line in a nested worktrees folder");
+        let env = w.env.with("GIT_TRACE2_EVENT", &log);
+        let r = common::cli(&os_args!["launch-line"], &env, &typed);
+        assert_eq!(
+            r.stderr_text(),
+            format!("{}\n", picked_line(&w.run_dir)),
+            "{r}"
+        );
+        assert_eq!(r.stdout_text(), format!("{line}\n"), "{r}");
+        assert_no_git(&log, &r);
+
+        let want = common::cli(&os_args!["status", w.run_dir], &w.env, &w.elsewhere).ok();
+        let r = common::cli(&os_args!["status"], &w.env, &typed).ok();
+        assert_eq!(r.stdout, want.stdout, "{r}");
     }
 }
 

@@ -31,8 +31,7 @@ use crate::error::{Error, Result};
 use crate::git::cards::outside_refs;
 use crate::git::workspace::head;
 use crate::git::{
-    Copy, Git, RepoIdentity, Tree, default_base, objects_changed, prepare_worktree, repo_identity,
-    untracked_files,
+    Copy, Git, RepoIdentity, Tree, default_base, objects_changed, prepare_worktree, untracked_files,
 };
 use crate::pytext::{py_splitlines_bytes, real_path};
 use crate::state::events::RunStarted;
@@ -58,16 +57,17 @@ pub struct StartResult {
     pub note: Option<OsString>,
 }
 
-/// Starts a run for the deck at `deck` in the repository `repo_arg` belongs to, or returns the
-/// unfinished run already started from that deck there (no outcome, or blocked: R25), unless
-/// `new`. Warnings about settings this version does not act on go to stderr.
+/// Starts a run for the deck at `deck` in the repository `repo_arg` belongs to (found as spec
+/// 1.9 says: `runsel::typed_repo`), or returns the unfinished run already started from that
+/// deck there (no outcome, or blocked: R25), unless `new`. Warnings about settings this
+/// version does not act on go to stderr.
 pub fn start(deck: &Path, repo_arg: &Path, new: bool) -> Result<StartResult> {
     let deck_path = real_path(or_dot(deck));
     let raw = std::fs::read(&deck_path).map_err(|e| Error::io(&deck_path, e))?;
     let parsed = parse_deck(&deck_path)?;
     let given = or_dot(repo_arg);
     let given = std::path::absolute(given).map_err(|e| Error::io(given, e))?;
-    let id = repo_identity(&given)?;
+    let id = crate::runsel::typed_repo(&given)?;
     let config = load_config(&id.top)?;
     if hex(&Sha256::digest(&raw)) != parsed.digest {
         return Err(Error::msg(
