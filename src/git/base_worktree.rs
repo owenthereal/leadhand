@@ -18,6 +18,9 @@
 //! review M3). The operator's checkout is never reset: its only writes here are the prune, the
 //! add and the `.worktrees/` exclude (bug class 1).
 //!
+//! An `ORIG_HEAD` in the base worktree that is a symbolic ref, which the reset would write
+//! through, is refused, naming it, before anything there is written (S1-R94).
+//!
 //! The engine records the two events; this module tells it when (`Record`).
 
 use std::collections::HashSet;
@@ -25,7 +28,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use super::cards::{os, text, trim_newlines};
+use super::cards::{os, refuse_symbolic, text, trim_newlines};
 use super::preserve::{hidden_index_entries, lexists, unhide_index_entries};
 use super::tree::creation::Creation;
 use super::workspace::{ensure_excluded, resolves_in_place, worktrees, write_run_record};
@@ -130,6 +133,9 @@ pub fn prepare(b: &BaseWorktree, record: &mut dyn FnMut(Record) -> Result<()>) -
     }
     in_place(b)?;
     let git = Git::in_tree(&Tree::load(b.run_dir, path)?)?;
+    // The reset writes ORIG_HEAD through a symbolic one, which an evidence worker can leave
+    // (S1-R94); the checkout before it writes HEAD itself, never through it.
+    refuse_symbolic(&git, OsStr::new("ORIG_HEAD"))?;
     // Or a skip-worktree edit would survive the reset.
     unhide_index_entries(&git)?;
     git.run(&[
@@ -298,6 +304,68 @@ mod tests {
             std::fs::read_to_string(path.join("README.md")).unwrap(),
             "hello\n"
         );
+    }
+
+    // S1-R94: the evidence reset (`git reset --hard`) writes ORIG_HEAD through a symbolic one,
+    // which an evidence worker, working in the base worktree, can leave in its admin folder.
+    // The reset is refused, naming it, and the operator's branch it names stays.
+    #[test]
+    fn the_evidence_reset_refuses_a_symbolic_orig_head() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let (path, _) = prepared(&f, &repo, false);
+        let path = path.unwrap();
+        let tip = f.git(
+            &repo,
+            &["commit-tree", "-m", "the operator's topic", "HEAD^{tree}"],
+        );
+        f.git(&repo, &["update-ref", "refs/heads/topic", &tip]);
+        let admin = PathBuf::from(f.git(&path, &["rev-parse", "--absolute-git-dir"]));
+        std::fs::write(admin.join("ORIG_HEAD"), "ref: refs/heads/topic\n").unwrap();
+        f.write(&path, &[("README.md", "edited\n")]);
+        let (again, _) = prepared(&f, &repo, false);
+        assert_eq!(f.git(&repo, &["rev-parse", "refs/heads/topic"]), tip);
+        let want = "ORIG_HEAD is a symbolic ref to refs/heads/topic";
+        assert!(
+            again.as_ref().is_err_and(|e| e.message.contains(want)),
+            "{again:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("README.md")).unwrap(),
+            "edited\n"
+        );
+    }
+
+    // Pin (S1-R94): `git checkout --detach` writes HEAD itself, never through it, so an
+    // evidence worker that points the base worktree's HEAD at an operator's branch moves
+    // nothing: the reset detaches it at the base again. (The release's detach of the run
+    // worktree relies on this too.) Git 2.56.1, re-checked under $TMPDIR.
+    #[test]
+    fn the_evidence_reset_detaches_through_no_symbolic_head() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let base = f.git(&repo, &["rev-parse", "HEAD"]);
+        let (path, _) = prepared(&f, &repo, false);
+        let path = path.unwrap();
+        let tip = f.git(
+            &repo,
+            &["commit-tree", "-m", "the operator's topic", "HEAD^{tree}"],
+        );
+        f.git(&repo, &["update-ref", "refs/heads/topic", &tip]);
+        f.git(&path, &["symbolic-ref", "HEAD", "refs/heads/topic"]);
+        let (again, _) = prepared(&f, &repo, false);
+        assert_eq!(again.unwrap(), path);
+        assert_eq!(f.git(&repo, &["rev-parse", "refs/heads/topic"]), tip);
+        assert_eq!(f.git(&path, &["rev-parse", "HEAD"]), base);
+        assert!(!holds_symbolic_head(&f, &path));
+    }
+
+    /// Whether the worktree at `path` has a symbolic HEAD.
+    fn holds_symbolic_head(f: &Fixture, path: &Path) -> bool {
+        let admin = PathBuf::from(f.git(path, &["rev-parse", "--absolute-git-dir"]));
+        std::fs::read_to_string(admin.join("HEAD"))
+            .unwrap()
+            .starts_with("ref:")
     }
 
     #[test]

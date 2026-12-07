@@ -9,7 +9,8 @@
 //! - the index flags that hide an edit (assume-unchanged, skip-worktree), cleared, and a sparse
 //!   checkout a worker turned on there, turned off again (R64);
 //! - the ref a violation or a leftover is kept on (`refs/leadhand/<run id>/…`) and its siblings
-//!   `<ref>-branch` and `<ref>-autostash`; never `refs/stash`;
+//!   `<ref>-branch` and `<ref>-autostash`; never `refs/stash`, and never through a symbolic
+//!   ref (S1-R94);
 //! - a scratch index beside the worktree's own, removed again;
 //! - restoring: the worktree's checkout, index and tracked files, a Git operation in progress
 //!   cleared, and the untracked files a leftover kept, removed.
@@ -23,8 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::cards::{
-    NO_SIGN, branch_ref, check_branch_name, checked_out_branch, git_path, is_ancestor, os,
-    rebase_in_progress, text, trim_newlines, yes_or_no,
+    NO_SIGN, branch_ref, check_branch_name, checked_out_branch, direct_value, git_path,
+    is_ancestor, os, rebase_in_progress, refuse_symbolic, text, trim_newlines, yes_or_no,
 };
 use super::stage::pathspecs;
 use super::workspace::{head, ref_exists};
@@ -235,7 +236,9 @@ pub fn checkout_top(git: &Git, path: &Path) -> PathBuf {
 /// for those named in `untracked` (named from the checkout's top; a nested repository's
 /// folder, and anything outside a workspace that is a subdirectory of its checkout, is
 /// skipped): they are kept in the saved commit, a child of the saved state whose tree adds
-/// them, and removed from the worktree.
+/// them, and removed from the worktree. Before anything is written, a symbolic ref among the
+/// ref, its siblings, `expected_branch`, `MERGE_AUTOSTASH` and `ORIG_HEAD` is refused, naming
+/// it (S1-R94).
 pub fn preserve_and_restore(
     git: &Git,
     ref_name: &PyStr,
@@ -261,6 +264,25 @@ pub fn preserve_and_restore(
         return Err(refused());
     }
     check_branch_name(git, expected_branch)?;
+    // Nothing is written or deleted through a symbolic ref (S1-R94): the refs this writes or
+    // deletes, the branch the checkout makes, and the worktree's own `MERGE_AUTOSTASH` and
+    // `ORIG_HEAD` (which the reset writes through a symbolic one) are refused first, naming
+    // the one that is.
+    let expected_ref = branch_ref(expected_branch)?;
+    let (branch_sibling, autostash_sibling) = (
+        sibling(ref_name, "-branch")?,
+        sibling(ref_name, "-autostash")?,
+    );
+    for name in [
+        ref_os.as_os_str(),
+        &branch_sibling,
+        &autostash_sibling,
+        &expected_ref,
+        os("MERGE_AUTOSTASH"),
+        os("ORIG_HEAD"),
+    ] {
+        refuse_symbolic(git, name)?;
+    }
     let mut stash: Vec<&OsStr> = NO_SIGN.iter().map(|a| os(a)).collect();
     stash.extend([
         os("stash"),
@@ -293,14 +315,16 @@ pub fn preserve_and_restore(
         let top_git = git.in_dir(&top)?;
         saved = snapshot_untracked(&top_git, &saved, &files)?;
     }
+    let held = direct_value(git, &ref_os)?.unwrap_or_default();
     git.run(&[
         os("update-ref"),
         os("-m"),
         os("leadhand: preserve workspace"),
+        os("--no-deref"),
         &ref_os,
         os(&saved),
+        os(&held),
     ])?;
-    let expected_ref = branch_ref(expected_branch)?;
     let mut moved_tip = None;
     if ref_exists(git, &expected_ref)? {
         let tip = head(git, &expected_ref)?;
@@ -312,7 +336,7 @@ pub fn preserve_and_restore(
     }
     set_sibling(
         git,
-        &sibling(ref_name, "-branch")?,
+        &branch_sibling,
         moved_tip.as_deref(),
         "leadhand: preserve moved branch",
     )?;
@@ -321,7 +345,7 @@ pub fn preserve_and_restore(
     let autostash = take_autostash(git)?;
     set_sibling(
         git,
-        &sibling(ref_name, "-autostash")?,
+        &autostash_sibling,
         autostash.as_deref(),
         "leadhand: preserve autostash",
     )?;
@@ -350,22 +374,42 @@ fn sibling(ref_name: &PyStr, suffix: &str) -> Result<OsString> {
 }
 
 /// Points `name` at `sha`, or deletes it when `None`, so a sibling set by an earlier call never
-/// lingers beside a later violation (`gitops._set_sibling`).
+/// lingers beside a later violation (`gitops._set_sibling`). `name` is not a symbolic ref
+/// (`preserve_and_restore` refused one): it is written as it is (`--no-deref`), and only while
+/// it holds what was read (S1-R94).
 fn set_sibling(git: &Git, name: &OsStr, sha: Option<&str>, message: &str) -> Result<()> {
-    match sha {
-        Some(sha) => {
-            git.run(&[os("update-ref"), os("-m"), os(message), name, os(sha)])?;
+    let held = direct_value(git, name)?;
+    match (sha, held) {
+        (Some(sha), held) => {
+            let held = held.unwrap_or_default();
+            git.run(&[
+                os("update-ref"),
+                os("-m"),
+                os(message),
+                os("--no-deref"),
+                name,
+                os(sha),
+                os(&held),
+            ])?;
         }
-        None if ref_exists(git, name)? => {
-            git.run(&[os("update-ref"), os("-d"), name])?;
+        (None, Some(held)) => {
+            git.run(&[
+                os("update-ref"),
+                os("--no-deref"),
+                os("-d"),
+                name,
+                os(&held),
+            ])?;
         }
-        None => {}
+        (None, None) => {}
     }
     Ok(())
 }
 
 /// Detaches the autostash of a conflicted merge or rebase and returns its commit
 /// (`gitops._take_autostash`). Only one is expected; any further one is left for Git to stash.
+/// `MERGE_AUTOSTASH` is not a symbolic ref (`preserve_and_restore` refused one): it is deleted
+/// as it is (`--no-deref`), and only while it holds the commit read (S1-R94).
 fn take_autostash(git: &Git) -> Result<Option<String>> {
     let out = git.output(&[
         os("rev-parse"),
@@ -375,7 +419,13 @@ fn take_autostash(git: &Git) -> Result<Option<String>> {
     ])?;
     let sha = out.stdout.trim_ascii();
     if out.status.code() == Some(0) && !sha.is_empty() {
-        git.run(&[os("update-ref"), os("-d"), os("MERGE_AUTOSTASH")])?;
+        git.run(&[
+            os("update-ref"),
+            os("--no-deref"),
+            os("-d"),
+            os("MERGE_AUTOSTASH"),
+            OsStr::from_bytes(sha),
+        ])?;
         return Ok(Some(String::from_utf8_lossy(sha).into_owned()));
     }
     for state in ["rebase-merge", "rebase-apply"] {
@@ -1004,5 +1054,156 @@ mod tests {
             "refs/heads/leadhand/r\u{e9}--card-1".as_bytes()
         );
         assert_eq!(head(&git, &card_ref).unwrap(), h);
+    }
+
+    // S1-R94: every ref `preserve_and_restore` writes or deletes, by a name a worker can
+    // predict or write first, is checked before anything is written; a symbolic one is refused,
+    // naming it, and the operator's branch `topic` it names is never moved or deleted.
+
+    const TOPIC: &str = "refs/heads/topic";
+
+    /// What `name` holds, read without following it: `ref:<target>`, its object, or `None`.
+    fn held(git: &Git, name: &str) -> Option<String> {
+        if let Some(target) = crate::git::cards::symbolic(git, os(name)).unwrap() {
+            return Some(format!("ref:{target}"));
+        }
+        let out = git
+            .run(&[
+                os("for-each-ref"),
+                os("--format=%(refname) %(objectname)"),
+                os(name),
+            ])
+            .unwrap();
+        let prefix = format!("{name} ");
+        String::from_utf8_lossy(&out)
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()).map(str::to_string))
+    }
+
+    /// The worktree's own `name` (`ORIG_HEAD`, `MERGE_AUTOSTASH`, …) written as a symbolic ref
+    /// to `topic`, as a worker can write it in the worktree's admin folder.
+    fn plant(f: &Fixture, ws: &Path, name: &str) {
+        let admin = PathBuf::from(f.git(ws, &["rev-parse", "--absolute-git-dir"]));
+        std::fs::write(admin.join(name), format!("ref: {TOPIC}\n")).unwrap();
+    }
+
+    /// Card 1 with an edit left in its workspace, and the operator's `topic` at a commit of its
+    /// own: the workspace, Git there, the card branch, its tip and `topic`'s commit.
+    fn dirty_card(f: &Fixture) -> (PathBuf, Git, PyStr, String, String) {
+        let (_, ws, _) = workspace(f);
+        let (branch, _, h) = card(f, &ws, 1, &[("f.txt", "orig\n")]);
+        let tip = f.git(
+            &ws,
+            &["commit-tree", "-m", "the operator's topic", "HEAD^{tree}"],
+        );
+        f.git(&ws, &["update-ref", TOPIC, &tip]);
+        f.write(&ws, &[("f.txt", "edited\n")]);
+        let git = git_at(&ws).unwrap();
+        (ws, git, branch, h, tip)
+    }
+
+    /// `r` is a refusal naming `name` as a symbolic ref to `topic`, and nothing was restored:
+    /// the edit is still in the workspace.
+    #[track_caller]
+    fn assert_refused(r: Result<String>, name: &str, ws: &Path) {
+        let want = format!("{name} is a symbolic ref to {TOPIC}");
+        assert!(
+            r.as_ref().is_err_and(|e| e.message.contains(&want)),
+            "{want}: {r:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("f.txt")).unwrap(),
+            "edited\n"
+        );
+    }
+
+    #[test]
+    fn preserve_refuses_a_symbolic_saved_ref() {
+        let f = Fixture::new();
+        let (ws, git, branch, h, tip) = dirty_card(&f);
+        f.git(&ws, &["symbolic-ref", SAVED, TOPIC]);
+        let r = preserve_and_restore(&git, &SAVED.into(), &h, &branch, &[]);
+        assert_eq!(held(&git, TOPIC), Some(tip));
+        assert_refused(r, SAVED, &ws);
+    }
+
+    #[test]
+    fn preserve_refuses_a_symbolic_sibling() {
+        for suffix in ["-branch", "-autostash"] {
+            let f = Fixture::new();
+            let (ws, git, branch, h, tip) = dirty_card(&f);
+            let sibling = format!("{SAVED}{suffix}");
+            f.git(&ws, &["symbolic-ref", &sibling, TOPIC]);
+            let r = preserve_and_restore(&git, &SAVED.into(), &h, &branch, &[]);
+            assert_eq!(held(&git, TOPIC), Some(tip), "{suffix}");
+            assert_refused(r, &sibling, &ws);
+            assert_eq!(held(&git, SAVED), None, "{suffix}");
+        }
+    }
+
+    #[test]
+    fn preserve_refuses_a_symbolic_merge_autostash() {
+        let f = Fixture::new();
+        let (ws, git, branch, h, tip) = dirty_card(&f);
+        plant(&f, &ws, "MERGE_AUTOSTASH");
+        let r = preserve_and_restore(&git, &SAVED.into(), &h, &branch, &[]);
+        assert_eq!(held(&git, TOPIC), Some(tip));
+        assert_refused(r, "MERGE_AUTOSTASH", &ws);
+        assert_eq!(held(&git, SAVED), None);
+    }
+
+    #[test]
+    fn preserve_refuses_a_symbolic_orig_head() {
+        let f = Fixture::new();
+        let (ws, git, branch, h, tip) = dirty_card(&f);
+        plant(&f, &ws, "ORIG_HEAD");
+        let r = preserve_and_restore(&git, &SAVED.into(), &h, &branch, &[]);
+        assert_eq!(held(&git, TOPIC), Some(tip));
+        assert_refused(r, "ORIG_HEAD", &ws);
+        assert_eq!(held(&git, SAVED), None);
+    }
+
+    #[test]
+    fn preserve_refuses_a_symbolic_expected_branch() {
+        let f = Fixture::new();
+        let (ws, git, branch, h, tip) = dirty_card(&f);
+        let card_ref = format!("refs/heads/{}", branch.lossy());
+        f.git(&ws, &["symbolic-ref", &card_ref, TOPIC]);
+        let r = preserve_and_restore(&git, &SAVED.into(), &h, &branch, &[]);
+        assert_eq!(held(&git, TOPIC), Some(tip));
+        assert_refused(r, &card_ref, &ws);
+        assert_eq!(held(&git, SAVED), None);
+    }
+
+    // Pin (S1-R94): clearing a rebase in progress (`rebase --quit`) and the reset after it delete
+    // AUTO_MERGE, REBASE_HEAD, CHERRY_PICK_HEAD and REVERT_HEAD themselves, never through a
+    // symbolic one, so `preserve_and_restore` checks only the refs it names. Git 2.56.1,
+    // re-checked under $TMPDIR.
+    #[test]
+    fn preserve_deletes_no_other_pseudoref_through_a_symbolic_one() {
+        let f = Fixture::new();
+        let (repo, ws, _) = workspace(&f);
+        side_branch(&f, &repo, "side", &[&[("README.md", "side\n")]]);
+        let (branch, _, h) = card(&f, &ws, 1, &[("README.md", "card\n")]);
+        let tip = f.git(
+            &ws,
+            &["commit-tree", "-m", "the operator's topic", "HEAD^{tree}"],
+        );
+        f.git(&ws, &["update-ref", TOPIC, &tip]);
+        worker_git(&f, &ws, &["rebase", "side"]);
+        let git = git_at(&ws).unwrap();
+        assert!(rebase_in_progress(&git).unwrap());
+        for name in [
+            "AUTO_MERGE",
+            "REBASE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+        ] {
+            plant(&f, &ws, name);
+        }
+        preserve_and_restore(&git, &SAVED.into(), &h, &branch, &[]).unwrap();
+        assert_eq!(held(&git, TOPIC), Some(tip));
+        assert!(!rebase_in_progress(&git).unwrap());
+        assert_eq!(detect_violation(&git, &h, &branch).unwrap(), None);
     }
 }

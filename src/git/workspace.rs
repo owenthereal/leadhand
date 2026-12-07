@@ -9,6 +9,10 @@
 //! `<common dir>/info/exclude`; the run record in that worktree's admin folder; and what a
 //! fetch of `origin` updates. Nothing is checked out, reset, cleaned, stashed or staged in the
 //! operator's working tree.
+//!
+//! The run branch is made with `--no-deref`, and a run branch that is a symbolic ref, dangling
+//! or not, is refused, naming it, before anything is written: it is never made, written or
+//! checked out through one (S1-R94).
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -18,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::value::RawValue;
 
+use super::cards::refuse_symbolic;
 use super::preserve::lexists;
 use super::tree::creation::Creation;
 use super::{FETCH_TIMEOUT, Git, RepoIdentity, Tree};
@@ -284,15 +289,20 @@ pub fn prepare_worktree(
         )));
     }
     let branch_ref = format!("refs/heads/{run_branch}");
+    // Before anything is written, and before the existence check, which a dangling one passes
+    // as no branch: the branch is made, and checked out, never through a symbolic ref (S1-R94).
+    refuse_symbolic(&git, OsStr::new(&branch_ref))?;
     ensure_excluded(&id.common_dir, ".worktrees/")?;
     ensure_excluded(&id.common_dir, ".leadhand/")?;
     if !ref_exists(&git, OsStr::new(&branch_ref))? {
-        // Empty old value: create only, never overwrite a branch made meanwhile.
+        // Empty old value: create only, never overwrite a branch made meanwhile, nor write
+        // through a symbolic one.
         let sha = head(&git, OsStr::new(base_sha))?;
         git.run(&args(&[
             "update-ref",
             "-m",
             "leadhand: create run branch",
+            "--no-deref",
             &branch_ref,
             &sha,
             "",
@@ -939,6 +949,70 @@ mod tests {
             "{e}"
         );
         assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+    }
+
+    // S1-R94: a run branch that is a symbolic ref, dangling or not, is never made or checked
+    // out: making it would make the branch a dangling one names, and every later write through
+    // the worktree's HEAD would reach the branch a resolvable one names. It is refused, naming
+    // it, with no branch, worktree or exclude made.
+    #[test]
+    fn prepare_worktree_refuses_a_symbolic_run_branch() {
+        for (target, exists) in [("refs/heads/not-yet", false), ("refs/heads/topic", true)] {
+            let f = Fixture::new();
+            let repo = f.make_repo("my repo");
+            let base = f.git(&repo, &["rev-parse", "HEAD"]);
+            if exists {
+                f.git(&repo, &["update-ref", target, &base]);
+            }
+            let run_ref = format!("refs/heads/{RUN}");
+            f.git(&repo, &["symbolic-ref", &run_ref, target]);
+            let id = repo_identity(&repo).unwrap();
+            let run_dir = f.root().join("run dir");
+            crate::git::fixture::record_tree(&run_dir, &repo).unwrap();
+            let exclude = std::fs::read(id.common_dir.join("info/exclude")).ok();
+            let made = prepare_worktree(&id, RUN, &base, "slug", &run_dir);
+            assert_eq!(ref_exists(&f, &repo, target), exists, "{target}");
+            let want = format!("{run_ref} is a symbolic ref to {target}");
+            assert!(
+                made.as_ref().is_err_and(|e| e.message.contains(&want)),
+                "{want}: {made:?}"
+            );
+            assert!(!repo.join(".worktrees").exists(), "{target}");
+            assert_eq!(
+                std::fs::read(id.common_dir.join("info/exclude")).ok(),
+                exclude
+            );
+            assert_eq!(
+                f.git(&repo, &["symbolic-ref", "--no-recurse", &run_ref]),
+                target
+            );
+        }
+    }
+
+    // Pin (S1-R94): `git fetch` writes through no remote-tracking ref that is a symbolic ref: a
+    // resolvable one's branch is not moved and a dangling one's is not made, so `default_base`'s
+    // fetch of `origin` needs no check of its own. Git 2.56.1, re-checked under $TMPDIR.
+    #[test]
+    fn default_base_fetches_through_no_symbolic_remote_tracking_ref() {
+        let f = Fixture::new();
+        let repo = repo_on(&f, "my repo", "develop");
+        let origin = make_origin(&f, &repo);
+        let first = f.git(&repo, &["rev-parse", "HEAD"]);
+        f.git(&repo, &["update-ref", "refs/heads/topic", &first]);
+        f.commit(&repo, &[("up.txt", "1\n")], "upstream work");
+        update_origin(&f, &origin, &repo, "develop");
+        f.git(&repo, &["branch", "side"]);
+        update_origin(&f, &origin, &repo, "side");
+        for (name, target) in [
+            ("refs/remotes/origin/develop", "refs/heads/topic"),
+            ("refs/remotes/origin/side", "refs/heads/not-yet"),
+        ] {
+            f.git(&repo, &["update-ref", "-d", name]);
+            f.git(&repo, &["symbolic-ref", name, target]);
+        }
+        default_base(&crate::git::fixture::git_at(&repo).unwrap()).unwrap();
+        assert_eq!(f.git(&repo, &["rev-parse", "refs/heads/topic"]), first);
+        assert!(!ref_exists(&f, &repo, "refs/heads/not-yet"));
     }
 
     #[test]
