@@ -1314,6 +1314,7 @@ mod tests {
         std::fs::write(admin.join(name), format!("ref: {target}\n")).unwrap();
     }
 
+    // Pin (S1-R94): green when written; a temporary mutant of the helper fails it (fix round 1).
     // S1-R94, moved from the violation path unchanged: a keep ref is made only where no ref is;
     // on a retry one direct and holding the value is left; a symbolic one, dangling or not, or
     // one holding another commit, is refused, naming it, and nothing is written.
@@ -1344,6 +1345,7 @@ mod tests {
         assert_eq!(held(&git, NOT_YET), None);
     }
 
+    // Pin (S1-R94): green when written; a temporary mutant of the helper fails it (fix round 1).
     // S1-R94: a symbolic ref, dangling or not, is refused, naming it and the ref it names, and
     // a worktree's own one names the worktree too; a direct ref or none passes. `direct_value`
     // reads exactly the name given, never a ref under it as a folder.
