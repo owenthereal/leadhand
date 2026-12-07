@@ -41,8 +41,9 @@ use std::time::{Duration, SystemTime};
 
 use common::dispatch_world::{Req, WAIT, World, alive, at, os_refs, wait_for_with};
 use common::engine::{
-    CODEX_CARD, NOTE, base_wt, codex_world, drive_until_refused, files, gate_names, gated, marker,
-    parked_world, tampering, unpark, write_script,
+    CODEX_CARD, NOTE, assert_result_selection_refused, base_wt, codex_world, drive_until_refused,
+    drive_until_result_refused, files, gate_names, gated, marker, parked_world, tampering, unpark,
+    write_script,
 };
 use common::git::{commit, make_repo, make_repo_named, run_git, write};
 use common::json::{self, Json};
@@ -2437,7 +2438,8 @@ mod m3_symlinked_base_worktree {
     fn test_evidence_reset_refuses_a_symlinked_worktrees_folder() {
         // While the final reviewer runs, <repo>/.worktrees is moved aside and replaced by a
         // symlink to a decoy folder, where the run's worktree is a symlink to its real place
-        // and the base worktree's own name a symlink to the other worktree.
+        // and the base worktree's own name a symlink to the other worktree. Recording the
+        // review's result is refused by the Git selection check, before the evidence reset.
         let mut w = gated(&[card(1)]);
         w.start();
         let (other, other_head) = other_worktree(&w);
@@ -2457,12 +2459,17 @@ mod m3_symlinked_base_worktree {
             symlink(&decoy, &repo.join(".worktrees"));
         };
         w.script(None, "final_review", [tampering(swap)]);
-        let r = drive_until_refused(&mut w);
+        let r = drive_until_result_refused(&mut w);
         assert_eq!(r.code, 1, "{r}");
         assert!(r.stderr_text().starts_with("error: "), "{r}");
-        assert!(r.stderr_text().contains("symlink"));
+        assert_result_selection_refused(&w, &r, "run-final_review-1");
         assert_other_untouched!(other, other_head);
         assert!(!gate_names(&w).iter().any(|g| g == "evidence"));
+        assert!(
+            !w.events("dispatch_requested")
+                .iter()
+                .any(|e| e["dispatch_kind"] == "evidence")
+        );
     }
 
     #[test]

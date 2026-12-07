@@ -41,9 +41,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use common::engine::{
-    CODEX_CARD, RUN, base_wt, codex_world, drive_to_run, drive_until_refused, files, gate_names,
-    gated, gated_with, last, marker, path_before, relaunch_env, run_id, seq, tampering,
-    to_last_step, with_status, with_verdict, write_script,
+    CODEX_CARD, RUN, assert_result_selection_refused, base_wt, codex_world, drive_to_run,
+    drive_until_refused, drive_until_result_refused, files, gate_names, gated, gated_with, last,
+    marker, path_before, relaunch_env, run_id, seq, tampering, to_last_step, with_status,
+    with_verdict, write_script,
 };
 use common::git::{self, commit, run_git, run_git_unchecked};
 use common::json::Json;
@@ -1924,8 +1925,9 @@ mod base_worktree_ownership {
     #[test]
     fn test_a_foreign_worktree_replacing_the_runs_base_worktree_is_refused() {
         // While the first evidence worker runs, the run's base worktree is removed and an
-        // unrelated one added at its path; the worker ends without a report, so the evidence
-        // gate is requested again.
+        // unrelated one added at its path; the worker ends without a report. Recording its
+        // result is refused by the Git selection check, so the evidence gate is not requested
+        // again.
         let replace = |world: &FakeSupervisor, _ws: &Path, _a: &Json| {
             let path = base_wt(world);
             assert_eq!(
@@ -1946,7 +1948,10 @@ mod base_worktree_ownership {
             }],
         );
         let path = base_wt(&w);
-        assert_refused!(drive_until_refused(&mut w), path);
+        let r = drive_until_result_refused(&mut w);
+        assert_result_selection_refused(&w, &r, "run-evidence-1");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(r.stderr_text().contains(&*name), "{r}");
         assert_eq!(run_ids_with(&w, "evidence"), ["run-evidence-1"]);
         assert_untouched!(path);
     }
