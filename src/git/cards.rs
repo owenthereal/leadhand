@@ -485,6 +485,13 @@ pub fn symbolic(git: &Git, name: &OsStr) -> Result<Option<String>> {
 /// it and the ref it names (and, for a worktree's own ref such as `ORIG_HEAD`, the worktree);
 /// nothing is changed.
 pub fn refuse_symbolic(git: &Git, name: &OsStr) -> Result<()> {
+    refuse_symbolic_at(git, name, None)
+}
+
+/// `refuse_symbolic`, for a branch the run recorded a tip for (S1-R99): with `tip`, the error
+/// says to make it a branch again at that tip, with the command that does, rather than to
+/// remove it, which would leave a worktree that has it checked out on no branch.
+pub fn refuse_symbolic_at(git: &Git, name: &OsStr, tip: Option<&str>) -> Result<()> {
     let Some(target) = symbolic(git, name)? else {
         return Ok(());
     };
@@ -493,10 +500,17 @@ pub fn refuse_symbolic(git: &Git, name: &OsStr) -> Result<()> {
     } else {
         format!(" in the worktree {}", git.cwd().display())
     };
+    let shown = text(name.as_bytes()).shown();
+    let advice = match tip {
+        Some(tip) => format!(
+            "make it a branch again by hand at the tip the run recorded for it (git update-ref \
+             --no-deref {shown} {tip})"
+        ),
+        None => "remove it by hand".to_string(),
+    };
     Err(Error::msg(format!(
-        "{} is a symbolic ref to {target}{place}; leadhand writes and deletes no ref through \
-         one: remove it by hand",
-        text(name.as_bytes()).shown()
+        "{shown} is a symbolic ref to {target}{place}; leadhand writes and deletes no ref through \
+         one: {advice}"
     )))
 }
 

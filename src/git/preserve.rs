@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::cards::{
     NO_SIGN, branch_ref, check_branch_name, checked_out_branch, direct_value, git_path,
-    is_ancestor, os, rebase_in_progress, refuse_symbolic, text, trim_newlines, yes_or_no,
+    is_ancestor, os, rebase_in_progress, refuse_symbolic_at, text, trim_newlines, yes_or_no,
 };
 use super::stage::pathspecs;
 use super::workspace::{head, ref_exists};
@@ -267,21 +267,22 @@ pub fn preserve_and_restore(
     // Nothing is written or deleted through a symbolic ref (S1-R94): the refs this writes or
     // deletes, the branch the checkout makes, and the worktree's own `MERGE_AUTOSTASH` and
     // `ORIG_HEAD` (which the reset writes through a symbolic one) are refused first, naming
-    // the one that is.
+    // the one that is; the branch with the command that makes it a branch again at
+    // `expected_head`, the tip the workspace is put back at (S1-R99).
     let expected_ref = branch_ref(expected_branch)?;
     let (branch_sibling, autostash_sibling) = (
         sibling(ref_name, "-branch")?,
         sibling(ref_name, "-autostash")?,
     );
-    for name in [
-        ref_os.as_os_str(),
-        &branch_sibling,
-        &autostash_sibling,
-        &expected_ref,
-        os("MERGE_AUTOSTASH"),
-        os("ORIG_HEAD"),
+    for (name, tip) in [
+        (ref_os.as_os_str(), None),
+        (branch_sibling.as_os_str(), None),
+        (autostash_sibling.as_os_str(), None),
+        (expected_ref.as_os_str(), Some(expected_head)),
+        (os("MERGE_AUTOSTASH"), None),
+        (os("ORIG_HEAD"), None),
     ] {
-        refuse_symbolic(git, name)?;
+        refuse_symbolic_at(git, name, tip)?;
     }
     let mut stash: Vec<&OsStr> = NO_SIGN.iter().map(|a| os(a)).collect();
     stash.extend([
