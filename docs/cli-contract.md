@@ -311,8 +311,13 @@ untracked-file baseline and the single `run_started` event.
 
 Run-owned Git commands use the registered checkout, admin and common directories. A changed
 selection is an error even when the alternate repository contains a branch of the same name.
-The registered paths and identity checks apply to ordinary attended runs. Guarded dispatch
-is unavailable until the runtime can verify the lifetime of the write boundary.
+An entry's recorded identity is its device and inode, whether it is a folder, and a file's
+contents, so a remount that changes the device number refuses the run too. Before each of
+these Git calls, every entry in `<git common dir>/worktrees` is checked as well: an
+inconsistent one refuses every run of the repository, naming its path
+(`docs/compatibility.md`, "Git checks in an attended run"). The registered paths and
+identity checks apply to ordinary attended runs. Guarded dispatch is unavailable until the
+runtime can verify the lifetime of the write boundary.
 
 A `run.json` with no `git_common` belongs to a run that a leadhand before 0.3.0 started. It
 records no Git paths, so nothing vouches for the ones its worktree names. `run`, `launch-line`
@@ -408,18 +413,23 @@ run ends again (a resumed blocked run):
   - `start` makes it with the base, before the run's worktree. It holds the base alone when a
     remote-tracking ref of `origin` already contains the base; otherwise it also holds the
     base's ancestors those refs lack. No network call decides this.
-  - Objects enter it only by `git fetch` from the common folder, named by its path. A fetch
-    re-hashes every object it receives. The copy has no alternates and no hard links into the
-    shared store, and replacement refs reach it from neither side. Every Git call on the copy
-    sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one lends it nothing.
+  - Objects enter it only by `git fetch`, which names the common folder by its path. A fetch
+    re-hashes every object it receives, so each is checked against its ID whatever its source.
+    The fetch reads the copy's own `config`, as every Git call on the copy does
+    (`docs/compatibility.md`, M2 under the known limits). The copy has no alternates and no
+    hard links into the shared store, and replacement refs reach it from neither side. Every
+    Git call on the copy sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one
+    lends it nothing.
   - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
     taken with every commit from the base to it.
   - A commit that can't be fetched whole fails with `the repository's objects no longer match
     their IDs`. A run whose copy is needed and missing fails with `leadhand's copy of this
     run's commits is missing: <path>`.
   - The wrap-up removes it after `report_written` once the run has ended `complete`, `failed`
-    or cancelled; a blocked run keeps it. A run started before leadhand kept copies has none,
-    and nothing is removed.
+    or cancelled; a blocked run keeps it, and so does a run that ends `incomplete` without
+    being cancelled. A run started before leadhand kept copies has none, and nothing is
+    removed. Once a run has ended other than blocked, deleting the copy by hand is safe: a
+    wrap-up that finds no copy removes nothing and says nothing.
 - **Refs under `refs/leadhand/<run id>/`:**
 
   | Ref | What it holds |
@@ -575,6 +585,9 @@ A testing build exits 97 at a crash point when `LEADHAND_CRASH_AT` names it:
 | `after_cancel_request` | a runner asked to stop, its stop not yet confirmed |
 | `before_gate_record` | before a gate's result is recorded |
 | `after_base_worktree_add` | the evidence base worktree, after its `git worktree add`, before its registration |
+| `before_copy_publish` | `start`, the run's copy built in `<run id>.creating`, before the rename that publishes it |
+| `after_copy_create` | `start`, after the run's copy is made, before the run's worktree |
+| `after_run_worktree_add` | `start`, the run's worktree, after its `git worktree add`, before its registration |
 
 The contract tests' harness (`tests/common`) adds two of its own, `before_commit` and `after_commit`, in the
 fake workers. They follow the same protocol.

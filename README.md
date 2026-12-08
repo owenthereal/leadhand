@@ -6,7 +6,7 @@ Give leadhand an approved plan. It carries the work through implementation and r
 
 In v1 the run's supervisor is a Claude Code session. Workers can run on Claude or Codex. The plugin installs in both Claude Code and Codex so a deck can be prepared in either, but starting a run needs Claude Code.
 
-The CLI is a single binary, for macOS (Apple silicon) and Linux (x86_64 and arm64; not yet observed in a live run, see `docs/compatibility.md`). Besides Claude Code (and Codex, for Codex workers), it needs only Git: no Python or other runtime.
+The CLI is a single binary, for macOS (Apple silicon) and Linux (x86_64 and arm64; not yet observed in a live run, see `docs/compatibility.md`). Besides Claude Code (and Codex, for Codex workers), it needs only Git, 2.46 or later (below 2.39 no run starts; `docs/compatibility.md` says what needs which): no Python or other runtime.
 
 ## Install
 

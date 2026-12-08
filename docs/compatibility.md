@@ -415,18 +415,88 @@ are not blocked:
   the Codex worker unchanged.
 - A push to a local path needs no credentials and still works.
 
-## Registered Git worktrees
+## Git checks in an attended run (0.3.0)
 
-An attended run can continue across CLI invocations in its registered checkout. Leadhand
-records the main Git directory and each linked worktree's admin directory at setup. If the
-checkout's Git entry or either of its admin pointers changes, commands acting on the run
-refuse the checkout. Use `start --new` to keep the affected checkout and start a fresh run
-if a registered Git entry was lost or an older run lacks its Git registration.
+What 0.3.0 checks of the repository for an ordinary attended run. `docs/cli-contract.md`
+gives the exact files, errors and events.
 
-Leadhand's own Git calls ignore replacement refs (`refs/replace/`). Codex and its tool shells
-get `GIT_NO_REPLACE_OBJECTS=1` too, so a Codex worker's Git commands ignore them unless the
-worker unsets it. `start` records the replacement refs present at that time in `run.json`
-(`replace_refs`).
+- **Git version.** Leadhand needs Git 2.39 or later: it reads a branch with
+  `symbolic-ref --no-recurse` before it makes, cuts, fast-forwards, rebases or restores it.
+  Below 2.39, `start` stops with Git's error for the unknown option when it makes the run's
+  worktree. Removing a symbolic ref a worker left (`update-ref --stdin` with `symref-delete`)
+  needs Git 2.46; from 2.39 to 2.45 only that step fails, stopping with Git's error. (Both
+  versions are from Git's release notes.)
+- **Registered worktrees.** An attended run can continue across CLI invocations in its
+  registered checkout. Leadhand records the main Git directory and each linked worktree's
+  admin directory at setup. If the checkout's Git entry or either of its admin pointers
+  changes, commands acting on the run refuse the checkout. Use `start --new` to keep the
+  affected checkout and start a fresh run if a registered Git entry was lost or an older run
+  lacks its Git registration.
+- **A remount ends a run.** The identity recorded for each of those entries includes its
+  device number. Remounting the volume the repository is on, or a reboot that numbers it
+  again (removable, network or btrfs volumes, some Linux setups), makes every later command
+  that acts on the run refuse it with `registered filesystem identity changed`;
+  `start --new` starts a fresh run.
+- **The rest of the repository.** Before each Git call in a registered checkout, leadhand
+  checks every linked worktree of the repository too. Each of these refuses every run of the
+  repository, and `start --new` as well, naming the path, until it is fixed or removed: a
+  linked worktree that isn't the run's whose `.git` file or admin pointers disagree; an entry
+  in `.git/worktrees` that isn't a folder (a Finder `.DS_Store`, say); a linked admin folder
+  whose `gitdir` doesn't name a `.git` entry, or has no trailing newline; and a main `.git`
+  that is a symlink. A linked worktree whose checkout is gone is fine.
+- **Per-worktree config.** `check`, `start` and every launch refuse a repository with
+  `extensions.worktreeConfig` set. The fix `check` and `start` print,
+  `git -C <repo> config --unset extensions.worktreeConfig`, turns per-worktree config off for
+  every worktree of the repository, the operator's other worktrees included.
+- **The run's copy of its commits.** `start` makes a bare repository of the run's own
+  at `<git common dir>/leadhand/<run id>`, holding the base, and takes each commit the run
+  reads into it by the ID the run recorded. Every diff, merge base and ancestry leadhand reads
+  for reviews, gates and integration comes from it, not from the shared repository's refs. A
+  run whose copy is missing when a step needs it ends `failed`, naming the missing copy. The
+  copy is removed when the run ends complete, failed or cancelled. A blocked run keeps it to
+  resume with, and so does a run that ends incomplete without being cancelled. Once a run has
+  ended other than blocked, deleting `<git common dir>/leadhand/<run id>` by hand is safe.
+- **Replacement refs.** Leadhand's own Git calls ignore replacement refs (`refs/replace/`).
+  Codex and its tool shells get `GIT_NO_REPLACE_OBJECTS=1` too, so a Codex worker's Git
+  commands ignore them unless the worker unsets it. `start` records the replacement refs
+  present at that time in `run.json` (`replace_refs`). A replacement ref a worker adds, or
+  points at another object, is found when its dispatch hands back: it is removed or put back
+  to what `start` recorded, the object it named is kept on a ref of the run's, the violation
+  event lists it, and the attempt is void and counts toward the cap like any other violation.
+  A symbolic ref under `refs/replace/` is removed at the first handback even when `start`
+  recorded it, voiding that attempt. A replacement ref the operator makes by hand while a run
+  is under way is charged to the next handback the same way.
+- **Symbolic refs.** Leadhand never creates, moves or deletes a ref through a symbolic ref. A
+  symbolic ref where leadhand is about to write one (the refs `docs/cli-contract.md`'s
+  section 7 lists, among them a check's own branch at its handback) stops the step with an
+  error naming it and the ref it points to; nothing is written. The error says what to do:
+  for a branch the run recorded a tip for, the `git update-ref --no-deref` command that makes
+  it a branch again at that tip; for any other ref, to remove it by hand. Once a check's own
+  branch is a branch again, its handback compares as for any other, so nothing is voided
+  unless something else changed.
+- **A ref leadhand can't read.** A ref Git lists under `refs/replace/` or among the run's own
+  refs but can't read, or a symbolic one whose target isn't a valid ref name, stops `start`,
+  and `next` at each later dispatch and handback, with an error naming it (or the folder it is
+  in). The operator removes or repairs it.
+- **Instruction files.** A run that changes a file agents or tools take instructions from
+  (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.leadhand.toml`,
+  `.gitattributes`, `.lfsconfig` or `.gitmodules` in any folder, or a `.claude` or `.codex`
+  entry or anything under it) requires the security gate, and the report names the file.
+- **Refs outside the run.** `start` records every ref outside the run's own
+  (`refs-at-start.json`). `status` and `report` list each one that moved, appeared or went
+  during the run. They name no writer and revert nothing.
+- **The evidence reset.** Each reset of the evidence base worktree cleans it with
+  `git clean -f -f -d -x`, so untracked files, ignored files and nested repositories in it are
+  removed, not only tracked changes.
+- **A command typed in a worktree.** A command that takes its repository or run from the
+  current directory doesn't trust the worktree it is typed in. Under a `.worktrees` folder it
+  runs no Git there and takes the folder's parent, which must be a main working tree, as the
+  repository. The run is one under that repository's `<docs_dir>/runs` whose worktree holds
+  the current directory, and the worktree's own run record only chooses among those
+  (`docs/cli-contract.md`, section 1).
+- **Older runs.** A run started by a leadhand before 0.3.0 records no Git paths and can't be
+  continued: `run`, `launch-line` and `next` refuse it with the `start --new` command that
+  starts a new run of its deck. `status` and `report` still read it.
 
 Claude and Codex retain their attended dispatch and result contracts. A guarded dispatch
 requires a runtime that can protect the registered repository throughout a Git operation
@@ -495,7 +565,11 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   config still run in leadhand's Git calls, and any filter driver in the operator's config
   runs on files a worker routes to it through `.gitattributes`. Today the Claude Code
   sandbox denies writes to the repository config and Codex keeps the Git directory
-  read-only; a Codex release that honours `--add-dir <git common dir>` would open it.
+  read-only; a Codex release that honours `--add-dir <git common dir>` would open it. The
+  run's copy of its commits has a `config` of its own
+  (`<git common dir>/leadhand/<run id>/config`), which every Git call on the copy reads, its
+  fetches included: a worker who can write under the common Git directory could change it as
+  it could the repository's config.
 - Escaped Codex processes (M4, narrowed by Plan 2's 1.11): two escapes remain. On macOS,
   which has no child subreaper, a process that both starts a session of its own and leaves
   Codex's process tree, and whose environment is cleared (`env -i`, or a daemon that drops
@@ -535,6 +609,16 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
 - Run forgery (M6): a worker can run any other CLI step for its own run (`record`, `next`,
   `unpark`, `pause`, `cancel`) and so pass its own gates, and `start --repo` reaches any
   repository the operator owns.
+- External ref movements (C5): other processes may move refs outside the run during a run.
+  Leadhand reports the observed changes (`status` and `report`, from `refs-at-start.json`) and
+  uses the verified copy for its own work.
+- A worker can change the instructions a later worker reads (C27): workers are meant to read
+  the project's instructions. The change gets the security gate and is named in the report.
+- Symbolic refs and Git's own commands: Git's checkout, reset, rebase and merge have no way
+  not to follow a symbolic ref, so leadhand checks the refs they write just before running
+  them. Leadhand can't tell when a worker and the processes it started have stopped writing,
+  so a process still running after its handback could change a ref between that check and
+  the command.
 - The run lock (L3, closed in Plan 2's 1.10): until then every command of the session
   inherited the `run.lock` descriptor, and any of them could unlock it. Now the launcher
   keeps the lock for its own life and passes it to nobody, so a worker has nothing to unlock;
@@ -560,8 +644,10 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   sandbox, which clears the run anchor and re-opens the escapes fixed above: a Codex binary
   of its choosing, a writable root in another repository, signals to any process, commits in
   any repository. This must be checked end to end before Plan 2 relies on the exclusion.
-- Terminal escapes (L7): worker text reaches `status`, `next` output and handoff lines with
-  no control-character filtering.
+- Terminal escapes (L7, closed in Plan 2's 1.12): until then worker text reached `status`,
+  `next` output and handoff lines with no control-character filtering. Now text a person
+  reads shows control characters and bidirectional overrides as visible escapes, and JSON
+  output is ASCII (`docs/cli-contract.md`, "Output").
 
 ## End to end
 
