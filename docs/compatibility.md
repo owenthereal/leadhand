@@ -570,7 +570,10 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   run's copy of its commits has a `config` of its own
   (`<git common dir>/leadhand/<run id>/config`), which every Git call on the copy reads, its
   fetches included: a worker who can write under the common Git directory could change it as
-  it could the repository's config.
+  it could the repository's config. A fetch into the copy may use only Git's local transport
+  (`GIT_ALLOW_PROTOCOL=file`), so a `url.<x>.insteadOf` planted there can point it at another
+  local repository, never at another transport; what it takes is still checked against the
+  commit's ID.
 - Escaped Codex processes (M4, narrowed by Plan 2's 1.11): two escapes remain. On macOS,
   which has no child subreaper, a process that both starts a session of its own and leaves
   Codex's process tree, and whose environment is cleared (`env -i`, or a daemon that drops

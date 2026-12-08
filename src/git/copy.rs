@@ -5,8 +5,9 @@
 //!
 //! - **Objects enter only by fetch.** `git fetch` from `<common>`, named by its path (never a
 //!   remote the repository's config names), with the sealed environment and the pinned settings
-//!   of every leadhand Git call. A fetch re-hashes every object it receives, so nothing sits in
-//!   the copy under an ID that isn't its own. A fetch never borrows the shared store: no
+//!   of every leadhand Git call, and only Git's local transport (`GIT_ALLOW_PROTOCOL=file`,
+//!   whatever the copy's `config` says). A fetch re-hashes every object it receives, so nothing
+//!   sits in the copy under an ID that isn't its own. A fetch never borrows the shared store: no
 //!   alternates, no hard links. Every Git call on the copy is `Git::own`, so an inherited
 //!   `GIT_ALTERNATE_OBJECT_DIRECTORIES` never lends it another store's objects either (reads of
 //!   the shared store stay `Git::bare`). Replacement refs are ignored on both sides:
@@ -429,14 +430,16 @@ fn history(shared: &Git, base: &str) -> Result<Vec<OsString>> {
 }
 
 /// `git fetch <common> <sha>:<to>`, with `extra` before the repository; `OBJECTS_CHANGED` when
-/// Git fails.
+/// Git fails. Only Git's local transport may run (`GIT_ALLOW_PROTOCOL=file`, which wins over
+/// any `protocol.*.allow` setting), so a `url.<x>.insteadOf` planted in the copy's `config`
+/// can point the fetch at another local repository but never at another transport.
 fn fetch(git: &Git, common: &Path, sha: &str, to: &str, extra: &[OsString]) -> Result<()> {
     let refspec = OsString::from(format!("{sha}:{to}"));
     let mut args: Vec<&OsStr> = FETCH.iter().map(OsStr::new).collect();
     args.extend(extra.iter().map(OsString::as_os_str));
     args.extend([common.as_os_str(), refspec.as_os_str()]);
     git.with_deadline(FETCH_TIMEOUT)
-        .run(&args)
+        .run_env(&args, &[("GIT_ALLOW_PROTOCOL", os("file"))])
         .map(drop)
         .map_err(|_| objects_changed())
 }
@@ -1063,6 +1066,52 @@ mod tests {
             "card 3"
         );
         assert_eq!(w.f.git(&path, &[&dir, "for-each-ref", "refs/replace/"]), "");
+    }
+
+    // A worker who can write under the common Git directory can write the copy's `config`
+    // (whole-branch review A2, I1). Inert: the planted URL is `.invalid`, so no transport could
+    // reach it, and nothing in it runs a command; Git's trace2 events tell a transport refused
+    // before it ran from one that ran and failed.
+    #[test]
+    fn a_planted_url_rewrite_in_the_copys_config_runs_no_other_transport() {
+        let w = world();
+        let copy = Copy::create(&w.common, RUN, &w.base).unwrap();
+        let tip = card(&w.f, &w.repo).pop().unwrap();
+        let path = Copy::path(&w.common, RUN).unwrap();
+        let dir = format!("--git-dir={}", path.display());
+        w.f.git(
+            &path,
+            &[
+                &dir,
+                "config",
+                "url.https://example.invalid/r.insteadOf",
+                w.common.to_str().unwrap(),
+            ],
+        );
+        let log = w.f.root().join("trace2.json");
+        let mut vars = w.f.hermetic_env();
+        vars.push((
+            "GIT_TRACE2_EVENT".into(),
+            Some(log.clone().into_os_string()),
+        ));
+        crate::git::runner::set_test_env(vars);
+        let taken = copy.take(&tip);
+        crate::git::runner::set_test_env(w.f.hermetic_env());
+        assert!(
+            matches!(&taken, Err(e) if e.message == OBJECTS_CHANGED),
+            "{taken:?}"
+        );
+        assert!(!copy.has(&tip));
+        let events = std::fs::read_to_string(&log).unwrap();
+        let transports: Vec<&str> = events
+            .lines()
+            .filter(|l| l.contains(r#""event":"child_start""#) && l.contains("remote-https"))
+            .collect();
+        assert!(transports.is_empty(), "a transport ran: {transports:#?}");
+        assert!(
+            events.contains(r#""msg":"transport 'https' not allowed""#),
+            "{events}"
+        );
     }
 
     #[test]

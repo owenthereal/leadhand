@@ -416,10 +416,12 @@ run ends again (a resumed blocked run):
   - Objects enter it only by `git fetch`, which names the common folder by its path. A fetch
     re-hashes every object it receives, so each is checked against its ID whatever its source.
     The fetch reads the copy's own `config`, as every Git call on the copy does
-    (`docs/compatibility.md`, M2 under the known limits). The copy has no alternates and no
-    hard links into the shared store, and replacement refs reach it from neither side. Every
-    Git call on the copy sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one
-    lends it nothing.
+    (`docs/compatibility.md`, M2 under the known limits), and may use only Git's local
+    transport (`GIT_ALLOW_PROTOCOL=file`): a `url.<x>.insteadOf` there can point it at another
+    local repository, whose objects are checked against their IDs as any fetched object is,
+    but never at another transport. The copy has no alternates and no hard links into the
+    shared store, and replacement refs reach it from neither side. Every Git call on the copy
+    sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one lends it nothing.
   - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
     taken with every commit from the base to it.
   - A commit that can't be fetched whole fails with `the repository's objects no longer match
