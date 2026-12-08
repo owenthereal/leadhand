@@ -420,12 +420,11 @@ are not blocked:
 What 0.3.0 checks of the repository for an ordinary attended run. `docs/cli-contract.md`
 gives the exact files, errors and events.
 
-- **Git version.** Leadhand needs Git 2.39 or later: it reads a branch with
-  `symbolic-ref --no-recurse` before it makes, cuts, fast-forwards, rebases or restores it.
-  Below 2.39, `start` stops with Git's error for the unknown option when it makes the run's
-  worktree. Removing a symbolic ref a worker left (`update-ref --stdin` with `symref-delete`)
-  needs Git 2.46; from 2.39 to 2.45 only that step fails, stopping with Git's error. (Both
-  versions are from Git's release notes.)
+- **Git version.** Leadhand needs Git 2.46 or later. Below 2.39 no run starts: leadhand reads
+  a branch with `symbolic-ref --no-recurse` before it makes, cuts, fast-forwards, rebases or
+  restores it, and `start` stops with Git's error for the unknown option when it makes the
+  run's worktree. From 2.39 to 2.45 only removing a symbolic ref a worker left
+  (`update-ref --stdin` with `symref-delete`) fails, stopping with Git's error.
 - **Registered worktrees.** An attended run can continue across CLI invocations in its
   registered checkout. Leadhand records the main Git directory and each linked worktree's
   admin directory at setup. If the checkout's Git entry or either of its admin pointers
@@ -438,14 +437,16 @@ gives the exact files, errors and events.
   that acts on the run refuse it with `registered filesystem identity changed`;
   `start --new` starts a fresh run.
 - **The rest of the repository.** Before each Git call in a registered checkout, leadhand
-  checks every linked worktree of the repository too. Each of these refuses every run of the
-  repository, and `start --new` as well, naming the path, until it is fixed or removed: a
-  linked worktree that isn't the run's whose `.git` file or admin pointers disagree; an entry
-  in `.git/worktrees` that isn't a folder (a Finder `.DS_Store`, say); a linked admin folder
-  whose `gitdir` doesn't name a `.git` entry, or has no trailing newline; and a main `.git`
-  that is a symlink. A linked worktree whose checkout is gone is fine.
+  checks every linked worktree of the repository too, and a Git call in the main tree checks
+  the main `.git` as well. Each of these refuses every run of the repository, and
+  `start --new` as well, naming the path, until it is fixed or removed: a linked worktree that
+  isn't the run's whose `.git` file or admin pointers disagree; an entry in `.git/worktrees`
+  that isn't a folder (a Finder `.DS_Store`, say); a linked admin folder whose `gitdir` doesn't
+  name a `.git` entry, or has no trailing newline; and a main `.git` that is a symlink. A
+  linked worktree whose checkout is gone is fine.
 - **Per-worktree config.** `check`, `start` and every launch refuse a repository with
-  `extensions.worktreeConfig` set. The fix `check` and `start` print,
+  `extensions.worktreeConfig` turned on. `git sparse-checkout set` turns it on, and
+  `git sparse-checkout disable` leaves it on. The fix `check` and `start` print,
   `git -C <repo> config --unset extensions.worktreeConfig`, turns per-worktree config off for
   every worktree of the repository, the operator's other worktrees included.
 - **The run's copy of its commits.** `start` makes a bare repository of the run's own
@@ -497,7 +498,11 @@ gives the exact files, errors and events.
   (`docs/cli-contract.md`, section 1).
 - **Older runs.** A run started by a leadhand before 0.3.0 records no Git paths and can't be
   continued: `run`, `launch-line` and `next` refuse it with the `start --new` command that
-  starts a new run of its deck. `status` and `report` still read it.
+  starts a new run of its deck. `status` and `report` still read it. To retire one that was
+  unfinished at the upgrade (it can never end, and commands that choose a run themselves keep
+  counting it as unfinished), move its run folder out of `<docs_dir>/runs`: those commands
+  look for runs only there, and its branch and worktree stay where they are, so a new run of
+  its deck takes a branch and a worktree of its own.
 
 Claude and Codex retain their attended dispatch and result contracts. A guarded dispatch
 requires a runtime that can protect the registered repository throughout a Git operation

@@ -6,7 +6,7 @@ Give leadhand an approved plan. It carries the work through implementation and r
 
 In v1 the run's supervisor is a Claude Code session. Workers can run on Claude or Codex. The plugin installs in both Claude Code and Codex so a deck can be prepared in either, but starting a run needs Claude Code.
 
-The CLI is a single binary, for macOS (Apple silicon) and Linux (x86_64 and arm64; not yet observed in a live run, see `docs/compatibility.md`). Besides Claude Code (and Codex, for Codex workers), it needs only Git, 2.46 or later (below 2.39 no run starts; `docs/compatibility.md` says what needs which): no Python or other runtime.
+The CLI is a single binary, for macOS (Apple silicon) and Linux (x86_64 and arm64; not yet observed in a live run, see `docs/compatibility.md`). Besides Claude Code (and Codex, for Codex workers), it needs only Git, 2.46 or later (below 2.39 no run starts; from 2.39 to 2.45 only removing a symbolic ref a worker left fails, as `docs/compatibility.md` says): no Python or other runtime.
 
 ## Install
 
@@ -26,6 +26,8 @@ Status: under construction. For attended runs on fixture and trial repos only un
 Not supported in this version (`leadhand check` reports an error and `leadhand start` refuses):
 
 - A `docs_dir` inside the repository (a relative one counts from the repository): run files must live outside it.
+- A sparse checkout (`core.sparseCheckout`): turn it off with `git sparse-checkout disable`.
+- `extensions.worktreeConfig` turned on (`git sparse-checkout set` turns it on, and `git sparse-checkout disable` leaves it on): `git config --unset extensions.worktreeConfig` turns it off, for every worktree of the repository.
 
 ## Development
 

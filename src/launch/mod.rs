@@ -399,8 +399,8 @@ fn launch_owned(
     if let Some(text) = workspace::workspace_refusal(&meta.map, &repo, &workspace, &cli) {
         return refuse(&text);
     }
-    // As at start: so a sparse checkout found later is a worker's (R63). A checkout that does
-    // not read is left to `next`, which refuses the run anyway.
+    // As at start: so a sparse checkout found later is a worker's (R63). A checkout whose
+    // selection or settings can't be read fails the launch with that error.
     let repo_git = git::Git::in_tree(&git::Tree::from_meta(&meta.map, &repo)?)?;
     if let Some(problem) = git::sparse_problem(&repo_git)? {
         return Err(Error::msg(problem.to_string_lossy()));

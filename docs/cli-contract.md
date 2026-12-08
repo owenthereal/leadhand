@@ -122,7 +122,9 @@ the current directory. Both find it this way (spec 1.9):
 1. **Under a `.worktrees` folder, no Git runs there.** With symlinks resolved, the repository
    is the parent of the outermost folder of that name in the path. It must be a main working
    tree: its `.git` opens as a folder without following a symlink. Otherwise the command fails
-   with `<parent> holds the .worktrees folder but is not a main working tree: <why>`.
+   with an error naming
+   `<parent> holds the .worktrees folder but is not a main working tree: <why>` (a command
+   that finds its run prefixes it).
 2. **Anywhere else, Git finds the repository.** From a linked worktree, that is its main
    working tree.
 3. **The configuration and `<docs_dir>` are the main working tree's**, with the user file.
