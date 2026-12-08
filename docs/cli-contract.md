@@ -411,19 +411,23 @@ run ends again (a resumed blocked run):
   - A card branch the run did not record is adopted only when it sits at the run tip (R54').
 - **The run's worktree** is `<repo>/.worktrees/<run dir name>`, on the run branch at the base.
 - **leadhand's copy of the run's commits** is the bare repository
-  `<git common dir>/leadhand/<run id>`, mode 0700, which leadhand alone writes (R13, R18).
+  `<git common dir>/leadhand/<run id>`, mode 0700 (R13, R18). It isn't write-protected: a
+  worker who can write under the common Git directory can write it too
+  (`docs/compatibility.md`, the copy under the known limits).
   - `start` makes it with the base, before the run's worktree. It holds the base alone when a
     remote-tracking ref of `origin` already contains the base; otherwise it also holds the
     base's ancestors those refs lack. No network call decides this.
-  - Objects enter it only by `git fetch`, which names the common folder by its path. A fetch
-    re-hashes every object it receives, so each is checked against its ID whatever its source.
-    The fetch reads the copy's own `config`, as every Git call on the copy does
-    (`docs/compatibility.md`, M2 under the known limits), and may use only Git's local
-    transport (`GIT_ALLOW_PROTOCOL=file`): a `url.<x>.insteadOf` there can point it at another
-    local repository, whose objects are checked against their IDs as any fetched object is,
-    but never at another transport. The copy has no alternates and no hard links into the
-    shared store, and replacement refs reach it from neither side. Every Git call on the copy
-    sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one lends it nothing.
+  - leadhand puts objects in it only by `git fetch`, which names the common folder by its path.
+    The fetch re-hashes every object it receives, so each object is checked against its ID when
+    leadhand takes it. An object or ref already in the copy is not checked again: a commit that
+    a ref of the copy already reaches is not fetched. The fetch reads the copy's own `config`,
+    as every Git call on the copy does (`docs/compatibility.md`, M2 under the known limits),
+    and may use only Git's local transport (`GIT_ALLOW_PROTOCOL=file`): a `url.<x>.insteadOf`
+    there can point it at another local repository, whose objects are checked against their
+    IDs as any fetched object is, but never at another transport. The copy has no alternates
+    and no hard links into the shared store, and replacement refs reach it from neither side.
+    Every Git call on the copy sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited
+    one lends it nothing.
   - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
     taken with every commit from the base to it.
   - A commit that can't be fetched whole fails with `the repository's objects no longer match

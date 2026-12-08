@@ -579,6 +579,14 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   (`GIT_ALLOW_PROTOCOL=file`), so a `url.<x>.insteadOf` planted there can point it at another
   local repository, never at another transport; what it takes is still checked against the
   commit's ID.
+- The run's copy of its commits (C32): it sits under the common Git directory and isn't
+  write-protected, so a worker who can write there can plant objects and refs in it. Leadhand
+  checks an object against its ID only when its fetch takes it: a commit a ref of the copy
+  already reaches is not fetched, and Git reads an object already there without checking it.
+  What leadhand reads from the copy (which files decide the security gate, which instruction
+  files the report names, the fix diff, ancestry and merge bases) can then differ from the
+  commits on the run branch. Those commits are what lands: the run branch's own diff in the
+  repository (`git diff <base> <run branch>`), which you review before merging, shows them.
 - Escaped Codex processes (M4, narrowed by Plan 2's 1.11): two escapes remain. On macOS,
   which has no child subreaper, a process that both starts a session of its own and leaves
   Codex's process tree, and whose environment is cleared (`env -i`, or a daemon that drops
@@ -620,7 +628,8 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   repository the operator owns.
 - External ref movements (C5): other processes may move refs outside the run during a run.
   Leadhand reports the observed changes (`status` and `report`, from `refs-at-start.json`) and
-  uses the verified copy for its own work.
+  reads the run's commits for its own work from its copy, by the IDs the run recorded, not
+  through refs outside the run (the copy has a limit of its own, above).
 - A worker can change the instructions a later worker reads (C27): workers are meant to read
   the project's instructions. The change gets the security gate and is named in the report.
 - Symbolic refs and Git's own commands: Git's checkout, reset, rebase and merge have no way
