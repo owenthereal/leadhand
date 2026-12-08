@@ -597,13 +597,15 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   repository (`git diff <base> <run branch>`), which you review before merging, shows them.
   Attributes from outside the commits apply to the fix diff (a `-diff` shows a file as "Binary
   files … differ"), though no diff driver they name runs. They are the operator's own
-  attributes files (the global `core.attributesFile`, the default
-  `$XDG_CONFIG_HOME/git/attributes`, which no config names, and the system one); a tree the
-  operator's own `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it; and any planted
-  in the copy, such as its `info/attributes`, a file its `config` names, or a tree its
-  `attr.tree` names. The commits' own attributes apply only through such a tree, so a
-  `.gitattributes` in a worker's commit shortens the fix diff only when such a tree is that
-  commit's: a planted `attr.tree` can name a taken commit.
+  attributes files (the global `core.attributesFile`, or, when none is set, the default
+  `$XDG_CONFIG_HOME/git/attributes`, and the system one); a tree the operator's own
+  `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it (a `GIT_ATTR_SOURCE` the copy
+  lacks fails the diff: `fatal: bad --attr-source or GIT_ATTR_SOURCE`); and any planted in the
+  copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree`
+  names (on Git 2.43.0 to 2.45.2, the 2.43 and 2.44 maintenance releases included, also the
+  tree of a `HEAD` planted in the copy). The commits' own attributes apply only through such a
+  tree, so a `.gitattributes` in a worker's commit shortens the fix diff only when such a tree
+  is that commit's: a planted `attr.tree` can name a taken commit.
 - Escaped Codex processes (M4, narrowed by Plan 2's 1.11): two escapes remain. On macOS,
   which has no child subreaper, a process that both starts a session of its own and leaves
   Codex's process tree, and whose environment is cleared (`env -i`, or a daemon that drops
