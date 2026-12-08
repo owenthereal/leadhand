@@ -475,9 +475,10 @@ gives the exact files, errors and events.
   branch is a branch again, its handback compares as for any other, so nothing is voided
   unless something else changed.
 - **A ref leadhand can't read.** A ref Git lists under `refs/replace/` or among the run's own
-  refs but can't read, or a symbolic one whose target isn't a valid ref name, stops `start`,
-  and `next` at each later dispatch and handback, with an error naming it (or the folder it is
-  in). The operator removes or repairs it.
+  refs but can't read, or a symbolic one whose target isn't a valid ref name, stops `start`
+  (for one under `refs/replace/`) and `next` at each later handback (and, for the run's own
+  refs, before a check is dispatched), with an error naming it (or the folder it is in). The
+  operator removes or repairs it.
 - **Instruction files.** A run that changes a file agents or tools take instructions from
   (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.leadhand.toml`,
   `.gitattributes`, `.lfsconfig` or `.gitmodules` in any folder, or a `.claude` or `.codex`
