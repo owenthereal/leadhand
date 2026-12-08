@@ -278,7 +278,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `run.lock` | `run` | A lock file, held by the launcher for its own life (see "Locks"). |
 | `holder.json` | `run` | JSON: `run_id`, `launcher_pid`, `launcher_start`, `supervisor_pid`, `supervisor_start`, `started_at`, `launch` (the launch's nonce: 32 hex digits, new at each launch), and `plugin_dir` when given. The two `*_start` fields use the process start-time format; `supervisor_start` is never null. |
 | `pause`, `cancel` | `pause`, `cancel` | Flag files, JSON `{requested_at, by_pid}`. Their existence is the request. |
-| `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. `fix.diff` is Git's diff of the fix's two commits read from leadhand's copy of the run's commits, with no external diff or textconv driver run (`--no-ext-diff --no-textconv`) and without the commits' own attributes, so a `.gitattributes` in a worker's commit (`-diff`, `binary`, a diff driver) never shortens it. Attributes planted in the copy's own `info/attributes`, or in a file its `config` names, still apply (`docs/compatibility.md`, the copy under the known limits). Run-level dispatches use `cards/run/<dispatch id>/`. |
+| `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. `fix.diff` is Git's diff of the fix's two commits read from leadhand's copy of the run's commits, with no external diff or textconv driver run (`--no-ext-diff --no-textconv`). Attributes from outside the commits still apply, though no diff driver they name runs: the operator's own attributes files (the global `core.attributesFile`, the default `$XDG_CONFIG_HOME/git/attributes`, which no config names, and the system one); a tree the operator's own `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it; and any planted in the copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree` names. The commits' own attributes apply only through such a tree, so a `.gitattributes` in a worker's commit (`-diff`, `binary`, a diff driver) shortens it only when such a tree is that commit's: a planted `attr.tree` can name a taken commit (`docs/compatibility.md`, the copy under the known limits). Run-level dispatches use `cards/run/<dispatch id>/`. |
 | `workers/<dispatch id>/` | `dispatch` and the runner | The Codex worker folder. See item 5. |
 | `leadhand-run-dir`, outside the run directory: in the admin folder of each worktree the run makes (`<git common dir>/worktrees/<name>`, as `git_dirs` records it) | `start` for the run's worktree; the step that adds the evidence base worktree for that one | The run record: the run directory's path, its bytes, then a newline. A worker can write it, so it is untrusted: it only chooses among the runs whose worktree holds the current directory (section 1, rule 5). It is a file of its own, beside the evidence base worktree's marker `leadhand-run`, which selection never reads. |
 
@@ -425,12 +425,11 @@ run ends again (a resumed blocked run):
     known limits), and every one sets `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=file`:
     whatever that `config` says, none fetches a missing object lazily from a promisor remote
     (on a Git that knows that variable: M2 names the versions), and none uses a transport but
-    Git's local one. A `url.<x>.insteadOf` there can point the
-    fetch at another local repository, whose objects are checked against their IDs as any
-    fetched object is, but never at another transport. The copy has no alternates and no hard
-    links into the shared store, and replacement refs reach it from neither side. Every Git
-    call on the copy sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one lends
-    it nothing.
+    Git's local one. A `url.<x>.insteadOf` there can point the fetch at another local
+    repository, whose objects are checked against their IDs as any fetched object is, but never
+    at another transport. The copy has no alternates and no hard links into the shared store,
+    and replacement refs reach it from neither side. Every Git call on the copy sets
+    `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one lends it nothing.
   - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
     taken with every commit from the base to it.
   - A commit that can't be fetched whole fails with `the repository's objects no longer match

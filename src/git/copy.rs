@@ -1,7 +1,7 @@
-//! leadhand's own copy of the history a run trusts (spec 1.8, "Verified history", C32, R13,
-//! R18): a bare repository at `<common>/leadhand/<run id>`, made at `start` with the base;
-//! leadhand puts objects in it only by fetch. It isn't write-protected, so a worker who can
-//! write the common folder can write it too (`docs/compatibility.md`'s known limit for the copy). Everything
+//! leadhand's own copy of the history a run trusts (spec 1.8, "Verified history", C32, R13, R18): a
+//! bare repository at `<common>/leadhand/<run id>`, made at `start` with the base; leadhand puts
+//! objects in it only by fetch. It isn't write-protected, so a worker who can write the common
+//! folder can write it too (`docs/compatibility.md`'s known limit for the copy). Everything
 //! leadhand later reads of a run's commits comes from it, never from the shared store again.
 //!
 //! - **leadhand's objects enter only by fetch.** `git fetch` from `<common>`, named by its path

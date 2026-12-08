@@ -595,9 +595,15 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   files the report names, the fix diff, ancestry and merge bases) can then differ from the
   commits on the run branch. Those commits are what lands: the run branch's own diff in the
   repository (`git diff <base> <run branch>`), which you review before merging, shows them.
-  Attributes planted in the copy's `info/attributes`, or in a file its `config` names, apply
-  to the fix diff too (a `-diff` there shows a file as "Binary files … differ"), though no
-  diff driver they name runs.
+  Attributes from outside the commits apply to the fix diff (a `-diff` shows a file as "Binary
+  files … differ"), though no diff driver they name runs. They are the operator's own
+  attributes files (the global `core.attributesFile`, the default
+  `$XDG_CONFIG_HOME/git/attributes`, which no config names, and the system one); a tree the
+  operator's own `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it; and any planted
+  in the copy, such as its `info/attributes`, a file its `config` names, or a tree its
+  `attr.tree` names. The commits' own attributes apply only through such a tree, so a
+  `.gitattributes` in a worker's commit shortens the fix diff only when such a tree is that
+  commit's: a planted `attr.tree` can name a taken commit.
 - Escaped Codex processes (M4, narrowed by Plan 2's 1.11): two escapes remain. On macOS,
   which has no child subreaper, a process that both starts a session of its own and leaves
   Codex's process tree, and whose environment is cleared (`env -i`, or a daemon that drops
