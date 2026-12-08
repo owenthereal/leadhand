@@ -458,9 +458,14 @@ run ends again (a resumed blocked run):
   commit the run accepted, else its base; a card's branch, at the tip recorded for the card; and the
   branch a handback or a leftovers clearing puts the worktree back on, at the head it recorded.
   Removing one of these would leave the run with no run branch, or a worktree that has it checked
-  out naming no branch, and every later `next` failing. Any other ref (the run branch at `start`, a
-  card's branch before a result records its tip, the final branch outside a handback, a saved ref, a
-  sibling, a keep ref, `MERGE_AUTOSTASH`, `ORIG_HEAD`) is to be removed: `…: remove it by hand`. A
+  out naming no branch, and every later `next` failing. A check's own branch that names no branch,
+  with the worktree on it, leaves HEAD naming no commit, which nothing can be compared with: the
+  handback refuses it there, before any violation is recorded (S1-R100), and once it is a branch
+  again the handback compares as for any other, so nothing is voided unless something else changed.
+  Where a violation is already recorded, putting the worktree back, and a leftovers clearing, refuse
+  the branch before they read HEAD. Any other ref (the run branch at `start`, a card's branch before
+  a result records its tip, the final branch outside a handback, a saved ref, a sibling, a keep ref,
+  `MERGE_AUTOSTASH`, `ORIG_HEAD`) is to be removed: `…: remove it by hand`. A
   symbolic ref leadhand records (section 8) whose target is not a valid ref name, and a name Git
   lists under `refs/replace/` or the run's refs but cannot read (Git lists a name holding a newline
   in parts), stop `next` the same way, naming the ref, or the folder it is under; the same read of
