@@ -2565,6 +2565,64 @@ mod r_symbolic_refs {
         );
         assert_eq!(held(&w.repo, TOPIC), None);
     }
+
+    /// Card 1's implementer has handed back, and its leftovers are recorded found but not yet
+    /// cleared, as when `next` stops between the two (the record is appended by hand). Its
+    /// branch, the leftovers' expected branch, which the run's worktree has checked out, is
+    /// then made a symbolic ref to `not-yet`, a branch that does not exist, so HEAD names no
+    /// commit. Clearing the leftovers reads nothing through it: `next` fails naming it with the
+    /// command that makes it a branch again at the head the leftovers recorded, the
+    /// implementer's tip, rather than with Git's error on HEAD (S1-R100), and records nothing.
+    /// Once a person runs that command, the leftovers are cleared, finding nothing to keep, and
+    /// the run goes on: card 1 is accepted at that tip, with `not-yet` never made.
+    #[test]
+    fn test_pending_leftovers_whose_branch_is_left_dangling_are_refused_with_the_put_back_command()
+    {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let a = w.next();
+        assert_eq!(a["kind"], "implement", "{a}");
+        w.act(&a);
+        let tip = result_tip(&w, "c1-a1-implement-1");
+        let saved = format!("refs/leadhand/{}/leftovers/1", common::engine::run_id(&w));
+        common::rundir::append_event(
+            &run_dir(&w),
+            "violation",
+            [
+                ("stage", Json::from("found")),
+                ("by", Json::from("implementer")),
+                ("n", Json::from(1)),
+                ("ref", Json::from(saved.as_str())),
+                ("paths", jv("[]")),
+                ("operation", Json::Null),
+                ("head_moved", Json::from(false)),
+                ("index_dirty", Json::from(false)),
+                ("expected_head", Json::from(tip.as_str())),
+                ("expected_branch", Json::from("leadhand/demo--card-1")),
+                ("after_dispatch", Json::from("c1-a1-implement-1")),
+                ("why", Json::from("before the review")),
+            ],
+        );
+        run_git(&w.repo, &["symbolic-ref", CARD_1, NOT_YET]);
+        let refused = drive_to_refusal(&mut w);
+        assert_put_back(refused, CARD_1, NOT_YET, &tip);
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        assert_json_eq!(field(&w.events("violation"), "stage"), jv(r#"["found"]"#));
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(
+            field(&w.events("violation"), "stage"),
+            jv(r#"["found", "restored"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("accepted"), "sha"),
+            jv(&format!(r#"["{tip}"]"#))
+        );
+        assert_eq!(held(&w.repo, CARD_1), Some(tip));
+        assert_eq!(held(&w.repo, NOT_YET), None);
+    }
 }
 
 /// R6: the evidence base worktree's reset forces Git's clean twice, so a folder holding a
