@@ -590,6 +590,9 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   files the report names, the fix diff, ancestry and merge bases) can then differ from the
   commits on the run branch. Those commits are what lands: the run branch's own diff in the
   repository (`git diff <base> <run branch>`), which you review before merging, shows them.
+  Attributes planted in the copy's `info/attributes`, or in a file its `config` names, apply
+  to the fix diff too (a `-diff` there shows a file as "Binary files … differ"), though no
+  diff driver they name runs.
 - Escaped Codex processes (M4, narrowed by Plan 2's 1.11): two escapes remain. On macOS,
   which has no child subreaper, a process that both starts a session of its own and leaves
   Codex's process tree, and whose environment is cleared (`env -i`, or a daemon that drops

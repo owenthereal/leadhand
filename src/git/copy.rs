@@ -1162,6 +1162,47 @@ mod tests {
         assert!(copy.has(&tip));
     }
 
+    // The same for the diff leadhand writes from the copy (`fix.diff`, `cards::diff_text`): a
+    // textconv driver the copy's `info/attributes` and `config` name would run when Git reads a
+    // blob to diff it (the fix wave's round 3). Inert: the program named does not exist, so
+    // nothing runs; trace2 tells whether Git tried to start it.
+    #[test]
+    fn a_planted_textconv_driver_in_the_copy_never_runs_for_its_diff() {
+        const PROGRAM: &str = "leadhand-probe-no-such-program";
+        let w = world();
+        let copy = Copy::create(&w.common, RUN, &w.base).unwrap();
+        let tip = card(&w.f, &w.repo).pop().unwrap();
+        copy.take(&tip).unwrap();
+        let path = Copy::path(&w.common, RUN).unwrap();
+        std::fs::create_dir_all(path.join("info")).unwrap();
+        std::fs::write(path.join("info").join("attributes"), "* diff=probe\n").unwrap();
+        let dir = format!("--git-dir={}", path.display());
+        w.f.git(&path, &[&dir, "config", "diff.probe.textconv", PROGRAM]);
+        let log = w.f.root().join("trace2.json");
+        let mut vars = w.f.hermetic_env();
+        vars.push((
+            "GIT_TRACE2_EVENT".into(),
+            Some(log.clone().into_os_string()),
+        ));
+        crate::git::runner::set_test_env(vars);
+        let diff = crate::git::cards::diff_text(copy.git(), &w.base, &tip);
+        crate::git::runner::set_test_env(w.f.hermetic_env());
+        let events = std::fs::read_to_string(&log).unwrap();
+        let started: Vec<&str> = events
+            .lines()
+            .filter(|l| l.contains(r#""event":"child_start""#) && l.contains(PROGRAM))
+            .collect();
+        assert!(
+            started.is_empty(),
+            "a textconv driver started: {started:#?}"
+        );
+        let diff = String::from_utf8(diff.unwrap()).unwrap();
+        for n in 1..=3 {
+            let line = format!("\n+card {n}");
+            assert!(diff.contains(&line), "{line:?} is not in the diff:\n{diff}");
+        }
+    }
+
     #[test]
     fn alternates_in_the_shared_store_are_not_borrowed() {
         let f = Fixture::new();

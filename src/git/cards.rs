@@ -325,11 +325,14 @@ pub fn changed_paths(git: &Git, a: &str, b: &str) -> Result<Vec<PyStr>> {
 }
 
 /// The patch between two commits, as a test-only fix's diff check shows it
-/// (`git diff --no-ext-diff --no-color a b --`, trailing newlines dropped).
+/// (`git diff --no-ext-diff --no-textconv --no-color a b --`, trailing newlines dropped): no
+/// external diff and no textconv driver runs, whatever the repository's attributes and config
+/// name, so each file's own bytes are diffed.
 pub fn diff_text(git: &Git, a: &str, b: &str) -> Result<Vec<u8>> {
     let out = git.run(&[
         os("diff"),
         os("--no-ext-diff"),
+        os("--no-textconv"),
         os("--no-color"),
         os(a),
         os(b),
