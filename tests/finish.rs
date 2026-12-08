@@ -1985,12 +1985,17 @@ mod base_worktree_ownership {
         // unrelated one added at its path; the worker ends without a report. Recording its
         // result is refused by the Git selection check, so the evidence gate is not requested
         // again.
-        let replace = |world: &FakeSupervisor, _ws: &Path, _a: &Json| {
+        let held: Rc<RefCell<Option<fs::File>>> = Rc::new(RefCell::new(None));
+        let holder = Rc::clone(&held);
+        let replace = move |world: &FakeSupervisor, _ws: &Path, _a: &Json| {
             let path = base_wt(world);
             assert_eq!(
                 read_text(&marker(&path)).trim(),
                 text(&world.meta()["run_id"])
             );
+            // An open handle keeps the removed folder's inode number in use, so the foreign
+            // worktree gets another one, on ext4 as on APFS.
+            *holder.borrow_mut() = Some(fs::File::open(&path).unwrap());
             run_git(&world.repo, &["worktree", "remove", "--force", s(&path)]);
             foreign_worktree(world, &path);
         };
@@ -2011,6 +2016,7 @@ mod base_worktree_ownership {
         assert!(r.stderr_text().contains(&*name), "{r}");
         assert_eq!(run_ids_with(&w, "evidence"), ["run-evidence-1"]);
         assert_untouched!(path);
+        drop(held);
     }
 
     #[test]
