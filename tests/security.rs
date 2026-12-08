@@ -2477,6 +2477,94 @@ mod r_symbolic_refs {
         assert_json_eq!(field(&w.events("accepted"), "card"), jv("[2, 1]"));
         assert_eq!(held(&w.repo, TOPIC), Some(operator));
     }
+
+    /// A reviewer makes its own card's branch, which the run's worktree has checked out, a
+    /// symbolic ref to `not-yet`, a branch that does not exist, so HEAD names no commit and the
+    /// handback cannot compare the workspace. Nothing is read or written through it: `next`
+    /// fails naming it with the command that makes it a branch again at the tip the run
+    /// recorded for it, the implementer's, before any violation is recorded (S1-R100). Once a
+    /// person runs that command, the handback finds the workspace and every ref as the dispatch
+    /// recorded them, so the review counts: no violation is recorded, nothing is voided, and
+    /// card 1 is accepted at that tip, with `not-yet` never made.
+    #[test]
+    fn test_the_handbacks_own_branch_made_dangling_is_refused_with_the_put_back_command() {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "review",
+            [tampering(|_w, ws, _a| {
+                run_git(ws, &["symbolic-ref", CARD_1, NOT_YET]);
+            })],
+        );
+        let refused = drive_to_refusal(&mut w);
+        let tip = result_tip(&w, "c1-a1-implement-1");
+        assert_put_back(refused, CARD_1, NOT_YET, &tip);
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        assert_empty!(w.events("violation"));
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_empty!(w.events("violation"));
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-1"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("accepted"), "sha"),
+            jv(&format!(r#"["{tip}"]"#))
+        );
+        assert_eq!(held(&w.repo, CARD_1), Some(tip));
+        assert_eq!(held(&w.repo, NOT_YET), None);
+    }
+
+    // Pin (S1-R100): green when written, after the restore's refusal; a temporary mutant that
+    // removes it fails it (fix round 1, third part).
+    /// A reviewer makes its own card's branch a symbolic ref to `topic`, so the violation is
+    /// recorded and `next` fails naming the branch with the put-back command. `topic` is then
+    /// deleted, which leaves the card branch naming no branch and HEAD no commit. The restore
+    /// reads nothing through it: `next` fails naming it with the same command again, rather than
+    /// with Git's error on HEAD (S1-R100). Once a person runs that command, the run goes on: the
+    /// violation is restored, the review voided and dispatched again, and card 1 accepted at
+    /// that tip, with `topic` never made again.
+    #[test]
+    fn test_a_recorded_handback_branch_left_dangling_is_refused_with_the_put_back_command() {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        topic(&w);
+        w.start();
+        w.script(
+            1,
+            "review",
+            [tampering(|_w, ws, _a| {
+                run_git(ws, &["symbolic-ref", CARD_1, TOPIC]);
+            })],
+        );
+        let first = drive_to_refusal(&mut w);
+        let tip = result_tip(&w, "c1-a1-implement-1");
+        assert_put_back(first, CARD_1, TOPIC, &tip);
+        run_git(&w.repo, &["update-ref", "-d", TOPIC]);
+        let refused = drive_to_refusal(&mut w);
+        assert_put_back(refused, CARD_1, TOPIC, &tip);
+        assert_json_eq!(field(&w.events("violation"), "stage"), jv(r#"["found"]"#));
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(
+            field(&w.events("violation"), "stage"),
+            jv(r#"["found", "restored"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-2"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("accepted"), "sha"),
+            jv(&format!(r#"["{tip}"]"#))
+        );
+        assert_eq!(held(&w.repo, TOPIC), None);
+    }
 }
 
 /// R6: the evidence base worktree's reset forces Git's clean twice, so a folder holding a

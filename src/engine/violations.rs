@@ -42,7 +42,7 @@ use super::shell::recorded_tip;
 use crate::dispatch::untracked_to_take;
 use crate::error::{Error, Result};
 use crate::git::cards::{
-    branch_ref, card_branch_name, keep_ref, operation, ref_snapshot, refuse_symbolic_at,
+    branch_ref, card_branch_name, keep_ref, operation, ref_sha, ref_snapshot, refuse_symbolic_at,
     symbolic_target,
 };
 use crate::git::preserve::{
@@ -87,6 +87,12 @@ pub(super) fn find_violation(
     let v = match given(&req.expected_head).filter(|h| !h.is_empty()) {
         Some(expected) => {
             let branch = given(&req.expected_branch).cloned().unwrap_or_default();
+            // A HEAD that names no commit cannot be compared. Where that is because the branch
+            // the worker had checked out is a symbolic ref naming no branch, it is refused here,
+            // naming it, before anything is recorded (S1-R100).
+            if ref_sha(&git, os("HEAD"))?.is_none() {
+                refuse_symbolic_at(&git, &branch_ref(&branch)?, Some(expected))?;
+            }
             detect_violation(&git, expected, &branch)?
         }
         None => None,
@@ -464,6 +470,9 @@ fn restore_violation(
     if let Some(saved_ref) = found.r#ref.as_ref().filter(|r| !r.is_empty()) {
         let expected_head = given(&found.expected_head).cloned().unwrap_or_default();
         let expected_branch = given(&found.expected_branch).cloned().unwrap_or_default();
+        // Before HEAD is read, which a symbolic branch naming no branch leaves naming no commit
+        // (S1-R100); `preserve_and_restore` refuses it too.
+        refuse_symbolic_at(&git, &branch_ref(&expected_branch)?, Some(&expected_head))?;
         if detect_violation(&git, &expected_head, &expected_branch)?.is_some() {
             saved = Some(preserve_and_restore(
                 &git,
@@ -794,6 +803,8 @@ pub(super) fn finish_leftovers(run: &Run, pending: &[&events::Violation]) -> Res
         let saved_ref = f.r#ref.clone().ok_or_else(|| key_error("ref"))?;
         let expected_head = given(&f.expected_head).cloned().unwrap_or_default();
         let expected_branch = given(&f.expected_branch).cloned().unwrap_or_default();
+        // Before HEAD is read, as in a check's restore (S1-R100).
+        refuse_symbolic_at(&git, &branch_ref(&expected_branch)?, Some(&expected_head))?;
         let mut saved = None;
         if operation(&git)?.is_some()
             || detect_violation(&git, &expected_head, &expected_branch)?.is_some()
