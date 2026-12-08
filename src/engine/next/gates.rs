@@ -437,8 +437,9 @@ pub fn is_sensitive_path(path: &PyStr) -> bool {
 
 /// Whether a changed path is a file an agent or a tool takes instructions or commands from
 /// (spec 1.8, C27): `CLAUDE.md` and `CLAUDE.local.md`, `AGENTS.md`, a `.claude` or `.codex`
-/// entry itself (a symlink or gitlink there) and anything under one, `.mcp.json`, `.leadhand.toml`, `.gitattributes`, `.lfsconfig` and
-/// `.gitmodules`, each in any folder, matched as `is_sensitive_path` matches.
+/// entry itself (a symlink or gitlink there, which `changed_paths` lists) and anything under
+/// one, `.mcp.json`, `.leadhand.toml`, `.gitattributes`, `.lfsconfig` and `.gitmodules`, each
+/// in any folder, matched as `is_sensitive_path` matches.
 pub fn is_instruction_path(path: &PyStr) -> bool {
     let s: Vec<u32> = path.code_points().map(fold).collect();
     instruction(&s)

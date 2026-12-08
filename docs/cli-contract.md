@@ -504,8 +504,11 @@ run ends again (a resumed blocked run):
     -c diff.srcPrefix=a/ -c diff.dstPrefix=b/`.
 
   So no repository hook, fsmonitor command or LFS smudge runs (I6, H3), and a nested repository
-  checked out at a gitlink path is never a change leadhand sees. The runner never commits a
-  gitlink (R45).
+  checked out at a gitlink path is never a change leadhand sees. The paths two commits differ
+  by (for the security gate, the instruction files in `report.md`, a fix's diff check and an
+  integration) are read with `--ignore-submodules=none`, so a gitlink a commit adds, removes
+  or moves to another commit is among them; that diff opens no nested repository. The runner
+  never commits a gitlink (R45).
 
 ## 8. Run state
 

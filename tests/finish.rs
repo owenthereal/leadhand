@@ -1077,6 +1077,57 @@ mod security {
         let item = format!("- {SENTENCE}\n  - .claude\n");
         assert!(attention_of(&report).contains(&item), "{report}");
     }
+
+    #[test]
+    fn test_a_gitlink_committed_at_dot_claude_requires_the_security_gate_and_is_named() {
+        const SENTENCE: &str =
+            "These files, which agents or tools take instructions from, changed:";
+        // The implementer rewrites README.md as it is (no change), then commits one inert
+        // gitlink at `.claude`: an index entry of mode 160000 naming the base commit, with no
+        // `.gitmodules` and nothing cloned. The run's only change.
+        let mut step = tampering(|_, ws, _| {
+            let base = run_git(ws, &["rev-parse", "HEAD"]);
+            let entry = format!("160000,{base},.claude");
+            run_git(ws, &["update-index", "--add", "--cacheinfo", &entry]);
+            run_git(
+                ws,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "gitlink",
+                ],
+            );
+        });
+        step.files = files(&[("README.md", "hello\n")]).files;
+        let mut w = gated(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [step]);
+        w.run();
+        let ran: Vec<&Json> = w
+            .run_started
+            .iter()
+            .filter(|a| a["kind"] == "security")
+            .collect();
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert_eq!(outcome(&w)["outcome"], "complete");
+        let base = &w.base;
+        let changed = run_git(
+            &w.repo,
+            &["diff", "--name-only", base, &format!("refs/heads/{RUN}")],
+        );
+        assert_eq!(changed, ".claude");
+        let mode = run_git(
+            &w.repo,
+            &["ls-tree", &format!("refs/heads/{RUN}"), ".claude"],
+        );
+        assert!(mode.starts_with("160000 commit "), "{mode}");
+        let report = read_text(&w.paths().report);
+        let item = format!("- {SENTENCE}\n  - .claude\n");
+        assert!(attention_of(&report).contains(&item), "{report}");
+    }
 }
 
 mod verification {

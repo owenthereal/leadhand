@@ -303,7 +303,9 @@ pub fn fast_forward(git: &Git, run_branch: &PyStr, to_sha: &str) -> Result<Strin
 }
 
 /// The paths that differ between commits `a` and `b`, renames as a delete and an add
-/// (`gitops.changed_paths`).
+/// (`gitops.changed_paths`), a gitlink added, removed or moved to another commit included:
+/// `--ignore-submodules=none` overrides the pinned `diff.ignoreSubmodules=all`, which is there
+/// so no nested repository in a work tree is looked into, and a diff of two commits opens none.
 pub fn changed_paths(git: &Git, a: &str, b: &str) -> Result<Vec<PyStr>> {
     let out = git.run(&[
         os("diff"),
@@ -311,6 +313,7 @@ pub fn changed_paths(git: &Git, a: &str, b: &str) -> Result<Vec<PyStr>> {
         os("-z"),
         os("--no-renames"),
         os("--no-ext-diff"),
+        os("--ignore-submodules=none"),
         os(a),
         os(b),
         os("--"),
