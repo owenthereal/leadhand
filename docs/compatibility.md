@@ -115,7 +115,8 @@ Codex workers and the runner:
   each Codex worker to a detached runner. The runner writes `runner.json` (runner pid, pgid
   and process start time; Codex pid and pgid) before starting Codex and `result.json` when
   Codex exits. Restart treats the runner as alive only if its pid exists and its start time
-  matches; `result.json` means finished; neither means interrupted.
+  matches, or the process table cannot tell (below); `result.json` means finished; neither
+  means interrupted.
 - Codex starts each tool command and each helper process (MCP server processes, its
   code-mode host) in its own process group, as a direct child of Codex; their children stay
   in those groups. Signalling Codex's process group does not reach them. On SIGINT Codex
@@ -127,8 +128,60 @@ Codex workers and the runner:
   escalation, because orphans are reparented to init and can no longer be found
   by the walk. The ladder is SIGINT to Codex's group, up to 5 s, SIGTERM to Codex's group
   and to each recorded descendant's group (never the runner's own), 5 s, then SIGKILL to
-  whatever remains. Stopped means Codex has been reaped and no recorded (pid, start time) is
-  still alive.
+  whatever remains. Stopped means Codex has been reaped, no recorded (pid, start time) is
+  still alive or unknown to the process table, the last tag sweep could read the table (and
+  the protected parent chains, when it found something only they could clear), the last
+  snapshot's session sweep could read it too (and the chains, when what it or the walk below
+  the runner found needed them; Plan 2's 1.11, below), and, if a walk of Codex's tree could
+  not read the table, a later look has read it: a later walk, or once Codex is gone, a read
+  of the table alone.
+- Decision (liveness has three answers, Plan 2's 1.10): a recorded (pid, start time) is
+  alive, gone, or unknown.
+  - Gone: no pid was recorded; or the table reads leadhand's own process back as itself and
+    no start time was recorded, or the pid is not in the table, or has another start time
+    (it was reused), or is a zombie. A zombie is a process every thread of which has exited.
+    On Linux `/proc/<pid>/stat` shows only the thread-group leader's state, and a leader that
+    has exited reads `Z` while another thread of the process still runs and holds its files
+    and locks (the inherited-lock flake of PR #13): so a leader in `Z` or `X` counts as a
+    zombie only when `/proc/<pid>/task` lists no other thread in another state, and `stat` is
+    read again after that listing, since the pid can be reaped and reused meanwhile. Before
+    this, any `Z` leader counted as gone.
+  - Unknown: the table cannot say. Its record of the pid fails to read for a reason other
+    than "no such process" (on Linux anything but `ENOENT` or `ESRCH` on `/proc/<pid>/stat`, or
+    a task folder that cannot be listed; on macOS a `sysctl` that fails, where an empty answer
+    is "no such process"), or does not parse; or the table does not read this process back as
+    itself (on Linux that includes `/proc/self` naming another pid or none, as in a `/proc` of
+    another pid namespace). A record with a pid and no start time is unknown too when the table
+    does not read this process back. A Linux table with any process it cannot read is
+    unreadable as a whole, so the descendant walk and the tag sweep never skip a process they
+    cannot see. A parent chain (the protected chains of the tag sweep) with a link the table
+    cannot read is unknown, never cut short there.
+  - **Not supported: a `/proc` mounted with `hidepid`**, any setting that hides other users'
+    processes or refuses to read them. With `hidepid=1` other users' processes are listed but
+    cannot be read, so the table never reads and no stop is ever confirmed; with `hidepid=2`
+    (`invisible`) they are hidden, so a walk or a sweep cannot see a worker's process running
+    as another user, and the table can't be trusted to be whole either. (From the kernel's
+    documentation; not observed.)
+  - Unknown is treated as alive wherever being wrong is unsafe, and nothing is signalled on
+    it:
+
+    | Decision | On unknown |
+    |---|---|
+    | A launch (`run`) | Refused, exit 3: `cannot tell whether supervisor pid <N> is still running (run <id>)` |
+    | The run-anchor check (a dispatch command without `$LEADHAND_RUN_DIR`) | Refused: `refused: cannot tell whether supervisor pid <N> is still running (run <id>)` |
+    | The stop ladder's "stopped" (the runner's stop, a cancel, the stop of strays after a relaunch) | Not stopped: a recorded process the table cannot tell about stays a target; a walk of Codex's tree, or a tag sweep, that cannot read the table leaves the stop unconfirmed until a later look reads it; a sweep whose protected chains cannot be read adds nothing they would have had to clear, and leaves the stop unconfirmed too. A stop with a deadline then fails, naming what is left or, with nothing to name, that the table could not be read. The runner's own stop has no deadline, so with a table that stays unreadable it never ends (the runner's missing deadline is an open follow-up) |
+    | Recovery's "is the runner still alive" (`dispatch`, `next` after a relaunch, `record result`) | Alive: a spawned runner not yet in `runner.json` is still starting, and is waited for; a recorded process, or a stop that could not be confirmed, keeps the dispatch orphaned, never dead, so it is cancelled (and the cancel fails) rather than dispatched again |
+    | Sending a signal | Not sent: the signalling helpers need the recorded process alive by a table that reads leadhand's own process back as itself |
+    | Recording a process leadhand just started (the runner in `spawn.json`, Codex in `runner.json`, the supervisor in `holder.json`) | When its start time can't be read, it is stopped again through leadhand's own handle on it and not recorded: `dispatch` fails naming the reason, a runner's Codex ends as one that could not start (blocked by its environment, the reason in `codex.stderr`), and `run` stops the `claude` it started and exits 1 |
+    | A command of a supervisor's session (`$LEADHAND_RUN_DIR` set) | Refused: `refused: cannot tell whether supervisor pid <N> is still running (run <id>)`, for a supervisor the table cannot tell about or a chain of the command's ancestors it cannot read |
+
+    The testing build's `LEADHAND_TEST_PROC_TABLE=unreadable` makes every lookup and table read
+    fail, for the tests of these rows; a release build ignores it.
+  - Not changed yet: the runner's own record in `runner.json` is still written with a
+    `null` start when it can't be read. A runner is judged alive by its `runner.lock`, not
+    by that record; one recorded without a start is never signalled, and its sweeps have no
+    floor. The tag sweep that the
+    environment reader's failed self-check skips does not hold back a stop (PR #14's rule).
 - Decision (containment after Codex exits, M4): a descendant that leaves Codex's tree (a
   double fork into a new session) between two snapshots is not found by the walk. The runner
   therefore sets `LEADHAND_DISPATCH_TAG=<run id>:<dispatch id>:<generation>` in Codex's
@@ -137,13 +190,109 @@ Codex workers and the runner:
   after a relaunch) scans all of the user's processes for that exact environment entry
   (`/proc/<pid>/environ` on Linux; `sysctl` `KERN_PROCARGS2` on macOS, no `ps`), adds them to
   the recorded set and stops them with the same ladder, identified by (pid, start time), and
-  scans again before "stopped" is confirmed. The tree snapshot is kept; on macOS it is the
-  only cover for an escaped shell, which the sweep can't see (the tagged-process sweep on
-  macOS, under Known limits). A process whose
-  environment cannot be read is listed in `procs.json` (`tag_unreadable`) and is covered by
-  the snapshot only; on a platform with neither source the scan is skipped. Recovery re-checks the recorded set before re-dispatching. Only the SIGINT
+  scans again before "stopped" is confirmed. The tree snapshot is kept; on macOS it and the
+  session sweep (Plan 2's 1.11, below) are the only cover for an escaped shell, which the tag
+  sweep can't see (the tagged-process sweep on macOS, under Known limits). A process whose
+  environment cannot be read is listed in `procs.json` (`tag_unreadable`: its pid, or the
+  string `"unsupported"` when the process table could not be read or the environment reader
+  failed its self-check) and is covered by the snapshot only. A failed self-check is also
+  said once per process on stderr (in the runner, `runner.err`):
+  `leadhand: the process-environment reader failed its self-check; tag sweeps are skipped`.
+  On a platform with neither source the scan is skipped. Recovery re-checks the recorded set before re-dispatching. Only the SIGINT
   step was exercised (nothing was left after it); the SIGTERM/SIGKILL escalation to
   descendant groups is design, not observation.
+- Decision (a second proof of ownership for the sweep): a wrong answer from the environment
+  reader can make the sweep match processes that are not the dispatch's (one wrong line once
+  made it match every process of the user). So the sweep leaves out, and lists in
+  `procs.json` (`tag_refused`: their pids, sorted), every match that:
+  - started strictly before the runner whose tag it sweeps for: the runner makes the tag and
+    gives it only to Codex, so every true carrier started after it. The floor is the
+    runner's recorded start time (`runner.json`'s `runner.start`; when that is no start time,
+    the runner's own sweeps have no floor, and a sweep by another process takes
+    `spawn.json`'s `start`, but only if `spawn.json` names the same pid). A tie passes, since
+    Linux start times are 10 ms clock ticks and a fast child can share its runner's; a start
+    that cannot be ordered against the floor, or no floor at all, leaves the match in, as
+    before; or
+  - is on a protected parent chain (a parent, its parent, and so on, read from the process
+    table at the sweep): the sweeping process's own, and, in the live runner's sweeps once a
+    cancel has been asked for, the chain of the process that asked (the `cancel` file's
+    `by_pid`, that process included), for as long as that process is there to read it from.
+    This covers what the floor does not: a supervisor relaunched after the runner started,
+    and its terminal.
+
+  Two behaviours change. First, `leadhand stop-dispatch` run from a tool shell of the
+  dispatch it stops no longer has the tagged shells above it added by the sweep, whether the
+  runner is alive or gone. Codex is still stopped from its record, and so is each shell a
+  snapshot recorded: while Codex is alive its tree snapshot records its descendants (those
+  shells among them), and a recorded process stays a target for as long as it is alive, even
+  after it leaves Codex's tree, in the runner and, through `procs.json`'s `descendants`, in a
+  later stop. So in the usual case they are stopped all the same; only a requester whose
+  shell left Codex's tree before any snapshot recorded it is no longer found. Second, a
+  dispatch whose only live process is one the sweep left out now counts as dead, not
+  orphaned: unless a stop was asked for, `dispatch` replaces it without cancelling it first
+  (or, when the runner was the one that `dispatch` started, reports that the runner exited
+  without a result), and recovery's `reconciled` event says `runner: "dead"`. A sweep that
+  only looks (deciding who owns the dispatch, in `dispatch` and in recovery, and the first
+  look of the stop of strays after a relaunch) never adds what it found to `procs.json`: it
+  sets `tag_refused` alone, an empty list clearing a stale one (a look whose sweep could not
+  run leaves the recorded list as it is), and keeps every other field as the file holds it.
+  It does so under the worker folder's `owner.lock`, held from its check through its write,
+  and only while `runner.json` still names the generation it swept for and no runner is
+  alive, so a replacement generation's file is never overwritten. A look whose caller does
+  not hold the lock waits at most 2 s for it; if it is still busy, another leadhand process
+  is handling the dispatch, and the look records nothing. A record that cannot be written is
+  not an error.
+- Decision (processes that escape a stop, Plan 2's 1.11): two more finders cover a process
+  that leaves Codex's tree, and what they find goes through the sweep's refusals above (the
+  floor and the protected chains; what they leave out is listed in `procs.json`'s
+  `tag_refused`). Codex itself and what is recorded already are not screened again.
+  - Linux: the runner makes itself a child subreaper (`prctl(PR_SET_CHILD_SUBREAPER)`) before
+    it starts Codex, so a process whose parent exits below it is re-parented to the runner,
+    not to init, whatever its environment or session. A failure to become one is a line in
+    `runner.err` and nothing more. The runner does not reap the orphans it adopts: each that
+    exits stays a zombie until the runner exits, which no stop minds (a zombie counts as
+    gone), while a wait on any child could take Codex's own exit status, which the runner
+    needs (ruling S1-R31).
+  - Both systems: every snapshot of the runner also walks the runner's own tree, leaving out
+    the runner and Codex. On Linux that finds what the subreaper re-parents. On macOS, which
+    has no subreaper, an orphan goes to `launchd`, so this walk finds nothing that the walk of
+    Codex's tree does not, and costs one more read of the process table per snapshot.
+  - Both systems: a session sweep. Codex leads a session of its own, numbered with its pid.
+    Every snapshot (while the runner watches, and in every stop) also takes the live processes
+    of that session, while Codex is alive and after it exits, so a shell that left the tree but
+    not the session is found even where its environment cannot be read (the macOS gap below).
+    Linux reads field 6 of each `/proc/<pid>/stat`. macOS has no session-listing sysctl
+    (`kern.proc.session` is absent: looking it up fails with `ENOENT` on macOS 27.2.1, while
+    `kern.proc.pgrp` and the others resolve), so leadhand reads the process table and asks each
+    process's session with `getsid(2)` (ruling S1-R29). That is enough: `getsid` answers for
+    any process, root's and other users' included (observed outside the sandbox on every
+    process of a Mac); a process that exits between the two reads (`ESRCH`) is skipped, and
+    any other failure makes the listing unreadable; a pid reused between them is recorded with
+    the start time the table read, which names no live process, so nothing is ever signalled
+    under it.
+  - The session's number is safe to sweep only while it is still Codex's session: the system
+    gives it to no other process or session while any process is in Codex's, but can once none
+    is. The runner observes Codex's exit without reaping it and keeps that owned pid reserved
+    through cleanup. A tracker loaded later (a cancel, or the stop of strays after a relaunch)
+    must prove each listing from Codex or another recorded process in that listing, matching
+    both pid and start time. After the listing, its current session membership is checked
+    before revalidating that identity as alive. A previous proof alone
+    never authorizes a new listing, even if no empty interval was seen. Once
+    two looks in a row find no live process in it, it is never swept again (rulings S1-R30,
+    S1-R32: one empty listing alone may have missed a child its last process started while
+    the listing was read). The runner reaps its child once cleanup ends, preserving the
+    observed exit status (ruling S1-R39, superseding S1-R33). A loaded tracker that loses
+    proof of a previously followed nonempty session records no new targets and cannot
+    confirm a stop until a later listing supplies proof or two empty listings finish it.
+    A recorded identity found in a listing but gone, moved to another session, or unreadable
+    at the subsequent check leaves the stop unconfirmed, even on the first listing. That
+    uncertainty persists through unmatched, unreadable and first-empty listings until fresh
+    proof or two consecutive readable empty listings; it never authorizes new targets.
+  - A session listing that cannot be read, or chains these finds need and cannot be read,
+    keeps a stop from being confirmed, as for the tag sweep. So does a table that does not
+    read leadhand's own process back, for all three finders (the walk, the tag sweep and the
+    session sweep); and a tag sweep whose table cannot be read is never confirmed, even when
+    the environment reader's self-check fails too.
 - The thread ID is in `thread.started.thread_id`. `codex exec` accepts options before or
   after `resume` and after the thread ID, and `-m` and `-c` are accepted with `resume`.
   Resumed turns ran on the requested model and effort, which were also the thread's original
@@ -266,6 +415,104 @@ are not blocked:
   the Codex worker unchanged.
 - A push to a local path needs no credentials and still works.
 
+## Git checks in an attended run (0.3.0)
+
+What 0.3.0 checks of the repository for an ordinary attended run. `docs/cli-contract.md`
+gives the exact files, errors and events.
+
+- **Git version.** Leadhand needs Git 2.46 or later. Below 2.39 no run starts: leadhand reads
+  a branch with `symbolic-ref --no-recurse` before it makes, cuts, fast-forwards, rebases or
+  restores it, and `start` stops with Git's error for the unknown option when it makes the
+  run's worktree. From 2.39 to 2.45 only removing a symbolic ref a worker left
+  (`update-ref --stdin` with `symref-delete`) fails, stopping with Git's error.
+- **Registered worktrees.** An attended run can continue across CLI invocations in its
+  registered checkout. Leadhand records the main Git directory and each linked worktree's
+  admin directory at setup. If the checkout's Git entry or either of its admin pointers
+  changes, commands acting on the run refuse the checkout. Use `start --new` to keep the
+  affected checkout and start a fresh run if a registered Git entry was lost or an older run
+  lacks its Git registration.
+- **A remount ends a run.** The identity recorded for each of those entries includes its
+  device number. Remounting the volume the repository is on, or a reboot that numbers it
+  again (removable, network or btrfs volumes, some Linux setups), makes every later command
+  that acts on the run refuse it with `registered filesystem identity changed`;
+  `start --new` starts a fresh run.
+- **The rest of the repository.** Before each Git call in a registered checkout, leadhand
+  checks every linked worktree of the repository too, and a Git call in the main tree checks
+  the main `.git` as well. Each of these refuses every run of the repository, and
+  `start --new` as well, naming the path, until it is fixed or removed: a linked worktree that
+  isn't the run's whose `.git` file or admin pointers disagree; an entry in `.git/worktrees`
+  that isn't a folder (a Finder `.DS_Store`, say); a linked admin folder whose `gitdir` doesn't
+  name a `.git` entry, or has no trailing newline; and a main `.git` that is a symlink. A
+  linked worktree whose checkout is gone is fine.
+- **Per-worktree config.** `check`, `start` and every launch refuse a repository with
+  `extensions.worktreeConfig` turned on. `git sparse-checkout set` turns it on, and
+  `git sparse-checkout disable` leaves it on. The fix `check` and `start` print,
+  `git -C <repo> config --unset extensions.worktreeConfig`, turns per-worktree config off for
+  every worktree of the repository, the operator's other worktrees included.
+- **The run's copy of its commits.** `start` makes a bare repository of the run's own
+  at `<git common dir>/leadhand/<run id>`, holding the base, and takes each commit the run
+  reads into it by the ID the run recorded. Every diff, merge base and ancestry leadhand reads
+  for reviews, gates and integration comes from it, not from the shared repository's refs. A
+  run whose copy is missing when a step needs it ends `failed`, naming the missing copy. The
+  copy is removed when the run ends complete, failed or cancelled. A blocked run keeps it to
+  resume with, and so does a run that ends incomplete without being cancelled. Once a run has
+  ended other than blocked, deleting `<git common dir>/leadhand/<run id>` by hand is safe. In a
+  partial clone (`git clone --filter=…`) that lacks some of the base commit's files, one cloned
+  with `--no-checkout` say, `start` fails with `the repository's objects no longer match their
+  IDs`: the copy takes the base from the repository, whose upload-pack fetches no missing
+  object for it (Git 2.45.0 and the May 2024 security releases on).
+- **Replacement refs.** Leadhand's own Git calls ignore replacement refs (`refs/replace/`).
+  Codex and its tool shells get `GIT_NO_REPLACE_OBJECTS=1` too, so a Codex worker's Git
+  commands ignore them unless the worker unsets it. `start` records the replacement refs
+  present at that time in `run.json` (`replace_refs`). A replacement ref a worker adds, or
+  points at another object, is found when its dispatch hands back: it is removed or put back
+  to what `start` recorded, the object it named is kept on a ref of the run's, the violation
+  event lists it, and the attempt is void and counts toward the cap like any other violation.
+  A symbolic ref under `refs/replace/` is removed at the first handback even when `start`
+  recorded it, voiding that attempt. A replacement ref the operator makes by hand while a run
+  is under way is charged to the next handback the same way.
+- **Symbolic refs.** Leadhand never creates, moves or deletes a ref through a symbolic ref. A
+  symbolic ref where leadhand is about to write one (the refs `docs/cli-contract.md`'s
+  section 7 lists, among them a check's own branch at its handback) stops the step with an
+  error naming it and the ref it points to; nothing is written. The error says what to do:
+  for a branch the run recorded a tip for, the `git update-ref --no-deref` command that makes
+  it a branch again at that tip; for any other ref, to remove it by hand. Once a check's own
+  branch is a branch again, its handback compares as for any other, so nothing is voided
+  unless something else changed.
+- **A ref leadhand can't read.** A ref Git lists under `refs/replace/` or among the run's own
+  refs but can't read, or a symbolic one whose target isn't a valid ref name, stops `start`
+  (for one under `refs/replace/`) and `next` at each later handback (and, for the run's own
+  refs, before a check is dispatched), with an error naming it (or the folder it is in). The
+  operator removes or repairs it.
+- **Instruction files.** A run that changes a file agents or tools take instructions from
+  (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.leadhand.toml`,
+  `.gitattributes`, `.lfsconfig` or `.gitmodules` in any folder, or a `.claude` or `.codex`
+  entry or anything under it) requires the security gate, and the report names the file.
+- **Refs outside the run.** `start` records every ref outside the run's own
+  (`refs-at-start.json`). `status` and `report` list each one that moved, appeared or went
+  during the run. They name no writer and revert nothing.
+- **The evidence reset.** Each reset of the evidence base worktree cleans it with
+  `git clean -f -f -d -x`, so untracked files, ignored files and nested repositories in it are
+  removed, not only tracked changes.
+- **A command typed in a worktree.** A command that takes its repository or run from the
+  current directory doesn't trust the worktree it is typed in. Under a `.worktrees` folder it
+  runs no Git there and takes the folder's parent, which must be a main working tree, as the
+  repository. The run is one under that repository's `<docs_dir>/runs` whose worktree holds
+  the current directory, and the worktree's own run record only chooses among those
+  (`docs/cli-contract.md`, section 1).
+- **Older runs.** A run started by a leadhand before 0.3.0 records no Git paths and can't be
+  continued: `run`, `launch-line` and `next` refuse it with the `start --new` command that
+  starts a new run of its deck. `status` and `report` still read it. To retire one that was
+  unfinished at the upgrade (it can never end, and commands that choose a run themselves keep
+  counting it as unfinished), move its run folder out of `<docs_dir>/runs`: those commands
+  look for runs only there, and its branch and worktree stay where they are, so a new run of
+  its deck takes a branch and a worktree of its own.
+
+Claude and Codex retain their attended dispatch and result contracts. A guarded dispatch
+requires a runtime that can protect the registered repository throughout a Git operation
+and verify when the worker, its tools and its descendants have finished writing. Guarded
+dispatch is unavailable in this version.
+
 ## Security
 
 The supervisor runs the leadhand CLI outside Claude Code's sandbox (the `"<cli> *"`
@@ -276,8 +523,9 @@ exclusion), so any Claude worker of the session can run it too. What the CLI che
   `dispatch` starts), the run directory must be that one, and `$LEADHAND_RUN_ID`, when set, its
   run ID. Set but empty, it is refused. Without it (direct use from an operator's terminal), the run directory must hold a
   `run.json` with a run ID, and no live supervisor may own it: `holder.json`, when present,
-  must name the same run ID and a supervisor that is no longer running (pid and start time),
-  because that supervisor's own commands carry the variable. Either way the run directory may
+  must name the same run ID and a supervisor that is no longer running (pid and start time;
+  one the process table cannot tell about counts as running), because that supervisor's own
+  commands carry the variable. Either way the run directory may
   not lie inside its own workspace or repository; the worker's `--cwd` must be the run's
   workspace or its evidence base worktree; the brief and report must resolve under
   `<cwd>/.leadhand/`; a worker folder must resolve to `<run>/workers/<dispatch id>` (no
@@ -327,17 +575,65 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   config still run in leadhand's Git calls, and any filter driver in the operator's config
   runs on files a worker routes to it through `.gitattributes`. Today the Claude Code
   sandbox denies writes to the repository config and Codex keeps the Git directory
-  read-only; a Codex release that honours `--add-dir <git common dir>` would open it.
-- Escaped Codex processes (M4, narrowed): a process that clears its own environment
-  (`env -i`, or a daemon that drops `LEADHAND_DISPATCH_TAG`) after leaving Codex's process
-  tree, or one whose environment cannot be read (recorded in `procs.json` as
-  `tag_unreadable`), is found only by the process-tree snapshot, and can outlive "stopped".
+  read-only; a Codex release that honours `--add-dir <git common dir>` would open it. The
+  run's copy of its commits has a `config` of its own
+  (`<git common dir>/leadhand/<run id>/config`), which every Git call on the copy reads, its
+  fetches included: a worker who can write under the common Git directory could change it as
+  it could the repository's config. Every Git call leadhand makes on the copy may use only
+  Git's local transport (`GIT_ALLOW_PROTOCOL=file`) and never fetches a missing object lazily
+  (`GIT_NO_LAZY_FETCH=1`), whatever that `config` says: a promisor remote planted there starts
+  no fetch, and a `url.<x>.insteadOf` planted there can point leadhand's fetch at another local
+  repository, never at another transport; what it takes is still checked against the commit's
+  ID. (A Git older than 2.45.0 and than the May 2024 security releases 2.39.4, 2.40.2, 2.41.1,
+  2.42.2, 2.43.4 and 2.44.1 ignores `GIT_NO_LAZY_FETCH`: there a planted promisor remote can
+  still start a lazy fetch, but only from a local repository.)
+- The run's copy of its commits (C32): it sits under the common Git directory and isn't
+  write-protected, so a worker who can write there can plant objects and refs in it. Leadhand
+  checks an object against its ID only when its fetch takes it: a commit a ref of the copy
+  already reaches is not fetched, and Git reads an object already there without checking it.
+  What leadhand reads from the copy (which files decide the security gate, which instruction
+  files the report names, the fix diff, ancestry and merge bases) can then differ from the
+  commits on the run branch. Those commits are what lands: the run branch's own diff in the
+  repository (`git diff <base> <run branch>`), which you review before merging, shows them.
+  Attributes from outside the commits apply to the fix diff (a `-diff` shows a file as "Binary
+  files … differ"), though no diff driver they name runs. They are the operator's own
+  attributes files (the global `core.attributesFile`, or, when none is set, the default
+  `$XDG_CONFIG_HOME/git/attributes`, and the system one); a tree the operator's own
+  `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it (a `GIT_ATTR_SOURCE` the copy
+  lacks fails the diff: `fatal: bad --attr-source or GIT_ATTR_SOURCE`); and any planted in the
+  copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree`
+  names (on Git 2.43.0 to 2.45.2, the 2.43 and 2.44 maintenance releases included, also the
+  tree of a `HEAD` planted in the copy). The commits' own attributes apply only through such a
+  tree, so a `.gitattributes` in a worker's commit shortens the fix diff only when such a tree
+  is that commit's: a planted `attr.tree` can name a taken commit.
+- Escaped Codex processes (M4, narrowed by Plan 2's 1.11): two escapes remain. On macOS,
+  which has no child subreaper, a process that both starts a session of its own and leaves
+  Codex's process tree, and whose environment is cleared (`env -i`, or a daemon that drops
+  `LEADHAND_DISPATCH_TAG`) or cannot be read (recorded in `procs.json` as `tag_unreadable`:
+  its pid, or the string `"unsupported"` when the process table could not be read or the
+  environment reader failed its self-check), is found by no snapshot or sweep, and can
+  outlive "stopped". On both systems, so can a process another service starts on the
+  worker's behalf (`launchd`, `systemd`, a daemon it asks to), which is in none of Codex's
+  tree, session or environment. And a dispatch whose runner died, and whose Codex then
+  exited before anything looked, leaves the rest of Codex's session to nobody (ruling
+  S1-R30). A loaded tracker also leaves newly discovered members alone whenever no original
+  recorded identity proves that listing is still Codex's session (S1-R39). A tagged
+  process, or one the session sweep or the walk below the runner finds, can also outlive
+  "stopped" when the sweep's refusals leave it out (`tag_refused`): one that started before
+  the runner and later `exec`s with the tag; one that started after a
+  backwards step of the wall clock on macOS, whose start times are
+  wall-clock times; a tagged shell above the process that asked for the stop, when it left
+  Codex's tree before any snapshot recorded it; and, since the `cancel` file's `by_pid` has
+  no start time, a true stray that is another process now holding that pid, or on its parent
+  chain: once the pid is reused, the live runner's sweeps protect that chain in the
+  requester's place.
 - The tagged-process sweep on macOS (R51, P10, P14; found while converting the tests to Rust): the
   macOS process table does not show the environment of SIP-protected platform binaries such
   as `/bin/sh`, `/bin/zsh` and `/bin/bash`, so the sweep for `LEADHAND_DISPATCH_TAG` cannot
-  see a shell that escaped Codex's tree. Only the descendant snapshot (the ppid walk) covers
-  such a shell, and only while it is still a descendant. The Python reference had the same
-  limit.
+  see a shell that escaped Codex's tree. The descendant snapshot (the ppid walk) covers such
+  a shell while it is still a descendant, and since Plan 2's 1.11 the session sweep covers it
+  while it stays in Codex's session; one that also starts a session of its own is the first
+  M4 escape above. The Python reference had the same limit, without the session sweep.
 - Credentials (M5): Claude workers get no stripping at all; they share the supervisor's
   environment (tokens, `SSH_AUTH_SOCK`, the keychain helper through Git) and only the
   operator's sandbox network policy stands in the way. A Codex worker can read credential
@@ -349,12 +645,29 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
 - Run forgery (M6): a worker can run any other CLI step for its own run (`record`, `next`,
   `unpark`, `pause`, `cancel`) and so pass its own gates, and `start --repo` reaches any
   repository the operator owns.
-- The run lock (L3): every command of the session inherits the `run.lock` descriptor, and
-  unlocking it drops the lock; a relaunch is still refused while the supervisor lives. In the
-  Python reference, an in-place run's checkout claim (a lock on the checkout's directory that
-  kept `start` and `run` of any other in-place run of the repository out while its supervisor
-  lived) was inherited the same way, and unlocking it let an in-place run from another runs
-  folder in. The claim went with in-place runs (deliberate change 1).
+- External ref movements (C5): other processes may move refs outside the run during a run.
+  Leadhand reports the observed changes (`status` and `report`, from `refs-at-start.json`) and
+  reads the run's commits for its own work from its copy, by the IDs the run recorded, not
+  through refs outside the run (the copy has a limit of its own, above).
+- A worker can change the instructions a later worker reads (C27): workers are meant to read
+  the project's instructions. The change gets the security gate and is named in the report.
+- Symbolic refs and Git's own commands: Git's checkout, reset, rebase and merge have no way
+  not to follow a symbolic ref, so leadhand checks the refs they write just before running
+  them. Leadhand can't tell when a worker and the processes it started have stopped writing,
+  so a process still running after its handback could change a ref between that check and
+  the command.
+- The run lock (L3, closed in Plan 2's 1.10): until then every command of the session
+  inherited the `run.lock` descriptor, and any of them could unlock it. Now the launcher
+  keeps the lock for its own life and passes it to nobody, so a worker has nothing to unlock;
+  a relaunch is refused while `holder.json` names a live supervisor, which outlives a killed
+  launcher. In its place, every command that carries `$LEADHAND_RUN_DIR` (but `version` and
+  the detached `dispatch-runner`) acts only when `holder.json` names a live supervisor that is
+  one of its ancestors: a `claude` the launcher did not record, or an earlier launch's, gets
+  nothing. In the Python reference, an in-place run's checkout claim (a lock on the
+  checkout's directory that kept `start` and `run` of any other in-place run of the
+  repository out while its supervisor lived) was inherited the same way, and unlocking it let
+  an in-place run from another runs folder in. The claim went with in-place runs (deliberate
+  change 1).
 - Test hooks (L4, closed): in the Python reference, `LEADHAND_TESTING=1` turned on test-only
   behaviour (crash points, a fake Codex binary through `LEADHAND_TEST_CODEX_BIN`) that an
   environment-prefixed command could reach if the exclusion matched it. Closed by deliberate
@@ -368,8 +681,10 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   sandbox, which clears the run anchor and re-opens the escapes fixed above: a Codex binary
   of its choosing, a writable root in another repository, signals to any process, commits in
   any repository. This must be checked end to end before Plan 2 relies on the exclusion.
-- Terminal escapes (L7): worker text reaches `status`, `next` output and handoff lines with
-  no control-character filtering.
+- Terminal escapes (L7, closed in Plan 2's 1.12): until then worker text reached `status`,
+  `next` output and handoff lines with no control-character filtering. Now text a person
+  reads shows control characters and bidirectional overrides as visible escapes, and JSON
+  output is ASCII (`docs/cli-contract.md`, "Output").
 
 ## End to end
 
@@ -466,10 +781,11 @@ Everything above was observed on macOS. What each workflow tests:
 
 - CI tests the binary on three platforms: macOS arm64, and Linux x86_64 and arm64 with
   glibc.
-- The release workflow runs the same tests on the same three platforms. On both musl
-  targets it runs the contract tests (`tests/*.rs`) and the unit tests, with the release-build
-  tests run against the very binaries it ships, and smoke-tests those binaries: each must
-  start, print its version and be statically linked.
+- The release workflow runs the same tests on the same three platforms. On every build leg
+  (both musl targets and macOS) it runs the contract tests (`tests/*.rs`) and the unit tests,
+  with the release-build tests run against the very binaries it ships, and smoke-tests those
+  binaries: each must start and print its version, and the Linux ones must be statically
+  linked.
 
 These behaviours have not been observed in a live run on Linux:
 
@@ -479,5 +795,7 @@ These behaviours have not been observed in a live run on Linux:
 - Keep-awake through `systemd-inhibit`.
 - Sweeping tagged processes (`LEADHAND_DISPATCH_TAG`, from `/proc/<pid>/environ`) under the
   real Codex.
+- The runner as a child subreaper, and the walk below it and the session sweep, under the
+  real Codex (Plan 2's 1.11; CI's tests run them with the fake).
 
 A live Linux run is a prerequisite for Plan 2's unattended mode.
