@@ -1,7 +1,7 @@
 //! leadhand's own copy of the history a run trusts (spec 1.8, "Verified history", C32, R13,
-//! R18): a bare repository at `<common>/leadhand/<run id>`, made at `start` with the base, into
-//! which only leadhand fetches. It isn't write-protected, so a worker who can write the common
-//! folder can write it too (`docs/compatibility.md`'s known limit for the copy). Everything
+//! R18): a bare repository at `<common>/leadhand/<run id>`, made at `start` with the base;
+//! leadhand puts objects in it only by fetch. It isn't write-protected, so a worker who can
+//! write the common folder can write it too (`docs/compatibility.md`'s known limit for the copy). Everything
 //! leadhand later reads of a run's commits comes from it, never from the shared store again.
 //!
 //! - **leadhand's objects enter only by fetch.** `git fetch` from `<common>`, named by its path
@@ -12,8 +12,8 @@
 //!   on the copy is `Git::own`, so an inherited `GIT_ALTERNATE_OBJECT_DIRECTORIES` never lends
 //!   it another store's objects either (reads of the shared store stay `Git::bare`), and,
 //!   whatever the copy's `config` says, none fetches a missing object lazily from a promisor
-//!   remote (`GIT_NO_LAZY_FETCH=1`) or uses a transport but Git's local one
-//!   (`GIT_ALLOW_PROTOCOL=file`). Replacement refs are ignored on both sides:
+//!   remote (`GIT_NO_LAZY_FETCH=1`, on a Git that knows it: see `Git::own`) or uses a transport
+//!   but Git's local one (`GIT_ALLOW_PROTOCOL=file`). Replacement refs are ignored on both sides:
 //!   `GIT_NO_REPLACE_OBJECTS` on this side; Git's local transport strips that variable from
 //!   upload-pack's environment, and upload-pack and pack-objects ignore replacement refs
 //!   themselves.
@@ -106,7 +106,7 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-/// A run's copy: a bare repository only leadhand fetches into.
+/// A run's copy: a bare repository leadhand puts objects in only by fetch.
 #[derive(Debug)]
 pub struct Copy {
     common: PathBuf,

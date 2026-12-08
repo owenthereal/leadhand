@@ -423,8 +423,9 @@ run ends again (a resumed blocked run):
     a ref of the copy already reaches is not fetched. Every Git call leadhand makes on the copy,
     the fetch included, reads the copy's own `config` (`docs/compatibility.md`, M2 under the
     known limits), and every one sets `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=file`:
-    whatever that `config` says, none fetches a missing object lazily from a promisor remote,
-    and none uses a transport but Git's local one. A `url.<x>.insteadOf` there can point the
+    whatever that `config` says, none fetches a missing object lazily from a promisor remote
+    (on a Git that knows that variable: M2 names the versions), and none uses a transport but
+    Git's local one. A `url.<x>.insteadOf` there can point the
     fetch at another local repository, whose objects are checked against their IDs as any
     fetched object is, but never at another transport. The copy has no alternates and no hard
     links into the shared store, and replacement refs reach it from neither side. Every Git

@@ -121,9 +121,10 @@ impl Git {
     /// Git in a bare repository of leadhand's own (a run's copy of its commits): as `bare`, and
     /// every call sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, which Git reads as none, so an
     /// inherited one never lends it another store's objects; `GIT_NO_LAZY_FETCH=1`, so no read
-    /// fetches a missing object from a promisor remote; and `GIT_ALLOW_PROTOCOL=file`, which
-    /// wins over any `protocol.*.allow` setting, so nothing it runs uses a transport but Git's
-    /// local one.
+    /// fetches a missing object from a promisor remote (on a Git that knows the variable: 2.45.0
+    /// on, and the May 2024 security releases 2.39.4 to 2.44.1); and `GIT_ALLOW_PROTOCOL=file`,
+    /// which wins over any `protocol.*.allow` setting, so nothing it runs uses a transport but
+    /// Git's local one.
     pub fn own(dir: &Path) -> Result<Git> {
         let mut git = Self::validated(dir)?;
         git.selection = Selection::Own(dir.to_path_buf());
@@ -171,8 +172,9 @@ impl Git {
                 set("GIT_DIR", dir);
                 set("GIT_ALTERNATE_OBJECT_DIRECTORIES", Path::new(""));
                 // Whatever the repository's own `config` says (a worker can write it): no lazy
-                // fetch from a promisor remote, and no transport but the local one (Git before
-                // 2.45 does not know `GIT_NO_LAZY_FETCH`).
+                // fetch from a promisor remote, and no transport but the local one (a Git older
+                // than 2.45.0 and than the May 2024 security releases 2.39.4 to 2.44.1 ignores
+                // `GIT_NO_LAZY_FETCH`, so the transport is what stays local there).
                 set("GIT_NO_LAZY_FETCH", Path::new("1"));
                 set("GIT_ALLOW_PROTOCOL", Path::new("file"));
             }

@@ -456,7 +456,11 @@ gives the exact files, errors and events.
   run whose copy is missing when a step needs it ends `failed`, naming the missing copy. The
   copy is removed when the run ends complete, failed or cancelled. A blocked run keeps it to
   resume with, and so does a run that ends incomplete without being cancelled. Once a run has
-  ended other than blocked, deleting `<git common dir>/leadhand/<run id>` by hand is safe.
+  ended other than blocked, deleting `<git common dir>/leadhand/<run id>` by hand is safe. In a
+  partial clone (`git clone --filter=…`) that lacks some of the base commit's files, one cloned
+  with `--no-checkout` say, `start` fails with `the repository's objects no longer match their
+  IDs`: the copy takes the base from the repository, whose upload-pack fetches no missing
+  object for it (Git 2.45.0 and the May 2024 security releases on).
 - **Replacement refs.** Leadhand's own Git calls ignore replacement refs (`refs/replace/`).
   Codex and its tool shells get `GIT_NO_REPLACE_OBJECTS=1` too, so a Codex worker's Git
   commands ignore them unless the worker unsets it. `start` records the replacement refs
@@ -580,7 +584,8 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   (`GIT_NO_LAZY_FETCH=1`), whatever that `config` says: a promisor remote planted there starts
   no fetch, and a `url.<x>.insteadOf` planted there can point leadhand's fetch at another local
   repository, never at another transport; what it takes is still checked against the commit's
-  ID. (Git before 2.45 doesn't know `GIT_NO_LAZY_FETCH`: there a planted promisor remote can
+  ID. (A Git older than 2.45.0 and than the May 2024 security releases 2.39.4, 2.40.2, 2.41.1,
+  2.42.2, 2.43.4 and 2.44.1 ignores `GIT_NO_LAZY_FETCH`: there a planted promisor remote can
   still start a lazy fetch, but only from a local repository.)
 - The run's copy of its commits (C32): it sits under the common Git directory and isn't
   write-protected, so a worker who can write there can plant objects and refs in it. Leadhand
