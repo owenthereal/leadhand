@@ -943,3 +943,155 @@ mod state_lock {
         .ok();
     }
 }
+
+mod outside_changes {
+    //! What changed beyond the cards (spec 1.8): the files agents and tools take instructions
+    //! from that the run changed (C27), and the refs outside the run's own that moved, appeared
+    //! or went since `start` ("External ref changes"). Listed under attention, never reverted,
+    //! with no writer named.
+    use crate::common::engine::files;
+    use crate::common::git::run_git;
+    use crate::common::supervisor::{FakeSupervisor, card};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    const REFS: &str =
+        "These refs outside the run changed during the run; check whether you intended them:";
+    const FILES: &str = "These files, which agents or tools take instructions from, changed:";
+
+    /// `status --json`'s attention items; `status` must succeed.
+    #[track_caller]
+    fn attention(w: &FakeSupervisor, run_dir: &Path) -> Vec<String> {
+        let s = w.cli(&os_args!["status", run_dir, "--json"]).ok().json();
+        s["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A commit beside the base, made with no ref.
+    #[track_caller]
+    fn loose_commit(w: &FakeSupervisor, message: &str) -> String {
+        let tree = format!("{}^{{tree}}", w.base);
+        run_git(
+            &w.repo,
+            &["commit-tree", "-p", &w.base, "-m", message, &tree],
+        )
+    }
+
+    fn short(sha: &str) -> &str {
+        &sha[..12]
+    }
+
+    /// A started run whose first card is dispatched, so its card branch exists; the run
+    /// directory.
+    #[track_caller]
+    fn started(w: &mut FakeSupervisor) -> PathBuf {
+        let run_dir = w.start();
+        w.next();
+        let cards = run_git(&w.repo, &["branch", "--list", "leadhand/demo--card-*"]);
+        assert!(cards.contains("leadhand/demo--card-1"), "{cards}");
+        run_dir
+    }
+
+    #[test]
+    fn test_refs_outside_the_run_that_changed_are_listed_and_left_as_they_are() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["tag", "old", &w.base]);
+        let run_dir = started(&mut w);
+        let moved = loose_commit(&w, "main moves on");
+        run_git(&w.repo, &["update-ref", "refs/heads/main", &moved]);
+        run_git(&w.repo, &["branch", "appeared", &w.base]);
+        run_git(&w.repo, &["tag", "-d", "old"]);
+        // One item: the sentence, then each ref by name. The run's own branches (the run
+        // branch, card 1's) are not listed, and nothing says who changed a ref.
+        let want = format!(
+            "{REFS}\n  - refs/heads/appeared: appeared at {base}\n  - refs/heads/main: moved \
+             from {base} to {moved}\n  - refs/tags/old: gone (was at {base})",
+            base = short(&w.base),
+            moved = short(&moved)
+        );
+        let items = attention(&w, &run_dir);
+        assert!(items.contains(&want), "{items:#?}");
+        let text = w.cli(&os_args!["status", run_dir]).ok().stdout_text();
+        assert!(text.contains(&format!("\n{want}\n")), "{text}");
+        // Reported, not reverted.
+        assert_eq!(run_git(&w.repo, &["rev-parse", "refs/heads/main"]), moved);
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", "refs/heads/appeared"]),
+            w.base
+        );
+        assert_eq!(run_git(&w.repo, &["tag", "--list", "old"]), "");
+    }
+
+    #[test]
+    fn test_a_run_without_refs_at_start_json_says_nothing_of_outside_refs() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let run_dir = started(&mut w);
+        let before = attention(&w, &run_dir);
+        // A run started before leadhand wrote the file.
+        fs::remove_file(run_dir.join("refs-at-start.json")).unwrap();
+        run_git(&w.repo, &["branch", "appeared", &w.base]);
+        assert_eq!(attention(&w, &run_dir), before);
+        w.cli(&os_args!["report", run_dir]).ok();
+    }
+
+    #[test]
+    fn test_status_still_prints_when_git_cannot_read_what_changed() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let run_dir = w.start();
+        w.script(1, "implement", [files(&[("CLAUDE.md", "be brief\n")])]);
+        w.run(); // the card loop only: card 1 accepted, no outcome, the run's copy kept
+        let files_item = format!("{FILES}\n  - CLAUDE.md");
+        assert!(attention(&w, &run_dir).contains(&files_item));
+        run_git(&w.repo, &["branch", "appeared", &w.base]);
+        let refs_item = format!(
+            "{REFS}\n  - refs/heads/appeared: appeared at {}",
+            short(&w.base)
+        );
+        assert!(attention(&w, &run_dir).contains(&refs_item));
+
+        // An entry Git's selection must not have makes the main tree's admission refuse.
+        let stray = w.repo.join(".git").join("gitdir");
+        fs::write(&stray, "inert\n").unwrap();
+        let refused = "refs outside the run could not be read: Git selection refused: ";
+        let items = attention(&w, &run_dir);
+        // The files are read from the run's copy, which needs no main tree.
+        assert!(items.contains(&files_item), "{items:#?}");
+        assert!(items.iter().any(|i| i.starts_with(refused)), "{items:#?}");
+        assert!(!items.iter().any(|i| i.starts_with(REFS)), "{items:#?}");
+        // Without the copy, the files are read from the main tree, refused too.
+        let run_id = w.meta()["run_id"].as_str().unwrap().to_string();
+        let copy = w.repo.join(".git").join("leadhand").join(&run_id);
+        let aside = w.tmp.join("copy aside");
+        fs::rename(&copy, &aside).unwrap();
+        let items = attention(&w, &run_dir);
+        let unread = "the files the run changed could not be read: Git selection refused: ";
+        assert!(items.iter().any(|i| i.starts_with(unread)), "{items:#?}");
+        assert!(items.iter().any(|i| i.starts_with(refused)), "{items:#?}");
+        // `report` still writes its report, saying the same.
+        w.cli(&os_args!["report", run_dir]).ok();
+        let report = fs::read_to_string(w.paths().report).unwrap();
+        assert!(report.contains(&format!("- {unread}")), "{report}");
+        assert!(report.contains(&format!("- {refused}")), "{report}");
+
+        // Once Git may read the main tree again, both are listed from it.
+        fs::remove_file(&stray).unwrap();
+        let items = attention(&w, &run_dir);
+        assert!(items.contains(&files_item), "{items:#?}");
+        assert!(items.contains(&refs_item), "{items:#?}");
+        // Something else at the copy's path is refused, never read past to the main tree.
+        fs::create_dir(&copy).unwrap();
+        let items = attention(&w, &run_dir);
+        let not_the_copy = "the files the run changed could not be read: refused: ";
+        assert!(
+            items.iter().any(|i| i.starts_with(not_the_copy)),
+            "{items:#?}"
+        );
+        assert!(!items.contains(&files_item), "{items:#?}");
+        fs::remove_dir(&copy).unwrap();
+        fs::rename(&aside, &copy).unwrap();
+    }
+}

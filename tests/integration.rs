@@ -345,6 +345,38 @@ mod integration {
         assert_eq!(w.branch_tip(RUN), text(&rebased["tip"]));
     }
 
+    /// After a crash between the integration's start and its rebase, card 1's branch is moved,
+    /// outside any dispatch, to another commit: the rebase that resumes refuses it, naming the
+    /// branch, and nothing is rebased (C5).
+    #[test]
+    fn test_crash_before_rebase_then_a_moved_card_branch_is_not_rebased() {
+        let (w, intent) = crash_at_rebase("before_rebase");
+        let tip = text(&intent["tip"]).to_string();
+        assert_eq!(w.branch_tip(CARD1), tip);
+        let tree = format!("{tip}^{{tree}}");
+        let moved = run_git(
+            &w.repo,
+            &["commit-tree", "-p", &tip, "-m", "not card 1's tip", &tree],
+        );
+        run_git(
+            &w.repo,
+            &["update-ref", &format!("refs/heads/{CARD1}"), &moved],
+        );
+        let r = w.cli(&os_args!["next", run_dir(&w)]);
+        assert_empty!(w.events("rebased"));
+        assert_empty!(w.events("conflict"));
+        assert_eq!(w.branch_tip(CARD1), moved);
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(
+            r.stderr_text(),
+            format!(
+                "error: card 1: integration refused: the card branch {CARD1} is at {moved}, \
+                 not at the tip the run recorded for it, {tip}\n"
+            ),
+            "{r}"
+        );
+    }
+
     #[test]
     fn test_failed_verification_escalates() {
         let mut w = parked_world();

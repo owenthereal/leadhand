@@ -40,7 +40,9 @@ use crate::cli::human::shell_quote;
 use crate::error::Result;
 use crate::git::Git;
 use crate::git::cards::checked_out_branch;
-use crate::git::workspace::{WorktreeEntry, head, not_a_run_worktree, worktrees};
+use crate::git::workspace::{
+    WorktreeEntry, head, recorded_worktree_problem, ref_exists, worktrees,
+};
 use crate::pytext::{path_text, real_path};
 use crate::state::events::{self, Outcome};
 use crate::state::{Event, append_event};
@@ -85,7 +87,7 @@ pub fn release_branch(run: &Run, log: &Log, ended: &Outcome) -> Result<Release> 
         ));
     }
     release(run, log, ended)?;
-    branch_status(&run.repo, &run.ws, &run.branch)
+    branch_status(&Git::in_tree(&run.tree(&run.repo)?)?, &run.ws, &run.branch)
 }
 
 /// Steps 2 to 4 of the release, for a terminal outcome: what the wrap-up runs before it
@@ -122,7 +124,7 @@ pub(super) fn release(run: &Run, log: &Log, ended: &Outcome) -> Result<()> {
         };
         let ws = PathBuf::from(intent.worktree.clone().unwrap_or_default().to_os()?);
         let branch = intent.branch.clone().unwrap_or_default();
-        let skipped = detach(&run.repo, &ws, &branch, intent.sha.as_deref());
+        let skipped = detach(run, &ws, &branch, intent.sha.as_deref());
         append_event(&run.paths, released_event(&intent, skipped.as_ref()))?;
     }
     Ok(())
@@ -148,7 +150,7 @@ fn released_event(intent: &events::BranchReleaseStarted, skipped: Option<&PyStr>
 /// run's repository `repo` and not its main working tree (`git::workspace::not_a_run_worktree`,
 /// the check every command makes of the run worktree). A folder whose `.git` is gone would
 /// otherwise make Git find the enclosing checkout, the operator's, and detach that.
-fn detach(repo: &Path, ws: &Path, branch: &PyStr, sha: Option<&str>) -> Option<PyStr> {
+fn detach(run: &Run, ws: &Path, branch: &PyStr, sha: Option<&str>) -> Option<PyStr> {
     let why = |text: String| Some(PyStr::from(text));
     if ws.as_os_str().is_empty() {
         return why("run.json names no run worktree".into());
@@ -156,11 +158,11 @@ fn detach(repo: &Path, ws: &Path, branch: &PyStr, sha: Option<&str>) -> Option<P
     if !ws.is_dir() {
         return why(format!("the run worktree {} is gone", ws.display()));
     }
-    if let Some(found) = not_a_run_worktree(repo, ws) {
+    if let Some(found) = recorded_worktree_problem(&run.meta, &run.repo, ws) {
         return Some(found.problem);
     }
     let read = |ws: &Path| -> Result<(Git, Option<PyStr>, String)> {
-        let git = Git::at(ws)?;
+        let git = Git::in_tree(&run.tree(ws)?)?;
         let on = checked_out_branch(&git)?;
         let at = head(&git, os("HEAD"))?;
         Ok((git, on, at))
@@ -196,10 +198,9 @@ fn detach(repo: &Path, ws: &Path, branch: &PyStr, sha: Option<&str>) -> Option<P
 /// What `git worktree list --porcelain` shows of `branch` (step 5): free when no worktree,
 /// prunable ones included, has it checked out; else its holder and the commands that free it.
 /// Read in the repository `repo`; nothing is written.
-pub fn branch_status(repo: &Path, ws: &Path, branch: &PyStr) -> Result<Release> {
-    let git = Git::at(repo)?;
+pub fn branch_status(git: &Git, ws: &Path, branch: &PyStr) -> Result<Release> {
     let target = heads(branch);
-    let entries = worktrees(&git)?;
+    let entries = worktrees(git)?;
     let field = |e: &WorktreeEntry, key: &[u8]| e.get(key).cloned();
     let mut switch = OsString::from("git switch ");
     switch.push(shell_quote(&branch.to_os()?));
@@ -224,12 +225,7 @@ pub fn branch_status(repo: &Path, ws: &Path, branch: &PyStr) -> Result<Release> 
             fix,
         });
     }
-    if !git.ok(&[
-        os("rev-parse"),
-        os("--verify"),
-        os("--quiet"),
-        &target.to_os()?,
-    ]) {
+    if !ref_exists(git, &target.to_os()?)? {
         // Nothing to switch to: Git would refuse `git switch`.
         return Ok(Release::Deleted);
     }
@@ -331,7 +327,6 @@ mod tests {
     use super::*;
     use crate::git::fixture::Fixture;
     use crate::state::{append_event, read_events, run_paths};
-    use crate::wire::PyMap;
 
     const BRANCH: &str = "leadhand/demo";
     const DECK: &str = "# Deck: Demo deck\nSource: docs/plan.md\nBase: main @ BASE\n\
@@ -355,12 +350,14 @@ mod tests {
         let paths = run_paths(&root);
         let user = f.root().join("user.toml");
         std::fs::write(&user, "").unwrap();
+        crate::git::fixture::record_tree(&root, &ws).unwrap();
+        let meta = serde_json::from_slice(&std::fs::read(&paths.run_json).unwrap()).unwrap();
         let run = Run {
             deck: crate::deck::parse_deck(&paths.deck).unwrap(),
             config: crate::config::load_config_from(&repo, &user).unwrap(),
             root,
             paths,
-            meta: PyMap::default(),
+            meta,
             run_id: Some("abc123abc123".into()),
             repo,
             ws,
@@ -470,11 +467,11 @@ mod tests {
             kinds(&run),
             ["outcome", "branch_release_started", "branch_released"]
         );
-        assert!(
-            !Git::at(&run.ws)
-                .unwrap()
-                .ok(&[os("symbolic-ref"), os("--quiet"), os("HEAD")])
-        );
+        assert!(!crate::git::fixture::git_at(&run.ws).unwrap().ok(&[
+            os("symbolic-ref"),
+            os("--quiet"),
+            os("HEAD")
+        ]));
     }
 
     #[test]
@@ -483,14 +480,14 @@ mod tests {
         let (run, sha) = run(&f);
         f.git(&run.ws, &["switch", "-q", "-c", "other"]);
         assert_eq!(
-            detach(&run.repo, &run.ws, &run.branch, Some(&sha)).map(|w| w.lossy().into_owned()),
+            detach(&run, &run.ws, &run.branch, Some(&sha)).map(|w| w.lossy().into_owned()),
             Some("the run worktree is on other".to_string())
         );
         f.git(&run.ws, &["switch", "-q", "--detach"]);
-        assert_eq!(detach(&run.repo, &run.ws, &run.branch, Some(&sha)), None);
+        assert_eq!(detach(&run, &run.ws, &run.branch, Some(&sha)), None);
         let gone = f.root().join("gone");
         assert_eq!(
-            detach(&run.repo, &gone, &run.branch, Some(&sha)).map(|w| w.lossy().into_owned()),
+            detach(&run, &gone, &run.branch, Some(&sha)).map(|w| w.lossy().into_owned()),
             Some(format!("the run worktree {} is gone", gone.display()))
         );
     }
@@ -514,7 +511,7 @@ mod tests {
         );
         let at = f.git(&run.ws, &["rev-parse", "HEAD"]);
         assert_eq!(
-            detach(&run.repo, &run.ws, &run.branch, Some(&sha)).map(|w| w.lossy().into_owned()),
+            detach(&run, &run.ws, &run.branch, Some(&sha)).map(|w| w.lossy().into_owned()),
             Some(format!(
                 "the run worktree is detached at {}, not at the run head {}",
                 &at[..12],
@@ -529,7 +526,12 @@ mod tests {
         let f = Fixture::new();
         let (run, _) = run(&f);
         std::fs::remove_dir_all(&run.ws).unwrap();
-        let status = branch_status(&run.repo, &run.ws, &run.branch).unwrap();
+        let status = branch_status(
+            &Git::in_tree(&run.tree(&run.repo).unwrap()).unwrap(),
+            &run.ws,
+            &run.branch,
+        )
+        .unwrap();
         let Release::Held {
             holder,
             prunable,
@@ -558,8 +560,12 @@ mod tests {
             &["worktree", "add", "-q", "-b", "x", other.to_str().unwrap()],
         );
         let x = PyStr::from("x");
-        let Release::Held { fix, prunable, .. } = branch_status(&run.repo, &run.ws, &x).unwrap()
-        else {
+        let Release::Held { fix, prunable, .. } = branch_status(
+            &Git::in_tree(&run.tree(&run.repo).unwrap()).unwrap(),
+            &run.ws,
+            &x,
+        )
+        .unwrap() else {
             panic!()
         };
         assert!(!prunable);
@@ -596,7 +602,9 @@ mod tests {
         );
         assert_eq!(f.git(&run.repo, &["rev-parse", "HEAD"]), sha);
         // The main working tree itself is never the run worktree either.
-        let why = not_a_run_worktree(&run.repo, &run.repo).unwrap().problem;
+        let why = crate::git::workspace::not_a_run_worktree(&run.repo, &run.repo)
+            .unwrap()
+            .problem;
         assert!(why.contains("main working tree"), "{why:?}");
     }
 
@@ -609,7 +617,12 @@ mod tests {
             &run.repo,
             &["update-ref", "-d", &format!("refs/heads/{BRANCH}")],
         );
-        let status = branch_status(&run.repo, &run.ws, &run.branch).unwrap();
+        let status = branch_status(
+            &Git::in_tree(&run.tree(&run.repo).unwrap()).unwrap(),
+            &run.ws,
+            &run.branch,
+        )
+        .unwrap();
         assert_eq!(status, Release::Deleted);
         let line = report_line(&run.branch, &run.ws, &Ok(status)).unwrap();
         assert_eq!(
@@ -624,7 +637,12 @@ mod tests {
         let (run, sha) = run(&f);
         f.git(&run.ws, &["switch", "-q", "--detach"]);
         let empty = Path::new("");
-        let status = branch_status(&run.repo, empty, &run.branch).unwrap();
+        let status = branch_status(
+            &Git::in_tree(&run.tree(&run.repo).unwrap()).unwrap(),
+            empty,
+            &run.branch,
+        )
+        .unwrap();
         assert_eq!(
             status,
             Release::Free {
@@ -639,7 +657,7 @@ mod tests {
             line.lossy()
         );
         assert_eq!(
-            detach(&run.repo, empty, &run.branch, Some(&sha)).map(|w| w.lossy().into_owned()),
+            detach(&run, empty, &run.branch, Some(&sha)).map(|w| w.lossy().into_owned()),
             Some("run.json names no run worktree".to_string())
         );
     }
@@ -647,7 +665,8 @@ mod tests {
     #[test]
     fn a_repository_git_cannot_read_degrades_the_line() {
         let f = Fixture::new();
-        let status = branch_status(&f.root().join("no repo"), Path::new("/ws"), &BRANCH.into());
+        let status = Git::bare(&f.root().join("no repo"))
+            .and_then(|git| branch_status(&git, Path::new("/ws"), &BRANCH.into()));
         let line = report_line(&BRANCH.into(), Path::new("/ws"), &status).unwrap();
         assert!(
             line.lossy()

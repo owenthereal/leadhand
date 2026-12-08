@@ -707,11 +707,105 @@ fn no_include_str_outside_kept_paths() {
     assert!(found >= 18, "{found} embeds found");
 }
 
-/// Ruling S3-R13: every manifest is valid JSON at version 0.2.1, and so is the package. The
-/// 0.2.1 release moved this pin with the manifests.
+/// Lines with `Git::discover(...)` calls in production code. Ignore comments, literals and
+/// items annotated `#[cfg(test)]`; whitespace between tokens does not hide a call.
+fn git_discover_lines(src: &str) -> Vec<usize> {
+    let code = common::rust_src::code_only(src);
+    let mut chars = code.chars().peekable();
+    let mut line = 1;
+    let mut tokens = Vec::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            line += 1;
+        } else if !ch.is_whitespace() {
+            let mut token = ch.to_string();
+            if ch.is_alphanumeric() || ch == '_' {
+                while chars
+                    .peek()
+                    .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+                {
+                    token.push(chars.next().unwrap());
+                }
+            }
+            tokens.push((token, line));
+        }
+    }
+    let matches = |at: usize, want: &[&str]| {
+        tokens
+            .get(at..at + want.len())
+            .is_some_and(|got| got.iter().zip(want).all(|((token, _), want)| token == want))
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        if matches(at, &["#", "[", "cfg", "(", "test", ")", "]"]) {
+            at += 7;
+            while at < tokens.len() && tokens[at].0 != "{" && tokens[at].0 != ";" {
+                at += 1;
+            }
+            if at < tokens.len() && tokens[at].0 == "{" {
+                let mut depth = 1;
+                at += 1;
+                while at < tokens.len() && depth != 0 {
+                    match tokens[at].0.as_str() {
+                        "{" => depth += 1,
+                        "}" => depth -= 1,
+                        _ => {}
+                    }
+                    at += 1;
+                }
+            } else {
+                at += 1;
+            }
+        } else {
+            if matches(at, &["Git", ":", ":", "discover", "("]) {
+                out.push(tokens[at].1);
+            }
+            at += 1;
+        }
+    }
+    out
+}
+
+/// Run Git calls name their recorded folders; discovery is confined to pre-run and personal
+/// repository lookups. `git/repo.rs` is the shared entry for those lookups.
 #[test]
-fn manifests_are_valid_json_with_version_0_2_1() {
-    const VERSION: &str = "0.2.1";
+fn git_discover_is_called_only_where_no_run_exists() {
+    let sample = "// Git::discover(p);\n\
+                  let text = \"Git::discover(p)\";\n\
+                  #[cfg(test)] pub(crate) mod tests { fn f() { Git::discover(p); } }\n\
+                  fn production() { Git :: discover\n(p); }\n";
+    assert_eq!(git_discover_lines(sample), [4]);
+    let allowed = [
+        "src/config.rs",
+        "src/deck.rs",
+        "src/engine/start.rs",
+        "src/git/repo.rs",
+        "src/route.rs",
+        "src/runsel.rs",
+    ];
+    let root = common::plugin::root();
+    let mut found = 0;
+    let mut bad = Vec::new();
+    for file in rust_files("src") {
+        for line in git_discover_lines(&common::plugin::read(&root.join(&file))) {
+            found += 1;
+            if !allowed.contains(&file.as_str()) {
+                bad.push(format!(
+                    "{file}:{line}: Git::discover is forbidden for run operations"
+                ));
+            }
+        }
+    }
+    assert_eq!(bad, Vec::<String>::new());
+    assert!(found > 0, "no production Git::discover calls were checked");
+}
+
+/// Ruling S3-R13: every manifest is valid JSON at version 0.3.0, and so is the package. The
+/// 0.3.0 release moved this pin with the manifests.
+#[test]
+fn manifests_are_valid_json_with_version_0_3_0() {
+    const VERSION: &str = "0.3.0";
     let root = common::plugin::root();
     let json = |rel: &str| -> serde_json::Value {
         serde_json::from_str(&common::plugin::read(&root.join(rel)))

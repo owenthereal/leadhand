@@ -113,6 +113,43 @@ Hidden forms that work today, and so are contract:
   before the first message. It is for end-to-end drivers.
 - **`dispatch-runner WORKER_DIR`** is the detached runner that `dispatch` spawns.
 
+### The repository and the run, from where a command is typed
+
+`check` and `start` take their repository from `--repo` or the current directory. `status`,
+`report`, `pause`, `cancel`, `unpark`, `run` and `launch-line`, given no run, take it from
+the current directory. Both find it this way (spec 1.9):
+
+1. **Under a `.worktrees` folder, no Git runs there.** With symlinks resolved, the repository
+   is the parent of the outermost folder of that name in the path. It must be a main working
+   tree: its `.git` opens as a folder without following a symlink. Otherwise the command fails
+   with an error naming
+   `<parent> holds the .worktrees folder but is not a main working tree: <why>` (a command
+   that finds its run prefixes it).
+2. **Anywhere else, Git finds the repository.** From a linked worktree, that is its main
+   working tree.
+3. **The configuration and `<docs_dir>` are the main working tree's**, with the user file.
+4. **The run is one in `<docs_dir>/runs` whose worktree holds the current directory.** That
+   worktree is the run's recorded workspace (unless it is the repository itself) or its
+   evidence base worktree, compared with symlinks resolved. Of nested worktrees, the innermost
+   counts.
+5. **The run record only chooses among those runs.**
+   - It is read from the admin folder that those runs' `git_dirs` record for the worktree,
+     never from where the worktree's own `.git` points.
+   - It is believed only when it names one of them, with symlinks resolved. The run is then
+     named as `<docs_dir>/runs` names it, never as the record does.
+   - A record there that names anything else, or is not a regular file, chooses nothing. It
+     gets one line on stderr (see "Output"), and its path is in no command printed.
+
+With several runs and no choice, the run is the only unfinished one. Otherwise the command
+fails with `<n> runs use the worktree <worktree>; name the one you mean:`, then each run's
+command on its own line.
+
+When no run's worktree holds the current directory, the run is the repository's only
+unfinished run. Otherwise the command fails with `no unfinished run of <repo> under
+<docs_dir>/runs`, or with `<n> unfinished runs of <repo>; name the one you mean:` and each
+run's command. A run named by its ID, its directory's name or its slug is looked for in the
+same `<docs_dir>/runs`.
+
 ## 2. Output
 
 Text a person reads uses visible escapes for C0 controls except newline and tab
@@ -161,7 +198,7 @@ there.
 
 | Command | Output |
 |---|---|
-| `version` | `leadhand <package version>`, currently `leadhand 0.2.1` (deliberate change 6: until the cut-over it was the Python's `leadhand 0.1.0`). |
+| `version` | `leadhand <package version>`, currently `leadhand 0.3.0` (deliberate change 6: until the cut-over it was the Python's `leadhand 0.1.0`). |
 | `check` | One problem per line on **stdout**, `error: <message>` or `warning: <message>`, then `ok: <n> cards` when there are no errors. Exit 1 when there is an error. A deck or configuration that does not load prints its single `error: …` line on stdout too. |
 | `route` | The route line `<vendor> <model> <effort>`, then one line per reason. When the ladder is exhausted: `ladder exhausted: …` on stderr, exit 1. |
 | `start` | For a new run, `run: <run dir>`; when another run holds the deck's branch, a note before it, `run branch: <branch> (<requested> belongs to another run)`. For an unfinished run of the same deck: `existing run: <run dir>`. Unsupported settings give `warning: <message>` lines on stderr. |
@@ -172,14 +209,23 @@ there.
 | `cancel` | `cancel requested: … If no supervisor is running, <cli> run <run dir> finishes the cancel.` |
 | `unpark` | `card <n> unparked` |
 | `report` | Only the report's path. The branch release changes report.md's content, not this output, so it stays exact parity (S1-R15). |
-| `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json. Every word is shell-quoted. |
-| `status` | The rendered status (headline, attention lines, card rows, usage). Without `RUN_DIR`, the run is the one the current directory belongs to (deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
+| `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json. Every word is shell-quoted. With `--json`, one object: `command`, the line, and `run`, the run directory, when the run was not given as a path. |
+| `status` | The rendered status (headline, attention lines, card rows, usage). Without `RUN_DIR`, the run is the one the current directory belongs to (section 1; deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
 | `run` | On stderr, the attended-use warning naming the sandbox exclusion. When the CLI path contains whitespace, also `leadhand: warning: the leadhand CLI path contains whitespace (<cli>); the sandbox exclusion may not match; install leadhand under a path without spaces.` |
 
 Other lines:
 
 - **Errors.** `error: <message>` on stderr, with exit 1, is the error form for every command
   except `check` (stdout, above) and `dispatch-runner` (`leadhand: <message>` on stderr).
+- **The run `run` and `launch-line` picked.** When the run is not given as a path (its
+  directory or its `deck.md`) but found by its run ID, name or slug, or from the current
+  directory, both print `leadhand: run <run dir>` on stderr. Only the ignored-record line
+  below comes before it.
+- **An ignored run record.** A command that finds its run from the current directory, in a
+  worktree whose run record names none of the worktree's runs (section 1, rule 5), prints
+  `leadhand: ignored this worktree's run record: it isn't under <docs_dir>/runs` on stderr,
+  once, before anything else. The record chooses nothing, and the command carries on without
+  it.
 - **A failed `status.json` write.** `next` and `record` rewrite status.json at every
   checkpoint. When that fails, they print `leadhand: could not write status.json: <error>` on
   stderr and carry on. A contract test reads this line.
@@ -217,7 +263,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | File | Owner (who writes) | Format |
 |---|---|---|
 | `deck.md` | `start` | The deck's bytes as they were when the run started. |
-| `run.json` | `start` (then `next` adds supervisor sessions) | JSON: `run_id` (12 hex digits), `repo`, `deck_source`, `deck_digest` (sha256 hex), `base_ref`, `base_sha`, `branch`, `branch_requested`, `workspace` (absolute), `slug`, `created_at`, `supervisor_sessions` (a list of Claude session IDs). |
+| `run.json` | `start`, worktree creation and supervisor session registration | JSON: `run_id` (12 hex digits), `repo`, `git_common` (absolute common Git directory), `git_dirs` (absolute worktree paths mapped to their Git admin directories), `git_identities` (filesystem identities and expected selectors recorded at registration), `replace_refs` (each ref under `refs/replace/` at `start`, mapped to the object it names, or to `ref:<target>` for a symbolic one; `{}` when there were none. A symbolic one recorded here is still removed at the first handback, and that attempt voided: see `violation` in section 8), `deck_source`, `deck_digest` (sha256 hex), `base_ref`, `base_sha`, `branch`, `branch_requested`, `workspace` (absolute), `slug`, `created_at`, `supervisor_sessions` (a list of Claude session IDs). |
 | `config.json` | `start` | JSON: the effective configuration, snapshotted, so the run never reads the live files again (S1-R8). See below. |
 | `events.jsonl` | every command that changes state | JSON lines, the source of truth. See "Run state". |
 | `status.json` | `next` and `record` (each checkpoint) | JSON: `run_id`, `deck`, `state`, `headline`, `activity`, `progress` (`{accepted, total}`), `attention` (a list of strings), `cards` (rows), `usage` (`{estimated_usd, unknown_attempts, by_role, codex_meter: {percent, observed_at}}`), `updated_at`. |
@@ -226,13 +272,15 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `charges.jsonl` | `next`, `record result` and the runner | JSON lines: `charge_id`, `source` (`claude`, `codex-stream`, …), `key`, `dispatch_id` (`supervisor` for the supervisor's own session), `role`, `usage` (`{input, cached, cache_write_5m, cache_write_1h, output, reasoning, known, model}`), `checkpoint`, `ts`. |
 | `state.lock` | every writer | An empty lock file (see "Locks"). |
 | `untracked-at-start.json` | `start` | JSON: `{paths}`, the run worktree's untracked files when the run started. They are never swept or committed (R48'). |
-| `report.md` | the end of the run, and `report` | Markdown. |
+| `refs-at-start.json` | `start` | JSON: `{refs}`, every ref outside the run's own when the run started, mapped to the object it named. The run's own are its branch, its card branches (`<branch>--card-*`) and `refs/leadhand/<run id>/`; replacement refs are outside it like any other. `status` and `report` compare it with one `for-each-ref` of the main tree now and list each ref that moved, appeared or went under "These refs outside the run changed during the run; check whether you intended them:". They name no one as its writer and change nothing. A run without the file (one started before leadhand wrote it) gets no such item. When Git can't read the refs, the item is `refs outside the run could not be read: <why>`, and `status` and `report` still print. |
+| `report.md` | the end of the run, and `report` | Markdown. Its "Needs your attention" holds `status`'s attention items. Among them, under "These files, which agents or tools take instructions from, changed:", is each such file the run changed from its base to its last accepted commit (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.leadhand.toml`, `.gitattributes`, `.lfsconfig` and `.gitmodules` in any folder, and a `.claude` or `.codex` entry in any folder, itself (a symlink or gitlink there) or anything under it). Such a file also makes the security gate required. The list is read from leadhand's copy of the run's commits while it exists, then from the main tree. |
 | `handoff.md` | a blocked end (pause and others) | Markdown. |
 | `run.lock` | `run` | A lock file, held by the launcher for its own life (see "Locks"). |
 | `holder.json` | `run` | JSON: `run_id`, `launcher_pid`, `launcher_start`, `supervisor_pid`, `supervisor_start`, `started_at`, `launch` (the launch's nonce: 32 hex digits, new at each launch), and `plugin_dir` when given. The two `*_start` fields use the process start-time format; `supervisor_start` is never null. |
 | `pause`, `cancel` | `pause`, `cancel` | Flag files, JSON `{requested_at, by_pid}`. Their existence is the request. |
-| `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. Run-level dispatches use `cards/run/<dispatch id>/`. |
+| `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. `fix.diff` is Git's diff of the fix's two commits read from leadhand's copy of the run's commits, with no external diff or textconv driver run (`--no-ext-diff --no-textconv`). Attributes from outside the commits still apply, though no diff driver they name runs: the operator's own attributes files (the global `core.attributesFile`, or, when none is set, the default `$XDG_CONFIG_HOME/git/attributes`, and the system one); a tree the operator's own `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it (a `GIT_ATTR_SOURCE` the copy lacks fails the diff: `fatal: bad --attr-source or GIT_ATTR_SOURCE`); and any planted in the copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree` names (on Git 2.43.0 to 2.45.2, the 2.43 and 2.44 maintenance releases included, also the tree of a `HEAD` planted in the copy). The commits' own attributes apply only through such a tree, so a `.gitattributes` in a worker's commit (`-diff`, `binary`, a diff driver) shortens it only when such a tree is that commit's: a planted `attr.tree` can name a taken commit (`docs/compatibility.md`, the copy under the known limits). Run-level dispatches use `cards/run/<dispatch id>/`. |
 | `workers/<dispatch id>/` | `dispatch` and the runner | The Codex worker folder. See item 5. |
+| `leadhand-run-dir`, outside the run directory: in the admin folder of each worktree the run makes (`<git common dir>/worktrees/<name>`, as `git_dirs` records it) | `start` for the run's worktree; the step that adds the evidence base worktree for that one | The run record: the run directory's path, its bytes, then a newline. A worker can write it, so it is untrusted: it only chooses among the runs whose worktree holds the current directory (section 1, rule 5). It is a file of its own, beside the evidence base worktree's marker `leadhand-run`, which selection never reads. |
 
 `config.json` keys, values and types (S1-R8):
 
@@ -255,6 +303,30 @@ Configuration sources, merged in this order: the preset, the user file, then the
 - The user file is `$LEADHAND_CONFIG`, else `~/.config/leadhand/config.toml`.
 - `{repo}` in `docs_dir` is replaced by the repository folder's name, then `~` is expanded. A
   relative `docs_dir` is resolved against the repository.
+
+During setup, `run.json` carries `initializing: true` and a null workspace. Before adding
+a linked checkout, Leadhand saves the intended path, branch, starting commit and unique
+worktree lock reason in `git-creation.json`. A retry can use that record to identify the
+checkout created by the interrupted add. Leadhand removes it after registration and unlock.
+Repeating `start` completes the same run and publishes its workspace after saving the
+untracked-file baseline and the single `run_started` event.
+
+Run-owned Git commands use the registered checkout, admin and common directories. A changed
+selection is an error even when the alternate repository contains a branch of the same name.
+An entry's recorded identity is its device and inode, whether it is a folder, and a file's
+contents, so a remount that changes the device number refuses the run too. Before each of
+these Git calls, every entry in `<git common dir>/worktrees` is checked as well: an
+inconsistent one refuses every run of the repository, naming its path
+(`docs/compatibility.md`, "Git checks in an attended run"). The registered paths and
+identity checks apply to ordinary attended runs. Guarded dispatch is unavailable until the
+runtime can verify the lifetime of the write boundary.
+
+A `run.json` with no `git_common` belongs to a run that a leadhand before 0.3.0 started. It
+records no Git paths, so nothing vouches for the ones its worktree names. `run`, `launch-line`
+and `next` refuse it before `run` takes the run lock and before anything reads the run's Git
+selection or its copy: `error: this run was started by a leadhand before 0.3.0 and can't be
+continued`, then `<cli> start <deck source> --repo <repo> --new` alone on the last line.
+`status` and `report` still read it, and start no Git process for it.
 
 ## 5. Files in each worker folder
 
@@ -338,6 +410,36 @@ run ends again (a resumed blocked run):
   - A card's branch is `<branch>--card-<n>`; the fix waves' branch is `<branch>--card-final`.
   - A card branch the run did not record is adopted only when it sits at the run tip (R54').
 - **The run's worktree** is `<repo>/.worktrees/<run dir name>`, on the run branch at the base.
+- **leadhand's copy of the run's commits** is the bare repository
+  `<git common dir>/leadhand/<run id>`, mode 0700 (R13, R18). It isn't write-protected: a
+  worker who can write under the common Git directory can write it too
+  (`docs/compatibility.md`, the copy under the known limits).
+  - `start` makes it with the base, before the run's worktree. It holds the base alone when a
+    remote-tracking ref of `origin` already contains the base; otherwise it also holds the
+    base's ancestors those refs lack. No network call decides this.
+  - leadhand puts objects in it only by `git fetch`, which names the common folder by its path.
+    The fetch re-hashes every object it receives, so each object is checked against its ID when
+    leadhand takes it. An object or ref already in the copy is not checked again: a commit that
+    a ref of the copy already reaches is not fetched. Every Git call leadhand makes on the copy,
+    the fetch included, reads the copy's own `config` (`docs/compatibility.md`, M2 under the
+    known limits), and every one sets `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=file`:
+    whatever that `config` says, none fetches a missing object lazily from a promisor remote
+    (on a Git that knows that variable: M2 names the versions), and none uses a transport but
+    Git's local one. A `url.<x>.insteadOf` there can point the fetch at another local
+    repository, whose objects are checked against their IDs as any fetched object is, but never
+    at another transport. The copy has no alternates and no hard links into the shared store,
+    and replacement refs reach it from neither side. Every Git call on the copy sets
+    `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one lends it nothing.
+  - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
+    taken with every commit from the base to it.
+  - A commit that can't be fetched whole fails with `the repository's objects no longer match
+    their IDs`. A run whose copy is needed and missing fails with `leadhand's copy of this
+    run's commits is missing: <path>`.
+  - The wrap-up removes it after `report_written` once the run has ended `complete`, `failed`
+    or cancelled; a blocked run keeps it, and so does a run that ends `incomplete` without
+    being cancelled. A run started before leadhand kept copies has none, and nothing is
+    removed. Once a run has ended other than blocked, deleting the copy by hand is safe: a
+    wrap-up that finds no copy removes nothing and says nothing.
 - **Refs under `refs/leadhand/<run id>/`:**
 
   | Ref | What it holds |
@@ -345,7 +447,7 @@ run ends again (a resumed blocked run):
   | `violations/<n>` | A check's violation: the worktree as the worker left it. |
   | `violations/<n>-branch` | The card branch's moved tip, when HEAD was elsewhere. |
   | `violations/<n>-autostash` | An operation's autostash. |
-  | `violations/<n>-<slug>` | Each ref the worker moved (for example `violations/1-heads-leadhand-demo-card-1`). The slug is the ref name without `refs/`, with every run of characters other than `[A-Za-z0-9_]` turned into `-`; a clash gets `-2`, `-3`. |
+  | `violations/<n>-<slug>` | Each ref the worker moved, and the object of each replacement ref it added or changed (for example `violations/1-heads-leadhand-demo-card-1`). The slug is the ref name without `refs/`, with every run of characters other than `[A-Za-z0-9_]` turned into `-`; a clash gets `-2`, `-3`. |
   | `violations/<n>-base` | The evidence base worktree's state, when a gate worker changed it. |
   | `violations/<n>-final` | Work kept off the fix review. |
   | `leftovers/<n>` | An implementer's uncommitted leftovers, kept before the next check. |
@@ -360,28 +462,61 @@ run ends again (a resumed blocked run):
   An unmerged index (a conflicted merge, rebase or cherry-pick) gives a commit whose tree holds
   the conflict markers and whose second parent is the merged-in commit. The `restored` event
   lists the sibling refs it made under `siblings`. `refs/stash` is never touched.
+- **Symbolic refs.** leadhand never creates, updates or deletes a ref through a symbolic ref
+  (S1-R94): every `update-ref` passes `--no-deref` and the value it expects (empty to create), and a
+  ref that keeps a tip (`final/<wave>`, `violations/<n>-final`, `integration/<card>-<k>`) is made
+  only where no ref is. Before each write a worker could have reached (the run branch at `start`, a
+  card or final branch before it is cut, checked out, rebased or moved, the run branch before a
+  fast-forward, the branch a check's handback or a leftovers clearing puts the worktree back on,
+  which for a check is the one its own worker had checked out, a saved ref and its siblings,
+  `MERGE_AUTOSTASH` before it is taken, and the worktree's own `ORIG_HEAD`, which a reset, rebase
+  or merge writes through), a symbolic ref there, dangling or not, stops the step with an error
+  naming it and the ref it names, `<ref> is a symbolic ref to <target>…`, and what to do; nothing is
+  written and nothing falls back. For a branch the run recorded a tip for (S1-R99), the error gives
+  the command that makes it a branch again at that tip, `…: make it a branch again by hand at the
+  tip the run recorded for it (git update-ref --no-deref <ref> <tip>)`: the run branch, at the last
+  commit the run accepted, else its base; a card's branch, at the tip recorded for the card; and the
+  branch a handback or a leftovers clearing puts the worktree back on, at the head it recorded.
+  Removing one of these would leave the run with no run branch, or a worktree that has it checked
+  out naming no branch, and every later `next` failing. A check's own branch that names no branch,
+  with the worktree on it, leaves HEAD naming no commit, which nothing can be compared with: the
+  handback refuses it there, before any violation is recorded (S1-R100), and once it is a branch
+  again the handback compares as for any other, so nothing is voided unless something else changed.
+  Where a violation is already recorded, putting the worktree back, and a leftovers clearing, refuse
+  the branch before they read HEAD. Any other ref (the run branch at `start`, a card's branch before
+  a result records its tip, the final branch outside a handback, a saved ref, a sibling, a keep ref,
+  `MERGE_AUTOSTASH`, `ORIG_HEAD`) is to be removed: `…: remove it by hand`. A
+  symbolic ref leadhand records (section 8) whose target is not a valid ref name, and a name Git
+  lists under `refs/replace/` or the run's refs but cannot read (Git lists a name holding a newline
+  in parts), stop `next` the same way, naming the ref, or the folder it is under; the same read of
+  `refs/replace/` stops `start` too.
 - **The scratch folder** is `<ws>/.leadhand/<card or run>/<dispatch id>/`. It holds
   `brief.md`, `report.md` and `reply.txt`. It is never reached through a symlink (L2).
 - **Excludes.** `.worktrees/` and `.leadhand/` are each added once to
   `<git common dir>/info/exclude`.
 - **The evidence base worktree** is `<repo>/.worktrees/<workspace name>--base`. Its run marker
-  is the file `leadhand-run` in that worktree's admin folder (`git rev-parse
-  --absolute-git-dir`), and it is recognised only with the marker plus `base_worktree_ready`
-  (R60).
+  is the file `leadhand-run` in that worktree's recorded admin folder. Recognition requires
+  both the marker and `base_worktree_ready` (R60).
 - **Commits.** Every commit leadhand makes is unsigned (`-c commit.gpgsign=false`) and runs no
   hook. Commits of a worker's work (the runner's for Codex, a cancel's partial commit for
   Claude) carry the trailer `Leadhand-Dispatch: <dispatch id>`.
 - **How leadhand runs Git.** Every Git call leadhand makes:
-  - sets `GIT_TERMINAL_PROMPT=0` and `GIT_LFS_SKIP_SMUDGE=1`;
-  - drops `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR` and
-    `GIT_OBJECT_DIRECTORY`;
+  - sets `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1` and `GIT_NO_REPLACE_OBJECTS=1`;
+  - drops inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR` and
+    `GIT_OBJECT_DIRECTORY`. For work in a run's tree, leadhand sets `GIT_DIR`,
+    `GIT_COMMON_DIR` and `GIT_WORK_TREE` using the run record. For bare Git operations it
+    sets `GIT_DIR` to the selected directory. An unknown worktree or missing recorded common
+    directory prevents the run from using Git there;
   - passes `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c diff.ignoreSubmodules=all
     -c diff.relative=false -c diff.noprefix=false -c diff.mnemonicPrefix=false
     -c diff.srcPrefix=a/ -c diff.dstPrefix=b/`.
 
   So no repository hook, fsmonitor command or LFS smudge runs (I6, H3), and a nested repository
-  checked out at a gitlink path is never a change leadhand sees. The runner never commits a
-  gitlink (R45).
+  checked out at a gitlink path is never a change leadhand sees. The paths two commits differ
+  by (for the security gate, the instruction files in `report.md`, a fix's diff check and an
+  integration) are read with `--ignore-submodules=none`, so a gitlink a commit adds, removes
+  or moves to another commit is among them; that diff opens no nested repository. The runner
+  never commits a gitlink (R45).
 
 ## 8. Run state
 
@@ -410,7 +545,7 @@ only in some cases.
 | `parked` | `card`, `reason`; *opt* `decision`, `cap_dispatch`, `cap_kind` |
 | `unparked` | `card`, `note` |
 | `ruling` | `card`, `dispatch_id`, `text` |
-| `violation` | `stage` (`found` or `restored`), `by` (`check`, `implementer`, …), `dispatch_id`, `card`, `n`, `ref`. `found` adds `dispatch_kind`, `paths`, `head_moved`, `index_dirty`, `expected_head`, `expected_branch`, `refs` (`{ref: {old, new}}`), `preserved` (`{ref: kept ref}`), and *opt* `hidden`, `untracked`, `operation`, `after_dispatch`, `why`, `base_worktree`, `base_head`. `restored` adds `saved`, `siblings` and `preserved`. |
+| `violation` | `stage` (`found` or `restored`), `by` (`check`, `implementer`, …), `dispatch_id`, `card`, `n`, `ref`. `found` adds `dispatch_kind`, `paths`, `head_moved`, `index_dirty`, `expected_head`, `expected_branch`, `refs` (`{ref: {old, new}}`), `preserved` (`{ref: kept ref}`), and *opt* `hidden`, `untracked`, `operation`, `after_dispatch`, `why`, `base_worktree`, `base_head`, `replace_refs`. `replace_refs` lists each ref under `refs/replace/` that the step left different from `run.json`'s `replace_refs`, added or pointed elsewhere, as Git's line for a ref update, `<old> <new> <ref>`: the object recorded at `start` (all zeros when there was none), then the one the ref named after the step. Each is removed or put back to the recorded object, its object kept under `preserved`, and the attempt voided as for any violation. A recorded one that is gone is left as it is. A `git replace` made by hand while a run is under way is found at the next handback and charged to that dispatch, as a worker's would be. A symbolic ref among the refs compared (the run's own and those under `refs/replace/`), a dangling one included, is always a change, and nothing follows it: its value is `ref:<target>` (in `refs`, the `new`; in a `replace_refs` line, the `<new>`, with 40 zeros for `<old>` when no side is an object ID). It is removed only while it names that target, the ref it took the place of is made again at its old value only where no ref is, and nothing is kept for it. The exception is the branch the dispatch's own worker had checked out, its `expected_branch`: putting the worktree back comes first, and stops `next` while that branch is a symbolic ref, with the command that makes it a branch again at `expected_head` (section 7). Every `update-ref` on this path passes `--no-deref`. A kept ref is made only where no ref is (a retry leaves one that already holds its object); a symbolic ref there, or one holding another object, stops `next` with an error naming it. `restored` adds `saved`, `siblings` and `preserved`. |
 | `gate_started` | `gate`, `examined_sha`, `dispatch_id` |
 | `gate_result` | `gate`, `examined_sha`, `passed`, `findings`, `dispatch_id` |
 | `outcome` | `outcome`, `qualifier`, `reasons`, `next_step`, `head` |
@@ -462,6 +597,10 @@ A testing build exits 97 at a crash point when `LEADHAND_CRASH_AT` names it:
 | `after_charge_before_attempt` | after the usage charge, before the attempt record |
 | `after_cancel_request` | a runner asked to stop, its stop not yet confirmed |
 | `before_gate_record` | before a gate's result is recorded |
+| `after_base_worktree_add` | the evidence base worktree, after its `git worktree add`, before its registration |
+| `before_copy_publish` | `start`, the run's copy built in `<run id>.creating`, before the rename that publishes it |
+| `after_copy_create` | `start`, after the run's copy is made, before the run's worktree |
+| `after_run_worktree_add` | `start`, the run's worktree, after its `git worktree add`, before its registration |
 
 The contract tests' harness (`tests/common`) adds two of its own, `before_commit` and `after_commit`, in the
 fake workers. They follow the same protocol.
@@ -478,6 +617,7 @@ Set by leadhand:
 | `LEADHAND_RUN_ID` | Codex | The run ID. |
 | `LEADHAND_DISPATCH_TAG` | Codex and its tool shells | `<run id>:<dispatch id>:<generation>`, which finds processes that left Codex's tree. |
 | The blocking set | Codex | `GIT_SSH_COMMAND=false`, `GIT_TERMINAL_PROMPT=0`, `GH_CONFIG_DIR=<worker>/gh-config`. The parent's `GIT_CONFIG_KEY_<i>`/`GIT_CONFIG_VALUE_<i>` entries are kept in order, then `credential.helper` reset to empty is appended, and `GIT_CONFIG_COUNT` is raised by one. `GIT_CONFIG_PARAMETERS` gets the parent's entries plus `'core.askPass='`. |
+| `GIT_NO_REPLACE_OBJECTS` | Codex and its tool shells | `1`: their Git ignores replacement refs, as leadhand's own Git calls do. |
 
 The Codex worker's environment is the parent's, minus `GH_TOKEN`, `GITHUB_TOKEN`,
 `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `SSH_AUTH_SOCK`, `GIT_ASKPASS` and
@@ -568,7 +708,7 @@ codex exec -m <model>
   -s <read-only for scout, else workspace-write>
   --add-dir <git common dir>
   [--add-dir <writable dir>]...           # config codex.writable_dirs, then an evidence worker's base worktree
-  -c shell_environment_policy.set.<NAME>="<value>"   # one per variable, in this order: the blocking set, LEADHAND_RUN_ID, LEADHAND_DISPATCH_TAG
+  -c shell_environment_policy.set.<NAME>="<value>"   # one per variable, in this order: the blocking set, LEADHAND_RUN_ID, LEADHAND_DISPATCH_TAG, GIT_NO_REPLACE_OBJECTS
   --json -o <worker>/last-message.md
   [resume <thread id>]
   -
@@ -597,7 +737,8 @@ claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor
   lock's included.
 - **`claude`** is found on `PATH`. Its absence is `error: claude not found on PATH`.
 - **Refusals.** A run that has ended (other than blocked) is refused with exit 1. So is a CLI
-  or `--plugin-dir` inside the workspace (L6), and a sparse checkout.
+  or `--plugin-dir` inside the workspace (L6), a sparse checkout, or a repository with
+  `extensions.worktreeConfig` enabled.
 - **`resumed`.** `run` appends it only when the run has events beyond `run_started`.
 - **holder.json** names the supervisor once it has started, with the launch's nonce. When it
   can't be written, or the supervisor's start time can't be read from the process table,
@@ -690,7 +831,7 @@ a deliberate change alters was pinned only in reference-only tests, which left w
 
 The version string (change 6) was the exception. Rust reported the Python's version,
 `leadhand 0.1.0`, through stage 2, pinned by a parity test (`cli::version`). At the cut-over
-the version became 0.2.0; that test pins the current version, `leadhand 0.2.1`.
+the version became 0.2.0; that test pins the current version, `leadhand 0.3.0`.
 
 **The branch release (change 2, S1-R15).** When a run ends `complete`, `incomplete` or
 `failed`, the Rust binary (not the Python reference) does three things:

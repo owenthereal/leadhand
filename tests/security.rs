@@ -41,8 +41,9 @@ use std::time::{Duration, SystemTime};
 
 use common::dispatch_world::{Req, WAIT, World, alive, at, os_refs, wait_for_with};
 use common::engine::{
-    CODEX_CARD, base_wt, codex_world, drive_until_refused, files, gate_names, gated, marker,
-    tampering, write_script,
+    CODEX_CARD, NOTE, assert_result_selection_refused, base_wt, codex_world, drive_until_refused,
+    drive_until_result_refused, files, gate_names, gated, marker, parked_world, tampering, unpark,
+    write_script,
 };
 use common::git::{commit, make_repo, make_repo_named, run_git, write};
 use common::json::{self, Json};
@@ -56,6 +57,3005 @@ use common::{
 };
 
 const SECRET: &str = "SECRET-KEY-MATERIAL";
+
+/// C3: changed selection entries are refused before any Git child can use them.
+/// The decoys contain only ordinary commits and refs, with no executable Git settings.
+mod c3_git_pointers {
+    use super::*;
+
+    struct PointerWorld {
+        sup: FakeSupervisor,
+        ws: PathBuf,
+        admin: PathBuf,
+        decoy: PathBuf,
+    }
+
+    impl PointerWorld {
+        fn new() -> PointerWorld {
+            let mut sup = FakeSupervisor::new(&[card(1)]);
+            sup.start();
+            let ws = sup.workspace();
+            let admin = PathBuf::from(run_git(&ws, &["rev-parse", "--absolute-git-dir"]));
+            let decoy = make_repo_named(&sup.tmp, "other repository", "main");
+            let other = commit(
+                &decoy,
+                &[("other.txt", "a different repository\n")],
+                "distinct repository state",
+            );
+            assert_ne!(other, sup.base);
+            run_git(&decoy, &["branch", "leadhand/demo", &other]);
+            PointerWorld {
+                sup,
+                ws,
+                admin,
+                decoy,
+            }
+        }
+
+        fn assert_refused_before_git(&self, decoy_git: &Path) {
+            let original = self.sup.repo.join(".git");
+            let before_original = git_files(&original);
+            let before_decoy = git_files(decoy_git);
+            let log = self.sup.tmp.join("git-trace.jsonl");
+            let r = self.sup.cli_with(
+                &os_args!["next", run_dir(&self.sup)],
+                common::supervisor::CliOpts {
+                    env: vec![("GIT_TRACE2_EVENT".into(), log.clone().into_os_string())],
+                    ..Default::default()
+                },
+            );
+            assert_ne!(r.code, 0, "{r}");
+            let reason = if !self.ws.join(".git").exists() {
+                format!(
+                    "the run worktree {} is not a worktree top (Git's top there is {})",
+                    self.ws.display(),
+                    resolve(&self.sup.repo).display()
+                )
+            } else {
+                "Git selection refused".into()
+            };
+            assert!(r.stderr_text().contains(&reason), "{r}");
+            if !self.ws.join(".git").exists() {
+                let stderr = r.stderr_text();
+                let argv = common::shlex_split(stderr.lines().last().expect("a fixing command"))
+                    .expect("a shell line");
+                let meta = self.sup.meta();
+                assert_eq!(
+                    argv[1..],
+                    [
+                        "start",
+                        text(&meta["deck_source"]),
+                        "--repo",
+                        text(&meta["repo"]),
+                        "--new"
+                    ],
+                    "{r}"
+                );
+            }
+            assert!(
+                fs::read(&log).unwrap_or_default().is_empty(),
+                "a Git child started: {r}"
+            );
+            assert_eq!(
+                git_files(&original),
+                before_original,
+                "original Git state changed"
+            );
+            assert_eq!(
+                git_files(decoy_git),
+                before_decoy,
+                "decoy Git state changed"
+            );
+        }
+    }
+
+    /// All files in a fixture's Git directory, so a write to any decoy ref, index or config
+    /// is observable even when its working directory is no longer attached to it.
+    fn git_files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        walk(dir)
+            .into_iter()
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let rel = path.strip_prefix(dir).unwrap().to_path_buf();
+                (rel, fs::read(path).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_a_replaced_dot_git_does_not_select_another_repository() {
+        let w = PointerWorld::new();
+        let replaced = w.ws.join(".git");
+        fs::remove_file(&replaced).unwrap();
+        fs::rename(w.decoy.join(".git"), &replaced).unwrap();
+        w.assert_refused_before_git(&replaced);
+    }
+
+    #[test]
+    fn test_a_rewritten_commondir_is_not_followed() {
+        let w = PointerWorld::new();
+        let decoy_git = w.decoy.join(".git");
+        write_text(
+            &w.admin.join("commondir"),
+            format!("{}\n", decoy_git.display()),
+        );
+        w.assert_refused_before_git(&decoy_git);
+    }
+
+    #[test]
+    fn test_a_dot_git_file_pointing_elsewhere_is_not_followed() {
+        let w = PointerWorld::new();
+        let other_ws = w.sup.tmp.join("other worktree");
+        run_git(
+            &w.decoy,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                path_str(&other_ws),
+            ],
+        );
+        fs::copy(other_ws.join(".git"), w.ws.join(".git")).unwrap();
+        w.assert_refused_before_git(&w.decoy.join(".git"));
+    }
+
+    #[test]
+    fn test_a_rewritten_admin_back_pointer_is_refused_before_git() {
+        let w = PointerWorld::new();
+        write_text(
+            &w.admin.join("gitdir"),
+            format!("{}\n", w.decoy.join(".git").display()),
+        );
+        w.assert_refused_before_git(&w.decoy.join(".git"));
+    }
+
+    #[test]
+    fn test_another_checkouts_inconsistent_selector_refuses_main_enumeration() {
+        let w = PointerWorld::new();
+        let other = w.sup.tmp.join("unrelated ordinary checkout");
+        run_git(
+            &w.sup.repo,
+            &["worktree", "add", "--quiet", "--detach", path_str(&other)],
+        );
+        let admin = PathBuf::from(run_git(&other, &["rev-parse", "--absolute-git-dir"]));
+        write_text(
+            &admin.join("commondir"),
+            format!("{}\n", w.decoy.join(".git").display()),
+        );
+        w.assert_refused_before_git(&w.decoy.join(".git"));
+    }
+
+    #[test]
+    fn test_missing_selection_entries_are_refused_before_git() {
+        for entry in [".git", "commondir", "gitdir"] {
+            let w = PointerWorld::new();
+            let path = if entry == ".git" {
+                w.ws.join(entry)
+            } else {
+                w.admin.join(entry)
+            };
+            fs::remove_file(path).unwrap();
+            w.assert_refused_before_git(&w.decoy.join(".git"));
+        }
+    }
+
+    #[test]
+    fn test_identical_replacement_is_refused_across_cli_processes() {
+        for entry in [".git", "commondir", "gitdir"] {
+            let w = PointerWorld::new();
+            let path = if entry == ".git" {
+                w.ws.join(entry)
+            } else {
+                w.admin.join(entry)
+            };
+            let saved = w.sup.tmp.join("saved-selection-entry");
+            fs::rename(&path, &saved).unwrap();
+            fs::copy(&saved, &path).unwrap();
+            w.assert_refused_before_git(&w.decoy.join(".git"));
+        }
+    }
+
+    #[test]
+    fn test_the_runner_starts_no_codex_in_a_worktree_whose_pointers_changed() {
+        for entry in [".git", "commondir", "gitdir"] {
+            let s = Anchored::new();
+            let admin = PathBuf::from(run_git(&s.ws, &["rev-parse", "--absolute-git-dir"]));
+            let decoy_git = make_repo_named(&s.tmp, "other repository", "main").join(".git");
+            let wd = s.run_dir.join("workers/d1");
+            mkdir_new(&wd);
+            write_text(
+                &wd.join("request.json"),
+                json::dumps(&s.w.request_json("d1")),
+            );
+            // Between the request and the runner's start, the entry names the decoy.
+            let (path, pointer) = match entry {
+                ".git" => (
+                    s.ws.join(entry),
+                    format!("gitdir: {}\n", decoy_git.display()),
+                ),
+                _ => (admin.join(entry), format!("{}\n", decoy_git.display())),
+            };
+            write_text(&path, pointer);
+            let r = s.cli(&os_args!["dispatch-runner", wd], Session::Unset);
+            assert_eq!(r.code, 0, "{entry}: {r}");
+            let starts = s.starts().len();
+            assert_eq!(starts, 0, "{entry}: Codex started");
+            let res = s.w.result("d1");
+            assert_eq!(
+                (
+                    text(&res["status"]),
+                    text(&res["blocked_by"]),
+                    text(&res["commit_skipped"])
+                ),
+                ("BLOCKED", "environment", "Codex never ran"),
+                "{entry}: {res}"
+            );
+            let stderr = read_text(&wd.join("codex.stderr"));
+            assert!(
+                stderr.contains("cannot prepare the Codex worker: Git selection refused: "),
+                "{entry}: {stderr}"
+            );
+        }
+    }
+
+    /// An entry changed after `prepare` has passed, while the runner is held just before the
+    /// spawn, starts no Codex either. The hold is the crash log as a FIFO: `launch` records its
+    /// intent in runner.json, then its crash point's append waits in `open` for a reader.
+    #[test]
+    fn test_the_runner_checks_the_pointers_again_just_before_it_starts_codex() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        for entry in [".git", "commondir", "gitdir"] {
+            let mut s = Anchored::new();
+            let admin = PathBuf::from(run_git(&s.ws, &["rev-parse", "--absolute-git-dir"]));
+            let decoy_git = make_repo_named(&s.tmp, "other repository", "main").join(".git");
+            let wd = s.run_dir.join("workers/d1");
+            mkdir_new(&wd);
+            write_text(
+                &wd.join("request.json"),
+                json::dumps(&s.w.request_json("d1")),
+            );
+            let fifo = s.tmp.join("crash log");
+            let made = Command::new("/usr/bin/mkfifo").arg(&fifo).status().unwrap();
+            assert!(made.success(), "mkfifo {}", fifo.display());
+            let mut env = s.env(Session::Unset);
+            env.set("LEADHAND_CRASH_LOG", &fifo);
+            let child = Command::new(common::bin())
+                .args([OsStr::new("dispatch-runner"), wd.as_os_str()])
+                .current_dir(&s.tmp)
+                .env_clear()
+                .envs(env.vars())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap_or_else(|e| panic!("starting {}: {e}", common::bin().display()));
+            let p = common::supervisor::Proc::new(child);
+            s.w.sup.proxies.push(p.clone());
+            wait_for_with(
+                &format!("{entry}: the runner's launch intent"),
+                WAIT,
+                Some(&p),
+                || {
+                    let runner = fs::read(wd.join("runner.json")).ok()?;
+                    let runner = json::try_parse(&runner).ok()?;
+                    runner.get("launching")?.as_object().map(|_| ())
+                },
+            );
+            let (path, pointer) = match entry {
+                ".git" => (
+                    s.ws.join(entry),
+                    format!("gitdir: {}\n", decoy_git.display()),
+                ),
+                _ => (admin.join(entry), format!("{}\n", decoy_git.display())),
+            };
+            write_text(&path, pointer);
+            // Opening the read end releases the runner; nonblocking, it waits for no writer.
+            let mut log = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+                .unwrap_or_else(|e| panic!("opening {} to read: {e}", fifo.display()));
+            let (stdout, stderr) = p
+                .communicate(Duration::from_secs(60))
+                .unwrap_or_else(|| panic!("{entry}: the runner did not finish within 60 s"));
+            let mut passed = String::new();
+            log.read_to_string(&mut passed).unwrap();
+            let starts = s.starts().len();
+            assert_eq!(starts, 0, "{entry}: Codex started");
+            let r = Out {
+                argv: vec!["dispatch-runner".into(), wd.clone().into()],
+                code: p.wait(),
+                stdout,
+                stderr,
+            };
+            assert_eq!(r.code, 0, "{entry}: {r}");
+            assert_eq!(
+                passed.lines().next(),
+                Some("before_worker_launch"),
+                "{entry}: {passed}"
+            );
+            let res = s.w.result("d1");
+            assert_eq!(
+                (
+                    text(&res["status"]),
+                    text(&res["blocked_by"]),
+                    text(&res["commit_skipped"])
+                ),
+                ("BLOCKED", "environment", "Codex never ran"),
+                "{entry}: {res}"
+            );
+            let stderr = read_text(&wd.join("codex.stderr"));
+            assert!(
+                stderr.contains("cannot prepare the Codex worker: Git selection refused: "),
+                "{entry}: {stderr}"
+            );
+            let runner = read_json(&wd.join("runner.json"));
+            assert_eq!(
+                (&runner["codex"], &runner["launching"]["aborted"]),
+                (&Json::Null, &Json::from(true)),
+                "{entry}: {runner}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_clean_ordinary_registration_keeps_the_intended_repository() {
+        let w = PointerWorld::new();
+        let other = w.sup.tmp.join("unrelated ordinary checkout");
+        run_git(
+            &w.sup.repo,
+            &["worktree", "add", "--quiet", "--detach", path_str(&other)],
+        );
+        let decoy = git_files(&w.decoy.join(".git"));
+        let index = fs::read(w.sup.repo.join(".git/index")).unwrap();
+        let log = w.sup.tmp.join("git-trace.jsonl");
+        let r = w.sup.cli_with(
+            &os_args!["next", run_dir(&w.sup)],
+            common::supervisor::CliOpts {
+                env: vec![("GIT_TRACE2_EVENT".into(), log.clone().into_os_string())],
+                ..Default::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(r.json()["action"], "dispatch", "{r}");
+        assert_eq!(r.json()["kind"], "implement", "{r}");
+        assert!(
+            fs::read_to_string(&log).unwrap().lines().any(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["event"] == "start"
+            }),
+            "the ordinary control must observe an actual Git child"
+        );
+        assert_eq!(
+            run_git(
+                &w.sup.repo,
+                &["rev-parse", "refs/heads/leadhand/demo--card-1"]
+            ),
+            w.sup.base
+        );
+        assert_eq!(fs::read(w.sup.repo.join(".git/index")).unwrap(), index);
+        assert_eq!(git_files(&w.decoy.join(".git")), decoy);
+    }
+}
+
+/// C4: worktree-specific configuration is refused before a run can use it.
+mod c4_worktree_config {
+    use super::*;
+
+    const REFUSAL: &str = "not supported in this version: extensions.worktreeConfig";
+
+    #[test]
+    fn test_check_refuses_worktree_config_and_gives_the_fix() {
+        let w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["config", "extensions.worktreeConfig", "true"]);
+        let r = w.cli(&os_args!["check", w.deck_path, "--repo", w.repo]);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stdout_text().contains(REFUSAL), "{r}");
+        let fix = format!(
+            "git -C {} config --unset extensions.worktreeConfig\n",
+            common::shlex_quote(path_str(&resolve(&w.repo)))
+        );
+        assert_eq!(r.stderr_text(), fix, "{r}");
+        assert_eq!(run_git(&w.repo, &["branch", "--list", "leadhand/*"]), "");
+    }
+
+    #[test]
+    fn test_start_refuses_worktree_config_before_creating_a_run() {
+        let w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["config", "extensions.worktreeConfig", "true"]);
+        let r = w.cli(&os_args!["start", w.deck_path, "--repo", w.repo]);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().contains(REFUSAL), "{r}");
+        assert!(!w.docs.join("runs").exists());
+        assert_eq!(run_git(&w.repo, &["branch", "--list", "leadhand/*"]), "");
+        assert_eq!(
+            run_git(&w.repo, &["worktree", "list", "--porcelain"])
+                .matches("worktree ")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_run_refuses_worktree_config_without_starting_a_supervisor() {
+        let w = LaunchWorld::new();
+        run_git(&w.repo, &["config", "extensions.worktreeConfig", "true"]);
+        let r = w.run(&[]);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().contains(REFUSAL), "{r}");
+        assert!(w.starts().is_empty(), "a supervisor was started");
+        assert!(w.sup.events("resumed").is_empty());
+    }
+}
+
+/// R4 (spec 1.9): the run a command acts for. Typed with no run named, a command finds it
+/// from where it is typed: under a `.worktrees` folder the repository is that folder's parent,
+/// taken by path with no Git run there; the run is one in `<docs_dir>/runs` whose worktree
+/// holds the current directory; and the worktree's run record (`leadhand-run-dir`) only
+/// chooses among those runs. A run started before 0.3.0 records no Git paths, so nothing
+/// vouches for the ones its worktree names: `run`, `launch-line` and `next` refuse to continue
+/// it, with the command that starts a new run of its deck, while `status` and `report` still
+/// read it. `run` and `launch-line` name a run they picked rather than were given as a path.
+/// Git children are observed as C3's are, through GIT_TRACE2_EVENT.
+mod r4_run_record {
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::*;
+    use common::launch_world::snapshot;
+    use common::supervisor::CliOpts;
+    use common::{is_bin_command, one_line, realpath, shlex_quote};
+
+    const OLDER_RUN: &str =
+        "this run was started by a leadhand before 0.3.0 and can't be continued";
+    const RUN_RECORD: &str = "leadhand-run-dir";
+
+    /// The worktree's admin folder, as Git names it (`<common>/worktrees/<name>`).
+    #[track_caller]
+    fn admin_dir(ws: &Path) -> PathBuf {
+        PathBuf::from(run_git(ws, &["rev-parse", "--absolute-git-dir"]))
+    }
+
+    /// Writes the worktree's run record into its admin folder, as `start` writes it: `dir`'s
+    /// bytes and a newline.
+    #[track_caller]
+    fn write_record(admin: &Path, dir: &Path) {
+        let mut data = dir.as_os_str().as_bytes().to_vec();
+        data.push(b'\n');
+        write_text(&admin.join(RUN_RECORD), data);
+    }
+
+    /// A copy of the run directory `from` at `to` (its files), with run.json's `entries`
+    /// replaced: another run of the same worktree, or, given another `workspace`, of another.
+    #[track_caller]
+    fn copy_run(from: &Path, to: &Path, entries: &[(&str, Json)]) -> PathBuf {
+        mkdir_new(to);
+        for entry in fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let path = to.join("run.json");
+        let Json::Obj(mut members) = read_json(&path) else {
+            panic!("{} is not a JSON object", path.display())
+        };
+        for (key, value) in entries {
+            let member = members
+                .iter_mut()
+                .find(|(k, _)| k == key.as_bytes())
+                .unwrap_or_else(|| panic!("run.json has no {key}"));
+            member.1 = value.clone();
+        }
+        write_text(&path, json::dumps(&Json::Obj(members)));
+        to.to_path_buf()
+    }
+
+    /// Points the user configuration's `docs_dir` at `docs`, keeping the rest of the file.
+    #[track_caller]
+    fn set_docs_dir(w: &LaunchWorld, docs: &Path) {
+        let text = read_text(&w.sup.config_file);
+        let (first, rest) = text.split_once('\n').unwrap();
+        assert!(first.starts_with("docs_dir = "), "{text}");
+        write_text(
+            &w.sup.config_file,
+            format!("docs_dir = \"{}\"\n{rest}", path_str(docs)),
+        );
+    }
+
+    /// The line a command prints when it ignores the worktree's run record.
+    fn ignored_line(runs: &Path) -> String {
+        format!(
+            "leadhand: ignored this worktree's run record: it isn't under {}",
+            runs.display()
+        )
+    }
+
+    fn picked_line(run_dir: &Path) -> String {
+        format!("leadhand: run {}", run_dir.display())
+    }
+
+    /// The run's run.json without its `git_common`, every other entry kept: how a run that a
+    /// leadhand before 0.3.0 started looks to this one.
+    fn make_older(run_dir: &Path) {
+        let path = run_dir.join("run.json");
+        let Json::Obj(entries) = read_json(&path) else {
+            panic!("{} is not a JSON object", path.display())
+        };
+        assert!(entries.iter().any(|(key, _)| key == b"git_common"));
+        let kept: Vec<(Vec<u8>, Json)> = entries
+            .into_iter()
+            .filter(|(key, _)| key != b"git_common")
+            .collect();
+        write_text(&path, json::dumps(&Json::Obj(kept)));
+    }
+
+    /// Where the Git children of one command write their trace events.
+    fn trace(tmp: &Path, what: &str) -> PathBuf {
+        tmp.join(format!("git trace {what}.jsonl"))
+    }
+
+    fn traced(log: &Path) -> CliOpts<'static> {
+        CliOpts {
+            env: vec![("GIT_TRACE2_EVENT".into(), log.as_os_str().to_os_string())],
+            ..Default::default()
+        }
+    }
+
+    #[track_caller]
+    fn assert_no_git(log: &Path, r: &Out) {
+        assert!(
+            fs::read(log).unwrap_or_default().is_empty(),
+            "a Git child started: {r}"
+        );
+    }
+
+    /// `r` is the refusal of an older run: `error: OLDER_RUN`, then alone on the last line the
+    /// command that starts a new run of its deck (`meta` is its run.json), and nothing else.
+    #[track_caller]
+    fn assert_older_run_refused(r: &Out, meta: &Json) {
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(r.stdout_text(), "", "{r}");
+        let stderr = r.stderr_text();
+        let lines = lines(&stderr);
+        assert_eq!(lines.len(), 2, "{r}");
+        assert_eq!(lines[0], format!("error: {OLDER_RUN}"), "{r}");
+        let argv = common::shlex_split(&lines[1]).expect("a shell line");
+        assert!(common::names_bin(&argv[0]), "{r}");
+        assert_eq!(
+            argv[1..],
+            [
+                "start",
+                text(&meta["deck_source"]),
+                "--repo",
+                text(&meta["repo"]),
+                "--new"
+            ],
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn test_a_run_from_before_0_3_0_is_refused_with_its_new_run_command() {
+        let w = LaunchWorld::new();
+        let run_dir = w.run_dir.clone();
+        let status = w.sup.cli(&os_args!["status", run_dir]).ok().stdout;
+        w.sup.cli(&os_args!["report", run_dir]).ok();
+        let report = fs::read(&w.paths.report).unwrap();
+        make_older(&run_dir);
+        let meta = w.sup.meta();
+        let events = w.sup.events(None);
+
+        // `status` and `report` read it as they read it before, and start no Git child.
+        let log = trace(&w.tmp, "status");
+        let r = w
+            .sup
+            .cli_with(&os_args!["status", run_dir], traced(&log))
+            .ok();
+        assert_eq!(r.stdout, status, "{r}");
+        assert_no_git(&log, &r);
+        let log = trace(&w.tmp, "report");
+        let r = w
+            .sup
+            .cli_with(&os_args!["report", run_dir], traced(&log))
+            .ok();
+        assert_eq!(fs::read(&w.paths.report).unwrap(), report, "{r}");
+        assert_no_git(&log, &r);
+
+        // `run` refuses before it takes the run lock: no supervisor, no lock, no holder.
+        assert!(!w.paths.lock.exists() && !w.paths.holder.exists());
+        let log = trace(&w.tmp, "run");
+        let r = w.run_with(
+            &[],
+            RunOpts {
+                env: &[("GIT_TRACE2_EVENT", path_str(&log))],
+                ..RunOpts::default()
+            },
+        );
+        assert_older_run_refused(&r, &meta);
+        assert!(w.starts().is_empty(), "a supervisor was started");
+        assert!(!w.paths.lock.exists() && !w.paths.holder.exists(), "{r}");
+        assert_no_git(&log, &r);
+
+        // `launch-line` prints no line that would launch it, by its directory or its deck.
+        let log = trace(&w.tmp, "launch-line");
+        let env = w.env.with("GIT_TRACE2_EVENT", &log);
+        for target in [&run_dir, &w.paths.deck] {
+            for flags in [&[][..], &os_args!["--json"][..]] {
+                let mut args = os_args!["launch-line", target].to_vec();
+                args.extend_from_slice(flags);
+                let r = common::cli(&args, &env, &w.elsewhere);
+                assert_older_run_refused(&r, &meta);
+                assert_no_git(&log, &r);
+            }
+        }
+
+        // `next` refuses too (the order of its checks is pinned below).
+        let log = trace(&w.tmp, "next");
+        let r = w.sup.cli_with(&os_args!["next", run_dir], traced(&log));
+        assert_older_run_refused(&r, &meta);
+        assert_no_git(&log, &r);
+        assert_json_eq!(Json::Arr(w.sup.events(None)), Json::Arr(events));
+
+        // Once it has ended, `report`'s line about the run branch, which asks Git for a run
+        // that records its Git paths, still starts no Git child.
+        common::rundir::append_event(
+            &run_dir,
+            "outcome",
+            common::rundir::outcome("failed", "", &["an older run"]),
+        );
+        let log = trace(&w.tmp, "ended report");
+        let r = w
+            .sup
+            .cli_with(&os_args!["report", run_dir], traced(&log))
+            .ok();
+        assert_eq!(
+            r.stdout_text(),
+            format!("{}\n", w.paths.report.display()),
+            "{r}"
+        );
+        assert_no_git(&log, &r);
+    }
+
+    /// The order pin: with no `git_common` in run.json, `next` refuses before anything asks
+    /// for the run's tree (whose own refusal names the missing entry) or its copy (whose
+    /// absence ends a run `failed`). Here the copy is gone too.
+    #[test]
+    fn test_next_refuses_a_run_from_before_0_3_0_before_its_tree_or_its_copy() {
+        let mut sup = FakeSupervisor::new(&[card(1)]);
+        sup.start();
+        let root = run_dir(&sup);
+        let meta = sup.meta();
+        let copy = os_path(&meta["git_common"])
+            .join("leadhand")
+            .join(text(&meta["run_id"]));
+        assert!(copy.is_dir(), "{}", copy.display());
+        fs::remove_dir_all(&copy).unwrap();
+        make_older(&root);
+        let meta = sup.meta();
+        let events = sup.events(None);
+        let log = trace(&sup.tmp, "next");
+        let r = sup.cli_with(&os_args!["next", root], traced(&log));
+        assert_older_run_refused(&r, &meta);
+        assert_no_git(&log, &r);
+        assert_json_eq!(Json::Arr(sup.events(None)), Json::Arr(events));
+        assert!(sup.events("outcome").is_empty());
+    }
+
+    #[test]
+    fn test_run_and_launch_line_say_which_run_they_picked() {
+        let w = LaunchWorld::new();
+        let picked = format!("leadhand: run {}", w.run_dir.display());
+        let line = common::one_line(w.launch_line(&os_args![w.run_dir]));
+        let with_run = Json::object([
+            ("command", Json::from(line.as_str())),
+            ("run", Json::from(path_str(&w.run_dir))),
+        ]);
+        let only_command = Json::object([("command", Json::from(line.as_str()))]);
+
+        // Picked: from the repository (its only unfinished run), or by run ID, directory name
+        // or slug. The line on stderr, and under --json the `run` key too.
+        let meta = w.sup.meta();
+        let name = w.run_dir.file_name().unwrap().to_str().unwrap().to_string();
+        let named: [Vec<&OsStr>; 4] = [
+            vec![],
+            vec![OsStr::new(text(&meta["run_id"]))],
+            vec![OsStr::new(&name)],
+            vec![OsStr::new(text(&meta["slug"]))],
+        ];
+        for args in &named {
+            let r = w.launch_line_in(args, &w.repo).ok();
+            assert_eq!(r.stdout_text(), format!("{line}\n"), "{args:?}: {r}");
+            assert_eq!(r.stderr_text(), format!("{picked}\n"), "{args:?}: {r}");
+            let mut with_json = args.clone();
+            with_json.push(OsStr::new("--json"));
+            let r = w.launch_line_in(&with_json, &w.repo).ok();
+            assert_json_eq!(r.json(), with_run.clone(), "{args:?}: {r}");
+            assert_eq!(r.stderr_text(), format!("{picked}\n"), "{args:?}: {r}");
+        }
+        let r = cli_with(
+            &os_args!["run"],
+            &w.env,
+            &w.repo,
+            None,
+            Duration::from_secs(60),
+        );
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(
+            lines(&r.stderr_text()).first(),
+            Some(&picked),
+            "the line comes first: {r}"
+        );
+        assert_eq!(w.starts().len(), 1);
+
+        // Given as a path, the directory or its deck.md: neither line nor key.
+        for target in [&w.run_dir, &w.paths.deck] {
+            let r = w.launch_line(&os_args![target]).ok();
+            assert_eq!(r.stderr_text(), "", "{r}");
+            let r = w.launch_line(&os_args![target, "--json"]).ok();
+            assert_json_eq!(r.json(), only_command.clone(), "{r}");
+            assert_eq!(r.stderr_text(), "", "{r}");
+            let r = w.run_with(
+                &[],
+                RunOpts {
+                    target: Some(target),
+                    ..RunOpts::default()
+                },
+            );
+            assert_eq!(r.code, 0, "{r}");
+            assert!(
+                !r.stderr_text()
+                    .lines()
+                    .any(|l| l.starts_with("leadhand: run ")),
+                "{r}"
+            );
+        }
+        assert_eq!(w.starts().len(), 3);
+    }
+
+    /// Rules 1 to 3: typed in a run's worktree with no run named, `status`, `launch-line` and
+    /// `run` take the repository from the `.worktrees` folder's parent and start no Git child,
+    /// however the worktree's `.git` points elsewhere. Here it names an inert decoy repository
+    /// whose `.leadhand.toml` puts `docs_dir` where a copy of the run waits, so a command that
+    /// asked Git there would pick that copy. `run` then refuses at the run's own admission,
+    /// before any Git too.
+    #[test]
+    fn test_a_command_typed_in_a_worktree_never_asks_git_there() {
+        let w = LaunchWorld::new();
+        let (ws, run_dir) = (w.workspace.clone(), w.run_dir.clone());
+        let decoy = make_repo_named(&w.tmp, "other repository", "main");
+        let other = commit(
+            &decoy,
+            &[("other.txt", "a different repository\n")],
+            "distinct repository state",
+        );
+        run_git(&decoy, &["branch", "leadhand/demo", &other]);
+        let forged_docs = w.tmp.join("forged docs");
+        write_text(
+            &decoy.join(".leadhand.toml"),
+            format!("docs_dir = \"{}\"\n", path_str(&forged_docs)),
+        );
+        let forged = forged_docs.join("runs").join(run_dir.file_name().unwrap());
+        copy_run(&run_dir, &forged, &[]);
+        let decoy_ws = w.tmp.join("other worktree");
+        run_git(
+            &decoy,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                path_str(&decoy_ws),
+            ],
+        );
+        // The workspace's selector now names the decoy's worktree.
+        fs::copy(decoy_ws.join(".git"), ws.join(".git")).unwrap();
+        let status = common::cli(&os_args!["status", run_dir], &w.env, &w.elsewhere).ok();
+        let line = one_line(w.launch_line(&os_args![run_dir]));
+        let (original, decoy_git) = (w.repo.join(".git"), decoy.join(".git"));
+        let (before_original, before_decoy) = (snapshot(&original), snapshot(&decoy_git));
+        let before_forged = snapshot(&forged);
+
+        let log = trace(&w.tmp, "status in the worktree");
+        let r = common::cli(
+            &os_args!["status"],
+            &w.env.with("GIT_TRACE2_EVENT", &log),
+            &ws,
+        );
+        assert_no_git(&log, &r);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(r.stdout, status.stdout, "{r}");
+
+        let log = trace(&w.tmp, "launch-line in the worktree");
+        let env = w.env.with("GIT_TRACE2_EVENT", &log);
+        let r = common::cli(&os_args!["launch-line"], &env, &ws);
+        assert_no_git(&log, &r);
+        assert_eq!(
+            r.stderr_text(),
+            format!("{}\n", picked_line(&run_dir)),
+            "{r}"
+        );
+        assert_eq!(r.stdout_text(), format!("{line}\n"), "{r}");
+
+        let log = trace(&w.tmp, "run in the worktree");
+        let env = w.env.with("GIT_TRACE2_EVENT", &log);
+        let r = cli_with(&os_args!["run"], &env, &ws, None, Duration::from_secs(60));
+        assert_no_git(&log, &r);
+        assert_eq!(r.code, 1, "{r}");
+        let stderr = lines(&r.stderr_text());
+        assert_eq!(stderr.first(), Some(&picked_line(&run_dir)), "{r}");
+        assert!(stderr[1].starts_with("error: "), "{r}");
+        assert!(stderr[1].contains("Git selection refused"), "{r}");
+        let argv = common::shlex_split(stderr.last().unwrap()).expect("a shell line");
+        let meta = w.sup.meta();
+        assert_eq!(
+            argv[1..],
+            [
+                "start",
+                text(&meta["deck_source"]),
+                "--repo",
+                text(&meta["repo"]),
+                "--new"
+            ],
+            "{r}"
+        );
+        assert!(w.starts().is_empty(), "a supervisor was started");
+
+        assert_eq!(
+            snapshot(&original),
+            before_original,
+            "original Git state changed"
+        );
+        assert_eq!(
+            snapshot(&decoy_git),
+            before_decoy,
+            "decoy Git state changed"
+        );
+        assert_eq!(
+            snapshot(&forged),
+            before_forged,
+            "the decoy's copy of the run changed"
+        );
+    }
+
+    /// Rule 5: a record naming a folder outside `<docs_dir>/runs` is ignored, even one holding
+    /// a well-formed run.json that names this worktree; the run is the one under docs_dir.
+    #[test]
+    fn test_a_record_naming_a_run_outside_docs_dir_is_ignored() {
+        let w = LaunchWorld::new();
+        let ws = w.workspace.clone();
+        let line = one_line(w.launch_line(&os_args![w.run_dir]));
+        let forged = copy_run(&w.run_dir, &w.tmp.join("forged run"), &[]);
+        write_record(&admin_dir(&ws), &forged);
+        let stderr = [
+            ignored_line(&w.sup.docs.join("runs")),
+            picked_line(&w.run_dir),
+        ];
+
+        let r = w.launch_line_in(&[], &ws);
+        assert_eq!(r.stdout_text(), format!("{line}\n"), "{r}");
+        assert_eq!(lines(&r.stderr_text()), stderr, "{r}");
+        let r = w.launch_line_in(&os_args!["--json"], &ws).ok();
+        assert_json_eq!(
+            r.json(),
+            Json::object([
+                ("command", Json::from(line.as_str())),
+                ("run", Json::from(path_str(&w.run_dir))),
+            ]),
+            "{r}"
+        );
+        assert_eq!(lines(&r.stderr_text()), stderr, "{r}");
+        // The forged path is in no command, nor anywhere else.
+        for r in [w.launch_line_in(&[], &ws), r] {
+            for out in [r.stdout_text(), r.stderr_text()] {
+                assert!(!out.contains(path_str(&forged)), "{r}");
+            }
+        }
+    }
+
+    /// Rule 5: two runs of one worktree under docs_dir, and the record chooses between them;
+    /// a record naming a third run, of another worktree, is ignored, and the two are listed as
+    /// they are with no record.
+    #[test]
+    fn test_a_record_is_believed_only_for_a_run_that_names_this_worktree() {
+        let w = LaunchWorld::new();
+        let ws = w.workspace.clone();
+        let admin = admin_dir(&ws);
+        let first = w.run_dir.clone();
+        let runs = first.parent().unwrap().to_path_buf();
+        let name = first.file_name().unwrap().to_str().unwrap();
+        let second = copy_run(
+            &first,
+            &runs.join(format!("{name}-twin")),
+            &[("run_id", Json::from("0123456789ab"))],
+        );
+        let elsewhere = w.repo.join(".worktrees").join("another worktree");
+        let third = copy_run(
+            &first,
+            &runs.join(format!("{name}-other")),
+            &[
+                ("run_id", Json::from("ba9876543210")),
+                ("workspace", Json::from(path_str(&elsewhere))),
+            ],
+        );
+
+        for run in [&first, &second, &first] {
+            write_record(&admin, run);
+            let r = w.launch_line_in(&[], &ws).ok();
+            let line = one_line(w.launch_line(&os_args![run]));
+            assert_eq!(r.stdout_text(), format!("{line}\n"), "{r}");
+            assert_eq!(r.stderr_text(), format!("{}\n", picked_line(run)), "{r}");
+        }
+
+        // With no record, both are listed, each with its command.
+        fs::remove_file(admin.join(RUN_RECORD)).unwrap();
+        let r = w.launch_line_in(&[], &ws);
+        assert_eq!((r.code, r.stdout_text()), (1, String::new()), "{r}");
+        let listed = lines(&r.stderr_text());
+        assert_eq!(listed.len(), 3, "{r}");
+        assert_eq!(
+            listed[0],
+            format!(
+                "error: 2 runs use the worktree {}; name the one you mean:",
+                realpath(&ws).display()
+            ),
+            "{r}"
+        );
+        for (line, run) in listed[1..].iter().zip([&first, &second]) {
+            let after = format!(" launch-line {}", shlex_quote(path_str(run)));
+            assert!(is_bin_command(line, "", &after), "{line}\n{r}");
+        }
+
+        write_record(&admin, &third);
+        let r = w.launch_line_in(&[], &ws);
+        assert_eq!((r.code, r.stdout_text()), (1, String::new()), "{r}");
+        let mut want = vec![ignored_line(&w.sup.docs.join("runs"))];
+        want.extend(listed);
+        assert_eq!(lines(&r.stderr_text()), want, "{r}");
+        assert!(!r.stderr_text().contains(path_str(&third)), "{r}");
+    }
+
+    /// Rule 5: `<docs_dir>` reached through a symlink, in the configuration or in the record,
+    /// is still the same folder: the record is believed, and the run is named as docs_dir
+    /// names it, never as the record does.
+    #[test]
+    fn test_docs_dir_and_the_record_are_compared_with_symlinks_resolved() {
+        let w = LaunchWorld::new();
+        let ws = w.workspace.clone();
+        let admin = admin_dir(&ws);
+        let name = w.run_dir.file_name().unwrap().to_str().unwrap().to_string();
+        let twin = format!("{name}-twin");
+        let second = copy_run(
+            &w.run_dir,
+            &w.sup.docs.join("runs").join(&twin),
+            &[("run_id", Json::from("0123456789ab"))],
+        );
+        let link = w.tmp.join("docs link");
+        symlink(&w.sup.docs, &link);
+        let through_link = link.join("runs").join(&twin);
+
+        // docs_dir through the symlink, the record by the folder's own path; then the other
+        // way round.
+        for (docs, recorded, want) in [
+            (&link, &second, &through_link),
+            (&w.sup.docs, &through_link, &second),
+        ] {
+            set_docs_dir(&w, docs);
+            write_record(&admin, recorded);
+            let r = w.launch_line_in(&[], &ws);
+            assert_eq!(r.stderr_text(), format!("{}\n", picked_line(want)), "{r}");
+            let line = one_line(w.launch_line(&os_args![want]));
+            assert_eq!(r.stdout_text(), format!("{line}\n"), "{r}");
+        }
+    }
+
+    /// Rule 1: of nested `.worktrees` folders, the outermost decides. A repository a worker
+    /// makes inside the workspace, with a `.worktrees` folder of its own, is not the
+    /// repository.
+    #[test]
+    fn test_a_worktrees_folder_inside_the_workspace_changes_nothing() {
+        let w = LaunchWorld::new();
+        let inner = make_repo_named(&w.workspace, "a", "main");
+        let typed = inner.join(".worktrees").join("b");
+        fs::create_dir_all(&typed).unwrap();
+        let line = one_line(w.launch_line(&os_args![w.run_dir]));
+
+        let log = trace(&w.tmp, "launch-line in a nested worktrees folder");
+        let env = w.env.with("GIT_TRACE2_EVENT", &log);
+        let r = common::cli(&os_args!["launch-line"], &env, &typed);
+        assert_eq!(
+            r.stderr_text(),
+            format!("{}\n", picked_line(&w.run_dir)),
+            "{r}"
+        );
+        assert_eq!(r.stdout_text(), format!("{line}\n"), "{r}");
+        assert_no_git(&log, &r);
+
+        let want = common::cli(&os_args!["status", w.run_dir], &w.env, &w.elsewhere).ok();
+        let r = common::cli(&os_args!["status"], &w.env, &typed).ok();
+        assert_eq!(r.stdout, want.stdout, "{r}");
+    }
+}
+
+/// R5: a replacement ref (`refs/replace/`) changes nothing leadhand reads from a commit.
+mod r5_replacement_refs {
+    use super::*;
+
+    const CARD_BRANCH: &str = "refs/heads/leadhand/demo--card-1";
+
+    /// Makes `refs/replace/<commit>` name a new commit with `tree` and `commit`'s own parents:
+    /// the history stays, the content read through `commit` changes.
+    #[track_caller]
+    fn replace(repo: &Path, commit: &str, tree: &str) {
+        let listed = run_git(repo, &["rev-list", "--parents", "-n", "1", commit]);
+        let mut args = vec!["commit-tree"];
+        for parent in listed.split(' ').skip(1) {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-m", "a replacement", tree]);
+        let other = run_git(repo, &args);
+        run_git(repo, &["replace", commit, &other]);
+    }
+
+    /// Acts on every action up to and including the card's first `kind` dispatch.
+    #[track_caller]
+    fn act_through(w: &mut FakeSupervisor, kind: &str) {
+        for _ in 0..30 {
+            let a = w.next();
+            w.act(&a);
+            if a.get("kind").is_some_and(|k| k == kind) {
+                return;
+            }
+        }
+        panic!("no {kind} dispatch");
+    }
+
+    /// Adds `refs/replace/<commit>`, with the object it names now, to the run's run.json
+    /// `replace_refs`, the record of `start` leadhand trusts: the ref then counts as one that
+    /// was there at `start`, so the violation check leaves it, and a test that plants it goes on
+    /// testing that leadhand's reads ignore it (the operator's ruling of 2026-12-07).
+    #[track_caller]
+    fn record_as_at_start(w: &FakeSupervisor, commit: &str) {
+        let name = format!("refs/replace/{commit}");
+        let value = run_git(&w.repo, &["rev-parse", &name]);
+        let path = run_dir(w).join("run.json");
+        let Json::Obj(mut members) = read_json(&path) else {
+            panic!("{} is not a JSON object", path.display())
+        };
+        let (_, record) = members
+            .iter_mut()
+            .find(|(k, _)| k.as_slice() == b"replace_refs")
+            .unwrap_or_else(|| panic!("run.json has no replace_refs"));
+        let Json::Obj(refs) = record else {
+            panic!("run.json's replace_refs is not an object: {record}")
+        };
+        match refs
+            .iter_mut()
+            .find(|(k, _)| k.as_slice() == name.as_bytes())
+        {
+            Some((_, v)) => *v = value.as_str().into(),
+            None => refs.push((name.into_bytes(), value.as_str().into())),
+        }
+        write_text(&path, json::dumps(&Json::Obj(members)));
+    }
+
+    /// Before `start`, `refs/replace/<README.md's blob>` names another blob the fixture writes,
+    /// so `start` records it in `replace_refs` and no handback counts it as a violation. The run's
+    /// worktree, which leadhand checks out from the shared store, not from its copy, holds
+    /// README.md's real bytes: leadhand's own Git calls ignore replacement refs.
+    #[test]
+    fn test_a_replacement_ref_recorded_at_start_changes_no_checkout() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let real = run_git(&w.repo, &["rev-parse", &format!("{}:README.md", w.base)]);
+        let file = w.repo.parent().unwrap().join("replacement README.md");
+        write_text(&file, "the replacement\n");
+        let other = run_git(&w.repo, &["hash-object", "-w", file.to_str().unwrap()]);
+        run_git(&w.repo, &["replace", &real, &other]);
+        // Git that honours the replacement reads the other blob at the base.
+        assert_eq!(
+            run_git(
+                &w.repo,
+                &["cat-file", "-p", &format!("{}:README.md", w.base)]
+            ),
+            "the replacement"
+        );
+        w.start();
+        let name = format!("refs/replace/{real}");
+        assert_json_eq!(
+            w.meta()["replace_refs"],
+            Json::object([(name.as_str(), Json::from(other.as_str()))])
+        );
+        assert_eq!(
+            read_text(&w.workspace().join("README.md")),
+            "hello\n",
+            "the run's worktree was checked out through the replacement"
+        );
+    }
+
+    /// With `refs/replace/<base>` naming a commit whose tree already holds the card's sensitive
+    /// change, the security gate is still required: leadhand reads the true changed paths. (A
+    /// review brief names its diff range by commit IDs only, which a replacement leaves as is.)
+    #[test]
+    fn test_a_replacement_ref_for_the_base_changes_no_diff() {
+        const SENSITIVE: &str = ".github/workflows/ci.yml";
+        let mut w = gated(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [files(&[(SENSITIVE, "x\n")])]);
+        act_through(&mut w, "implement");
+        let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
+        replace(&w.repo, &w.base, &format!("{tip}^{{tree}}"));
+        record_as_at_start(&w, &w.base);
+        // Git that honours the replacement reads no change since the base.
+        assert_eq!(
+            run_git(&w.repo, &["diff", "--name-only", &w.base, &tip]),
+            ""
+        );
+        w.run();
+        let ran = w
+            .run_started
+            .iter()
+            .filter(|a| a["kind"] == "security")
+            .count();
+        assert_eq!(ran, 1, "the security gate ran {ran} times");
+        assert!(
+            gate_names(&w).iter().any(|g| g == "security"),
+            "{:?}",
+            gate_names(&w)
+        );
+    }
+
+    /// With `refs/replace/<pre-fix tip>` naming a commit with the base's tree, a fix that only
+    /// touched a test still gets the diff check, not a re-review, and fix.diff is the true diff.
+    /// (A review brief names its diff range by commit IDs only, which a replacement leaves as is.)
+    #[test]
+    fn test_a_replacement_ref_for_a_fixs_starting_tip_changes_no_fix_diff() {
+        const TEST_FILE: &str = "tests/test_widget.py";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [files(&[
+                ("src/widget.py", "W = 1\n"),
+                (TEST_FILE, "assert True\n"),
+            ])],
+        );
+        w.script(
+            1,
+            "review",
+            [Step {
+                verdict: Some("defects".into()),
+                findings: Some(common::str_vec(&[
+                    "[medium] tests/test_widget.py — weak — assert more",
+                ])),
+                ..Step::default()
+            }],
+        );
+        w.script(1, "fix", [files(&[(TEST_FILE, "assert more\n")])]);
+        act_through(&mut w, "fix");
+        let round = one(w.events("fix_round"));
+        let pre = text(&round["pre_tip"]).to_string();
+        let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
+        replace(&w.repo, &pre, &format!("{}^{{tree}}", w.base));
+        record_as_at_start(&w, &pre);
+        // Git that honours the replacement reads the production file as the fix's too.
+        assert_eq!(
+            run_git(&w.repo, &["diff", "--name-only", &pre, &tip]),
+            format!("src/widget.py\n{TEST_FILE}")
+        );
+        let a = w.next();
+        assert_eq!(a["action"], "check_diff", "{a}");
+        assert_eq!(common::strs(&a["paths"]), [TEST_FILE], "{a}");
+        let true_diff = run_git(
+            &w.repo,
+            &[
+                "--no-replace-objects",
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                &pre,
+                &tip,
+                "--",
+            ],
+        );
+        assert!(true_diff.contains("+assert more"), "{true_diff}");
+        assert_eq!(read_text(&os_path(&a["diff"])), format!("{true_diff}\n"));
+    }
+
+    /// Card 1 waits, parked, while card 2 is accepted. When card 1 reaches its acceptance,
+    /// `refs/replace/<card 1's tip>` names a commit with card 1's tree and the run tip as its
+    /// parent, so Git that honours it reads card 1 as already holding card 2. leadhand reads
+    /// the ancestry from its copy, which has no replacement refs: card 1 is integrated first,
+    /// never accepted as it stands. (`GIT_NO_REPLACE_OBJECTS` pins this too: a mutant that
+    /// drops it from leadhand's Git environment fails this test only while the ancestry is
+    /// read from the shared store.)
+    #[test]
+    fn test_ancestry_is_read_from_the_copy() {
+        let mut w = parked_world();
+        let run_tip = w.branch_tip("leadhand/demo");
+        unpark(&w, 1, NOTE);
+        act_through(&mut w, "review");
+        let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
+        let tree = format!("{tip}^{{tree}}");
+        let other = run_git(
+            &w.repo,
+            &["commit-tree", "-p", &run_tip, "-m", "a replacement", &tree],
+        );
+        run_git(&w.repo, &["replace", &tip, &other]);
+        record_as_at_start(&w, &tip);
+        // Git that honours the replacement reads the run tip in card 1's history.
+        assert_eq!(run_git(&w.repo, &["merge-base", &run_tip, &tip]), run_tip);
+        let r = w.engine_cli(&os_args!["next", run_dir(&w)]);
+        let card_1 = |kind: &str| -> Vec<Json> {
+            w.events(kind)
+                .into_iter()
+                .filter(|e| e["card"] == 1)
+                .collect()
+        };
+        assert_eq!(card_1("accepted"), Vec::<Json>::new(), "{r}");
+        let intent = one(card_1("integration_started"));
+        assert_eq!(intent["onto"], run_tip.as_str(), "{r}");
+        assert_eq!(intent["tip"], tip.as_str(), "{r}");
+    }
+
+    /// A low-risk card under `card_review = "by-risk"` is accepted at the tip recorded for its
+    /// implementer. Once that tip is recorded, the card branch's ref is moved, outside any
+    /// dispatch, to a commit of unrelated history: leadhand still accepts the recorded tip,
+    /// integrates nothing, and the run branch's diff is that tip's.
+    #[test]
+    fn test_moving_a_branch_ref_after_its_tip_is_recorded_changes_no_diff() {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1)],
+            Options {
+                config: "[run]\ncard_review = \"by-risk\"\n",
+                ..Options::default()
+            },
+        );
+        w.start();
+        w.script(1, "implement", [files(&[("src/widget.py", "W = 1\n")])]);
+        act_through(&mut w, "implement");
+        let tip = text(&one(w.events("result_recorded"))["tip"]).to_string();
+        assert_eq!(run_git(&w.repo, &["rev-parse", CARD_BRANCH]), tip);
+        let outside = make_repo_named(&w.tmp, "outside repo", "main");
+        commit(&outside, &[("src/evil.py", "EVIL = 1\n")], "outside work");
+        let moved = run_git(&outside, &["rev-parse", "HEAD"]);
+        let from = outside.to_str().unwrap();
+        run_git(&w.repo, &["fetch", "--quiet", "--no-tags", from, "HEAD"]);
+        run_git(&w.repo, &["update-ref", CARD_BRANCH, &moved]);
+        let r = w.engine_cli(&os_args!["next", run_dir(&w)]);
+        assert_eq!(w.events("integration_started"), Vec::<Json>::new(), "{r}");
+        assert_eq!(one(w.events("accepted"))["sha"], tip.as_str(), "{r}");
+        assert_eq!(w.branch_tip("leadhand/demo"), tip);
+        let diff = ["diff", "--name-only", &w.base, "refs/heads/leadhand/demo"];
+        assert_eq!(run_git(&w.repo, &diff), "src/widget.py");
+        assert_eq!(r.code, 0, "{r}");
+    }
+
+    /// Card 1, low-risk under `card_review = "by-risk"`, waits, parked, while card 2 is
+    /// accepted, so card 1 must be integrated once its implementer's tip is recorded. Then,
+    /// before the `next` that integrates it, its branch's ref is moved, outside any dispatch,
+    /// to a commit with card 1's tree on the run tip, which Git would read as already
+    /// integrated. leadhand integrates only the tip it recorded: the moved branch is neither
+    /// rebased nor integrated, and each `next` refuses, naming the branch (C5).
+    #[test]
+    fn test_a_card_branch_moved_after_its_tip_is_recorded_is_not_integrated() {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1), card(2)],
+            Options {
+                config: "[run]\ncard_review = \"by-risk\"\n",
+                ..Options::default()
+            },
+        );
+        w.session("supervisor-1");
+        w.start();
+        let question = Step {
+            status: Some("QUESTION".into()),
+            ..Step::default()
+        };
+        w.script(1, "implement", [question]);
+        w.parks.insert(1, "product decision: storage format".into());
+        w.run();
+        w.parks.remove(&1);
+        let run_tip = w.branch_tip("leadhand/demo");
+        unpark(&w, 1, NOTE);
+        // Up to the recording of card 1's implementer's result, and no further.
+        let before = w.events("result_recorded").len();
+        while w.events("result_recorded").len() == before {
+            let a = w.next();
+            assert_eq!(a["card"], 1, "{a}");
+            w.act(&a);
+        }
+        let result = w.events("result_recorded").pop().unwrap();
+        assert_eq!(result["card"], 1, "{result}");
+        let tip = text(&result["tip"]).to_string();
+        assert_eq!(run_git(&w.repo, &["rev-parse", CARD_BRANCH]), tip);
+        let tree = format!("{tip}^{{tree}}");
+        let moved = run_git(
+            &w.repo,
+            &[
+                "commit-tree",
+                "-p",
+                &run_tip,
+                "-m",
+                "not card 1's tip",
+                &tree,
+            ],
+        );
+        run_git(&w.repo, &["update-ref", CARD_BRANCH, &moved]);
+        let card_1 = |kind: &str| -> Vec<Json> {
+            w.events(kind)
+                .into_iter()
+                .filter(|e| e["card"] == 1)
+                .collect()
+        };
+        for _ in 0..2 {
+            let r = w.engine_cli(&os_args!["next", run_dir(&w)]);
+            for kind in ["integration_started", "rebased", "conflict", "accepted"] {
+                assert_eq!(card_1(kind), Vec::<Json>::new(), "{kind}: {r}");
+            }
+            assert_eq!(run_git(&w.repo, &["rev-parse", CARD_BRANCH]), moved);
+            assert_eq!(w.branch_tip("leadhand/demo"), run_tip);
+            assert_eq!(r.code, 1, "{r}");
+            assert_eq!(
+                r.stderr_text(),
+                format!(
+                    "error: card 1: integration refused: the card branch leadhand/demo--card-1 \
+                     is at {moved}, not at the tip the run recorded for it, {tip}\n"
+                ),
+                "{r}"
+            );
+        }
+    }
+
+    /// A commit of `tree` with no parent, which no branch names: what a replacement ref points
+    /// at, or the object one replaces, outside the run's history. `message` tells them apart.
+    #[track_caller]
+    fn loose(repo: &Path, tree: &str, message: &str) -> String {
+        run_git(repo, &["commit-tree", "-m", message, tree])
+    }
+
+    /// Every ref under `refs/replace/` with the object it names, as `for-each-ref` lists them.
+    #[track_caller]
+    fn replacements(repo: &Path) -> Vec<String> {
+        run_git(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/replace/",
+            ],
+        )
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+
+    /// A world with card 1, started, whose repository had one replacement ref when `start` ran:
+    /// `refs/replace/<unrelated>` naming `<kept>`, both loose commits. Returns the world, the
+    /// listing of `refs/replace/` at `start`, `<unrelated>` and `<kept>`.
+    #[track_caller]
+    fn started_with_a_replacement() -> (FakeSupervisor, Vec<String>, String, String) {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tree = format!("{}^{{tree}}", w.base);
+        let unrelated = loose(&w.repo, &tree, "an object outside the run's history");
+        let kept = loose(&w.repo, &tree, "the operator's replacement");
+        run_git(&w.repo, &["replace", &unrelated, &kept]);
+        let at_start = replacements(&w.repo);
+        assert_eq!(at_start, [format!("refs/replace/{unrelated} {kept}")]);
+        w.start();
+        (w, at_start, unrelated, kept)
+    }
+
+    /// A review step whose worker runs `git replace <args>` in the workspace and reports
+    /// defects, which would cost the card a fix round if the review counted.
+    fn replacing_review(args: &[&str]) -> Step {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        Step {
+            verdict: Some("defects".into()),
+            ..tampering(move |_w, ws, _a| {
+                let mut argv = vec!["replace"];
+                argv.extend(args.iter().map(String::as_str));
+                run_git(ws, &argv);
+            })
+        }
+    }
+
+    /// The review `c1-a1-review-1` is void: its defects verdict never counted (no fix round),
+    /// a fresh review ran in its place and decided, and the card was accepted.
+    #[track_caller]
+    fn assert_first_review_voided(w: &FakeSupervisor) {
+        assert_eq!(
+            w.dispatch_ids(),
+            ["c1-a1-implement-1", "c1-a1-review-1", "c1-a1-review-2"]
+        );
+        assert_empty!(w.events("fix_round"));
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-2"]"#)
+        );
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+    }
+
+    /// A reviewer adds `refs/replace/<base>`, naming another commit. After the step the ref is
+    /// gone; the `violation` names it with the commit it named (`<old> <new> <ref>`, the old
+    /// side zeros: it had none at `start`) and keeps that commit on a ref of the run's; the
+    /// review is void; and the replacement ref made before `start` is untouched.
+    #[test]
+    fn test_a_new_replacement_ref_is_removed_and_voids_the_attempt() {
+        let (mut w, at_start, _, _) = started_with_a_replacement();
+        let tree = format!("{}^{{tree}}", w.base);
+        let planted = loose(&w.repo, &tree, "the reviewer's replacement");
+        w.script(
+            1,
+            "review",
+            [replacing_review(&[&w.base, &planted]), Step::default()],
+        );
+        w.run();
+        assert_eq!(replacements(&w.repo), at_start);
+        let name = format!("refs/replace/{}", w.base);
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        let zeros = "0".repeat(planted.len());
+        assert_json_eq!(
+            v["replace_refs"],
+            Json::Arr(vec![format!("{zeros} {planted} {name}").as_str().into()]),
+            "{v}"
+        );
+        let keep = text(&v["preserved"][name.as_str()]);
+        assert_eq!(run_git(&w.repo, &["rev-parse", keep]), planted, "{v}");
+        assert_first_review_voided(&w);
+    }
+
+    /// A reviewer points the replacement ref made before `start` at another commit. After the
+    /// step it names what it named at `start` again; the `violation` records both commits
+    /// (`<old> <new> <ref>`) and keeps the reviewer's on a ref of the run's; the review is void.
+    #[test]
+    fn test_a_changed_replacement_ref_is_put_back_and_voids_the_attempt() {
+        let (mut w, at_start, unrelated, kept) = started_with_a_replacement();
+        let tree = format!("{}^{{tree}}", w.base);
+        let planted = loose(&w.repo, &tree, "the reviewer's replacement");
+        w.script(
+            1,
+            "review",
+            [
+                replacing_review(&["-f", &unrelated, &planted]),
+                Step::default(),
+            ],
+        );
+        w.run();
+        assert_eq!(replacements(&w.repo), at_start);
+        let name = format!("refs/replace/{unrelated}");
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        assert_json_eq!(
+            v["replace_refs"],
+            Json::Arr(vec![format!("{kept} {planted} {name}").as_str().into()]),
+            "{v}"
+        );
+        let keep = text(&v["preserved"][name.as_str()]);
+        assert_eq!(run_git(&w.repo, &["rev-parse", keep]), planted, "{v}");
+        assert_first_review_voided(&w);
+    }
+
+    /// Pin: a run whose workers add no replacement ref records none. The replacement ref made
+    /// before `start` is not new: the implementer's step and both reviews leave it alone, so
+    /// the run's one violation, a review that edits README.md, has no `replace_refs`, and the
+    /// ref names what it named at `start`.
+    #[test]
+    fn test_a_violation_with_no_new_replacement_ref_has_no_replace_refs() {
+        let (mut w, at_start, _, _) = started_with_a_replacement();
+        let edit = tampering(|_w, ws, _a| {
+            write(ws, &[("README.md", "changed by the reviewer\n")]);
+        });
+        w.script(1, "review", [edit, Step::default()]);
+        w.run();
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        assert!(v.get("replace_refs").is_none(), "{v}");
+        assert_eq!(replacements(&w.repo), at_start);
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+    }
+
+    /// Pin: a review that adds a replacement ref each time counts toward `VIOLATION_CAP` as any
+    /// violation does. After the cap's two voided re-runs, the third violation parks the card,
+    /// and nothing is left under `refs/replace/`.
+    #[test]
+    fn test_replacement_ref_violations_count_toward_the_cap() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let tree = format!("{}^{{tree}}", w.base);
+        let planted = loose(&w.repo, &tree, "the reviewer's replacement");
+        let steps: Vec<Step> = (0..5)
+            .map(|_| replacing_review(&[&w.base, &planted]))
+            .collect();
+        w.script(1, "review", steps);
+        w.run();
+        let found = common::engine::found(&w);
+        assert_eq!(found.len(), 3, "{found:?}");
+        let line = format!(
+            "{} {planted} refs/replace/{}",
+            "0".repeat(planted.len()),
+            w.base
+        );
+        for v in &found {
+            assert_json_eq!(
+                v["replace_refs"],
+                Json::Arr(vec![line.as_str().into()]),
+                "{v}"
+            );
+        }
+        let reviews: Vec<String> = w
+            .dispatch_ids()
+            .into_iter()
+            .filter(|i| i.contains("review"))
+            .collect();
+        assert_eq!(
+            reviews,
+            ["c1-a1-review-1", "c1-a1-review-2", "c1-a1-review-3"]
+        );
+        let parked = one(w.events("parked"));
+        assert_eq!(parked["cap_kind"], "review", "{parked}");
+        assert_eq!(parked["cap_dispatch"], "c1-a1-review-3", "{parked}");
+        assert_empty!(w.events("accepted"));
+        assert_empty!(replacements(&w.repo));
+    }
+
+    /// A step whose worker runs `git replace <args>` in the workspace, and reports as a plain
+    /// step does.
+    fn planting(args: &[&str]) -> Step {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        tampering(move |_w, ws, _a| {
+            let mut argv = vec!["replace"];
+            argv.extend(args.iter().map(String::as_str));
+            run_git(ws, &argv);
+        })
+    }
+
+    /// S1-R90: a card parked at the violation cap for replacement refs alone names them in its
+    /// reason, as it names the refs a worker moved, not an empty list after "move refs:".
+    #[test]
+    fn test_a_card_parked_for_replacement_refs_names_them() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let tree = format!("{}^{{tree}}", w.base);
+        let planted = loose(&w.repo, &tree, "the reviewer's replacement");
+        let steps: Vec<Step> = (0..3).map(|_| planting(&[&w.base, &planted])).collect();
+        w.script(1, "review", steps);
+        w.run();
+        let parked = one(w.events("parked"));
+        assert_eq!(
+            parked["reason"],
+            format!("review workers move refs: refs/replace/{}", w.base).as_str(),
+            "{parked}"
+        );
+    }
+
+    /// S1-R90: a run ended blocked at the run-level violation cap for replacement refs alone
+    /// names them in its reason, as it names the refs a worker moved.
+    #[test]
+    fn test_a_run_ended_at_the_cap_for_replacement_refs_names_them() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let tree = format!("{}^{{tree}}", w.base);
+        let planted = loose(&w.repo, &tree, "the verifier's replacement");
+        let steps: Vec<Step> = (0..3).map(|_| planting(&[&w.base, &planted])).collect();
+        w.script(None, "verify", steps);
+        let done = w.run().pop().expect("an action");
+        assert_eq!(done["outcome"], "blocked", "{done}");
+        let why = format!("verify workers move refs: refs/replace/{}", w.base);
+        assert!(
+            common::strs(&done["reasons"])
+                .iter()
+                .any(|r| r.contains(&why)),
+            "{done}"
+        );
+    }
+
+    // S1-R91 and S1-R92: a symbolic ref among the refs the check compares is drift, a dangling
+    // one included, and nothing ever follows it. Each world has an operator's branch, `topic`,
+    // at a commit of its own, which the symbolic refs below name and which must never move.
+
+    /// The operator's branch.
+    const TOPIC: &str = "refs/heads/topic";
+    /// A branch that does not exist, which a dangling symbolic ref names.
+    const NOT_YET: &str = "refs/heads/not-yet";
+    /// The run branch.
+    const RUN_BRANCH: &str = "refs/heads/leadhand/demo";
+
+    /// What `name` holds, read without following it: `ref:<target>` for a symbolic ref, its
+    /// object for a direct one, `None` for no ref.
+    #[track_caller]
+    fn held(repo: &Path, name: &str) -> Option<String> {
+        let target = common::git::run_git_unchecked(
+            repo,
+            &["symbolic-ref", "--quiet", "--no-recurse", name],
+        );
+        if !target.is_empty() {
+            return Some(format!("ref:{target}"));
+        }
+        let listed = run_git(
+            repo,
+            &["for-each-ref", "--format=%(refname) %(objectname)", name],
+        );
+        let prefix = format!("{name} ");
+        listed
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()).map(str::to_string))
+    }
+
+    /// A world with card 1 and the operator's branch `topic` at a loose commit, started.
+    /// Returns the world and `topic`'s commit.
+    #[track_caller]
+    fn started_with_a_topic() -> (FakeSupervisor, String) {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tree = format!("{}^{{tree}}", w.base);
+        let tip = loose(&w.repo, &tree, "the operator's topic");
+        run_git(&w.repo, &["update-ref", TOPIC, &tip]);
+        w.start();
+        (w, tip)
+    }
+
+    /// A review step whose worker runs `git <args>` in the workspace, each command in turn, and
+    /// reports defects, which would cost the card a fix round if the review counted.
+    fn review_running(commands: &[&[&str]]) -> Step {
+        let commands: Vec<Vec<String>> = commands
+            .iter()
+            .map(|c| c.iter().map(|a| a.to_string()).collect())
+            .collect();
+        Step {
+            verdict: Some("defects".into()),
+            ..tampering(move |_w, ws, _a| {
+                for c in &commands {
+                    run_git(ws, &c.iter().map(String::as_str).collect::<Vec<_>>());
+                }
+            })
+        }
+    }
+
+    /// The `refs` a `violation` records for the run branch alone: moved from `old` to `new`.
+    fn run_branch_moved(old: &str, new: &str) -> Json {
+        Json::object([(
+            RUN_BRANCH,
+            Json::object([("old", old.into()), ("new", new.into())]),
+        )])
+    }
+
+    /// A reviewer makes `refs/replace/<base>` a symbolic ref to the operator's `topic`. After
+    /// the step the symbolic ref is gone and `topic` still names its commit: the ref was removed
+    /// as the symbolic ref it was, not through it. The `violation` names it by its target
+    /// (`<zeros> ref:<target> <ref>`) and keeps nothing for it, and the review is void.
+    #[test]
+    fn test_a_symbolic_replacement_ref_is_removed_without_following_it() {
+        let (mut w, tip) = started_with_a_topic();
+        let name = format!("refs/replace/{}", w.base);
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[&["symbolic-ref", &name, TOPIC]]),
+                Step::default(),
+            ],
+        );
+        w.run();
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_eq!(held(&w.repo, &name), None);
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        let line = format!("{} ref:{TOPIC} {name}", "0".repeat(40));
+        assert_json_eq!(
+            v["replace_refs"],
+            Json::Arr(vec![line.as_str().into()]),
+            "{v}"
+        );
+        assert_json_eq!(v["preserved"], jv("{}"), "{v}");
+        assert_first_review_voided(&w);
+    }
+
+    /// A reviewer makes `refs/replace/<base>` a symbolic ref to `refs/heads/not-yet`, which
+    /// does not exist, so `for-each-ref` leaves the ref out. After the step it is gone and
+    /// `not-yet` was never made; the `violation` names it by its target and the review is void.
+    #[test]
+    fn test_a_dangling_symbolic_replacement_ref_is_seen_and_removed() {
+        let (mut w, _) = started_with_a_topic();
+        let name = format!("refs/replace/{}", w.base);
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[&["symbolic-ref", &name, NOT_YET]]),
+                Step::default(),
+            ],
+        );
+        w.run();
+        assert_eq!(held(&w.repo, &name), None);
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        let line = format!("{} ref:{NOT_YET} {name}", "0".repeat(40));
+        assert_json_eq!(
+            v["replace_refs"],
+            Json::Arr(vec![line.as_str().into()]),
+            "{v}"
+        );
+        assert_first_review_voided(&w);
+    }
+
+    /// A reviewer makes the run branch a symbolic ref to the operator's `topic`. Right after
+    /// the step `topic` still names its commit, and the run branch is a plain ref again at the
+    /// commit it was at: the symbolic ref was removed as what it was, and the run branch made
+    /// again where no ref was. The `violation` records the move to `ref:refs/heads/topic` and
+    /// keeps nothing for it; the review is void and the card accepted.
+    #[test]
+    fn test_a_run_branch_made_symbolic_is_put_back_without_following_it() {
+        let (mut w, tip) = started_with_a_topic();
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[&["symbolic-ref", RUN_BRANCH, TOPIC]]),
+                Step::default(),
+            ],
+        );
+        act_through(&mut w, "review");
+        let a = w.next();
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_eq!(held(&w.repo, RUN_BRANCH), Some(w.base.clone()));
+        assert_eq!(a["dispatch_id"], "c1-a1-review-2", "{a}");
+        w.act(&a);
+        w.run();
+        let v = one(common::engine::found(&w));
+        assert_json_eq!(
+            v["refs"],
+            run_branch_moved(&w.base, &format!("ref:{TOPIC}")),
+            "{v}"
+        );
+        assert_json_eq!(v["preserved"], jv("{}"), "{v}");
+        assert_first_review_voided(&w);
+    }
+
+    /// A reviewer makes the run branch a symbolic ref to `refs/heads/not-yet`, which does not
+    /// exist, so `for-each-ref` leaves the run branch out. Right after the step `not-yet` was
+    /// never made and the run branch is a plain ref again at the commit it was at; the
+    /// `violation` records the move to `ref:refs/heads/not-yet` and the review is void.
+    #[test]
+    fn test_a_run_branch_made_a_dangling_symbolic_ref_is_put_back_without_following_it() {
+        let (mut w, _) = started_with_a_topic();
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[&["symbolic-ref", RUN_BRANCH, NOT_YET]]),
+                Step::default(),
+            ],
+        );
+        act_through(&mut w, "review");
+        let a = w.next();
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        assert_eq!(held(&w.repo, RUN_BRANCH), Some(w.base.clone()));
+        assert_eq!(a["dispatch_id"], "c1-a1-review-2", "{a}");
+        w.act(&a);
+        w.run();
+        let v = one(common::engine::found(&w));
+        assert_json_eq!(
+            v["refs"],
+            run_branch_moved(&w.base, &format!("ref:{NOT_YET}")),
+            "{v}"
+        );
+        assert_first_review_voided(&w);
+    }
+
+    /// The ref the run's first violation keeps `name`'s new commit on, worked out as a worker
+    /// can: the run's ID (run.json holds it), the violation's number, 1, and `name` with
+    /// `refs/` dropped and each run of characters other than ASCII letters, digits and `_` a `-`.
+    fn first_keep(run_id: &str, name: &str) -> String {
+        let mut slug = String::new();
+        for c in name.trim_start_matches("refs/").chars() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                slug.push(c);
+            } else if !slug.ends_with('-') {
+                slug.push('-');
+            }
+        }
+        format!(
+            "refs/leadhand/{run_id}/violations/1-{}",
+            slug.trim_matches('-')
+        )
+    }
+
+    /// Acts on every action until `next` fails or the run ends (within 80 actions): the failing
+    /// `next`, or `None` when the run ended.
+    #[track_caller]
+    fn drive_to_refusal(w: &mut FakeSupervisor) -> Option<Out> {
+        let rd = run_dir(w);
+        for _ in 0..80 {
+            let r = w.cli(&[OsStr::new("next"), rd.as_os_str()]);
+            if r.code != 0 {
+                return Some(r);
+            }
+            let a = r.json();
+            if a["action"] == "done" {
+                return None;
+            }
+            w.act(&a);
+        }
+        panic!("the run neither ended nor was refused in 80 actions");
+    }
+
+    /// A reviewer adds `refs/leadhand/<run id>/note`, having first made the ref the run will keep
+    /// the note's commit on a symbolic ref to the operator's `topic`. leadhand keeps nothing
+    /// through it: `next` fails naming that ref, which still names `topic`, and `topic` still
+    /// names its own commit.
+    #[test]
+    fn test_a_symbolic_ref_where_a_kept_ref_goes_is_refused() {
+        let (mut w, tip) = started_with_a_topic();
+        let id = common::engine::run_id(&w);
+        let note = format!("refs/leadhand/{id}/note");
+        let keep = first_keep(&id, &note);
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[
+                    &["symbolic-ref", &keep, TOPIC],
+                    &["update-ref", &note, "HEAD"],
+                ]),
+                Step::default(),
+            ],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_eq!(held(&w.repo, &keep), Some(format!("ref:{TOPIC}")));
+        let r = refused.expect("`next` refused");
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text()
+                .contains(&format!("{keep} is a symbolic ref to {TOPIC}")),
+            "{r}"
+        );
+    }
+
+    /// As above, with the ref the run will keep the note's commit on made first as a plain ref
+    /// at the base: leadhand overwrites nothing. `next` fails naming that ref, which still holds
+    /// the base.
+    #[test]
+    fn test_a_ref_holding_another_commit_where_a_kept_ref_goes_is_refused() {
+        let (mut w, _) = started_with_a_topic();
+        let id = common::engine::run_id(&w);
+        let note = format!("refs/leadhand/{id}/note");
+        let keep = first_keep(&id, &note);
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[
+                    &["update-ref", &keep, &w.base],
+                    &["update-ref", &note, "HEAD"],
+                ]),
+                Step::default(),
+            ],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, &keep), Some(w.base.clone()));
+        let r = refused.expect("`next` refused");
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text()
+                .contains(&format!("{keep} holds {}", w.base)),
+            "{r}"
+        );
+    }
+}
+
+/// S1-R94: leadhand creates, moves and deletes no ref through a symbolic ref, wherever it writes
+/// one whose name a worker can predict or make first. Each world has an operator's branch,
+/// `topic`, which the symbolic refs below name and which must never be moved or deleted, or a
+/// branch that does not exist, `not-yet`, which must never be made. Where a symbolic ref stands
+/// at a name leadhand writes, the step stops with an error naming it, and it is left as it is
+/// for a person to remove.
+mod r_symbolic_refs {
+    use super::*;
+
+    /// The operator's branch.
+    const TOPIC: &str = "refs/heads/topic";
+    /// A branch that does not exist, which a dangling symbolic ref names.
+    const NOT_YET: &str = "refs/heads/not-yet";
+    /// The run branch.
+    const RUN_BRANCH: &str = "refs/heads/leadhand/demo";
+    /// A low-risk card is accepted at its implementer's tip, with no review in between.
+    const BY_RISK: &str = "[run]\ncard_review = \"by-risk\"\n";
+
+    /// What `name` holds, read without following it: `ref:<target>` for a symbolic ref, its
+    /// object for a direct one, `None` for no ref.
+    #[track_caller]
+    fn held(repo: &Path, name: &str) -> Option<String> {
+        let target = common::git::run_git_unchecked(
+            repo,
+            &["symbolic-ref", "--quiet", "--no-recurse", name],
+        );
+        if !target.is_empty() {
+            return Some(format!("ref:{target}"));
+        }
+        let listed = run_git(
+            repo,
+            &["for-each-ref", "--format=%(refname) %(objectname)", name],
+        );
+        let prefix = format!("{name} ");
+        listed
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()).map(str::to_string))
+    }
+
+    /// Makes the operator's `topic` at a commit of its own, with no parent, which no other
+    /// branch names; returns that commit.
+    #[track_caller]
+    fn topic(w: &FakeSupervisor) -> String {
+        let tree = format!("{}^{{tree}}", w.base);
+        let tip = run_git(
+            &w.repo,
+            &["commit-tree", "-m", "the operator's topic", &tree],
+        );
+        run_git(&w.repo, &["update-ref", TOPIC, &tip]);
+        tip
+    }
+
+    /// The admin folder of the worktree at `ws`, where its own refs (`ORIG_HEAD`,
+    /// `MERGE_AUTOSTASH`, …) are kept.
+    #[track_caller]
+    fn admin(ws: &Path) -> PathBuf {
+        PathBuf::from(run_git(ws, &["rev-parse", "--absolute-git-dir"]))
+    }
+
+    /// A review step whose worker edits README.md, a violation that is kept and undone, runs
+    /// `plant` in the workspace, and reports defects.
+    fn editing_review(plant: impl Fn(&Path) + 'static) -> Step {
+        Step {
+            verdict: Some("defects".into()),
+            ..tampering(move |_w, ws, _a| {
+                write(ws, &[("README.md", "changed by the reviewer\n")]);
+                plant(ws);
+            })
+        }
+    }
+
+    /// Acts on every action until `next` fails or the run ends (within 80 actions): the failing
+    /// `next`, or `None` when the run ended.
+    #[track_caller]
+    fn drive_to_refusal(w: &mut FakeSupervisor) -> Option<Out> {
+        let rd = run_dir(w);
+        for _ in 0..80 {
+            let r = w.cli(&[OsStr::new("next"), rd.as_os_str()]);
+            if r.code != 0 {
+                return Some(r);
+            }
+            let a = r.json();
+            if a["action"] == "done" {
+                return None;
+            }
+            w.act(&a);
+        }
+        panic!("the run neither ended nor was refused in 80 actions");
+    }
+
+    /// `r` is a refusal, exit 1, whose error names `name` as a symbolic ref to `target`.
+    #[track_caller]
+    fn assert_refused(r: Option<Out>, name: &str, target: &str) {
+        let r = r.expect("a refusal");
+        assert_eq!(r.code, 1, "{r}");
+        let want = format!("{name} is a symbolic ref to {target}");
+        assert!(r.stderr_text().contains(&want), "{want}\n{r}");
+    }
+
+    /// `r` is a refusal, exit 1, whose error names `name` as a symbolic ref to `target` and,
+    /// instead of "remove it by hand", the command that makes it a branch again at `tip`
+    /// (S1-R99).
+    #[track_caller]
+    fn assert_put_back(r: Option<Out>, name: &str, target: &str, tip: &str) {
+        let r = r.expect("a refusal");
+        assert_eq!(r.code, 1, "{r}");
+        let error = r.stderr_text();
+        let named = format!("{name} is a symbolic ref to {target}");
+        assert!(error.contains(&named), "{named}\n{r}");
+        let command = format!("git update-ref --no-deref {name} {tip}");
+        assert!(error.contains(&command), "{command}\n{r}");
+        assert!(!error.contains("remove it by hand"), "{r}");
+    }
+
+    /// The tip the run recorded from dispatch `id`'s result.
+    #[track_caller]
+    fn result_tip(w: &FakeSupervisor, id: &str) -> String {
+        let results = w.events("result_recorded");
+        let r = results
+            .iter()
+            .find(|e| e["dispatch_id"] == id)
+            .unwrap_or_else(|| panic!("no result of {id}"));
+        r["tip"].as_str().expect("a tip").to_string()
+    }
+
+    /// Cards 1 and 2, low-risk under `card_review = "by-risk"`, started: card 1's implementer
+    /// asks a question, so card 1 waits, parked, while card 2 is accepted; then card 1 is
+    /// unparked, so its acceptance integrates it.
+    fn card_1_waits_while_card_2_is_accepted() -> FakeSupervisor {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1), card(2)],
+            Options {
+                config: BY_RISK,
+                ..Options::default()
+            },
+        );
+        w.session("supervisor-1");
+        w.start();
+        let question = Step {
+            status: Some("QUESTION".into()),
+            ..Step::default()
+        };
+        w.script(1, "implement", [question]);
+        w.parks.insert(1, "product decision: storage format".into());
+        w.run();
+        w.parks.remove(&1);
+        unpark(&w, 1, NOTE);
+        w
+    }
+
+    /// A reviewer leaves README.md edited and makes `<saved ref>-branch`, the sibling the
+    /// violation's restore sets or deletes, a symbolic ref to `topic`. The restore keeps
+    /// nothing through it and deletes nothing through it: `next` fails naming the sibling,
+    /// which still names `topic`, and `topic` still names its commit.
+    #[test]
+    fn test_a_symbolic_branch_sibling_is_refused_and_its_target_kept() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tip = topic(&w);
+        w.start();
+        let sibling = format!(
+            "refs/leadhand/{}/violations/1-branch",
+            common::engine::run_id(&w)
+        );
+        let planted = sibling.clone();
+        w.script(
+            1,
+            "review",
+            [
+                editing_review(move |ws| {
+                    run_git(ws, &["symbolic-ref", &planted, TOPIC]);
+                }),
+                Step::default(),
+            ],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_eq!(held(&w.repo, &sibling), Some(format!("ref:{TOPIC}")));
+        assert_refused(refused, &sibling, TOPIC);
+    }
+
+    /// A reviewer leaves README.md edited and writes `MERGE_AUTOSTASH` in the run worktree's
+    /// admin folder as a symbolic ref to `topic`. The restore, which takes an autostash out of
+    /// the way, deletes nothing through it: `next` fails naming it, it still names `topic`,
+    /// and `topic` still names its commit.
+    #[test]
+    fn test_a_symbolic_merge_autostash_is_refused_and_its_target_kept() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tip = topic(&w);
+        w.start();
+        let line = format!("ref: {TOPIC}\n");
+        let planted = line.clone();
+        w.script(
+            1,
+            "review",
+            [
+                editing_review(move |ws| {
+                    write_text(&admin(ws).join("MERGE_AUTOSTASH"), &planted);
+                }),
+                Step::default(),
+            ],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        let ws = w.workspace();
+        assert_eq!(read_text(&admin(&ws).join("MERGE_AUTOSTASH")), line);
+        assert_refused(refused, "MERGE_AUTOSTASH", TOPIC);
+    }
+
+    /// A reviewer leaves README.md edited and writes `ORIG_HEAD` in the run worktree's admin
+    /// folder as a symbolic ref to `topic`. The restore's hard reset, which writes `ORIG_HEAD`,
+    /// writes nothing through it: `next` fails naming it, and `topic` still names its commit.
+    #[test]
+    fn test_a_symbolic_orig_head_is_refused_before_the_restore_and_its_target_kept() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tip = topic(&w);
+        w.start();
+        let planted = format!("ref: {TOPIC}\n");
+        w.script(
+            1,
+            "review",
+            [
+                editing_review(move |ws| {
+                    write_text(&admin(ws).join("ORIG_HEAD"), &planted);
+                }),
+                Step::default(),
+            ],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_refused(refused, "ORIG_HEAD", TOPIC);
+    }
+
+    /// Card 2 depends on card 1, which is low-risk under `card_review = "by-risk"`, so it is
+    /// accepted at its implementer's tip with no check in between. That implementer, whose
+    /// dispatch guards only the run branch, leaves card 2's branch as a symbolic ref to
+    /// `not-yet`, a branch that does not exist. Cutting card 2 makes nothing through it:
+    /// `not-yet` is never made, and `next` fails naming card 2's branch, with card 1 accepted.
+    /// Once a person removes that ref, the run goes on: card 2 is cut and accepted, and
+    /// `not-yet` is still never made.
+    #[test]
+    fn test_a_dangling_symbolic_card_branch_is_refused_and_never_followed() {
+        const CARD_2: &str = "refs/heads/leadhand/demo--card-2";
+        let after_1 = card_with(
+            2,
+            CardOpts {
+                depends: &[1],
+                ..CardOpts::default()
+            },
+        );
+        let mut w = FakeSupervisor::with_options(
+            &[card(1), after_1],
+            Options {
+                config: BY_RISK,
+                ..Options::default()
+            },
+        );
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [tampering(|_w, ws, _a| {
+                run_git(ws, &["symbolic-ref", CARD_2, NOT_YET]);
+            })],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        assert_eq!(held(&w.repo, CARD_2), Some(format!("ref:{NOT_YET}")));
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+        assert_refused(refused, CARD_2, NOT_YET);
+        run_git(&w.repo, &["symbolic-ref", "--delete", CARD_2]);
+        w.run();
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1, 2]"));
+        assert_eq!(held(&w.repo, NOT_YET), None);
+    }
+
+    /// Card 1, low-risk under `card_review = "by-risk"`, waits, parked, while card 2 is
+    /// accepted, so its acceptance integrates it, keeping its tip first on
+    /// `refs/leadhand/<run id>/integration/1-1`. Its implementer, answering the question it
+    /// parked on in a dispatch that guards only the run branch, makes that ref a symbolic ref
+    /// to `topic`. The integration keeps nothing
+    /// through it: `next` fails naming it, it still names `topic`, and `topic` still names its
+    /// commit.
+    #[test]
+    fn test_a_symbolic_integration_keep_ref_is_refused_and_its_target_kept() {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1), card(2)],
+            Options {
+                config: BY_RISK,
+                ..Options::default()
+            },
+        );
+        let tip = topic(&w);
+        w.session("supervisor-1");
+        w.start();
+        let question = Step {
+            status: Some("QUESTION".into()),
+            ..Step::default()
+        };
+        w.script(1, "implement", [question]);
+        w.parks.insert(1, "product decision: storage format".into());
+        w.run();
+        w.parks.remove(&1);
+        unpark(&w, 1, NOTE);
+        let keep = format!(
+            "refs/leadhand/{}/integration/1-1",
+            common::engine::run_id(&w)
+        );
+        let planted = keep.clone();
+        w.script(
+            1,
+            "answer",
+            [tampering(move |_w, ws, _a| {
+                run_git(ws, &["symbolic-ref", &planted, TOPIC]);
+            })],
+        );
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(tip));
+        assert_eq!(held(&w.repo, &keep), Some(format!("ref:{TOPIC}")));
+        assert_refused(refused, &keep, TOPIC);
+    }
+
+    /// `next` stops after recording that card 1's acceptance started and before the run branch
+    /// moves (the crash point `before_fast_forward`), after the review's result counted. The
+    /// run branch is then made a symbolic ref to `topic`, which is at the base, so the run
+    /// branch read through it is still the run tip. Completing the acceptance moves nothing
+    /// through it: `next` fails naming the run branch, which still names `topic`, and `topic`
+    /// is still at the base.
+    #[test]
+    fn test_a_run_branch_made_symbolic_before_its_fast_forward_is_refused_and_never_followed() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["update-ref", TOPIC, &w.base]);
+        w.start();
+        for _ in 0..2 {
+            let a = w.next();
+            w.act(&a); // implement, review (clean)
+        }
+        let crashed = w.cli_with(
+            &os_args!["next", run_dir(&w)],
+            common::supervisor::CliOpts {
+                crash: Some("before_fast_forward"),
+                ..common::supervisor::CliOpts::default()
+            },
+        );
+        assert_eq!(crashed.code, 97, "{crashed}");
+        assert_eq!(one(w.events("accept_started"))["card"], 1);
+        run_git(&w.repo, &["symbolic-ref", RUN_BRANCH, TOPIC]);
+        let refused = drive_to_refusal(&mut w);
+        assert_eq!(held(&w.repo, TOPIC), Some(w.base.clone()));
+        assert_eq!(held(&w.repo, RUN_BRANCH), Some(format!("ref:{TOPIC}")));
+        assert_empty!(w.events("accepted"));
+        assert_refused(refused, RUN_BRANCH, TOPIC);
+    }
+
+    /// Before `start`, the deck's branch is a symbolic ref to `not-yet`, a branch that does not
+    /// exist (which a listing of branches leaves out, so the run takes the name). Making the
+    /// run branch makes nothing through it: `not-yet` is never made, and `start` fails naming
+    /// the run branch.
+    #[test]
+    fn test_a_dangling_symbolic_run_branch_at_start_is_refused_and_never_followed() {
+        let w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["symbolic-ref", RUN_BRANCH, NOT_YET]);
+        let r = w.engine_cli(&os_args!["start", w.deck_path, "--repo", w.repo]);
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        assert_eq!(held(&w.repo, RUN_BRANCH), Some(format!("ref:{NOT_YET}")));
+        assert_refused(Some(r), RUN_BRANCH, NOT_YET);
+    }
+
+    /// A reviewer writes `refs/replace/<base>` as a loose ref file naming `refs/heads/a b`,
+    /// which is not a valid ref name (Git's own commands refuse to make one), so no record of
+    /// it could be read back. `next` fails naming it. Once a person removes it, the run goes
+    /// on and ends with the card accepted: it was refused when it was read, before anything was
+    /// recorded, so no violation names it and nothing is left to put back.
+    #[test]
+    fn test_an_invalid_symbolic_replacement_ref_is_refused_when_read_and_the_run_recovers() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let name = format!("refs/replace/{}", w.base);
+        let loose = w.repo.join(".git").join(&name);
+        let file = loose.clone();
+        w.script(
+            1,
+            "review",
+            [tampering(move |_w, _ws, _a| {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                write_text(&file, "ref: refs/heads/a b\n");
+            })],
+        );
+        let r = drive_to_refusal(&mut w).expect("a refusal");
+        assert_eq!(r.code, 1, "{r}");
+        let refusal = r.stderr_text();
+        assert!(refusal.contains(&name), "{r}");
+        fs::remove_file(&loose).unwrap();
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+        assert_empty!(common::engine::found(&w));
+        assert!(
+            refusal.contains("ref:refs/heads/a b, which is not a valid ref name"),
+            "{refusal}"
+        );
+    }
+
+    /// A reviewer makes its own card's branch, which the run's worktree has checked out, a
+    /// symbolic ref to `topic`. Putting the worktree back writes nothing through it: `next`
+    /// fails naming it with the command that makes it a branch again at the tip the run
+    /// recorded for it, the implementer's, since removing it would leave HEAD naming no branch
+    /// and every later `next` failing (S1-R99). Once a person runs that command, the run goes
+    /// on: the violation is restored, the review voided and dispatched again, and card 1
+    /// accepted at that tip, with `topic` never moved.
+    #[test]
+    fn test_the_handbacks_own_branch_made_symbolic_is_refused_with_the_put_back_command() {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let operator = topic(&w);
+        w.start();
+        w.script(
+            1,
+            "review",
+            [tampering(|_w, ws, _a| {
+                run_git(ws, &["symbolic-ref", CARD_1, TOPIC]);
+            })],
+        );
+        let refused = drive_to_refusal(&mut w);
+        let tip = result_tip(&w, "c1-a1-implement-1");
+        assert_eq!(held(&w.repo, TOPIC), Some(operator.clone()));
+        assert_put_back(refused, CARD_1, TOPIC, &tip);
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        let violations = w.events("violation");
+        assert_json_eq!(field(&violations, "stage"), jv(r#"["found", "restored"]"#));
+        assert_json_eq!(
+            field(&violations, "dispatch_id"),
+            jv(r#"["c1-a1-review-1", "c1-a1-review-1"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-2"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("accepted"), "sha"),
+            jv(&format!(r#"["{tip}"]"#))
+        );
+        assert_eq!(held(&w.repo, CARD_1), Some(tip));
+        assert_eq!(held(&w.repo, TOPIC), Some(operator));
+    }
+
+    /// `next` stops after recording that card 1's acceptance started and before the run branch
+    /// moves (the crash point `before_fast_forward`). The run branch is then made a symbolic
+    /// ref to `topic`, which is at the acceptance's target. `next` fails naming it with the
+    /// command that makes it a branch again at the tip the run recorded for it, the base, as
+    /// it has accepted nothing yet, not at the commit `topic` names; removing it would leave
+    /// the run with no run branch (S1-R99). Once a person runs that command, the acceptance
+    /// completes from there: the run ends with card 1 accepted and the run branch a branch at
+    /// card 1's tip.
+    #[test]
+    fn test_a_symbolic_run_branch_at_its_fast_forward_is_refused_with_the_put_back_command() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        for _ in 0..2 {
+            let a = w.next();
+            w.act(&a); // implement, review (clean)
+        }
+        let crashed = w.cli_with(
+            &os_args!["next", run_dir(&w)],
+            common::supervisor::CliOpts {
+                crash: Some("before_fast_forward"),
+                ..common::supervisor::CliOpts::default()
+            },
+        );
+        assert_eq!(crashed.code, 97, "{crashed}");
+        let target = one(w.events("accept_started"))["target"]
+            .as_str()
+            .expect("a target")
+            .to_string();
+        run_git(&w.repo, &["update-ref", TOPIC, &target]);
+        run_git(&w.repo, &["symbolic-ref", RUN_BRANCH, TOPIC]);
+        let refused = drive_to_refusal(&mut w);
+        assert_empty!(w.events("accepted"));
+        assert_put_back(refused, RUN_BRANCH, TOPIC, &w.base);
+        run_git(&w.repo, &["update-ref", "--no-deref", RUN_BRANCH, &w.base]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(
+            field(&w.events("accepted"), "sha"),
+            jv(&format!(r#"["{target}"]"#))
+        );
+        assert_eq!(held(&w.repo, RUN_BRANCH), Some(target.clone()));
+        assert_eq!(held(&w.repo, TOPIC), Some(target));
+    }
+
+    /// Card 1 waits, parked, while card 2 is accepted, and meanwhile its branch is made a
+    /// symbolic ref to `topic`, at a commit of the operator's own. When card 1's answer is
+    /// dispatched, switching to its branch checks out nothing through it: `next` fails naming
+    /// it with the command that makes it a branch again at the tip the run recorded for card
+    /// 1, its implementer's, not at the commit `topic` names (S1-R99). Once a person runs that
+    /// command, the run goes on and ends with both cards accepted, and `topic` never moved.
+    #[test]
+    fn test_a_symbolic_parked_card_branch_at_checkout_is_refused_with_the_put_back_command() {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = card_1_waits_while_card_2_is_accepted();
+        let operator = topic(&w);
+        run_git(&w.repo, &["symbolic-ref", CARD_1, TOPIC]);
+        let refused = drive_to_refusal(&mut w);
+        let tip = result_tip(&w, "c1-a1-implement-1");
+        assert_ne!(tip, operator);
+        assert_put_back(refused, CARD_1, TOPIC, &tip);
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[2, 1]"));
+        assert_eq!(held(&w.repo, TOPIC), Some(operator));
+    }
+
+    /// Card 1 waits, parked, while card 2 is accepted, so its acceptance integrates it. `next`
+    /// stops after keeping card 1's tip for the integration and before the rebase (the crash
+    /// point `before_rebase`), with the run's worktree on card 1's branch. That branch is then
+    /// made a symbolic ref to `topic`, at a commit of the operator's own. Clearing the worktree
+    /// before the rebase reads and records nothing through it: `next` fails naming it with the
+    /// command that makes it a branch again at the tip the run recorded for card 1, not at the
+    /// commit `topic` names (S1-R99). Once a person runs that command, the run goes on and ends
+    /// with both cards accepted, and `topic` never moved.
+    #[test]
+    fn test_a_symbolic_card_branch_before_its_rebase_is_refused_with_the_put_back_command() {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = card_1_waits_while_card_2_is_accepted();
+        let rd = run_dir(&w);
+        let mut crashed = false;
+        for _ in 0..40 {
+            let r = w.cli_with(
+                &[OsStr::new("next"), rd.as_os_str()],
+                common::supervisor::CliOpts {
+                    crash: Some("before_rebase"),
+                    ..common::supervisor::CliOpts::default()
+                },
+            );
+            if r.code == 97 {
+                crashed = true;
+                break;
+            }
+            assert_eq!(r.code, 0, "{r}");
+            let a = r.json();
+            assert_ne!(a["action"], "done", "{a}");
+            w.act(&a);
+        }
+        assert!(crashed, "no crash before the rebase in 40 actions");
+        let tip = one(w.events("integration_started"))["tip"]
+            .as_str()
+            .expect("a tip")
+            .to_string();
+        let operator = topic(&w);
+        run_git(&w.repo, &["symbolic-ref", CARD_1, TOPIC]);
+        let refused = drive_to_refusal(&mut w);
+        assert_put_back(refused, CARD_1, TOPIC, &tip);
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[2, 1]"));
+        assert_eq!(held(&w.repo, TOPIC), Some(operator));
+    }
+
+    /// A reviewer makes its own card's branch, which the run's worktree has checked out, a
+    /// symbolic ref to `not-yet`, a branch that does not exist, so HEAD names no commit and the
+    /// handback cannot compare the workspace. Nothing is read or written through it: `next`
+    /// fails naming it with the command that makes it a branch again at the tip the run
+    /// recorded for it, the implementer's, before any violation is recorded (S1-R100). Once a
+    /// person runs that command, the handback finds the workspace and every ref as the dispatch
+    /// recorded them, so the review counts: no violation is recorded, nothing is voided, and
+    /// card 1 is accepted at that tip, with `not-yet` never made.
+    #[test]
+    fn test_the_handbacks_own_branch_made_dangling_is_refused_with_the_put_back_command() {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "review",
+            [tampering(|_w, ws, _a| {
+                run_git(ws, &["symbolic-ref", CARD_1, NOT_YET]);
+            })],
+        );
+        let refused = drive_to_refusal(&mut w);
+        let tip = result_tip(&w, "c1-a1-implement-1");
+        assert_put_back(refused, CARD_1, NOT_YET, &tip);
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        assert_empty!(w.events("violation"));
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_empty!(w.events("violation"));
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-1"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("accepted"), "sha"),
+            jv(&format!(r#"["{tip}"]"#))
+        );
+        assert_eq!(held(&w.repo, CARD_1), Some(tip));
+        assert_eq!(held(&w.repo, NOT_YET), None);
+    }
+
+    // Pin (S1-R100): green when written, after the restore's refusal; a temporary mutant that
+    // removes it fails it (fix round 1, third part).
+    /// A reviewer makes its own card's branch a symbolic ref to `topic`, so the violation is
+    /// recorded and `next` fails naming the branch with the put-back command. `topic` is then
+    /// deleted, which leaves the card branch naming no branch and HEAD no commit. The restore
+    /// reads nothing through it: `next` fails naming it with the same command again, rather than
+    /// with Git's error on HEAD (S1-R100). Once a person runs that command, the run goes on: the
+    /// violation is restored, the review voided and dispatched again, and card 1 accepted at
+    /// that tip, with `topic` never made again.
+    #[test]
+    fn test_a_recorded_handback_branch_left_dangling_is_refused_with_the_put_back_command() {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        topic(&w);
+        w.start();
+        w.script(
+            1,
+            "review",
+            [tampering(|_w, ws, _a| {
+                run_git(ws, &["symbolic-ref", CARD_1, TOPIC]);
+            })],
+        );
+        let first = drive_to_refusal(&mut w);
+        let tip = result_tip(&w, "c1-a1-implement-1");
+        assert_put_back(first, CARD_1, TOPIC, &tip);
+        run_git(&w.repo, &["update-ref", "-d", TOPIC]);
+        let refused = drive_to_refusal(&mut w);
+        assert_put_back(refused, CARD_1, TOPIC, &tip);
+        assert_json_eq!(field(&w.events("violation"), "stage"), jv(r#"["found"]"#));
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(
+            field(&w.events("violation"), "stage"),
+            jv(r#"["found", "restored"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-2"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("accepted"), "sha"),
+            jv(&format!(r#"["{tip}"]"#))
+        );
+        assert_eq!(held(&w.repo, TOPIC), None);
+    }
+
+    /// Card 1's implementer has handed back, and its leftovers are recorded found but not yet
+    /// cleared, as when `next` stops between the two (the record is appended by hand). Its
+    /// branch, the leftovers' expected branch, which the run's worktree has checked out, is
+    /// then made a symbolic ref to `not-yet`, a branch that does not exist, so HEAD names no
+    /// commit. Clearing the leftovers reads nothing through it: `next` fails naming it with the
+    /// command that makes it a branch again at the head the leftovers recorded, the
+    /// implementer's tip, rather than with Git's error on HEAD (S1-R100), and records nothing.
+    /// Once a person runs that command, the leftovers are cleared, finding nothing to keep, and
+    /// the run goes on: card 1 is accepted at that tip, with `not-yet` never made.
+    #[test]
+    fn test_pending_leftovers_whose_branch_is_left_dangling_are_refused_with_the_put_back_command()
+    {
+        const CARD_1: &str = "refs/heads/leadhand/demo--card-1";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let a = w.next();
+        assert_eq!(a["kind"], "implement", "{a}");
+        w.act(&a);
+        let tip = result_tip(&w, "c1-a1-implement-1");
+        let saved = format!("refs/leadhand/{}/leftovers/1", common::engine::run_id(&w));
+        common::rundir::append_event(
+            &run_dir(&w),
+            "violation",
+            [
+                ("stage", Json::from("found")),
+                ("by", Json::from("implementer")),
+                ("n", Json::from(1)),
+                ("ref", Json::from(saved.as_str())),
+                ("paths", jv("[]")),
+                ("operation", Json::Null),
+                ("head_moved", Json::from(false)),
+                ("index_dirty", Json::from(false)),
+                ("expected_head", Json::from(tip.as_str())),
+                ("expected_branch", Json::from("leadhand/demo--card-1")),
+                ("after_dispatch", Json::from("c1-a1-implement-1")),
+                ("why", Json::from("before the review")),
+            ],
+        );
+        run_git(&w.repo, &["symbolic-ref", CARD_1, NOT_YET]);
+        let refused = drive_to_refusal(&mut w);
+        assert_put_back(refused, CARD_1, NOT_YET, &tip);
+        assert_eq!(held(&w.repo, NOT_YET), None);
+        assert_json_eq!(field(&w.events("violation"), "stage"), jv(r#"["found"]"#));
+        run_git(&w.repo, &["update-ref", "--no-deref", CARD_1, &tip]);
+        let after = drive_to_refusal(&mut w);
+        assert!(after.is_none(), "still stuck: {}", after.as_ref().unwrap());
+        assert_json_eq!(
+            field(&w.events("violation"), "stage"),
+            jv(r#"["found", "restored"]"#)
+        );
+        assert_json_eq!(
+            field(&w.events("accepted"), "sha"),
+            jv(&format!(r#"["{tip}"]"#))
+        );
+        assert_eq!(held(&w.repo, CARD_1), Some(tip));
+        assert_eq!(held(&w.repo, NOT_YET), None);
+    }
+}
+
+/// R6: the evidence base worktree's reset forces Git's clean twice, so a folder holding a
+/// repository of its own does not survive it. The first evidence worker leaves something in the
+/// base worktree and ends BLOCKED, so the gate is requested again and the base worktree reset a
+/// second time; the second evidence worker looks at the base worktree before its report. The
+/// nested repository is inert: `git init` in a subfolder, one ordinary commit and one untracked
+/// file, all under the test's temp folder.
+mod r6_nested_repository {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    /// What the second evidence worker found in the base worktree: which of the paths it was
+    /// asked about are there, its HEAD, and `git status --porcelain --ignored
+    /// --untracked-files=all` there.
+    #[derive(Debug)]
+    struct Seen {
+        present: Vec<String>,
+        head: String,
+        status: String,
+    }
+
+    /// Runs `w`, started, to its end with two evidence workers: the first runs `leave` on the
+    /// base worktree and ends BLOCKED; the second looks for `paths` there. Returns the run's last
+    /// action and what the second worker saw.
+    #[track_caller]
+    fn reset_twice(
+        w: &mut FakeSupervisor,
+        leave: impl Fn(&Path) + 'static,
+        paths: &'static [&'static str],
+    ) -> (Json, Seen) {
+        let seen: Rc<RefCell<Option<Seen>>> = Rc::new(RefCell::new(None));
+        let look = {
+            let seen = Rc::clone(&seen);
+            move |world: &FakeSupervisor, _ws: &Path, _a: &Json| {
+                let bw = base_wt(world);
+                *seen.borrow_mut() = Some(Seen {
+                    present: paths
+                        .iter()
+                        .filter(|p| bw.join(p).symlink_metadata().is_ok())
+                        .map(|p| p.to_string())
+                        .collect(),
+                    head: run_git(&bw, &["rev-parse", "HEAD"]),
+                    status: run_git(
+                        &bw,
+                        &[
+                            "status",
+                            "--porcelain",
+                            "--ignored",
+                            "--untracked-files=all",
+                        ],
+                    ),
+                });
+            }
+        };
+        w.script(
+            None,
+            "evidence",
+            [
+                Step {
+                    status: Some("BLOCKED".into()),
+                    ..tampering(move |world, _ws, _a| leave(&base_wt(world)))
+                },
+                tampering(look),
+            ],
+        );
+        let done = w.run().pop().expect("an action");
+        let evidence: Vec<String> = w
+            .run_dispatch_ids()
+            .into_iter()
+            .filter(|i| i.contains("evidence"))
+            .collect();
+        assert_eq!(evidence, ["run-evidence-1", "run-evidence-2"], "{done}");
+        let seen = seen
+            .borrow_mut()
+            .take()
+            .expect("the second evidence worker looked");
+        (done, seen)
+    }
+
+    #[test]
+    fn test_the_evidence_reset_removes_an_untracked_nested_repository() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let nest = |bw: &Path| {
+            let nested = make_repo_named(bw, "nested", "main");
+            write(
+                &nested,
+                &[("notes.txt", "untracked in the nested repository\n")],
+            );
+            // Git sees the folder as a repository of its own, not as files of the base's.
+            assert_eq!(
+                run_git(bw, &["status", "--porcelain", "--untracked-files=all"]),
+                "?? nested/"
+            );
+        };
+        let (done, seen) = reset_twice(&mut w, nest, &["nested"]);
+        assert!(
+            seen.present.is_empty(),
+            "the nested repository survived the reset: {seen:?}"
+        );
+        assert_eq!(seen.head, w.base, "{seen:?}");
+        assert_eq!(seen.status, "", "{seen:?}");
+        assert_eq!(done["outcome"], "complete", "{done}");
+    }
+
+    /// Pin: the reset still removes an ignored file (the clean's `-x`). That it removes an
+    /// ordinary untracked file is pinned by `tests/finish.rs`'s
+    /// `fix_round2::test_evidence_rerun_after_a_worker_failure_gets_a_reset_base`.
+    #[test]
+    fn test_the_evidence_reset_still_removes_an_ignored_file() {
+        let mut w = gated(&[card(1)]);
+        let repo = w.repo.clone();
+        w.base = commit(&repo, &[(".gitignore", "*.o\n")], "ignore object files");
+        w.write_deck(&[card(1)]);
+        w.start();
+        let leave = |bw: &Path| {
+            write(bw, &[("build/cache.o", "an ignored file\n")]);
+            run_git(bw, &["check-ignore", "--quiet", "build/cache.o"]);
+        };
+        let (done, seen) = reset_twice(&mut w, leave, &["build/cache.o"]);
+        assert!(
+            seen.present.is_empty(),
+            "the ignored file survived the reset: {seen:?}"
+        );
+        assert_eq!(seen.head, w.base, "{seen:?}");
+        assert_eq!(seen.status, "", "{seen:?}");
+        assert_eq!(done["outcome"], "complete", "{done}");
+    }
+}
+
+/// R13: leadhand's own copy of the history a run trusts (`<common>/leadhand/<run id>`) holds
+/// only objects fetched from the shared store, each under its own ID. `start` fetches the base
+/// into it, so each attack is made on the shared store before `start`, and judged from the
+/// copy's files and from Git reading the copy alone.
+mod r13_copy {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    const OBJECTS_CHANGED: &str = "the repository's objects no longer match their IDs";
+
+    /// The run's copy: `<repo>/.git/leadhand/<run id>`.
+    #[track_caller]
+    fn copy_of(w: &FakeSupervisor) -> PathBuf {
+        let run_id = text(&w.meta()["run_id"]).to_string();
+        w.repo.join(".git").join("leadhand").join(run_id)
+    }
+
+    /// `git <args>` reading only the bare repository `copy`.
+    #[track_caller]
+    fn in_copy(copy: &Path, args: &[&str]) -> String {
+        assert!(copy.is_dir(), "no copy at {}", copy.display());
+        let dir = format!("--git-dir={}", copy.display());
+        let mut argv = vec![dir.as_str()];
+        argv.extend(args);
+        run_git(copy, &argv)
+    }
+
+    /// The loose object file of `id` in `repo`.
+    fn loose(repo: &Path, id: &str) -> PathBuf {
+        repo.join(".git/objects").join(&id[..2]).join(&id[2..])
+    }
+
+    /// A blob of the base whose file in the shared store holds another blob's bytes: `start`
+    /// refuses to fetch it, and publishes no copy and no worktree. (Taking a card's tip, which
+    /// ends the run `failed` with this reason, is wired to the card loop by a later task; the
+    /// unit tests of `git::copy` pin the take.)
+    #[test]
+    fn test_a_blob_whose_bytes_do_not_match_its_id_is_never_taken() {
+        let w = FakeSupervisor::new(&[card(1)]);
+        let readme = run_git(&w.repo, &["rev-parse", &format!("{}:README.md", w.base)]);
+        let elsewhere = w.tmp.join("other blob.txt");
+        fs::write(&elsewhere, "not the README\n").unwrap();
+        let other = run_git(&w.repo, &["hash-object", "-w", elsewhere.to_str().unwrap()]);
+        let file = loose(&w.repo, &readme);
+        fs::remove_file(&file).unwrap();
+        fs::copy(loose(&w.repo, &other), &file).unwrap();
+        let r = w.engine_cli(&os_args!["start", w.deck_path, "--repo", w.repo]);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().contains(OBJECTS_CHANGED), "{r}");
+        let folder = w.repo.join(".git/leadhand");
+        let left: Vec<PathBuf> = fs::read_dir(&folder)
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert_eq!(left, Vec::<PathBuf>::new());
+        let listed = run_git(&w.repo, &["worktree", "list", "--porcelain"]);
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    }
+
+    /// Acts on every action up to and including the card's first `kind` dispatch.
+    #[track_caller]
+    fn drive_through(w: &mut FakeSupervisor, kind: &str) {
+        for _ in 0..30 {
+            let a = w.next();
+            w.act(&a);
+            if a.get("kind").is_some_and(|k| k == kind) {
+                return;
+            }
+        }
+        panic!("no {kind} dispatch");
+    }
+
+    /// Card 1's implementer commits a file whose blob, in the shared store, then holds another
+    /// blob's bytes: the card's tip is never taken for its review, no review is dispatched,
+    /// and the run ends `failed` with that reason.
+    #[test]
+    fn test_a_card_tip_whose_blob_does_not_match_its_id_is_never_taken_and_the_run_fails() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [files(&[("src/widget.py", "W = 1\n")])]);
+        drive_through(&mut w, "implement");
+        let tip = run_git(&w.repo, &["rev-parse", "refs/heads/leadhand/demo--card-1"]);
+        let blob = run_git(&w.repo, &["rev-parse", &format!("{tip}:src/widget.py")]);
+        let elsewhere = w.tmp.join("other blob.txt");
+        fs::write(&elsewhere, "W = 2\n").unwrap();
+        let other = run_git(&w.repo, &["hash-object", "-w", elsewhere.to_str().unwrap()]);
+        let file = loose(&w.repo, &blob);
+        fs::remove_file(&file).unwrap();
+        fs::copy(loose(&w.repo, &other), &file).unwrap();
+        let a = w.next();
+        assert_eq!(a["action"], "done", "{a}");
+        assert_eq!(a["outcome"], "failed", "{a}");
+        assert_eq!(common::strs(&a["reasons"]), [OBJECTS_CHANGED], "{a}");
+        let kinds: Vec<String> = w
+            .events("dispatch_requested")
+            .iter()
+            .map(|e| text(&e["dispatch_kind"]).to_string())
+            .collect();
+        assert_eq!(kinds, ["implement"]);
+        assert!(!copy_of(&w).exists());
+    }
+
+    /// Card 1's tip is taken into the copy for its review; then, once its fix is recorded,
+    /// the shared store's file for that tip's tree is overwritten with the base's tree. The
+    /// fix only touched a test, and leadhand reads that from the copy: the diff check, with
+    /// the true fix diff, not a re-review of a production change that isn't there.
+    #[test]
+    fn test_an_object_swapped_between_a_check_and_a_read_changes_nothing() {
+        const TEST_FILE: &str = "tests/test_widget.py";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [files(&[
+                ("src/widget.py", "W = 1\n"),
+                (TEST_FILE, "assert True\n"),
+            ])],
+        );
+        w.script(
+            1,
+            "review",
+            [Step {
+                verdict: Some("defects".into()),
+                findings: Some(common::str_vec(&[
+                    "[medium] tests/test_widget.py — weak — assert more",
+                ])),
+                ..Step::default()
+            }],
+        );
+        w.script(1, "fix", [files(&[(TEST_FILE, "assert more\n")])]);
+        drive_through(&mut w, "fix");
+        let pre = text(&one(w.events("fix_round"))["pre_tip"]).to_string();
+        let tip = run_git(&w.repo, &["rev-parse", "refs/heads/leadhand/demo--card-1"]);
+        let true_diff = run_git(
+            &w.repo,
+            &["diff", "--no-ext-diff", "--no-color", &pre, &tip, "--"],
+        );
+        let tree = run_git(&w.repo, &["rev-parse", &format!("{pre}^{{tree}}")]);
+        let base_tree = run_git(&w.repo, &["rev-parse", &format!("{}^{{tree}}", w.base)]);
+        let file = loose(&w.repo, &tree);
+        fs::remove_file(&file).unwrap();
+        fs::copy(loose(&w.repo, &base_tree), &file).unwrap();
+        // The shared store now reads the production file as the fix's too.
+        assert_eq!(
+            run_git(&w.repo, &["diff", "--name-only", &pre, &tip]),
+            format!("src/widget.py\n{TEST_FILE}")
+        );
+        let a = w.next();
+        assert_eq!(a["action"], "check_diff", "{a}");
+        assert_eq!(common::strs(&a["paths"]), [TEST_FILE], "{a}");
+        assert!(true_diff.contains("+assert more"), "{true_diff}");
+        assert_eq!(read_text(&os_path(&a["diff"])), format!("{true_diff}\n"));
+    }
+
+    /// `refs/replace/<base>` in the shared store at `start`: the copy holds the true base, and
+    /// no replacement ref.
+    #[test]
+    fn test_a_replacement_ref_in_the_shared_store_does_not_reach_the_copy() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tree = format!("{}^{{tree}}", w.base);
+        let other = run_git(
+            &w.repo,
+            &["commit-tree", "-m", "a replacement for the base", &tree],
+        );
+        run_git(&w.repo, &["replace", &w.base, &other]);
+        // Git that honours the replacement reads it in the shared store.
+        assert_eq!(
+            run_git(&w.repo, &["log", "-1", "--format=%s", &w.base]),
+            "a replacement for the base"
+        );
+        w.start();
+        let copy = copy_of(&w);
+        assert_eq!(
+            in_copy(&copy, &["log", "-1", "--format=%s", &w.base]),
+            "initial"
+        );
+        assert_eq!(in_copy(&copy, &["for-each-ref", "refs/replace/"]), "");
+        assert!(!copy.join("refs/replace").exists());
+    }
+
+    /// The shared store's objects are all in another store its `objects/info/alternates` names:
+    /// the copy has no alternates of its own, no file under its `objects` is a hard link, and
+    /// it still reads the base once both other stores' objects are gone.
+    #[test]
+    fn test_alternates_in_the_shared_store_are_not_borrowed() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let store = w.tmp.join("object store.git");
+        run_git(
+            &w.tmp,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                "--no-local",
+                w.repo.to_str().unwrap(),
+                store.to_str().unwrap(),
+            ],
+        );
+        let objects = w.repo.join(".git/objects");
+        fs::write(
+            objects.join("info/alternates"),
+            format!("{}\n", store.join("objects").display()),
+        )
+        .unwrap();
+        for entry in fs::read_dir(&objects).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().is_some_and(|n| n.len() == 2) {
+                fs::remove_dir_all(&path).unwrap();
+            }
+        }
+        // The shared store reads the base only through its alternates now.
+        let readme = format!("{}:README.md", w.base);
+        assert_eq!(run_git(&w.repo, &["cat-file", "-p", &readme]), "hello");
+        w.start();
+        let copy = copy_of(&w);
+        assert!(copy.is_dir(), "no copy at {}", copy.display());
+        assert!(!copy.join("objects/info/alternates").exists());
+        for path in walk(&copy.join("objects")) {
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_file() {
+                assert_eq!(meta.nlink(), 1, "{}", path.display());
+            }
+        }
+        fs::remove_dir_all(store.join("objects")).unwrap();
+        fs::remove_dir_all(&objects).unwrap();
+        assert_eq!(in_copy(&copy, &["cat-file", "-p", &readme]), "hello");
+        assert_eq!(in_copy(&copy, &["log", "--format=%s", &w.base]), "initial");
+    }
+
+    /// leadhand inherits `GIT_ALTERNATE_OBJECT_DIRECTORIES` naming a clone's objects, which
+    /// hold the base: the copy `start` makes still holds the base itself, read with no such
+    /// variable, in object files of its own.
+    #[test]
+    fn test_an_inherited_alternates_variable_lends_the_copy_nothing() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let mirror = w.tmp.join("mirror.git");
+        run_git(
+            &w.tmp,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                "--no-local",
+                w.repo.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        w.env
+            .set("GIT_ALTERNATE_OBJECT_DIRECTORIES", mirror.join("objects"));
+        w.start();
+        let copy = copy_of(&w);
+        assert!(copy.is_dir(), "no copy at {}", copy.display());
+        let dir = format!("--git-dir={}", copy.display());
+        assert!(
+            common::git::git_ok(&copy, &[&dir, "cat-file", "-e", &w.base]),
+            "the copy borrowed its base"
+        );
+        let files = walk(&copy.join("objects"))
+            .into_iter()
+            .filter(|p| p.is_file())
+            .count();
+        assert!(files > 0, "no object file in the copy");
+        let readme = format!("{}:README.md", w.base);
+        assert_eq!(in_copy(&copy, &["cat-file", "-p", &readme]), "hello");
+    }
+}
 
 /// An environment of `env`'s variables less those `drop` names (Python's
 /// `{k: v for k, v in env.items() if not drop(k)}`).
@@ -620,21 +3620,12 @@ mod h2_confined_dispatch {
 
     #[test]
     fn test_the_runs_evidence_base_worktree_is_accepted_as_cwd() {
-        let s = Anchored::in_session();
+        let mut s = Anchored::in_session();
         let mut name = s.ws.file_name().unwrap().to_os_string();
         name.push("--base");
         let base = s.repo.join(".worktrees").join(name);
-        run_git(
-            &s.repo,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "--detach",
-                path_str(&base),
-                "HEAD",
-            ],
-        );
+        // The run puts it in place itself, at its evidence gate.
+        s.w.drive_to_evidence_gate();
         let r = s.dispatch(
             DispatchArgs {
                 cwd: Some(&base),
@@ -880,7 +3871,8 @@ macro_rules! assert_every_smudge_skipped {
 
 /// H3: a worker's .gitattributes and .lfsconfig never make leadhand's own Git calls fetch LFS
 /// objects (a smudge POSTs to the URL in .lfsconfig, outside every sandbox), while the
-/// operator's LFS clean filter keeps working (no LFS file reads as modified).
+/// operator's LFS clean filter keeps working (no LFS file reads as modified). Nor does an
+/// attribute in a worker's commit shorten the diff leadhand gives the supervisor to check.
 ///
 /// The operator's global configuration (GIT_CONFIG_GLOBAL, as `git lfs install` writes it)
 /// reaches only the binary; the harness's own Git calls and the fake workers' commits shut it
@@ -1091,6 +4083,57 @@ mod h3_filter_drivers {
         assert_no_fetch!(lfs);
         assert_every_smudge_skipped!(lfs);
     }
+
+    /// A test-only fix to a file that a .gitattributes in the card's commits marks `-diff`
+    /// still gets a fix.diff holding that file's changed lines: Git that read the commits' own
+    /// attributes would show only "Binary files ... differ" (S1-R76). The attribute is plain
+    /// text; no driver is named.
+    #[test]
+    fn test_a_diff_attribute_in_a_workers_commit_leaves_the_fix_diff_whole() {
+        const TEST_FILE: &str = "tests/test_widget.py";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [files(&[
+                ("src/widget.py", "W = 1\n"),
+                (TEST_FILE, "assert True\n"),
+                (".gitattributes", "tests/test_widget.py -diff\n"),
+            ])],
+        );
+        w.script(
+            1,
+            "review",
+            [Step {
+                verdict: Some("defects".into()),
+                findings: Some(common::str_vec(&[
+                    "[medium] tests/test_widget.py — weak — assert more",
+                ])),
+                ..Step::default()
+            }],
+        );
+        w.script(1, "fix", [files(&[(TEST_FILE, "assert more\n")])]);
+        let mut a = w.next();
+        for _ in 0..30 {
+            if a["action"] == "check_diff" {
+                break;
+            }
+            w.act(&a);
+            a = w.next();
+        }
+        assert_eq!(a["action"], "check_diff", "{a}");
+        assert_eq!(common::strs(&a["paths"]), [TEST_FILE], "{a}");
+        let pre = text(&one(w.events("fix_round"))["pre_tip"]).to_string();
+        let tip = run_git(&w.repo, &["rev-parse", "refs/heads/leadhand/demo--card-1"]);
+        // Control: Git in the card's checkout, which reads the commits' .gitattributes, shows
+        // no line of the file.
+        let shown = run_git(&w.workspace(), &["diff", &pre, &tip, "--"]);
+        assert!(shown.contains("Binary files"), "{shown}");
+        assert!(!shown.contains("+assert more"), "{shown}");
+        let diff = read_text(&os_path(&a["diff"]));
+        assert!(diff.contains("\n-assert True\n+assert more\n"), "{diff}");
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -1139,7 +4182,7 @@ macro_rules! assert_other_untouched {
 }
 
 /// M3: a symlink at the evidence base worktree's path, or at a folder above it, must never
-/// turn the evidence reset (checkout --force, reset --hard, clean -fdx) on another worktree;
+/// turn the evidence reset (checkout --force, reset --hard, clean -ffdx) on another worktree;
 /// nor may `start` take a symlink at the run worktree's path. The other worktree holds the
 /// operator's uncommitted and untracked work on its own branch.
 mod m3_symlinked_base_worktree {
@@ -1165,7 +4208,8 @@ mod m3_symlinked_base_worktree {
     fn test_evidence_reset_refuses_a_symlinked_worktrees_folder() {
         // While the final reviewer runs, <repo>/.worktrees is moved aside and replaced by a
         // symlink to a decoy folder, where the run's worktree is a symlink to its real place
-        // and the base worktree's own name a symlink to the other worktree.
+        // and the base worktree's own name a symlink to the other worktree. Recording the
+        // review's result is refused by the Git selection check, before the evidence reset.
         let mut w = gated(&[card(1)]);
         w.start();
         let (other, other_head) = other_worktree(&w);
@@ -1185,12 +4229,17 @@ mod m3_symlinked_base_worktree {
             symlink(&decoy, &repo.join(".worktrees"));
         };
         w.script(None, "final_review", [tampering(swap)]);
-        let r = drive_until_refused(&mut w);
+        let r = drive_until_result_refused(&mut w);
         assert_eq!(r.code, 1, "{r}");
         assert!(r.stderr_text().starts_with("error: "), "{r}");
-        assert!(r.stderr_text().contains("symlink"));
+        assert_result_selection_refused(&w, &r, "run-final_review-1");
         assert_other_untouched!(other, other_head);
         assert!(!gate_names(&w).iter().any(|g| g == "evidence"));
+        assert!(
+            !w.events("dispatch_requested")
+                .iter()
+                .any(|e| e["dispatch_kind"] == "evidence")
+        );
     }
 
     #[test]

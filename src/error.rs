@@ -23,6 +23,18 @@ pub struct Error {
     /// they are (`Error::printed`).
     pub printed: Option<Vec<u8>>,
     pub exit: u8,
+    /// What a caller that treats this error apart from the rest matches on, never its text
+    /// (boxed, so the common error stays small).
+    pub kind: Option<Box<Kind>>,
+}
+
+/// The errors a caller treats apart from the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A commit can't be taken into the run's copy whole (`git::OBJECTS_CHANGED`).
+    ObjectsChanged,
+    /// The run's copy is missing (`git::COPY_MISSING`): the text, with the copy's path kept.
+    CopyMissing(PyStr),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -38,6 +50,7 @@ impl Error {
             fix: None,
             printed: None,
             exit,
+            kind: None,
         }
     }
 
@@ -78,6 +91,14 @@ impl Error {
     pub fn with_fix(self, command: String) -> Self {
         Error {
             fix: Some(command),
+            ..self
+        }
+    }
+
+    /// This error, of the kind `kind`.
+    pub fn with_kind(self, kind: Kind) -> Self {
+        Error {
+            kind: Some(Box::new(kind)),
             ..self
         }
     }

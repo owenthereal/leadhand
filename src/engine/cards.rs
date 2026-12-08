@@ -22,8 +22,8 @@ use crate::config::{Config, Route, load_run_config};
 use crate::deck::{Card, Deck, dependency_order, parse_deck};
 use crate::dispatch::field;
 use crate::error::{Error, Result};
-use crate::git::Git;
 use crate::git::cards::card_branch_name;
+use crate::git::{Copy, Git, Tree};
 use crate::pytext::pure_path;
 use crate::state::events::{
     self, DispatchRequested, Outcome, ResultRecorded, Unparked, WorkerStarted, given,
@@ -173,7 +173,26 @@ impl Run {
     /// workspace goes through it.
     pub fn git(&self) -> Result<Git> {
         self.check_worktree()?;
-        Git::at(&self.ws)
+        Git::in_tree(&self.tree(&self.ws)?)
+    }
+
+    /// The exact Git folders recorded for a working tree.
+    pub fn tree(&self, work: &Path) -> Result<Tree> {
+        // Base preparation can register a new tree during this command. Read the latest
+        // atomic metadata rather than retaining the pre-preparation git_dirs snapshot.
+        Tree::load(&self.root, work)
+    }
+
+    /// leadhand's own copy of the run's commits (`git::copy`), as `start` made it; when there
+    /// is none, `COPY_MISSING` with the path where it belongs.
+    pub fn copy(&self) -> Result<Copy> {
+        let common = field::<PyStr>(&self.meta, "git_common")
+            .ok_or_else(|| Error::msg("run.json: no recorded git_common; start a new run"))?;
+        let run_id = self
+            .run_id
+            .as_deref()
+            .ok_or_else(|| Error::msg("run.json: no run_id"))?;
+        Copy::open(Path::new(&common.to_os()?), run_id)
     }
 
     /// `refs/heads/<run branch>`.
@@ -800,4 +819,77 @@ pub(crate) fn card_state<'c>(
         .ok()
         .and_then(|n| cards.get(&n))
         .ok_or_else(|| Error::msg(format!("no card {n} in the deck")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::COPY_MISSING;
+    use crate::git::fixture::Fixture;
+
+    const RUN_ID: &str = "0123456789ab";
+    const DECK: &str = "# Deck: Demo deck\nSource: docs/plan.md\nBase: main @ BASE\n\
+        Branch: leadhand/demo\nBuild: true\nTest: true\n\n\
+        ## Card 1: Card number 1\n- Role: implementer\n- Hard: no\n- Risk: low\n\
+        - Depends on: none\n- Allowed paths: src/, tests/\n\
+        - Done when: the card's file exists and the tests pass\n- Stop if: the design has to change\n";
+
+    /// A run of a fresh repository, its run.json holding the run ID and, when `recorded`, the
+    /// repository's common folder; that folder.
+    fn run(f: &Fixture, recorded: bool) -> (Run, PathBuf) {
+        let repo = f.make_repo("repo");
+        let common = repo.join(".git");
+        let sha = f.git(&repo, &["rev-parse", "HEAD"]);
+        let root = f.root().join("runs").join("demo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("deck.md"), DECK.replace("BASE", &sha)).unwrap();
+        let user = f.root().join("user.toml");
+        std::fs::write(&user, "").unwrap();
+        let mut meta = serde_json::json!({ "run_id": RUN_ID });
+        if recorded {
+            meta["git_common"] = common.to_str().unwrap().into();
+        }
+        let paths = run_paths(&root);
+        let run = Run {
+            deck: parse_deck(&paths.deck).unwrap(),
+            config: crate::config::load_config_from(&repo, &user).unwrap(),
+            root,
+            paths,
+            meta: serde_json::from_str(&meta.to_string()).unwrap(),
+            run_id: Some(RUN_ID.into()),
+            ws: repo.join(".worktrees").join("demo"),
+            repo,
+            branch: "leadhand/demo".into(),
+            base_sha: sha,
+            worktree: WorktreeCheck::default(),
+        };
+        (run, common)
+    }
+
+    #[test]
+    fn a_run_without_its_copy_names_the_missing_copy() {
+        let f = Fixture::new();
+        let (run, common) = run(&f, true);
+        let path = common.join("leadhand").join(RUN_ID);
+        let e = run.copy().unwrap_err();
+        assert_eq!(e.message, format!("{COPY_MISSING}: {}", path.display()));
+        assert!(
+            e.message
+                .starts_with("leadhand's copy of this run's commits is missing: ")
+        );
+        Copy::create(&common, RUN_ID, &run.base_sha).unwrap();
+        assert!(run.copy().unwrap().has(&run.base_sha));
+    }
+
+    #[test]
+    fn a_run_that_recorded_no_common_folder_has_no_copy() {
+        let f = Fixture::new();
+        let (run, common) = run(&f, false);
+        let e = run.copy().unwrap_err();
+        assert_eq!(
+            e.message,
+            "run.json: no recorded git_common; start a new run"
+        );
+        assert!(!common.join("leadhand").exists());
+    }
 }

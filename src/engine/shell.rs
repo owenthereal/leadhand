@@ -5,6 +5,12 @@
 //! card branch, requesting a dispatch (its guard, its brief, `dispatch_requested`), accepting
 //! a card, writing a test-only fix's diff, and recording a Codex runner's result. Integration
 //! and violations are `integrate`'s and `violations`', which this calls.
+//!
+//! Every diff, changed-path list, merge base and ancestry test the engine reads of a run's
+//! history comes from the run's copy (`git::copy`, C32), each commit taken into it first: a
+//! card's tip before its review, the commit an acceptance records, and any other commit read.
+//! A commit that can't be taken whole (`OBJECTS_CHANGED`), or a copy that is missing, ends
+//! the run `failed` with that one reason.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -13,8 +19,9 @@ use std::process::ExitCode;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
-use super::cards::{Dispatch, Log, Run, current_session, session_env};
-use super::next::{Decision, DiffCheck, Need, Observations, Request, RunState, decide};
+use super::cards::{Dispatch, Log, Run, card_branch, current_session, heads, session_env};
+use super::finish::{self, copy_failure};
+use super::next::{Decision, DiffCheck, Ending, Need, Observations, Request, RunState, decide};
 use super::protocol::{
     Action, CHECK_KINDS, CheckDiffAction, IMPLEMENTER_KINDS, MAX_STEPS, REPLY_FILE, now, tag,
 };
@@ -22,17 +29,17 @@ use super::record::{cancel_codex, store_result};
 use super::recover::{self, Flag};
 use super::report_text::read_text;
 use super::violations::{self, ensure_clean, find_violation};
-use super::{finish, gates, integrate};
+use super::{gates, integrate};
 use crate::briefs_write::{BriefSpec, remove_scratch_file, write_brief};
 use crate::config::{Route, limits_key};
 use crate::dispatch::{DispatchResult, ExitReason, load_result};
 use crate::error::{Error, Result};
 use crate::git::cards::{
     branch_ref, card_branch_name, changed_paths, current_branch, cut_card_branch, diff_text,
-    fast_forward, is_ancestor, merge_base, needs_integration, operation, ref_sha, ref_snapshot,
+    fast_forward, is_ancestor, merge_base, operation, ref_sha, ref_snapshot, refuse_symbolic_at,
 };
-use crate::git::untracked_files;
 use crate::git::workspace::head;
+use crate::git::{Copy, Git, untracked_files};
 use crate::pytext::path_text;
 use crate::state::events::{self, Opt, given};
 use crate::state::{CardRef, CardStage, Event, append_event, two_phase, two_phase_resume};
@@ -60,6 +67,11 @@ pub fn next_action(run_dir: &Path) -> Result<Action> {
 
 fn next_action_steps(run_dir: &Path) -> Result<Action> {
     let run = Run::load(run_dir)?;
+    // A run started before 0.3.0 records no Git paths: refused before anything asks for its
+    // tree or its copy (spec 1.9).
+    if let Some(text) = crate::runsel::older_run(&run.meta, &crate::testing::self_path()) {
+        return Err(Error::printed(text));
+    }
     // Every step acts on the workspace, so an in-place run, or a workspace that is not the
     // run's own worktree (S2-R54), is refused before the first.
     run.check_worktree()?;
@@ -81,28 +93,27 @@ fn next_action_steps(run_dir: &Path) -> Result<Action> {
         let st = RunState::new(&run, Log::read(&run.paths)?);
         let mut obs = Observations {
             now: now(),
-            run_tip: run_tip(&run),
+            run_tip: run_tip(&run)?,
             cancel_flag: run.paths.cancel_flag.exists(),
             pause_flag: run.paths.pause_flag.exists(),
             ..base.clone()
         };
-        let mut asked = 0;
-        let decision = loop {
-            match decide(&st, &obs) {
-                Decision::Need(need) if asked < 16 => {
-                    asked += 1;
-                    gather(&st, &mut obs, need)?;
+        match step(&st, &mut obs) {
+            Ok(Some(action)) => return Ok(action),
+            Ok(None) => {}
+            Err(e) => match copy_failure(&e).filter(|_| st.log.ended().is_none()) {
+                // A commit that can't be taken into the copy whole, or a missing copy, ends
+                // the run failed with that one reason (C32).
+                Some(reason) => {
+                    let ending = Ending {
+                        copy_failure: Some(reason),
+                        stop_codex: true,
+                        ..Ending::default()
+                    };
+                    finish::end(&st, &ending)?;
                 }
-                Decision::Need(need) => {
-                    return Err(Error::msg(format!(
-                        "the engine asked for {need:?} again; the run state does not settle"
-                    )));
-                }
-                d => break d,
-            }
-        };
-        if let Some(action) = execute(&st, &obs, decision)? {
-            return Ok(action);
+                None => return Err(e),
+            },
         }
     }
     Err(Error::msg(format!(
@@ -110,16 +121,38 @@ fn next_action_steps(run_dir: &Path) -> Result<Action> {
     )))
 }
 
-/// The run branch's commit, `None` when the workspace or the branch is missing.
-fn run_tip(run: &Run) -> Option<String> {
-    if !run.ws.is_dir() {
-        return None;
-    }
-    let git = run.git().ok()?;
-    ref_sha(&git, &run.run_ref().to_os().ok()?)
+/// One step: what `decide` asks for observed, then its decision carried out; the action to
+/// return, if it yields one.
+fn step(st: &RunState, obs: &mut Observations) -> Result<Option<Action>> {
+    let mut asked = 0;
+    let decision = loop {
+        match decide(st, obs) {
+            Decision::Need(need) if asked < 16 => {
+                asked += 1;
+                gather(st, obs, need)?;
+            }
+            Decision::Need(need) => {
+                return Err(Error::msg(format!(
+                    "the engine asked for {need:?} again; the run state does not settle"
+                )));
+            }
+            d => break d,
+        }
+    };
+    execute(st, obs, decision)
 }
 
-/// One observation `decide` asked for.
+/// The run branch's commit, `None` when the workspace or the branch is missing.
+fn run_tip(run: &Run) -> Result<Option<String>> {
+    if !run.ws.is_dir() {
+        return Ok(None);
+    }
+    ref_sha(&run.git()?, &run.run_ref().to_os()?)
+}
+
+/// One observation `decide` asked for. Every diff, changed-path list, merge base and ancestry
+/// test is read from the run's copy (C32), each commit taken into it first; a branch of the
+/// run's own stands for the commit the run recorded for it (C5, `recorded`).
 fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
     let run = st.run;
     match need {
@@ -131,7 +164,8 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
             obs.operation = Some(operation(&run.git()?)?.map(str::to_string));
         }
         Need::Changed(a, b) => {
-            let paths = changed_paths(&run.git()?, &a, &b)?;
+            let copy = holding(run, &[&a, &b])?;
+            let paths = changed_paths(copy.git(), &a, &b)?;
             obs.changed.insert((a, b), paths);
         }
         Need::Text(path) => {
@@ -147,16 +181,24 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
             obs.guards.insert(id, found);
         }
         Need::NeedsIntegration(branch) => {
-            let needs = needs_integration(&run.git()?, &run.branch, &branch)?;
+            // Whether the run tip is not in the card's history (`gitops.needs_integration`).
+            let onto = recorded(st, &run.run_ref())?;
+            let tip = recorded(st, &branch)?;
+            let copy = holding(run, &[&onto, &tip])?;
+            let needs = !is_ancestor(copy.git(), OsStr::new(&onto), OsStr::new(&tip))?;
             obs.needs_integration.insert(branch, needs);
         }
         Need::Contains(branch, sha) => {
             // `_contains`: whether the branch's tip has `sha` in its history.
-            let yes = is_ancestor(&run.git()?, OsStr::new(&sha), &branch_ref(&branch)?)?;
+            let tip = recorded(st, &branch)?;
+            let copy = holding(run, &[&sha, &tip])?;
+            let yes = is_ancestor(copy.git(), OsStr::new(&sha), OsStr::new(&tip))?;
             obs.contains.insert((branch, sha), yes);
         }
         Need::MergeBase(a, b) => {
-            let base = merge_base(&run.git()?, &a.to_os()?, &b.to_os()?)?;
+            let (x, y) = (recorded(st, &a)?, recorded(st, &b)?);
+            let copy = holding(run, &[&x, &y])?;
+            let base = merge_base(copy.git(), OsStr::new(&x), OsStr::new(&y))?;
             obs.merge_bases.insert((a, b), base);
         }
         Need::Tip(branch) => {
@@ -169,19 +211,96 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
             obs.base_guards.insert(id, found);
         }
         Need::Ancestor(name, sha) => {
-            let yes = is_ancestor(&run.git()?, &name.to_os()?, OsStr::new(&sha))?;
+            let from = recorded(st, &name)?;
+            let copy = holding(run, &[&from, &sha])?;
+            let yes = is_ancestor(copy.git(), OsStr::new(&from), OsStr::new(&sha))?;
             obs.ancestors.insert((name, sha), yes);
         }
         Need::RefSha(name) => {
-            // `_ref_sha`: Git's failure is no commit.
-            let sha = run
-                .git()
-                .ok()
-                .and_then(|git| ref_sha(&git, &name.to_os().ok()?));
+            let sha = ref_sha(&run.git()?, &name.to_os()?)?;
             obs.ref_shas.insert(name, sha);
         }
     }
     Ok(())
+}
+
+/// The commit `name` stands for (C5): a commit ID is itself; the run branch is the last commit
+/// the run accepted, else its base; a card's branch is the tip the run recorded for the card.
+/// Only a name the run recorded no commit for is read from its ref.
+fn recorded(st: &RunState, name: &PyStr) -> Result<String> {
+    if is_commit_id(name.as_wtf8()) {
+        return Ok(name.lossy().into_owned());
+    }
+    if let Some(tip) = recorded_tip(st, name) {
+        return Ok(tip);
+    }
+    let full = if name.starts_with("refs/") {
+        name.to_os()?
+    } else {
+        branch_ref(name)?
+    };
+    head(&st.run.git()?, &full)
+}
+
+/// The tip the run recorded for branch `name`, short or full (C5): for the run branch, the
+/// last commit it accepted, else its base; for a card's branch, the tip it recorded for the
+/// card, once there is one. `None` for any other branch.
+pub(super) fn recorded_tip(st: &RunState, name: &PyStr) -> Option<String> {
+    let run = st.run;
+    if *name == run.run_ref() || *name == run.branch {
+        return Some(accepted_tip(run, &st.log));
+    }
+    st.cards.values().find_map(|c| {
+        let branch = card_branch(run, c);
+        (*name == branch || *name == heads(&branch))
+            .then(|| c.tip.clone().filter(|t| !t.is_empty()))
+            .flatten()
+    })
+}
+
+/// The tip the run recorded for the run branch (C5): the last commit it accepted, else its
+/// base.
+fn accepted_tip(run: &Run, log: &Log) -> String {
+    let accepted = log.events.iter().rev().find_map(|e| match e {
+        Event::Accepted(a) => a.sha.clone().filter(|s| !s.is_empty()),
+        _ => None,
+    });
+    accepted.unwrap_or_else(|| run.base_sha.clone())
+}
+
+/// A full object ID: 40 or 64 lowercase hex digits.
+fn is_commit_id(text: &[u8]) -> bool {
+    matches!(text.len(), 40 | 64) && text.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The run's copy, once it holds each of `commits` (C32): one it doesn't hold yet is taken
+/// from the shared store first. A commit that can't be taken whole is `OBJECTS_CHANGED`; a run
+/// with no copy fails with `COPY_MISSING`, never falling back to the shared store.
+pub(super) fn holding<S: AsRef<str>>(run: &Run, commits: &[S]) -> Result<Copy> {
+    let copy = run.copy()?;
+    for sha in commits {
+        if !copy.has(sha.as_ref()) {
+            copy.take(sha.as_ref())?;
+        }
+    }
+    Ok(copy)
+}
+
+/// The commits a check's brief names, taken before it is dispatched (C32): both ends of its
+/// `diff_range`, and a verify's `tip`.
+pub(super) fn checked_commits(extra: &PyMap<Option<PyStr>>) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["diff_range", "tip"] {
+        let Some(Some(value)) = extra.get(&PyStr::from(key)) else {
+            continue;
+        };
+        for part in value.lossy().split("..") {
+            if is_commit_id(part.as_bytes()) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Carries out one decision; the action to return, if it yields one.
@@ -246,7 +365,17 @@ fn execute(st: &RunState, obs: &Observations, decision: Decision) -> Result<Opti
         Decision::FinishLeftovers => {
             violations::finish_leftovers(run, &st.log.pending_leftovers()).map(|()| None)
         }
-        Decision::Integrate { card } => integrate::integrate(run, card).map(|()| None),
+        Decision::Integrate { card } => {
+            // The run tip and the card's tip the run recorded (C5), as `NeedsIntegration` read
+            // them.
+            let c = st
+                .cards
+                .get(&card)
+                .ok_or_else(|| Error::msg(format!("KeyError: {card}")))?;
+            let onto = recorded(st, &run.run_ref())?;
+            let tip = recorded(st, &card_branch(run, c))?;
+            integrate::integrate(run, card, &onto, &tip).map(|()| None)
+        }
         Decision::Rebase { card } => integrate::rebase_again(run, card).map(|()| None),
         Decision::End(ending) => {
             if ending.cancelled {
@@ -339,10 +468,13 @@ pub(super) fn no_open_dispatch(st: &RunState, card: Option<u32>) -> Result<()> {
 
 /// Puts the workspace on `branch` (the card's, or for the run the run or final branch) when
 /// HEAD is on another one (`_check_out`): never while another card has a dispatch open;
-/// leftovers in the way are kept and cleared first (R30). Never creates the branch.
+/// leftovers in the way are kept and cleared first (R30). Never creates the branch, and never
+/// checks out one that is a symbolic ref: that is an error naming it (S1-R94), with the command
+/// that makes it a branch again at the tip the run recorded for it, where there is one
+/// (S1-R99).
 pub(super) fn check_out(st: &RunState, card: Option<u32>, branch: &PyStr) -> Result<()> {
     let git = st.run.git()?;
-    let current = current_branch(&git);
+    let current = current_branch(&git)?;
     if current.as_ref() == Some(branch) {
         return Ok(());
     }
@@ -357,7 +489,10 @@ pub(super) fn check_out(st: &RunState, card: Option<u32>, branch: &PyStr) -> Res
         false,
         true,
     )?;
-    if current_branch(&git).as_ref() != Some(branch) {
+    if current_branch(&git)?.as_ref() != Some(branch) {
+        // HEAD on a symbolic ref would have later writes through HEAD follow it (S1-R94).
+        let tip = recorded_tip(st, branch);
+        refuse_symbolic_at(&git, &heads(branch).to_os()?, tip.as_deref())?;
         git.run(&[
             OsStr::new("checkout"),
             OsStr::new("--quiet"),
@@ -374,7 +509,7 @@ fn cut_card(st: &RunState, n: u32) -> Result<()> {
     let run = st.run;
     no_open_dispatch(st, Some(n))?;
     let git = run.git()?;
-    let current = current_branch(&git);
+    let current = current_branch(&git)?;
     let why = PyStr::from(format!("before cutting card {n}"));
     if ensure_clean(
         run,
@@ -440,6 +575,10 @@ pub(super) struct NewDispatch<'a> {
 fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
     let run = st.run;
     let c = st.cards.get(&r.card).ok_or_else(|| key_error(r.card))?;
+    if CHECK_KINDS.contains(&r.kind.as_str()) {
+        // A card's tip is taken before its review (C32).
+        holding(run, &checked_commits(&r.extra))?;
+    }
     let mut full = PyMap(vec![
         (PyStr::from("base"), Some(PyStr::from(r.base.as_str()))),
         (
@@ -494,7 +633,7 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
         if IMPLEMENTER_KINDS.contains(&r.kind.as_str()) {
             guard.start_tip = Some(Some(head(&git, &card_ref)?));
             // What is untracked already is not this dispatch's (I3).
-            guard.untracked = Some(Some(untracked_files(&run.ws).map_err(Error::from)?));
+            guard.untracked = Some(Some(untracked_files(&run.git()?).map_err(Error::from)?));
         }
     }
     if let Some(continues) = &r.continues {
@@ -504,6 +643,7 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
     let (brief, report) = write_brief(&BriefSpec {
         kind: &r.kind,
         ws: &run.ws,
+        git_common: &run.tree(&run.ws)?.common,
         deck: &run.deck,
         card: Some(card),
         attempt: r.attempt,
@@ -617,6 +757,8 @@ fn accept(run: &Run, card: u32, target: Option<String>) -> Result<()> {
     let cards = log.cards(&run.numbers());
     // `fold_cards(events, ctx.numbers)[card]`.
     cards.get(&card).ok_or_else(|| key_error(card))?;
+    // The commit the acceptance records is taken first (C32).
+    holding(run, &[&target])?;
     let git = run.git()?;
     let intent = Event::AcceptStarted(events::AcceptStarted {
         card: Some(CardRef::Number(card.into())),
@@ -627,7 +769,7 @@ fn accept(run: &Run, card: u32, target: Option<String>) -> Result<()> {
         &run.paths,
         intent,
         "before_fast_forward",
-        || fast_forward(&git, &run.branch, &target),
+        || fast_forward_run(run, &git, &target),
         "after_fast_forward",
         |_| accepted(card, &target),
     )?;
@@ -645,15 +787,29 @@ fn accepted(card: u32, target: &str) -> Event {
 /// Completes an acceptance whose intent is recorded (`_finish_accept`). Idempotent: a run
 /// branch that already contains the target is left where it is.
 pub(super) fn finish_accept(run: &Run, card: u32, target: Option<String>) -> Result<()> {
+    if let Some(target) = &target {
+        // The commit the acceptance records is taken first (C32).
+        holding(run, &[target])?;
+    }
     let target = target.unwrap_or_else(|| "None".to_string());
     let git = run.git()?;
     two_phase_resume(
         &run.paths,
-        || fast_forward(&git, &run.branch, &target),
+        || fast_forward_run(run, &git, &target),
         "after_fast_forward",
         |_| accepted(card, &target),
     )?;
     Ok(())
+}
+
+/// Moves the run branch forward to `target` and returns the run tip (`fast_forward`). A run
+/// branch that is a symbolic ref is refused first with the command that makes it a branch
+/// again at the tip the run recorded for it (S1-R99): removing it would leave the run with no
+/// run branch.
+pub(super) fn fast_forward_run(run: &Run, git: &Git, target: &str) -> Result<String> {
+    let tip = accepted_tip(run, &Log::read(&run.paths)?);
+    refuse_symbolic_at(git, &run.run_ref().to_os()?, Some(&tip))?;
+    fast_forward(git, &run.branch, target)
 }
 
 /// Writes a test-only fix's diff (`fix.diff` in the card folder) and returns `check_diff`
@@ -666,7 +822,8 @@ fn write_diff_check(st: &RunState, check: &DiffCheck) -> Result<Action> {
     std::fs::create_dir_all(folder).map_err(|e| Error::io(folder, e))?;
     let mut data = Vec::new();
     if let (false, Some(pre), Some(tip)) = (check.changed.is_empty(), &check.pre, &check.tip) {
-        data = diff_text(&run.git()?, pre, tip)?;
+        let copy = holding(run, &[pre, tip])?;
+        data = diff_text(copy.git(), pre, tip)?;
     }
     if !data.is_empty() {
         data.push(b'\n');
@@ -830,6 +987,7 @@ mod tests {
             "created_at": "2026-11-14T00:00:00.000Z", "supervisor_sessions": [],
         });
         std::fs::write(root.join("run.json"), meta.to_string()).unwrap();
+        crate::git::fixture::record_tree(&root, &ws).unwrap();
         (root, repo, ws)
     }
 
@@ -875,8 +1033,8 @@ mod tests {
     // repository. `next` refuses before its first step, naming the folder and Git's top there:
     // nothing is charged or appended, and nothing is checked out, staged, committed or moved in
     // the operator's checkout, whose own edits stay. While the repository still lists the
-    // worktree the fix is `git worktree repair`, which restores it; once its record is pruned,
-    // a new run.
+    // worktree a fresh run is required; replacing its pointer cannot re-authorize the
+    // registered inode, even when its admin entry is still present.
     #[test]
     fn next_refuses_a_run_worktree_whose_git_file_is_gone() {
         let f = Fixture::new();
@@ -901,39 +1059,26 @@ mod tests {
             text.push(b'\n');
             text
         };
-        let repair = crate::cli::human::command_line(&[
-            "git".into(),
-            "-C".into(),
-            repo.clone().into_os_string(),
-            "worktree".into(),
-            "repair".into(),
-        ]);
-        let e = next_action_steps(&root).unwrap_err();
-        assert_eq!(
-            String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),
-            String::from_utf8_lossy(&refusal("Restore its .git file with:", &repair))
-        );
-        assert_eq!(e.exit, 1);
-        assert!(!paths.events.exists());
-        assert!(!paths.charges.exists());
-        assert_eq!(f.checkout_state(&repo), before);
-        // The fix line is true: the repair restores the worktree.
-        f.git(&repo, &["worktree", "repair"]);
-        assert_eq!(
-            f.git(&ws, &["rev-parse", "--show-toplevel"]),
-            ws.to_str().unwrap()
-        );
-        // With the worktree's record pruned too, nothing restores it: a new run.
-        std::fs::remove_file(ws.join(".git")).unwrap();
-        f.git(&repo, &["worktree", "prune"]);
-        let before = f.checkout_state(&repo);
         let start = crate::cli::human::command_line(&[
             crate::testing::self_path().into_os_string(),
             "start".into(),
             root.join("deck.md").into_os_string(),
             "--repo".into(),
             repo.clone().into_os_string(),
+            "--new".into(),
         ]);
+        let e = next_action_steps(&root).unwrap_err();
+        assert_eq!(
+            String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),
+            String::from_utf8_lossy(&refusal("Start a new run of the deck with:", &start))
+        );
+        assert_eq!(e.exit, 1);
+        assert!(!paths.events.exists());
+        assert!(!paths.charges.exists());
+        assert_eq!(f.checkout_state(&repo), before);
+        // With the worktree's record pruned too, a fresh run is still the valid remedy.
+        f.git(&repo, &["worktree", "prune"]);
+        let before = f.checkout_state(&repo);
         let e = next_action_steps(&root).unwrap_err();
         assert_eq!(
             String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),

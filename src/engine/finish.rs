@@ -1,10 +1,15 @@
 //! The end of a run (the Python `engine` module: `_end`, `_wrap_up`, `_write_handoff`,
 //! `_record_run_line`, `_done_action`): the outcome decided and recorded, then, once per outcome,
 //! the branch release (a terminal outcome: `release`), the handoff (a blocked run) or its removal,
-//! `report.md`, the run's line in `<docs_dir>/runs.md` and `report_written`; then `done`.
+//! `report.md`, the run's line in `<docs_dir>/runs.md` and `report_written`; then the removal of
+//! leadhand's own copy of the run's commits (complete, failed or cancelled); then `done`.
 //!
-//! The outcome's Git reads are in the run's worktree: the run branch's tip, and whether every
-//! accepted commit is still on it. Nothing here writes Git but the release.
+//! The outcome reads the run branch's tip in the run's worktree, takes it into the run's copy,
+//! and reads from the copy whether every accepted commit is still in its history (C32). A run
+//! whose copy can't serve it (a commit not taken whole, or the copy missing) fails with that
+//! one reason, and its outcome reads nothing from the copy.
+//! Nothing here writes Git but those takes, the release, and the removal of the run's copy
+//! (leadhand's own repository, never the operator's).
 
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
@@ -18,13 +23,17 @@ use super::next::{Ending, RunState, head_problem, waiting_on_decisions};
 use super::protocol::{Action, DoneAction};
 use super::record::cancel_codex;
 use super::release::release;
+use super::shell::holding;
 use crate::cli::human::shell_quote;
 use crate::config::docs_dir_for;
-use crate::error::{Error, Result};
+use crate::dispatch::field;
+use crate::error::{Error, Kind, Result};
 use crate::git::cards::{is_ancestor, ref_sha};
 use crate::git::workspace::head;
+use crate::git::{Copy, OBJECTS_CHANGED};
 use crate::pytext::{path_text, pure_path, py_fixed, py_isspace, py_split, py_splitlines};
 use crate::state::events::{self, Outcome};
+use crate::state::outcome::decide_failed;
 use crate::state::{
     Blocked, CardStage, Event, OutcomeInput, allowed_next_step, append_event, decide_outcome,
 };
@@ -40,7 +49,8 @@ use crate::wire::PyStr;
 /// accepted card and fix must still be on the run branch; otherwise the state cannot be
 /// reconciled and the run fails (`unreconciled` names another mismatch). When everything left
 /// needs the operator's decision, the run ends blocked for it (R44). `cancelled`: the
-/// operator's cancel, after every worker stopped.
+/// operator's cancel, after every worker stopped. `copy_failure`, or a copy the outcome can't
+/// take its commits into (`copy_failure` of that error): the run fails with that reason alone.
 pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
     let run = st.run;
     if ending.stop_codex {
@@ -54,7 +64,31 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
     } else {
         None
     };
-    let run_tip = git.as_ref().and_then(|g| ref_sha(g, &run_ref));
+    let run_tip = match &git {
+        Some(g) => ref_sha(g, &run_ref)?,
+        None => None,
+    };
+    let accepted: Vec<(&events::Accepted, &str)> = log
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Accepted(a) => a.sha.as_deref().filter(|s| !s.is_empty()).map(|s| (a, s)),
+            _ => None,
+        })
+        .collect();
+    // The outcome takes the commit it records, and every accepted one, and reads whether each
+    // accepted commit is in its history from the run's copy (C32). One that can't be taken
+    // whole, or a missing copy, fails the run with that reason.
+    let mut failure = ending.copy_failure.clone();
+    let mut copy = None;
+    if let (Some(tip), None) = (&run_tip, &failure) {
+        let mut commits = vec![tip.as_str()];
+        commits.extend(accepted.iter().map(|(_, sha)| *sha));
+        match holding(run, &commits) {
+            Ok(held) => copy = Some(held),
+            Err(e) => failure = Some(copy_failure(&e).ok_or(e)?),
+        }
+    }
     let mut unreconciled = ending
         .unreconciled
         .clone()
@@ -62,13 +96,9 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         .map(PyStr::from);
     // With no run branch at all, every accepted card's work is missing from it.
     let mut missing = Vec::new();
-    for e in &log.events {
-        let Event::Accepted(a) = e else { continue };
-        let Some(sha) = a.sha.as_deref().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let on_branch = match (&git, &run_tip) {
-            (Some(g), Some(_)) => is_ancestor(g, os(sha), &run_ref)?,
+    for (a, sha) in accepted.iter().filter(|_| failure.is_none()) {
+        let on_branch = match (&copy, &run_tip) {
+            (Some(c), Some(tip)) => is_ancestor(c.git(), os(sha), os(tip))?,
             _ => false,
         };
         if !on_branch {
@@ -94,6 +124,7 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         && !ending.cancelled
         && unreconciled.is_none()
         && !ending.verification_failed
+        && failure.is_none()
     {
         let waiting = waiting_on_decisions(run, &cards, &log)?;
         if !waiting.is_empty() {
@@ -113,19 +144,25 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
             why = all;
         }
     }
-    let decision = decide_outcome(&OutcomeInput {
-        cards: &cards,
-        removed: Default::default(),
-        open_findings: ending.open_findings,
-        holds: ending.holds.clone(),
-        gates_current: ending.gates_current,
-        verification_failed: ending.verification_failed,
-        cancelled: ending.cancelled,
-        blocked_reason: blocked,
-        unreconciled,
-    });
+    let decision = if let Some(reason) = &failure {
+        decide_failed(reason.clone())
+    } else {
+        decide_outcome(&OutcomeInput {
+            cards: &cards,
+            removed: Default::default(),
+            open_findings: ending.open_findings,
+            holds: ending.holds.clone(),
+            gates_current: ending.gates_current,
+            verification_failed: ending.verification_failed,
+            cancelled: ending.cancelled,
+            blocked_reason: blocked,
+            unreconciled,
+        })
+    };
     let mut reasons = decision.reasons.clone();
-    reasons.extend(why);
+    if failure.is_none() {
+        reasons.extend(why);
+    }
     append_event(
         &run.paths,
         Event::Outcome(events::Outcome {
@@ -138,6 +175,16 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         }),
     )?;
     Ok(())
+}
+
+/// The reason a run fails with when `e` is an error of the run's copy (C32): `OBJECTS_CHANGED`
+/// for a commit not taken whole, or the missing copy named; None for any other error.
+pub(super) fn copy_failure(e: &Error) -> Option<PyStr> {
+    match e.kind.as_deref() {
+        Some(Kind::ObjectsChanged) => Some(OBJECTS_CHANGED.into()),
+        Some(Kind::CopyMissing(text)) => Some(text.clone()),
+        None => None,
+    }
 }
 
 /// Before the run ends on a state that could not be matched: stops every Codex dispatch that
@@ -155,9 +202,10 @@ pub(super) fn stop_codex_runners(st: &RunState) -> Result<()> {
 
 /// After an outcome (`_wrap_up`), once per outcome: the branch release (a terminal outcome),
 /// the handoff (a blocked run; a resumed blocked run's earlier handoff no longer applies to
-/// any other), `report.md`, the `runs.md` line, then `report_written`. Then the `done` action
-/// (`_done_action`). Repeat-safe: after a crash part way, the release is finished first, then
-/// the rest is written again.
+/// any other), `report.md`, the `runs.md` line, then `report_written`. Then, at every call, the
+/// removal of the run's copy (`remove_copy`), and the `done` action (`_done_action`).
+/// Repeat-safe: after a crash part way, the release is finished first, then the rest is written
+/// again.
 pub fn wrap_up(run: &Run) -> Result<Action> {
     let log = Log::read(&run.paths)?;
     let ended = log
@@ -192,6 +240,7 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
             }),
         )?;
     }
+    remove_copy(run, &ended)?;
     let log = Log::read(&run.paths)?;
     let cards = log.cards(&run.numbers());
     let report = run
@@ -207,6 +256,26 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
         cards: card_summary(run, &cards)?,
         card_loop_only: false,
     }))
+}
+
+/// After `report_written`, leadhand's own copy of the run's commits (`git::copy`) is removed
+/// once the run has ended complete, failed or cancelled; a blocked run keeps it, to resume with.
+/// Two-phase and repeat-safe: the copy leaves its path in one rename and is then deleted, and
+/// every wrap-up finishes a removal a crash interrupted. A run with no copy (one that recorded
+/// no Git common folder, started before leadhand kept copies, or whose copy is gone) has
+/// nothing removed and nothing said.
+fn remove_copy(run: &Run, ended: &Outcome) -> Result<()> {
+    let cancelled = ended.qualifier.as_deref() == Some("cancelled");
+    let over = match ended.outcome.as_deref() {
+        Some("complete" | "failed") => true,
+        Some("incomplete") => cancelled,
+        _ => false,
+    };
+    let common = field::<PyStr>(&run.meta, "git_common");
+    match (over, common, run.run_id.as_deref()) {
+        (true, Some(common), Some(run_id)) => Copy::remove_at(Path::new(&common.to_os()?), run_id),
+        _ => Ok(()),
+    }
 }
 
 /// `handoff.md` for a blocked run (`_write_handoff`): where it stopped, why, and what to do.

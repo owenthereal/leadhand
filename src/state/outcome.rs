@@ -173,6 +173,17 @@ pub fn decide_outcome(input: &OutcomeInput) -> OutcomeDecision {
     decision(Outcome::Incomplete, "", reasons)
 }
 
+/// A run that can't go on whatever else holds (spec 1.8, "What a difference means": a commit
+/// that can't be fetched whole): failed, with `reason` as its only reason. It comes before
+/// everything `decide_outcome` weighs.
+pub fn decide_failed(reason: PyStr) -> OutcomeDecision {
+    OutcomeDecision {
+        outcome: Outcome::Failed,
+        qualifier: String::new(),
+        reasons: vec![reason],
+    }
+}
+
 /// The next step the run may take (`state.allowed_next_step`): complete -> `after_run.step`;
 /// incomplete -> `draft-pr` when `on_incomplete` is `draft-pr`, else `none`; blocked and
 /// failed -> `none`.
@@ -505,5 +516,23 @@ mod tests {
             r#""card 1 parked: a\udcffb""#
         );
         assert_eq!(texts(&d)[1], "card 2 parked: no reason recorded");
+    }
+
+    #[test]
+    fn a_failed_run_gives_its_one_reason_and_no_next_step() {
+        let d = decide_failed("the repository's objects no longer match their IDs".into());
+        assert_eq!(d.outcome, Outcome::Failed);
+        assert_eq!(d.qualifier, "");
+        assert_eq!(
+            texts(&d),
+            ["the repository's objects no longer match their IDs"]
+        );
+        let after = AfterRun {
+            step: "pr".into(),
+            on_incomplete: "draft-pr".into(),
+            repeat_safe: false,
+            check: String::new(),
+        };
+        assert_eq!(allowed_next_step(&d, &after), "none");
     }
 }

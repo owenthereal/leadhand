@@ -2,8 +2,8 @@
 //! directory belongs to (spec, "Which repository and run a directory belongs to"), and what a
 //! worker changed and how its work is staged for the runner's commit (`stage`), a run's base
 //! and worktree (`workspace`), its card branches, integration and acceptance (`cards`), and a
-//! worker's changes found, kept and undone (`preserve`), and the evidence base worktree
-//! (`base_worktree`).
+//! worker's changes found, kept and undone (`preserve`), the evidence base worktree
+//! (`base_worktree`), and leadhand's own copy of the commits a run trusts (`copy`).
 //!
 //! Nothing outside this module starts a `git` process: later modules call `Git` only. The
 //! one other place that runs `git` is the unit tests' fixture below, which plays the operator
@@ -11,18 +11,23 @@
 
 pub mod base_worktree;
 pub mod cards;
+pub mod copy;
 pub mod preserve;
 mod repo;
 mod runner;
 pub mod stage;
+pub(crate) mod tree;
 pub mod workspace;
 
+pub use copy::{COPY_MISSING, Copy, OBJECTS_CHANGED, objects_changed};
 pub use preserve::unhide_index_entries;
 pub use repo::{
     LinkedWorktree, RepoIdentity, git_common_dir, linked_worktree, repo_identity, sparse_problem,
 };
 pub use runner::{FETCH_TIMEOUT, GIT_TIMEOUT, Git, REPO_VARS, SAFE_CONFIG, SAFE_ENV, split_nul};
 pub use stage::{stage_work, status_entries, top_and_prefix, untracked_files};
+pub use tree::Tree;
+pub use tree::admission::Registration;
 pub use workspace::{default_base, prepare_worktree};
 
 #[cfg(test)]
@@ -47,6 +52,56 @@ pub(crate) mod fixture {
     use std::process::{Command, Stdio};
 
     use super::REPO_VARS;
+
+    /// A fixture-only binding; production callers obtain trees from run.json.
+    pub(crate) fn git_at(cwd: &Path) -> crate::error::Result<super::Git> {
+        let discovery = super::Git::discover(cwd)?;
+        let path = |arg: &str| -> crate::error::Result<PathBuf> {
+            use std::os::unix::ffi::OsStrExt;
+            let out = discovery.run(&[
+                OsStr::new("rev-parse"),
+                OsStr::new("--path-format=absolute"),
+                OsStr::new(arg),
+            ])?;
+            Ok(PathBuf::from(OsStr::from_bytes(
+                out.strip_suffix(b"\n").unwrap_or(&out),
+            )))
+        };
+        super::Git::in_tree(&super::Tree {
+            work: path("--show-toplevel")?,
+            git_dir: path("--git-dir")?,
+            common: path("--git-common-dir")?,
+        })?
+        .in_dir(cwd)
+    }
+
+    /// Records real inert fixture identities in an existing run, preserving its other fields.
+    pub(crate) fn record_tree(run_dir: &Path, work: &Path) -> crate::error::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let id = super::repo_identity(work)?;
+        let git = super::Git::discover(work)?;
+        let path = |arg: &str| -> crate::error::Result<PathBuf> {
+            let out = git.run(&[
+                OsStr::new("rev-parse"),
+                OsStr::new("--path-format=absolute"),
+                OsStr::new(arg),
+            ])?;
+            Ok(PathBuf::from(OsStr::from_bytes(
+                out.strip_suffix(b"\n").unwrap_or(&out),
+            )))
+        };
+        let main = super::Tree {
+            work: id.top,
+            git_dir: id.common_dir.clone(),
+            common: id.common_dir.clone(),
+        };
+        let tree = super::Tree {
+            work: path("--show-toplevel")?,
+            git_dir: path("--git-dir")?,
+            common: id.common_dir,
+        };
+        super::Tree::record_fixture(run_dir, &main, &tree)
+    }
 
     const NAME: &str = "Fixture User";
     const EMAIL: &str = "fixture@example.invalid";

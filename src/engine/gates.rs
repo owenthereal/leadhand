@@ -8,8 +8,11 @@
 //! of the run branch or the final branch in the run's worktree; the final branch
 //! `<run branch>--card-final`, cut and re-cut with a compare-and-swap `update-ref` (created
 //! only when missing); the run-scoped refs `refs/leadhand/<run id>/final/<wave>` and
-//! `…/violations/<n>-final` that keep a fix wave's unaccepted commits (plain `update-ref`,
-//! S2-R47); the run branch's fast-forward to a clean fix; and the evidence base worktree.
+//! `…/violations/<n>-final` that keep a fix wave's unaccepted commits (S2-R47; made only where
+//! no ref is, `keep_ref`); the run branch's fast-forward to a clean fix; and the evidence base
+//! worktree. None is written through a symbolic ref (S1-R94).
+//! Before a gate or a fix wave's review is requested, and before a fix is accepted, the
+//! commits it examines or records are taken into the run's copy (`git::copy`, C32).
 //!
 //! Crash points sit at the Python's positions (S2-R34): `before_gate_record` before a gate's
 //! result is recorded; `before_fast_forward` and `after_fast_forward` around a fix's
@@ -21,13 +24,15 @@ use std::path::PathBuf;
 use super::cards::{Dispatch, Log, Run, final_branch, final_card, heads, os};
 use super::next::{RunRequest, RunState};
 use super::protocol::RUN_CHECK_KINDS;
-use super::shell::{Guard, NewDispatch, append_request, check_out};
+use super::shell::{
+    Guard, NewDispatch, append_request, check_out, checked_commits, fast_forward_run, holding,
+};
 use super::violations::{ensure_clean, run_id};
 use crate::briefs_write::{BriefSpec, write_brief};
 use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::git::base_worktree::{BaseWorktree, Record, prepare};
-use crate::git::cards::{branch_ref, fast_forward, ref_snapshot};
+use crate::git::cards::{branch_ref, keep_ref, ref_snapshot, refuse_symbolic};
 use crate::git::untracked_files;
 use crate::git::workspace::head;
 use crate::pytext::{path_text, pure_path};
@@ -52,13 +57,20 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
     } else {
         final_branch(run)
     };
+    let check = RUN_CHECK_KINDS.contains(&r.kind.as_str());
+    if check {
+        // The commits a gate or a fix wave's review examines are taken first (C32).
+        holding(run, &checked_commits(&r.extra))?;
+    }
     check_out(st, None, &branch)?;
     let mut guard = Guard::default();
-    if RUN_CHECK_KINDS.contains(&r.kind.as_str()) {
+    if check {
         let why = PyStr::from(format!("before {} {}", r.kind, r.dispatch_id));
         ensure_clean(run, &branch, &why, None, false, false)?;
         let git = run.git()?;
         let expected_head = head(&git, &branch_ref(&branch)?)?;
+        // The head the gate examines, the final head, is taken before it runs (C32).
+        holding(run, &[&expected_head])?;
         let snap = ref_snapshot(&git, &run.branch, run_id(run)?)?;
         guard.expected_branch = Some(Some(branch.clone()));
         guard.expected_head = Some(Some(expected_head));
@@ -72,7 +84,7 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
         guard.refs = Some(Some(PyMap(vec![(run_ref.clone(), Some(run_tip))])));
         guard.ref_scope = Some(Some(vec![run_ref]));
         guard.start_tip = Some(Some(head(&git, &branch_ref(&branch)?)?));
-        guard.untracked = Some(Some(untracked_files(&run.ws).map_err(Error::from)?));
+        guard.untracked = Some(Some(untracked_files(&run.git()?).map_err(Error::from)?));
     }
     let mut extra = r.extra.clone();
     if r.kind == "evidence" {
@@ -117,6 +129,7 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
     let (brief, report) = write_brief(&BriefSpec {
         kind: &r.kind,
         ws: &run.ws,
+        git_common: &run.tree(&run.ws)?.common,
         deck: &run.deck,
         card: None,
         attempt: r.attempt,
@@ -156,7 +169,9 @@ fn ref_value(git: &Git, name: &PyStr) -> Result<Option<String>> {
 }
 
 /// Moves the final branch from `old` to `to` (compare-and-swap; created only when it is
-/// missing), after keeping `old` on `keep`.
+/// missing), after keeping `old` on `keep` (`keep_ref`: made only where no ref is). Nothing is
+/// written through a symbolic ref (S1-R94): a final branch that is one, dangling or not, is
+/// refused, naming it, before anything is written, and so is a keep ref that is one.
 fn move_final(
     git: &Git,
     name: &PyStr,
@@ -165,14 +180,17 @@ fn move_final(
     keep: (&str, String),
     message: &str,
 ) -> Result<()> {
+    let name_os = name.to_os()?;
+    refuse_symbolic(git, &name_os)?;
     if let Some(old) = old {
-        git.run(&[os("update-ref"), os("-m"), os(keep.0), os(&keep.1), os(old)])?;
+        keep_ref(git, &PyStr::from(keep.1), old, keep.0)?;
     }
     git.run(&[
         os("update-ref"),
         os("-m"),
         os(message),
-        &name.to_os()?,
+        os("--no-deref"),
+        &name_os,
         os(to),
         os(old.unwrap_or_default()),
     ])?;
@@ -294,8 +312,10 @@ pub(super) fn accept_fix(
     target: &str,
     started: bool,
 ) -> Result<()> {
+    // The commit the acceptance records is taken first (C32).
+    holding(run, &[target])?;
     let git = run.git()?;
-    let act = || fast_forward(&git, &run.branch, target);
+    let act = || fast_forward_run(run, &git, target);
     let done = |_: &String| {
         Event::Accepted(events::Accepted {
             card: Some(final_card()),
@@ -392,4 +412,103 @@ pub(super) fn base_worktree(run: &Run) -> Result<PathBuf> {
 
 fn seq(e: &Event) -> i64 {
     i64::try_from(e.seq()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::fixture::{Fixture, git_at};
+
+    const TOPIC: &str = "refs/heads/topic";
+    const FINAL: &str = "refs/heads/leadhand/demo--card-final";
+    const KEEP: &str = "refs/leadhand/abc123abc123/final/1";
+
+    /// A repository with the operator's `topic` at a commit of its own: the repository, its
+    /// `Git`, the base and topic's commit.
+    fn operator_repo(f: &Fixture) -> (PathBuf, Git, String, String) {
+        let repo = f.make_repo("repo");
+        let base = f.git(&repo, &["rev-parse", "HEAD"]);
+        let topic = f.git(
+            &repo,
+            &["commit-tree", "-m", "the operator's topic", "HEAD^{tree}"],
+        );
+        f.git(&repo, &["update-ref", TOPIC, &topic]);
+        let git = git_at(&repo).unwrap();
+        (repo, git, base, topic)
+    }
+
+    fn moved(git: &Git, old: Option<&str>, to: &str) -> Result<()> {
+        let keep = ("leadhand: keep an unaccepted fix wave", KEEP.to_string());
+        move_final(git, &PyStr::from(FINAL), old, to, keep, "leadhand: cut")
+    }
+
+    // S1-R94: a keep ref a worker made symbolic is never written through; the cut is refused,
+    // naming it, and the final branch is not moved.
+    #[test]
+    fn move_final_refuses_a_symbolic_keep_ref() {
+        let f = Fixture::new();
+        let (repo, git, base, topic) = operator_repo(&f);
+        let fix = f.git(
+            &repo,
+            &["commit-tree", "-p", &base, "-m", "fix", "HEAD^{tree}"],
+        );
+        f.git(&repo, &["update-ref", FINAL, &fix]);
+        f.git(&repo, &["symbolic-ref", KEEP, TOPIC]);
+        let out = moved(&git, Some(&fix), &base);
+        assert_eq!(f.git(&repo, &["rev-parse", TOPIC]), topic);
+        let want = format!("{KEEP} is a symbolic ref to {TOPIC}");
+        assert!(
+            out.as_ref().is_err_and(|e| e.message.contains(&want)),
+            "{out:?}"
+        );
+        assert_eq!(f.git(&repo, &["rev-parse", FINAL]), fix);
+    }
+
+    // S1-R94: a final branch a worker made symbolic, dangling or not, is never written through
+    // (nor its dangling target made); the cut is refused, naming it, and no keep is made.
+    #[test]
+    fn move_final_refuses_a_symbolic_final_branch() {
+        for (target, exists) in [(TOPIC, true), ("refs/heads/not-yet", false)] {
+            let f = Fixture::new();
+            let (repo, git, base, topic) = operator_repo(&f);
+            f.git(&repo, &["symbolic-ref", FINAL, target]);
+            let old = exists.then_some(topic.as_str());
+            let out = moved(&git, old, &base);
+            let held = f.git(&repo, &["for-each-ref", "--format=%(objectname)", target]);
+            assert_eq!(held, if exists { topic.clone() } else { String::new() });
+            let want = format!("{FINAL} is a symbolic ref to {target}");
+            assert!(
+                out.as_ref().is_err_and(|e| e.message.contains(&want)),
+                "{out:?}"
+            );
+            assert_eq!(f.git(&repo, &["for-each-ref", KEEP]), "");
+        }
+    }
+
+    // S1-R94: on a retry after a crash between the keep and the move, the keep already holds
+    // the old tip and is left; one holding another commit is refused, naming it.
+    #[test]
+    fn move_final_refuses_a_keep_ref_holding_another_commit() {
+        let f = Fixture::new();
+        let (repo, git, base, topic) = operator_repo(&f);
+        let fix = f.git(
+            &repo,
+            &["commit-tree", "-p", &base, "-m", "fix", "HEAD^{tree}"],
+        );
+        f.git(&repo, &["update-ref", FINAL, &fix]);
+        f.git(&repo, &["update-ref", KEEP, &fix]);
+        moved(&git, Some(&fix), &base).unwrap();
+        assert_eq!(f.git(&repo, &["rev-parse", FINAL]), base);
+        assert_eq!(f.git(&repo, &["rev-parse", KEEP]), fix);
+        f.git(&repo, &["update-ref", KEEP, &topic]);
+        f.git(&repo, &["update-ref", FINAL, &fix]);
+        let out = moved(&git, Some(&fix), &base);
+        let want = format!("{KEEP} holds {topic}, where leadhand keeps {fix}");
+        assert!(
+            out.as_ref().is_err_and(|e| e.message.contains(&want)),
+            "{out:?}"
+        );
+        assert_eq!(f.git(&repo, &["rev-parse", KEEP]), topic);
+        assert_eq!(f.git(&repo, &["rev-parse", FINAL]), fix);
+    }
 }

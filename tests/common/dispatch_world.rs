@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rustix::process::{Pid, Signal, kill_process};
 
+use super::engine::{base_wt, drive_to_run};
 use super::json::{self, Json};
 use super::rundir::read_records;
 use super::supervisor::{FakeSupervisor, Options, Proc, card, recorded_alive};
@@ -393,6 +394,25 @@ impl World {
                 *at(c, &["limits", role, k]) = v.clone();
             }
         });
+    }
+
+    /// Drives the run through the CLI (`next` and the supervisor's records, the real end of
+    /// run) until it requests its evidence gate, which puts the run's evidence base worktree
+    /// in place: added by the run, registered with it and marked as its own. Every worker of
+    /// the drive is Claude's, so the fake Codex's log holds only the test's own dispatches.
+    #[track_caller]
+    pub fn drive_to_evidence_gate(&mut self) {
+        let env = self.sup.env.clone();
+        self.sup.env.remove("LEADHAND_TEST_CARD_LOOP_ONLY");
+        self.sup.env.set("LEADHAND_INSTALLED_VENDORS", "claude");
+        drive_to_run(&mut self.sup, |a| a["kind"] == "evidence");
+        self.sup.env = env;
+        let base = base_wt(&self.sup);
+        assert!(
+            base.is_dir(),
+            "no evidence base worktree at {}",
+            base.display()
+        );
     }
 
     /// `scratch_with(did, Some(1), None)`.

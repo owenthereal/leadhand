@@ -7,6 +7,8 @@
 //!   output named from the top with `a/` and `b/`;
 //! - drops the variables that point Git at another repository (`REPO_VARS`), and sets
 //!   `SAFE_ENV` (no terminal prompt, no git-lfs smudge);
+//! - in leadhand's own bare repository (`Git::own`), empties `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+//!   and sets `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=file`;
 //! - reads nothing from stdin unless the call gives it input (`run_input`, the Python's
 //!   `input=`), and is killed at its deadline;
 //! - returns stdout as bytes, with Git's stderr carried in the error.
@@ -21,6 +23,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use super::Tree;
+use super::tree::admission::{Registration, validate_inventory};
 use crate::error::{Error, Failure, Result};
 
 /// How long a Git call may take (`gitops.GIT_TIMEOUT`).
@@ -52,8 +56,11 @@ pub const SAFE_CONFIG: [&str; 16] = [
 ];
 
 /// Set in the environment of every Git call (`gitops.SAFE_ENV`).
-pub const SAFE_ENV: [(&str, &str); 2] =
-    [("GIT_TERMINAL_PROMPT", "0"), ("GIT_LFS_SKIP_SMUDGE", "1")];
+pub const SAFE_ENV: [(&str, &str); 3] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_LFS_SKIP_SMUDGE", "1"),
+    ("GIT_NO_REPLACE_OBJECTS", "1"),
+];
 
 /// Removed from the environment of every Git call (`gitops._REPO_VARS`).
 pub const REPO_VARS: [&str; 5] = [
@@ -74,17 +81,108 @@ const EXIT_POLL: Duration = Duration::from_millis(1);
 pub struct Git {
     cwd: PathBuf,
     deadline: Duration,
+    selection: Selection,
+}
+
+#[derive(Clone, Debug)]
+enum Selection {
+    Discover,
+    Tree(Tree, Result<Registration>),
+    Bare(PathBuf),
+    /// leadhand's own bare repository: as `Bare`, and no alternates from the environment.
+    Own(PathBuf),
 }
 
 impl Git {
-    /// Git in `cwd`, with the default deadline. Refuses a relative or missing `cwd`, or one
-    /// that is not a directory.
-    pub fn at(cwd: &Path) -> Result<Git> {
-        Ok(Git::try_at(cwd)?)
+    /// Git with all repository folders supplied by leadhand's recorded selection.
+    pub fn in_tree(tree: &Tree) -> Result<Git> {
+        let mut git = Self::validated(&tree.work)?;
+        for path in [&tree.git_dir, &tree.common] {
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(Failure::of(&[
+                    OsStr::new("git: repository folder '"),
+                    path.as_os_str(),
+                    OsStr::new("' is not an existing absolute directory"),
+                ])
+                .into());
+            }
+        }
+        git.selection = Selection::Tree(tree.clone(), Registration::capture(tree));
+        Ok(git)
     }
 
-    /// As `at`, with the refusal's text kept lossless.
-    pub fn try_at(cwd: &Path) -> std::result::Result<Git, Failure> {
+    /// Git in a bare repository; only GIT_DIR selects the repository.
+    pub fn bare(dir: &Path) -> Result<Git> {
+        let mut git = Self::validated(dir)?;
+        git.selection = Selection::Bare(dir.to_path_buf());
+        Ok(git)
+    }
+
+    /// Git in a bare repository of leadhand's own (a run's copy of its commits): as `bare`, and
+    /// every call sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, which Git reads as none, so an
+    /// inherited one never lends it another store's objects; `GIT_NO_LAZY_FETCH=1`, so no read
+    /// fetches a missing object from a promisor remote (on a Git that knows the variable: 2.45.0
+    /// on, and the May 2024 security releases 2.39.4 to 2.44.1); and `GIT_ALLOW_PROTOCOL=file`,
+    /// which wins over any `protocol.*.allow` setting, so nothing it runs uses a transport but
+    /// Git's local one.
+    pub fn own(dir: &Path) -> Result<Git> {
+        let mut git = Self::validated(dir)?;
+        git.selection = Selection::Own(dir.to_path_buf());
+        Ok(git)
+    }
+
+    /// Git may discover a person's repository only before a run owns the call.
+    pub fn discover(cwd: &Path) -> std::result::Result<Git, Failure> {
+        Self::validated(cwd)
+    }
+
+    /// Changes only the current directory, retaining the recorded repository selection.
+    pub fn in_dir(&self, cwd: &Path) -> Result<Git> {
+        let mut git = Self::validated(cwd)?;
+        if let Selection::Tree(tree, _) = &self.selection {
+            let real = std::fs::canonicalize(cwd).map_err(|e| Error::io(cwd, e))?;
+            let work = std::fs::canonicalize(&tree.work).map_err(|e| Error::io(&tree.work, e))?;
+            if !real.starts_with(work) {
+                return Err(Error::msg(
+                    "git: current directory lies outside the selected working tree",
+                ));
+            }
+            git.cwd = real;
+        }
+        git.selection = self.selection.clone();
+        git.deadline = self.deadline;
+        Ok(git)
+    }
+
+    fn environment(&self, extra: &[(&str, &OsStr)]) -> Vec<(OsString, OsString)> {
+        let mut env = child_env(std::env::vars_os(), extra);
+        let mut set = |key: &str, value: &Path| {
+            env.retain(|(k, _)| k != key);
+            env.push((key.into(), value.as_os_str().to_os_string()));
+        };
+        match &self.selection {
+            Selection::Discover => {}
+            Selection::Tree(tree, _) => {
+                set("GIT_DIR", &tree.git_dir);
+                set("GIT_COMMON_DIR", &tree.common);
+                set("GIT_WORK_TREE", &tree.work);
+            }
+            Selection::Bare(dir) => set("GIT_DIR", dir),
+            Selection::Own(dir) => {
+                set("GIT_DIR", dir);
+                set("GIT_ALTERNATE_OBJECT_DIRECTORIES", Path::new(""));
+                // Whatever the repository's own `config` says (a worker can write it): no lazy
+                // fetch from a promisor remote, and no transport but the local one (a Git older
+                // than 2.45.0 and than the May 2024 security releases 2.39.4 to 2.44.1 ignores
+                // `GIT_NO_LAZY_FETCH`, so the transport is what stays local there).
+                set("GIT_NO_LAZY_FETCH", Path::new("1"));
+                set("GIT_ALLOW_PROTOCOL", Path::new("file"));
+            }
+        }
+        env
+    }
+
+    fn validated(cwd: &Path) -> std::result::Result<Git, Failure> {
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(Failure::of(&[
                 OsStr::new("git: workspace '"),
@@ -95,11 +193,26 @@ impl Git {
         Ok(Git {
             cwd: cwd.to_path_buf(),
             deadline: GIT_TIMEOUT,
+            selection: Selection::Discover,
         })
     }
 
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    /// The explicitly selected admin folder, without resolving an entry inside it.
+    pub(crate) fn registered_git_dir(&self) -> Result<&Path> {
+        match &self.selection {
+            Selection::Tree(tree, registered) => {
+                registered.as_ref().map_err(Clone::clone)?.check(tree)?;
+                Ok(&tree.git_dir)
+            }
+            Selection::Bare(dir) | Selection::Own(dir) => Ok(dir),
+            Selection::Discover => Err(Error::msg(
+                "git: operation checks require a recorded repository selection",
+            )),
+        }
     }
 
     /// The deadline of each call.
@@ -220,13 +333,32 @@ impl Git {
         env: &[(&str, &OsStr)],
         input: Option<&[u8]>,
     ) -> std::result::Result<Output, SpawnError> {
+        let mut child_cwd = self.cwd.clone();
+        if let Selection::Tree(tree, registered) = &self.selection {
+            let checked = registered
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|registered| registered.check(tree))
+                .and_then(|()| validate_inventory(&tree.common));
+            checked.map_err(|e| Failure::msg(&e.message))?;
+            child_cwd = std::fs::canonicalize(&self.cwd).map_err(|e| Failure::io(&self.cwd, e))?;
+            let work = std::fs::canonicalize(&tree.work).map_err(|e| Failure::io(&tree.work, e))?;
+            if !child_cwd.starts_with(work) {
+                return Err(Failure::msg(
+                    "Git selection refused: current directory left the selected working tree",
+                )
+                .into());
+            }
+        }
         let started = Instant::now();
+        #[cfg(test)]
+        TEST_INVOCATIONS.with(|count| count.set(count.get() + 1));
         let mut child = Command::new("git")
             .args(SAFE_CONFIG)
             .args(args)
-            .current_dir(&self.cwd)
+            .current_dir(child_cwd)
             .env_clear()
-            .envs(child_env(std::env::vars_os(), env))
+            .envs(self.environment(env))
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -428,6 +560,7 @@ thread_local! {
     /// The fixture's hermetic variables for `Git` calls on this thread (`git::fixture`).
     static TEST_ENV: std::cell::RefCell<Vec<(OsString, Option<OsString>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_INVOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Seal the `Git` calls this thread makes with `vars` (`Some` sets, `None` removes); an
@@ -454,17 +587,140 @@ mod tests {
     }
 
     #[test]
+    fn clean_ordinary_main_and_linked_selections_start_git() {
+        let f = Fixture::new();
+        let repo = f.make_repo("registered repo");
+        let ws = repo.join("linked");
+        f.git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                ws.to_str().unwrap(),
+            ],
+        );
+        for work in [&repo, &ws] {
+            let discovery = Git::discover(work).unwrap();
+            let admin = discovery
+                .run(&[os("rev-parse"), os("--absolute-git-dir")])
+                .unwrap();
+            let tree = Tree {
+                work: work.clone(),
+                git_dir: PathBuf::from(OsStr::from_bytes(admin.trim_ascii_end())),
+                common: repo.join(".git"),
+            };
+            let before = TEST_INVOCATIONS.with(std::cell::Cell::get);
+            let selected = Git::in_tree(&tree)
+                .unwrap()
+                .run(&[os("rev-parse"), os("HEAD")])
+                .unwrap();
+            assert_eq!(
+                selected.trim_ascii_end(),
+                f.git(work, &["rev-parse", "HEAD"]).as_bytes()
+            );
+            assert_eq!(TEST_INVOCATIONS.with(std::cell::Cell::get), before + 1);
+        }
+    }
+
+    #[test]
+    fn replacing_a_selection_entry_with_identical_contents_refuses_before_git() {
+        let f = Fixture::new();
+        let repo = f.make_repo("registered repo");
+        let ws = repo.join("linked");
+        f.git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                ws.to_str().unwrap(),
+            ],
+        );
+        let git = crate::git::fixture::git_at(&ws).unwrap();
+        let pointer = ws.join(".git");
+        let copy = ws.join("saved-gitfile");
+        std::fs::rename(&pointer, &copy).unwrap();
+        std::fs::copy(&copy, &pointer).unwrap();
+        let before = TEST_INVOCATIONS.with(std::cell::Cell::get);
+        let err = git.run(&[os("rev-parse"), os("HEAD")]).unwrap_err();
+        assert!(err.message.contains("Git selection refused"), "{err}");
+        assert!(
+            err.message
+                .contains("registered filesystem identity changed"),
+            "{err}"
+        );
+        assert_eq!(TEST_INVOCATIONS.with(std::cell::Cell::get), before);
+    }
+
+    #[test]
+    fn selected_tree_sets_its_folders_and_discovery_does_not() {
+        let f = Fixture::new();
+        let repo = f.make_repo("selected repo");
+        let tree = Tree {
+            work: repo.clone(),
+            git_dir: repo.join(".git"),
+            common: repo.join(".git"),
+        };
+        let git = Git::in_tree(&tree).unwrap();
+        let extra = [
+            ("GIT_DIR", os("/ignored")),
+            ("GIT_INDEX_FILE", os("/temporary-index")),
+        ];
+        let env: BTreeMap<_, _> = git.environment(&extra).into_iter().collect();
+        assert_eq!(env.get(os("GIT_DIR")), Some(&tree.git_dir.into_os_string()));
+        assert_eq!(
+            env.get(os("GIT_COMMON_DIR")),
+            Some(&tree.common.into_os_string())
+        );
+        assert_eq!(
+            env.get(os("GIT_WORK_TREE")),
+            Some(&tree.work.into_os_string())
+        );
+        assert_eq!(
+            env.get(os("GIT_INDEX_FILE")),
+            Some(&OsString::from("/temporary-index"))
+        );
+        assert_eq!(env.get(os("GIT_OBJECT_DIRECTORY")), None);
+        assert_eq!(
+            env.get(os("GIT_NO_REPLACE_OBJECTS")),
+            Some(&OsString::from("1"))
+        );
+        let discovery: BTreeMap<_, _> = Git::discover(&repo)
+            .unwrap()
+            .environment(&[])
+            .into_iter()
+            .collect();
+        for key in REPO_VARS {
+            assert!(!discovery.contains_key(os(key)), "{key}");
+        }
+        let bare: BTreeMap<_, _> = Git::bare(&repo.join(".git"))
+            .unwrap()
+            .environment(&[])
+            .into_iter()
+            .collect();
+        assert_eq!(
+            bare.get(os("GIT_DIR")),
+            Some(&repo.join(".git").into_os_string())
+        );
+        assert!(!bare.contains_key(os("GIT_COMMON_DIR")));
+        assert!(!bare.contains_key(os("GIT_WORK_TREE")));
+    }
+
+    #[test]
     fn refuses_relative_cwd() {
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
         for cwd in ["", ".", "tests", "my repo", "src/../src"] {
-            let e = Git::at(Path::new(cwd)).unwrap_err();
+            let e = crate::git::fixture::git_at(Path::new(cwd)).unwrap_err();
             assert!(
                 e.message.contains("is not an existing absolute directory"),
                 "{cwd:?}: {e}"
             );
         }
-        assert!(Git::at(&repo).is_ok());
+        assert!(crate::git::fixture::git_at(&repo).is_ok());
     }
 
     // CATALOG: test_gitops::GitopsTests::test_git_refuses_a_missing_workspace_directory
@@ -483,7 +739,7 @@ mod tests {
             Path::new("tests"),
             Path::new("my repo"),
         ] {
-            let e = Git::at(cwd).unwrap_err();
+            let e = crate::git::fixture::git_at(cwd).unwrap_err();
             assert!(
                 e.message.contains("is not an existing absolute directory"),
                 "{cwd:?}: {e}"
@@ -497,7 +753,7 @@ mod tests {
     fn git_error_includes_stderr() {
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
-        let git = Git::at(&repo).unwrap();
+        let git = crate::git::fixture::git_at(&repo).unwrap();
         let e = git
             .run(&[os("rev-parse"), os("--verify"), os("no-such-ref")])
             .unwrap_err();
@@ -543,7 +799,12 @@ mod tests {
         assert!(theirs.contains("diff --git a.txt a.txt"), "{theirs}");
         assert!(!theirs.contains("top.txt"), "{theirs}");
         // Through the runner the same diff covers the checkout, named from the top, a/ and b/.
-        let ours = text(Git::at(&sub).unwrap().run_env(&[os("diff")], &env).unwrap());
+        let ours = text(
+            crate::git::fixture::git_at(&sub)
+                .unwrap()
+                .run_env(&[os("diff")], &env)
+                .unwrap(),
+        );
         assert!(
             ours.contains("diff --git a/sub/a.txt b/sub/a.txt\n"),
             "{ours}"
@@ -559,7 +820,16 @@ mod tests {
         let recorded = crate::wire::tests::reference_json("git.json");
         let rows = recorded["pinned_settings"].as_array().unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
-        let mut env: Vec<[&str; 2]> = SAFE_ENV.iter().map(|(k, v)| [*k, *v]).collect();
+        assert_eq!(
+            SAFE_ENV,
+            [
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_LFS_SKIP_SMUDGE", "1"),
+                ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ]
+        );
+        // The golden remains the prior contract; C3 adds exactly the third pair above.
+        let mut env: Vec<[&str; 2]> = SAFE_ENV[..2].iter().map(|(k, v)| [*k, *v]).collect();
         env.sort();
         let ours = serde_json::to_string(&(SAFE_CONFIG, env, REPO_VARS)).unwrap();
         let theirs = &rows[0];
@@ -625,7 +895,7 @@ mod tests {
             "the stand-in smudges"
         );
         std::fs::remove_file(&big).unwrap();
-        Git::at(&repo)
+        crate::git::fixture::git_at(&repo)
             .unwrap()
             .run(&[os("checkout"), os("--"), os("big.bin")])
             .unwrap();
@@ -636,7 +906,7 @@ mod tests {
     fn ok_is_the_exit_status() {
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
-        let git = Git::at(&repo).unwrap();
+        let git = crate::git::fixture::git_at(&repo).unwrap();
         assert!(git.ok(&[os("rev-parse"), os("--verify"), os("--quiet"), os("HEAD")]));
         assert!(!git.ok(&[
             os("rev-parse"),
@@ -666,7 +936,7 @@ mod tests {
         // exit code can be.
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
-        let git = Git::at(&repo).unwrap();
+        let git = crate::git::fixture::git_at(&repo).unwrap();
         let out = Output {
             // A raw wait status: killed by SIGKILL, no exit code.
             status: std::process::ExitStatus::from_raw(9),
@@ -685,7 +955,7 @@ mod tests {
     fn failure_text_keeps_bytes_and_failure_shows_them_as_before() {
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
-        let git = Git::at(&repo).unwrap();
+        let git = crate::git::fixture::git_at(&repo).unwrap();
         let args = [
             os("rev-parse"),
             os("--verify"),
@@ -718,7 +988,7 @@ mod tests {
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
         let arg = OsStr::from_bytes(b"caf\xff \xc3\xa9");
-        let out = Git::at(&repo)
+        let out = crate::git::fixture::git_at(&repo)
             .unwrap()
             .run(&[os("rev-parse"), os("--sq-quote"), arg])
             .unwrap();
@@ -729,7 +999,7 @@ mod tests {
     fn deadline_stops_a_hung_git() {
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
-        let git = Git::at(&repo)
+        let git = crate::git::fixture::git_at(&repo)
             .unwrap()
             .with_deadline(Duration::from_millis(300));
         let started = Instant::now();
@@ -742,7 +1012,10 @@ mod tests {
             started.elapsed()
         );
         assert!(e.message.contains("timed out after 0.3s (in "), "{e}");
-        assert_eq!(Git::at(&repo).unwrap().deadline, GIT_TIMEOUT);
+        assert_eq!(
+            crate::git::fixture::git_at(&repo).unwrap().deadline,
+            GIT_TIMEOUT
+        );
         // The same deadline, told apart from any other failure.
         let hang = [os("-c"), os("alias.hang=!sleep 2"), os("hang")];
         assert!(git.output_or_timeout(&hang).unwrap().is_none());
@@ -756,7 +1029,7 @@ mod tests {
     fn input_is_fed_on_stdin_then_end_of_file() {
         let f = Fixture::new();
         let repo = f.make_repo("my repo");
-        let git = Git::at(&repo).unwrap();
+        let git = crate::git::fixture::git_at(&repo).unwrap();
         let args = [os("hash-object"), os("--stdin")];
         // `printf 'hello\n' | git hash-object --stdin`.
         let out = git.run_input(&args, b"hello\n").unwrap();

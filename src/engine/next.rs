@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+pub use gates::is_instruction_path;
 pub(super) use gates::waiting_on_decisions;
 pub(super) use recovery::{Progress, branch_progress, interrupted_notes};
 
@@ -44,6 +45,7 @@ use super::protocol::{
     format_time, parse_time, tag, voided_notes,
 };
 use super::report_text::question;
+use super::violations::replace_ref_names;
 use crate::briefs::{CODEX_AGENT, agent_for, scratch_dir};
 use crate::briefs_write::dispatch_message;
 use crate::config::Route;
@@ -218,6 +220,11 @@ pub struct Ending {
     /// The operator's cancel, once every worker is stopped: the earlier supervisor sessions
     /// are charged first (`_cancel_step`'s end).
     pub cancelled: bool,
+    /// Why the run's copy can't serve the run (`finish::copy_failure`): a commit that could not
+    /// be taken into it whole (`git::OBJECTS_CHANGED`), or the copy missing. The run fails with
+    /// that one reason, whatever else holds, and the outcome reads nothing from the copy (spec
+    /// 1.8, "What a difference means").
+    pub copy_failure: Option<PyStr>,
 }
 
 /// A run-level dispatch to request (`engine._request_run`): a gate, or a fix wave's
@@ -1416,10 +1423,12 @@ fn after_void(st: &RunState, obs: &Observations, c: &CardState, d: &Dispatch) ->
             .collect();
         paths.sort();
         paths.dedup();
+        // The replacement refs a worker added or changed are named with the refs it moved.
         let mut refs: Vec<PyStr> = count
             .iter()
             .flat_map(|v| given(&v.refs).into_iter().flat_map(|r| r.0.iter()))
             .map(|(name, _)| name.clone())
+            .chain(count.iter().flat_map(|v| replace_ref_names(v)))
             .collect();
         refs.sort();
         refs.dedup();

@@ -11,8 +11,8 @@
 //!
 //! Otherwise the command refuses before it writes anything: exit 1, `error:` naming the
 //! workspace and the top Git found, and the one command that fixes it alone on the last line.
-//! While the repository still lists the worktree, that is `git -C <repo> worktree repair`,
-//! which restores the `.git` file. The scenario is the final review's probe. The Python
+//! A fresh run is required: replacing a pointer cannot re-authorize its recorded inode.
+//! The scenario is the final review's probe. The Python
 //! reference acted on the operator's checkout there, so every test here was Rust-only.
 
 #[macro_use]
@@ -26,9 +26,7 @@ use common::git::run_git;
 use common::json::Json;
 use common::launch_world::World;
 use common::supervisor::{FakeSupervisor, card, run_dir, text};
-use common::{
-    TIMEOUT, lines, os_vec, read_text, realpath, run_argv, shlex_join, shlex_split, write_text,
-};
+use common::{TIMEOUT, lines, read_text, realpath, run_argv, shlex_split, write_text};
 
 /// What the operator sees of their checkout: branch, HEAD, index (with its flags), status and
 /// the tracked file they edited.
@@ -63,16 +61,21 @@ fn refusal_head(ws: &Path, repo: &Path) -> String {
     )
 }
 
-/// The repair line: `git -C <repo, resolved> worktree repair`, as `shlex.join` quotes it.
-fn repair_line(repo: &Path) -> String {
-    let repo = realpath(repo);
-    shlex_join(&os_vec(&[
-        "git",
-        "-C",
-        repo.to_str().unwrap(),
-        "worktree",
-        "repair",
-    ]))
+/// The operator remedy must explicitly bypass the affected unfinished run.
+fn fresh_run_command(line: &str, world: &FakeSupervisor) -> Vec<String> {
+    let argv = shlex_split(line).expect("a shell line");
+    let meta = world.meta();
+    assert_eq!(
+        argv[1..],
+        [
+            "start",
+            text(&meta["deck_source"]),
+            "--repo",
+            text(&meta["repo"]),
+            "--new"
+        ]
+    );
+    argv
 }
 
 /// The run's worktree with its `.git` file gone, and an uncommitted edit of the operator's to a
@@ -110,10 +113,10 @@ mod missing_git_file {
         assert_eq!(lines.len(), 2, "{r}");
         assert_eq!(
             lines[0],
-            refusal_head(&ws, &w.repo) + "Restore its .git file with:",
+            refusal_head(&ws, &w.repo) + "Start a new run of the deck with:",
             "{r}"
         );
-        assert_eq!(lines[1], repair_line(&w.repo), "{r}");
+        fresh_run_command(&lines[1], &w);
 
         // Nothing was written: the operator's checkout, their edit included, is as it was, no
         // leftovers ref holds it, and no event was appended (no `violation` among them).
@@ -132,19 +135,25 @@ mod missing_git_file {
         assert_json_eq!(Json::Arr(w.events(None)), Json::Arr(events));
         assert_empty!(w.events("violation"));
 
-        // The fix line is true: once it has run, the worktree is the run's again and `next`
-        // carries on there, still leaving the operator's checkout alone.
-        let argv = shlex_split(&lines[1]).expect("a shell line");
+        // The fix line creates a new registered checkout, leaves the affected run intact,
+        // and lets ordinary work continue without touching the operator's checkout.
+        let argv = fresh_run_command(&lines[1], &w);
         let argv: Vec<&OsStr> = argv.iter().map(OsStr::new).collect();
         let fix = run_argv(&argv, &w.env, &w.tmp, None, TIMEOUT);
         if fix.code != 0 {
-            panic!("the repair line failed (check=True)\n{fix}");
+            panic!("the fresh-run line failed (check=True)\n{fix}");
         }
-        assert_eq!(
-            run_git(&ws, &["rev-parse", "--show-toplevel"]),
-            realpath(&ws).to_str().unwrap()
+        let replacement = PathBuf::from(
+            fix.stdout_text()
+                .lines()
+                .find_map(|line| line.strip_prefix("run: "))
+                .expect("a new run"),
         );
-        assert_eq!(w.next()["action"], "dispatch");
+        assert_ne!(replacement, run_dir(&w));
+        assert!(!ws.join(".git").exists());
+        let next = w.cli(&os_args!["next", replacement]);
+        assert_eq!(next.code, 0, "{next}");
+        assert_eq!(next.json()["action"], "dispatch");
         assert_eq!(checkout(&w.repo, &tracked), before);
     }
 
@@ -166,15 +175,7 @@ mod missing_git_file {
             "{r}"
         );
         // Alone on the last line: the command that starts a new run of the same deck.
-        let argv = shlex_split(&lines[1]).expect("a shell line");
-        let meta = w.meta();
-        let want = [
-            "start",
-            text(&meta["deck_source"]),
-            "--repo",
-            text(&meta["repo"]),
-        ];
-        assert_eq!(argv[1..], want, "{r}");
+        fresh_run_command(&lines[1], &w);
         assert_eq!(checkout(&w.repo, &tracked), before);
         assert_json_eq!(Json::Arr(w.events(None)), Json::Arr(events));
     }
@@ -195,14 +196,10 @@ mod run_refuses {
         let lines = lines(&r.stderr_text());
         assert_eq!(
             lines[0],
-            refusal_head(&ws, &w.repo) + "Restore its .git file with:",
+            refusal_head(&ws, &w.repo) + "Start a new run of the deck with:",
             "{r}"
         );
-        assert_eq!(
-            lines.last().expect("a last line"),
-            &repair_line(&w.repo),
-            "{r}"
-        );
+        fresh_run_command(lines.last().expect("a last line"), &w.sup);
         assert!(!w.log.exists(), "the supervisor started");
         assert_json_eq!(Json::Arr(w.sup.events(None)), Json::Arr(events));
         assert_eq!(checkout(&w.repo, &tracked), before);

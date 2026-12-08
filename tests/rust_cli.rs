@@ -249,7 +249,7 @@ mod version {
         let tmp = TempRoot::new("lh rust cli ");
         let env = Env::new(&tmp);
         let r = cli(&os_args!["version"], &env, &tmp).ok();
-        assert_eq!(r.stdout_text(), "leadhand 0.2.1\n", "{r}");
+        assert_eq!(r.stdout_text(), "leadhand 0.3.0\n", "{r}");
         assert_eq!(r.stderr_text(), "", "{r}");
         let package = format!("leadhand {}\n", env!("CARGO_PKG_VERSION"));
         assert_eq!(r.stdout, package.as_bytes(), "{package}");
@@ -390,7 +390,7 @@ mod release_build {
 
     /// The crash points `next` itself passes: the rest are a runner's
     /// (before/after_worker_launch) and the harness's workers' (before/after_commit).
-    const NEXT_POINTS: [&str; 9] = [
+    const NEXT_POINTS: [&str; 10] = [
         "before_rebase",
         "after_rebase",
         "before_fast_forward",
@@ -400,6 +400,7 @@ mod release_build {
         "after_charge_before_attempt",
         "after_cancel_request",
         "before_gate_record",
+        "after_base_worktree_add",
     ];
 
     /// A process group that LEADHAND_CRASH_KILL_PGID names: it survives only if the hook is
@@ -409,7 +410,7 @@ mod release_build {
     impl Decoy {
         pub(super) fn start() -> Decoy {
             let child = Command::new("sleep")
-                .arg("60")
+                .arg("600")
                 .process_group(0)
                 .stdin(Stdio::null())
                 .spawn()
@@ -517,7 +518,7 @@ mod release_build {
         };
         let plain_out = run_release(&os_args!["version"], &plain);
         let hooked_out = run_release(&os_args!["version"], &hooked);
-        assert_eq!(plain_out.stdout_text(), "leadhand 0.2.1\n", "{plain_out}");
+        assert_eq!(plain_out.stdout_text(), "leadhand 0.3.0\n", "{plain_out}");
         assert_eq!(
             (hooked_out.code, &hooked_out.stdout, &hooked_out.stderr),
             (plain_out.code, &plain_out.stdout, &plain_out.stderr),

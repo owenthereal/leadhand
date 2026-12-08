@@ -19,7 +19,12 @@ use serde_json::value::RawValue;
 use crate::cli::human;
 use crate::config;
 use crate::deck;
+use crate::engine::cards::short_sha;
+use crate::engine::next::is_instruction_path;
+use crate::engine::start::RefsAtStart;
 use crate::error::{Error, Failure, Result};
+use crate::git::cards::{changed_paths, outside_refs};
+use crate::git::{Copy as RunCopy, Git, Tree};
 use crate::pytext::{pure_path, py_fixed};
 use crate::runsel;
 use crate::state::events::{self, given};
@@ -489,6 +494,159 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
     out
 }
 
+/// The run branch tip as recorded: the last accepted commit, else the base.
+pub fn run_head(snap: &Snapshot) -> String {
+    snap.events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Accepted(a) => a.sha.clone().filter(|s| !s.is_empty()),
+            _ => None,
+        })
+        .unwrap_or_else(|| snap.meta.base_sha.clone().unwrap_or_default())
+}
+
+/// What changed that the operator should know of beyond the cards (spec 1.8): the files agents
+/// and tools take instructions from that the run changed (C27), and the refs outside the run's
+/// own that moved, appeared or went since `start` ("External ref changes"). Each is one
+/// attention item, its sentence with the files or refs listed under it. Nothing names who made
+/// a change: a changed ref alone identifies no worker, operator or other process (S1-R56), and
+/// nothing is reverted.
+///
+/// A run that recorded no Git common folder (one a leadhand before 0.3.0 started) starts no Git
+/// process here, and refs are compared only for a run with `refs-at-start.json`. When Git
+/// can't read what an item needs (the selection refused, say), the item says so: `status` and
+/// `report` still print.
+fn outside_changes(snap: &Snapshot) -> Vec<PyStr> {
+    let Some(common) = &snap.meta.git_common else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match instruction_files(snap, common) {
+        Ok(files) if files.is_empty() => {}
+        Ok(files) => out.push(listed(
+            "These files, which agents or tools take instructions from, changed:",
+            files,
+        )),
+        Err(e) => out.push(unread("the files the run changed", &e)),
+    }
+    match changed_refs(snap) {
+        Ok(refs) if refs.is_empty() => {}
+        Ok(refs) => out.push(listed(
+            "These refs outside the run changed during the run; check whether you intended them:",
+            refs,
+        )),
+        Err(e) => out.push(unread("refs outside the run", &e)),
+    }
+    out
+}
+
+/// `sentence`, then each item on a line of its own under it.
+fn listed(sentence: &str, items: Vec<PyStr>) -> PyStr {
+    let mut out = PyStr::from(sentence);
+    for item in items {
+        out.push_str("\n  - ");
+        out.push(&item);
+    }
+    out
+}
+
+/// `<what> could not be read: <why>`, as the run directory's unreadable files are reported;
+/// the first line of the error, as the report's branch line gives it.
+fn unread(what: &str, e: &Error) -> PyStr {
+    let why = e.message.lines().next().unwrap_or_default();
+    format!("{what} could not be read: {why}").into()
+}
+
+/// The paths the run changed, base to the recorded head, that are instruction files. Read
+/// from the run's copy (C32) while it is there, and from the admitted main tree once it has
+/// been removed. None to read while no commit has been accepted.
+fn instruction_files(snap: &Snapshot, common: &Path) -> Result<Vec<PyStr>> {
+    let base = snap.meta.base_sha.clone().unwrap_or_default();
+    let head = run_head(snap);
+    if base.is_empty() || head == base {
+        return Ok(Vec::new());
+    }
+    let run_id = snap.meta.run_id.as_deref().unwrap_or_default();
+    let from_copy = RunCopy::find(common, run_id).and_then(|copy| {
+        copy.map(|copy| changed_paths(copy.git(), &base, &head))
+            .transpose()
+    });
+    let changed = match from_copy {
+        Ok(Some(changed)) => changed,
+        Ok(None) => changed_paths(&main_git(snap)?, &base, &head)?,
+        // The run's end removes the copy, in one rename, while `status` may be reading it: a
+        // read its removal cut short is read again from the main tree. Anything else is the
+        // error it was.
+        Err(e) => match std::fs::symlink_metadata(RunCopy::path(common, run_id)?) {
+            Err(gone) if gone.kind() == ErrorKind::NotFound => {
+                changed_paths(&main_git(snap)?, &base, &head)?
+            }
+            _ => return Err(e),
+        },
+    };
+    Ok(changed.into_iter().filter(is_instruction_path).collect())
+}
+
+/// Git in the run's main tree, as the run recorded it and only once its selection is admitted.
+fn main_git(snap: &Snapshot) -> Result<Git> {
+    let repo = snap
+        .meta
+        .repo
+        .as_ref()
+        .ok_or_else(|| Error::msg("run.json names no repository"))?;
+    Git::in_tree(&Tree::load(&snap.root, Path::new(&repo.to_os()?))?)
+}
+
+/// Each ref outside the run's own that moved, appeared or went since `refs-at-start.json` was
+/// written, in byte order of its name: one `for-each-ref` now. None for a run without the file.
+fn changed_refs(snap: &Snapshot) -> Result<Vec<PyStr>> {
+    let path = &snap.paths.refs_at_start;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io(path, e)),
+    };
+    let then: RefsAtStart = String::from_utf8(bytes)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .ok_or_else(|| Error::msg("refs-at-start.json is not a JSON object of refs"))?;
+    let branch = snap
+        .meta
+        .branch
+        .clone()
+        .flatten()
+        .ok_or_else(|| Error::msg("run.json names no run branch"))?;
+    let run_id = snap.meta.run_id.as_deref().unwrap_or_default();
+    let now = outside_refs(&main_git(snap)?, &branch, run_id)?;
+    let by_name = |refs: PyMap<String>| -> BTreeMap<Vec<u8>, (PyStr, String)> {
+        refs.0
+            .into_iter()
+            .map(|(name, sha)| (name.as_wtf8().to_vec(), (name, sha)))
+            .collect()
+    };
+    let (then, mut now) = (by_name(then.refs), by_name(now));
+    let mut changes: BTreeMap<Vec<u8>, PyStr> = BTreeMap::new();
+    for (key, (name, was)) in then {
+        let mut line = name.clone();
+        match now.remove(&key) {
+            Some((_, is)) if is == was => continue,
+            Some((_, is)) => line.push_str(&format!(
+                ": moved from {} to {}",
+                short_sha(&was),
+                short_sha(&is)
+            )),
+            None => line.push_str(&format!(": gone (was at {})", short_sha(&was))),
+        }
+        changes.insert(key, line);
+    }
+    for (key, (mut line, is)) in now {
+        line.push_str(&format!(": appeared at {}", short_sha(&is)));
+        changes.insert(key, line);
+    }
+    Ok(changes.into_values().collect())
+}
+
 /// The first `dispatch_requested` of each dispatch ID (`status._requests`).
 pub fn requests(events: &[Event]) -> HashMap<Option<&str>, &events::DispatchRequested> {
     let mut out = HashMap::new();
@@ -648,6 +806,7 @@ pub fn build_status(
         attention.extend(parked.iter().map(|n| park_line(&cards[n])));
     }
     attention.extend(violation_lines(&snap.events));
+    attention.extend(outside_changes(snap));
 
     let progress = format!("{accepted} of {total} accepted");
     let mut state = "running".to_string();

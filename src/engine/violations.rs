@@ -9,6 +9,13 @@
 //!   the result; it is then kept under `refs/leadhand/<run id>/violations/<n>` (with its
 //!   siblings, and each moved ref's new tip on a ref of its own), put back, and recorded
 //!   `restored`.
+//! - Every worker must leave `refs/replace/` as `start` recorded it (spec 1.8, C32): a
+//!   replacement ref it added or changed is a violation of the same kind, its object kept on a
+//!   ref of its own, and the ref removed or put back to the recorded object.
+//! - A symbolic ref among the refs compared, a dangling one included, is always a change
+//!   (S1-R91), recorded as `ref:<target>`. Nothing here follows one: every `update-ref` passes
+//!   `--no-deref`, a symbolic ref is removed only while it names the target recorded, and a keep
+//!   ref is made only where no ref is (or, on a retry, left where it already holds its value).
 //! - Before a check is dispatched and before the engine switches branches or rebases, whatever
 //!   an implementer left (a dirty tree or index, HEAD off the branch tip, an operation in
 //!   progress, untracked files it may sweep) is kept under
@@ -20,16 +27,24 @@
 //!   HEAD kept on `refs/leadhand/<run id>/violations/<n>-base` and the base worktree put back.
 //!
 //! Every Git call runs in the run's worktree (`Run::git`), or in the run's evidence base
-//! worktree, never in the operator's checkout. Deciding what follows a void (a re-run, the card
-//! parked at the cap, or the run ended blocked at a run-level cap) is `next`'s.
+//! worktree, never in the operator's checkout. The one exception is `refs/replace/`, read and
+//! put back with Git admitted for the main tree, as `start` read it: ref commands only, none
+//! that reads or writes the checkout's files or index. Deciding what follows a void (a re-run,
+//! the card parked at the cap, or the run ended blocked at a run-level cap) is `next`'s.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use super::cards::{Dispatch, Log, Run, by, heads, os};
+use super::next::RunState;
+use super::shell::recorded_tip;
 use crate::dispatch::untracked_to_take;
 use crate::error::{Error, Result};
-use crate::git::cards::{branch_ref, card_branch_name, operation, ref_snapshot};
+use crate::git::cards::{
+    branch_ref, card_branch_name, keep_ref, operation, ref_sha, ref_snapshot, refuse_symbolic_at,
+    symbolic_target,
+};
 use crate::git::preserve::{
     checkout_top, detect_violation, lexists, preserve_and_restore, violation_paths,
 };
@@ -56,10 +71,11 @@ fn key_error(field: &str) -> Error {
 // A check's violation
 
 /// Compares the workspace and the run's refs with what dispatch `d` recorded
-/// (`_find_violation`): the `found` record when its worker changed what the dispatch guards,
-/// else `None`. Moves the engine recorded after the dispatch are its own, not the worker's.
-/// Nothing is recorded or moved here; the one write is `detect_violation`'s, which clears an
-/// index flag that hid an edit, as every check does.
+/// (`_find_violation`), and `refs/replace/` with what `start` recorded (`replace_drift`): the
+/// `found` record when its worker changed what the dispatch guards, else `None`. Moves the
+/// engine recorded after the dispatch are its own, not the worker's. Nothing is recorded or
+/// moved here; the one write is `detect_violation`'s, which clears an index flag that hid an
+/// edit, as every check does.
 pub(super) fn find_violation(
     run: &Run,
     log: &Log,
@@ -71,6 +87,12 @@ pub(super) fn find_violation(
     let v = match given(&req.expected_head).filter(|h| !h.is_empty()) {
         Some(expected) => {
             let branch = given(&req.expected_branch).cloned().unwrap_or_default();
+            // A HEAD that names no commit cannot be compared. Where that is because the branch
+            // the worker had checked out is a symbolic ref naming no branch, it is refused here,
+            // naming it, before anything is recorded (S1-R100).
+            if ref_sha(&git, os("HEAD"))?.is_none() {
+                refuse_symbolic_at(&git, &branch_ref(&branch)?, Some(expected))?;
+            }
             detect_violation(&git, expected, &branch)?
         }
         None => None,
@@ -105,6 +127,9 @@ pub(super) fn find_violation(
             Some(value) => value.clone(),
             None => before.get(name).cloned().flatten(),
         };
+        // A symbolic value is never put back (S1-R91): one recorded is read as no ref, so a
+        // symbolic ref now always differs.
+        let expected = expected.filter(|v| symbolic_target(v).is_none());
         let current = now.get(name).cloned();
         if *name == run_ref && targets.contains(&current.as_deref()) {
             continue;
@@ -119,7 +144,8 @@ pub(super) fn find_violation(
             ));
         }
     }
-    if v.is_none() && moved.is_empty() {
+    let replaced = replace_drift(run)?;
+    if v.is_none() && moved.is_empty() && replaced.is_empty() {
         return Ok(None);
     }
     let n = 1 + log
@@ -128,9 +154,15 @@ pub(super) fn find_violation(
         .count();
     let saved_ref = PyStr::from(format!("refs/leadhand/{}/violations/{n}", run_id(run)?));
     let mut preserved: PyMap<PyStr> = PyMap::default();
-    for (name, m) in &moved.0 {
-        if m.new.is_none() {
-            continue; // deleted: restoring it brings it back
+    // A replacement ref's object is kept as a moved ref's tip is: once the ref is gone, nothing
+    // else may name it.
+    for (name, m) in moved.0.iter().chain(&replaced.0) {
+        // Deleted: restoring it brings it back. Symbolic: it names a ref, no object to keep.
+        if m.new
+            .as_deref()
+            .is_none_or(|v| symbolic_target(v).is_some())
+        {
+            continue;
         }
         let mut keep = saved_ref.clone();
         keep.push_str(&format!("-{}", ref_slug(name)));
@@ -159,8 +191,127 @@ pub(super) fn find_violation(
         refs: Some(Some(moved)),
         preserved: Some(Some(preserved)),
         hidden: (!hidden.is_empty()).then_some(Some(hidden)),
+        replace_refs: (!replaced.is_empty())
+            .then(|| Some(replaced.0.iter().map(|(n, m)| replace_line(n, m)).collect())),
         ..events::Violation::default()
     }))
+}
+
+/// Git admitted for the run's main tree (Task 9's selection), where `start` read
+/// `refs/replace/`: the replacement refs are read and put back there.
+fn main_git(run: &Run) -> Result<Git> {
+    Git::in_tree(&run.tree(&run.repo)?)
+}
+
+/// The replacement refs that differ from the record `start` made (spec 1.8, C32), each with
+/// the object recorded for it (`None`: none) and the one it names now. A symbolic one, a
+/// dangling one included, is always among them, named `ref:<target>`, and one recorded is read
+/// as none (S1-R91). A recorded one that is gone is not among them: a removed replacement shows
+/// the object's own content again, and status lists it with the other refs changed outside the
+/// run. With no ref under `refs/replace/` nothing is new; with one, a run.json without the
+/// record is refused, as nothing then says which are new.
+fn replace_drift(run: &Run) -> Result<PyMap<RefMove>> {
+    let now = super::start::replace_refs(&main_git(run)?)?;
+    if now.is_empty() {
+        return Ok(PyMap::default());
+    }
+    let raw = run
+        .meta
+        .get(&PyStr::from("replace_refs"))
+        .ok_or_else(|| Error::msg("run.json: no recorded replace_refs; start a new run"))?;
+    let recorded: PyMap<String> = serde_json::from_str(raw.get())
+        .map_err(|e| Error::msg(format!("run.json: invalid replace_refs: {e}")))?;
+    let mut drift = PyMap::default();
+    for (name, new) in now.0 {
+        let old = recorded
+            .get(&name)
+            .cloned()
+            .filter(|v| symbolic_target(v).is_none());
+        if old.as_ref() != Some(&new) {
+            drift.0.push((
+                name,
+                RefMove {
+                    old,
+                    new: Some(new),
+                },
+            ));
+        }
+    }
+    Ok(drift)
+}
+
+/// A replacement ref's change as a `found` record's `replace_refs` lists it: Git's line for a
+/// ref update, `<old> <new> <ref>`, with zeros for a side that names nothing (as many as an
+/// object ID on the other side has, else 40), and a symbolic new side as `ref:<target>`.
+fn replace_line(name: &PyStr, m: &RefMove) -> PyStr {
+    let width = [&m.old, &m.new]
+        .into_iter()
+        .flatten()
+        .find(|v| symbolic_target(v).is_none())
+        .map_or(40, String::len);
+    let id = |side: &Option<String>| side.clone().unwrap_or_else(|| "0".repeat(width));
+    let mut line = PyStr::from(format!("{} {} ", id(&m.old), id(&m.new)));
+    line.push(name);
+    line
+}
+
+/// A `replace_refs` line read back (`replace_line`'s inverse): `None` unless it is two object
+/// IDs, the new one or a symbolic ref's `ref:<target>`, and a ref under `refs/replace/`, so
+/// nothing outside that namespace is ever put back.
+fn parse_replace_line(line: &PyStr) -> Option<(PyStr, RefMove)> {
+    let id = |raw: &[u8]| -> Option<Option<String>> {
+        let well_formed = matches!(raw.len(), 40 | 64)
+            && raw.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let text = std::str::from_utf8(raw).ok().filter(|_| well_formed)?;
+        Some(text.bytes().any(|b| b != b'0').then(|| text.to_string()))
+    };
+    let new_side = |raw: &[u8]| -> Option<Option<String>> {
+        let text = std::str::from_utf8(raw).ok();
+        match text.and_then(symbolic_target) {
+            Some("") => None,
+            Some(_) => Some(text.map(str::to_string)),
+            None => id(raw),
+        }
+    };
+    let mut parts = line.as_wtf8().splitn(3, |b| *b == b' ');
+    let (old, new) = (id(parts.next()?)?, new_side(parts.next()?)?);
+    let name = PyStr::from_wtf8(parts.next()?.to_vec())?;
+    let under = name
+        .as_wtf8()
+        .strip_prefix(b"refs/replace/")
+        .is_some_and(|rest| !rest.is_empty());
+    under.then_some((name, RefMove { old, new }))
+}
+
+/// The refs a `found` record's `replace_refs` names, for the reason a person reads when the cap
+/// is reached (S1-R90); a line that is not one is left out.
+pub(super) fn replace_ref_names(v: &events::Violation) -> Vec<PyStr> {
+    given(&v.replace_refs)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(parse_replace_line)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The replacement refs a `found` record lists, read back: an error for a line that is not
+/// one, so nothing is put back from a record leadhand did not write.
+fn recorded_replacements(found: &events::Violation) -> Result<PyMap<RefMove>> {
+    let lines = given(&found.replace_refs)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut out = PyMap::default();
+    for line in lines {
+        let parsed = parse_replace_line(line).ok_or_else(|| {
+            Error::msg(format!(
+                "violation record: invalid replace_refs line {}",
+                line.repr()
+            ))
+        })?;
+        out.0.push(parsed);
+    }
+    Ok(out)
 }
 
 /// A ref's name as a keep ref's suffix: `refs/` dropped, every run of characters but ASCII
@@ -292,9 +443,10 @@ pub(super) fn void(run: &Run, dispatch_id: &str, found: Option<events::Violation
     Ok(())
 }
 
-/// Keeps every moved ref's new tip and the workspace on side refs, then puts the workspace and
-/// the refs back (`_restore_violation`). Repeat-safe after a crash at any point. The saved
-/// commit and the siblings it set.
+/// Keeps every moved ref's new tip (and each added or changed replacement ref's object) and
+/// the workspace on side refs, then puts the workspace and the refs back, `refs/replace/` last
+/// (`_restore_violation`). Repeat-safe after a crash at any point. The saved commit and the
+/// siblings it set.
 fn restore_violation(
     run: &Run,
     found: &events::Violation,
@@ -302,26 +454,25 @@ fn restore_violation(
 ) -> Result<(Option<String>, Vec<PyStr>)> {
     let git = run.git()?;
     let refs = given(&found.refs).ok_or_else(|| key_error("refs"))?;
+    let replaced = recorded_replacements(found)?;
     for (name, keep) in &preserved.0 {
         let new = refs
             .get(name)
+            .or_else(|| replaced.get(name))
             .ok_or_else(|| Error::msg(format!("KeyError: {}", name.repr())))?
             .new
             .clone()
             .unwrap_or_default();
-        git.run(&[
-            os("update-ref"),
-            os("-m"),
-            os("leadhand: preserve a ref a worker moved"),
-            &keep.to_os()?,
-            os(&new),
-        ])?;
+        keep_ref(&git, keep, &new, "leadhand: preserve a ref a worker moved")?;
     }
     let (mut saved, mut siblings) = (None, Vec::new());
     let id = run_id(run)?;
     if let Some(saved_ref) = found.r#ref.as_ref().filter(|r| !r.is_empty()) {
         let expected_head = given(&found.expected_head).cloned().unwrap_or_default();
         let expected_branch = given(&found.expected_branch).cloned().unwrap_or_default();
+        // Before HEAD is read, which a symbolic branch naming no branch leaves naming no commit
+        // (S1-R100); `preserve_and_restore` refuses it too.
+        refuse_symbolic_at(&git, &branch_ref(&expected_branch)?, Some(&expected_head))?;
         if detect_violation(&git, &expected_head, &expected_branch)?.is_some() {
             saved = Some(preserve_and_restore(
                 &git,
@@ -335,13 +486,35 @@ fn restore_violation(
         saved = saved.or_else(|| now.get(saved_ref).cloned());
         siblings = present_siblings(saved_ref, &now);
     }
-    let now = ref_snapshot(&git, &run.branch, id)?;
-    for (name, m) in &refs.0 {
+    put_back(&git, refs, &ref_snapshot(&git, &run.branch, id)?, found)?;
+    if !replaced.is_empty() {
+        let main = main_git(run)?;
+        put_back(&main, &replaced, &super::start::replace_refs(&main)?, found)?;
+    }
+    Ok((saved, siblings))
+}
+
+/// Puts each ref of `moved` back to its old value, as `now` lists the refs: one already back
+/// is left; one changed again since the violation was found is an error, for a person to put
+/// back. Nothing is followed (S1-R91): every `update-ref` passes `--no-deref`, and a ref the
+/// worker made symbolic is removed only while it names the recorded target
+/// (`symref-delete`), then made again at its old value only where no ref is. Git takes one
+/// update of a ref per transaction, so these are two: after a crash between them the ref is
+/// gone, and the next try makes it.
+fn put_back(
+    git: &Git,
+    moved: &PyMap<RefMove>,
+    now: &PyMap<String>,
+    found: &events::Violation,
+) -> Result<()> {
+    for (name, m) in &moved.0 {
         let current = now.get(name);
         if current == m.old.as_ref() {
             continue;
         }
-        if current != m.new.as_ref() {
+        let target = m.new.as_deref().and_then(symbolic_target);
+        let removed = target.is_some() && current.is_none();
+        if current != m.new.as_ref() && !removed {
             let shown = |s: Option<&String>| s.map_or_else(|| "None".to_string(), String::clone);
             return Err(Error::msg(format!(
                 "{} changed again after the violation by {} (recorded {}, now {}); restore it \
@@ -353,12 +526,46 @@ fn restore_violation(
             )));
         }
         let name_os = name.to_os()?;
+        if let Some(target) = target {
+            if !removed {
+                let mut line = b"symref-delete ".to_vec();
+                line.extend_from_slice(name_os.as_bytes());
+                line.push(0);
+                line.extend_from_slice(target.as_bytes());
+                line.push(0);
+                git.run_input(
+                    &[
+                        os("update-ref"),
+                        os("-m"),
+                        os("leadhand: remove a symbolic ref a worker made"),
+                        os("--no-deref"),
+                        os("--stdin"),
+                        os("-z"),
+                    ],
+                    &line,
+                )?;
+            }
+            if let Some(old) = &m.old {
+                // Made only where no ref is.
+                git.run(&[
+                    os("update-ref"),
+                    os("-m"),
+                    os("leadhand: restore a ref a worker moved"),
+                    os("--no-deref"),
+                    &name_os,
+                    os(old),
+                    os(""),
+                ])?;
+            }
+            continue;
+        }
         let current = current.cloned().unwrap_or_default();
         match &m.old {
             None => git.run(&[
                 os("update-ref"),
                 os("-m"),
                 os("leadhand: remove a ref a worker created"),
+                os("--no-deref"),
                 os("-d"),
                 &name_os,
                 os(&current),
@@ -369,13 +576,14 @@ fn restore_violation(
                 os("update-ref"),
                 os("-m"),
                 os("leadhand: restore a ref a worker moved"),
+                os("--no-deref"),
                 &name_os,
                 os(old),
                 os(&current),
             ])?,
         };
     }
-    Ok((saved, siblings))
+    Ok(())
 }
 
 // --------------------------------------------------------------------------
@@ -394,8 +602,8 @@ pub(super) fn base_violation(
     let req = d.req;
     let path = super::gates::base_worktree_at(run, d);
     let base = &run.base_sha;
-    // A worktree Git cannot read counts as moved, with nothing to keep.
-    let (hidden, now, dirty) = base_state(&path).unwrap_or_default();
+    let git = Git::in_tree(&run.tree(&path)?)?;
+    let (hidden, now, dirty) = base_state(&git, &path)?;
     if now.as_deref() == Some(base.as_str()) && dirty.is_empty() && hidden.is_empty() {
         return Ok(None);
     }
@@ -438,16 +646,15 @@ pub(super) fn base_violation(
 /// sorted). An error, with nothing read or unhidden, unless the folder is its own Git top
 /// (S2-R54): one whose `.git` is gone lies inside the operator's checkout, whose index
 /// entries Git would unhide.
-fn base_state(path: &Path) -> Result<(Vec<PyStr>, Option<String>, Vec<PyStr>)> {
-    let git = Git::at(path)?;
-    if !crate::git::workspace::is_own_top(path) {
+fn base_state(git: &Git, path: &Path) -> Result<(Vec<PyStr>, Option<String>, Vec<PyStr>)> {
+    if !std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.file_type().is_file()) {
         return Err(Error::msg(format!(
             "the evidence base worktree {} is not a worktree top",
             path.display()
         )));
     }
-    let hidden = crate::git::unhide_index_entries(&git)?;
-    let (now, dirty) = crate::git::base_worktree::head_and_status(&git)?;
+    let hidden = crate::git::unhide_index_entries(git)?;
+    let (now, dirty) = crate::git::base_worktree::head_and_status(git)?;
     Ok((hidden, Some(now), dirty))
 }
 
@@ -463,13 +670,12 @@ fn restore_base(run: &Run, found: &events::Violation) -> Result<()> {
             .filter(|k| !k.is_empty()),
         base_head.as_ref().filter(|h| !h.is_empty()),
     ) {
-        run.git()?.run(&[
-            os("update-ref"),
-            os("-m"),
-            os("leadhand: keep a base worktree a verifier moved"),
-            &keep.to_os()?,
-            os(head),
-        ])?;
+        keep_ref(
+            &run.git()?,
+            keep,
+            head,
+            "leadhand: keep a base worktree a verifier moved",
+        )?;
     }
     super::gates::base_worktree(run)?;
     let preserved = given(&found.preserved)
@@ -518,7 +724,9 @@ fn present_siblings(saved_ref: &PyStr, now: &PyMap<String>) -> Vec<PyStr> {
 /// `untracked` (before the engine switches cards or rebases), the untracked files Git does not
 /// ignore count too, but for a nested repository's and those the operator had at start (R48'):
 /// they are kept in the leftovers commit and removed, so no later card's commit sweeps them in
-/// (I3). Whether anything was found.
+/// (I3). A `branch` that is a symbolic ref is neither read nor recorded through: it is refused
+/// first, with the command that makes it a branch again at the tip the run recorded for it,
+/// where there is one (S1-R99). Whether anything was found.
 pub(super) fn ensure_clean(
     run: &Run,
     branch: &PyStr,
@@ -532,11 +740,14 @@ pub(super) fn ensure_clean(
     if operations_only && op.is_none() {
         return Ok(false);
     }
-    let tip = head(&git, &branch_ref(branch)?)?;
+    let branch_os = branch_ref(branch)?;
+    let recorded = recorded_tip(&RunState::new(run, Log::read(&run.paths)?), branch);
+    refuse_symbolic_at(&git, &branch_os, recorded.as_deref())?;
+    let tip = head(&git, &branch_os)?;
     let v = detect_violation(&git, &tip, branch)?;
     let loose = if untracked {
-        let paths = untracked_files(&run.ws).map_err(Error::from)?;
-        untracked_to_take(&run.root, &run.ws, &paths, GIT_TIMEOUT)?
+        let paths = untracked_files(&run.git()?).map_err(Error::from)?;
+        untracked_to_take(&run.root, &git, &paths, GIT_TIMEOUT)?
     } else {
         Vec::new()
     };
@@ -579,7 +790,7 @@ pub(super) fn ensure_clean(
 pub(super) fn finish_leftovers(run: &Run, pending: &[&events::Violation]) -> Result<()> {
     let git = run.git()?;
     // Git names untracked paths from the checkout's top.
-    let top = checkout_top(&run.ws);
+    let top = checkout_top(&git, &run.ws);
     let id = run_id(run)?;
     for f in pending {
         let loose: Vec<PyStr> = given(&f.untracked)
@@ -592,6 +803,8 @@ pub(super) fn finish_leftovers(run: &Run, pending: &[&events::Violation]) -> Res
         let saved_ref = f.r#ref.clone().ok_or_else(|| key_error("ref"))?;
         let expected_head = given(&f.expected_head).cloned().unwrap_or_default();
         let expected_branch = given(&f.expected_branch).cloned().unwrap_or_default();
+        // Before HEAD is read, as in a check's restore (S1-R100).
+        refuse_symbolic_at(&git, &branch_ref(&expected_branch)?, Some(&expected_head))?;
         let mut saved = None;
         if operation(&git)?.is_some()
             || detect_violation(&git, &expected_head, &expected_branch)?.is_some()
@@ -648,22 +861,158 @@ mod tests {
                 "HEAD",
             ],
         );
+        let git = crate::git::fixture::git_at(&base).unwrap();
         assert_eq!(
-            base_state(&base),
+            base_state(&git, &base),
             Ok((Vec::new(), Some(sha.clone()), Vec::new()))
         );
         // A genuine one reached through a symlink reads too.
         let link = f.root().join("base link");
         std::os::unix::fs::symlink(&base, &link).unwrap();
-        assert_eq!(base_state(&link), Ok((Vec::new(), Some(sha), Vec::new())));
+        assert_eq!(
+            base_state(&git, &link),
+            Ok((Vec::new(), Some(sha), Vec::new()))
+        );
         std::fs::remove_file(base.join(".git")).unwrap();
         // The operator hides an edit of their own behind assume-unchanged.
         f.write(&repo, &[("README.md", "the operator's edit\n")]);
         f.git(&repo, &["update-index", "--assume-unchanged", "README.md"]);
         let before = f.checkout_state(&repo);
-        let e = base_state(&base).unwrap_err();
+        let e = base_state(&git, &base).unwrap_err();
         assert!(e.message.contains("is not a worktree top"), "{e}");
         assert_eq!(f.checkout_state(&repo), before);
+    }
+
+    // A `replace_refs` line is Git's `<old> <new> <ref>`, zeros for a side that names nothing,
+    // and reads back as written; a line that is not two object IDs and a ref under
+    // `refs/replace/` reads back as none, so it can never steer a put-back elsewhere.
+    #[test]
+    fn replace_ref_lines_read_back_only_as_written() {
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(64));
+        let name = PyStr::from(format!("refs/replace/{a}"));
+        let moves = [
+            (
+                None,
+                Some(b.clone()),
+                format!("{} {b} refs/replace/{a}", "0".repeat(40)),
+            ),
+            (
+                Some(a.clone()),
+                Some(b.clone()),
+                format!("{a} {b} refs/replace/{a}"),
+            ),
+            (
+                None,
+                Some(c.clone()),
+                format!("{} {c} refs/replace/{a}", "0".repeat(64)),
+            ),
+        ];
+        for (old, new, text) in moves {
+            let m = RefMove { old, new };
+            let line = replace_line(&name, &m);
+            assert_eq!(line.lossy(), text);
+            assert_eq!(parse_replace_line(&line), Some((name.clone(), m)));
+        }
+        for text in [
+            format!("{a} {b} refs/heads/main"),
+            format!("{a} {b} refs/replace/"),
+            format!("{a} {b}"),
+            format!("{a} refs/replace/{a}"),
+            format!("{} {b} refs/replace/{a}", a.to_uppercase()),
+            format!("{} {b} refs/replace/{a}", &a[..39]),
+            format!("{a}  {b} refs/replace/{a}"),
+        ] {
+            assert_eq!(
+                parse_replace_line(&PyStr::from(text.as_str())),
+                None,
+                "{text}"
+            );
+        }
+    }
+
+    // S1-R91: a replacement ref a worker made symbolic is listed by its target on the new side,
+    // `ref:<target>`, with zeros for an old side that names nothing (40 of them when no side is
+    // an object ID), and reads back as written. The old side is never symbolic, and `ref:`
+    // with no target is no line.
+    #[test]
+    fn a_symbolic_replacement_ref_line_names_its_target() {
+        let (a, b) = ("a".repeat(40), "b".repeat(64));
+        let name = PyStr::from(format!("refs/replace/{a}"));
+        let moves = [
+            (
+                None,
+                format!("{} ref:refs/heads/topic refs/replace/{a}", "0".repeat(40)),
+            ),
+            (
+                Some(b.clone()),
+                format!("{b} ref:refs/heads/topic refs/replace/{a}"),
+            ),
+        ];
+        for (old, text) in moves {
+            let m = RefMove {
+                old,
+                new: Some("ref:refs/heads/topic".to_string()),
+            };
+            let line = replace_line(&name, &m);
+            assert_eq!(line.lossy(), text);
+            assert_eq!(parse_replace_line(&line), Some((name.clone(), m)));
+        }
+        for text in [
+            format!("ref:refs/heads/topic {a} refs/replace/{a}"),
+            format!("{a} ref: refs/replace/{a}"),
+            format!("{a} ref:refs/heads/topic refs/heads/main"),
+        ] {
+            assert_eq!(
+                parse_replace_line(&PyStr::from(text.as_str())),
+                None,
+                "{text}"
+            );
+        }
+    }
+
+    // S1-R91: a ref a worker made symbolic goes back in two updates, the symbolic ref removed
+    // while it names the recorded target, then the ref made where none is. A retry after a crash
+    // between the two finds the ref gone and makes it; the target is never touched.
+    #[test]
+    fn a_ref_made_symbolic_is_put_back_in_two_steps_and_a_retry_finishes_it() {
+        let f = crate::git::fixture::Fixture::new();
+        let repo = f.make_repo("repo");
+        let base = f.git(&repo, &["rev-parse", "HEAD"]);
+        let other = f.commit(&repo, &[("other.txt", "other\n")], "other");
+        f.git(&repo, &["update-ref", "refs/heads/topic", &other]);
+        let git = crate::git::fixture::git_at(&repo).unwrap();
+        let name = PyStr::from("refs/leadhand/r/x");
+        let moved = PyMap(vec![(
+            name.clone(),
+            RefMove {
+                old: Some(base.clone()),
+                new: Some("ref:refs/heads/topic".to_string()),
+            },
+        )]);
+        let found = events::Violation::default();
+        let held = |f: &crate::git::fixture::Fixture| {
+            f.git(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname) %(symref)",
+                    "refs/leadhand/r/x",
+                ],
+            )
+        };
+        // Both steps.
+        f.git(
+            &repo,
+            &["symbolic-ref", "refs/leadhand/r/x", "refs/heads/topic"],
+        );
+        let now = PyMap(vec![(name.clone(), "ref:refs/heads/topic".to_string())]);
+        assert_eq!(put_back(&git, &moved, &now, &found), Ok(()));
+        assert_eq!(held(&f), format!("{base} "));
+        // The second alone: the symbolic ref was removed before a crash.
+        f.git(&repo, &["update-ref", "-d", "refs/leadhand/r/x"]);
+        assert_eq!(put_back(&git, &moved, &PyMap::default(), &found), Ok(()));
+        assert_eq!(held(&f), format!("{base} "));
+        assert_eq!(f.git(&repo, &["rev-parse", "refs/heads/topic"]), other);
     }
 
     #[test]

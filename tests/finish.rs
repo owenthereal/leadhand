@@ -8,8 +8,8 @@
 //! `gates: true` plays the run skill through the real end of run. A refusal is exit code 1
 //! with `error: ...` on stderr. A run is relaunched with `run`, which records `resumed`. A
 //! crash inside a Git call is injected by making that call fail (a held ref lock); a crash
-//! right after `git worktree add` is set up as the state it leaves (the
-//! `base_worktree_added` event and the worktree, without its marker).
+//! right after the evidence base worktree's `git worktree add` is the testing build's crash
+//! point `after_base_worktree_add`.
 //!
 //! Gate outcomes are judged from Git and the filesystem: the run branch's tip and tree, the
 //! refs under refs/leadhand/<run id>/, the evidence base worktree at
@@ -30,7 +30,7 @@
 mod common;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -41,9 +41,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use common::engine::{
-    CODEX_CARD, RUN, base_wt, codex_world, drive_to_run, drive_until_refused, files, gate_names,
-    gated, gated_with, last, marker, path_before, relaunch_env, run_id, seq, tampering,
-    to_last_step, with_status, with_verdict, write_script,
+    CODEX_CARD, RUN, assert_result_selection_refused, base_wt, codex_world, drive_to_run,
+    drive_until_refused, drive_until_result_refused, files, gate_names, gated, gated_with, last,
+    marker, path_before, relaunch_env, run_id, seq, tampering, to_last_step, with_status,
+    with_verdict, write_script,
 };
 use common::git::{self, commit, run_git, run_git_unchecked};
 use common::json::Json;
@@ -980,6 +981,153 @@ mod security {
             assert!(on_run_branch(&w, path), "{path}");
         }
     }
+
+    /// The `## Needs your attention` section of a report, up to `## Result`.
+    fn attention_of(report: &str) -> &str {
+        let from = report
+            .find("## Needs your attention")
+            .expect("an attention section");
+        let to = report.find("## Result").expect("a Result section");
+        &report[from..to]
+    }
+
+    #[test]
+    fn test_a_change_to_an_instruction_file_requires_the_security_gate_and_is_named() {
+        const SENTENCE: &str =
+            "These files, which agents or tools take instructions from, changed:";
+        let path = ".claude/settings.json";
+        let (w, ran) = security_ran(card(1), &[(path, "{}\n")]);
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert!(on_run_branch(&w, path));
+        assert_eq!(outcome(&w)["outcome"], "complete");
+        let item = format!("- {SENTENCE}\n  - {path}\n");
+        // The report written as the run ended, read from the run's copy.
+        let report = read_text(&w.paths().report);
+        assert!(attention_of(&report).contains(&item), "{report}");
+        // Written again once the copy is gone, read from the repository.
+        let copies = w.repo.join(".git").join("leadhand");
+        assert!(
+            !copies.join(run_id(&w)).exists(),
+            "the run's copy is still there"
+        );
+        w.cli(&os_args!["report", run_dir(&w)]).ok();
+        let again = read_text(&w.paths().report);
+        assert!(attention_of(&again).contains(&item), "{again}");
+        // `status` has the same item under attention.
+        let status = w
+            .cli(&os_args!["status", run_dir(&w), "--json"])
+            .ok()
+            .json();
+        let want = format!("{SENTENCE}\n  - {path}");
+        assert!(
+            status["attention"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str() == Some(want.as_str())),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn test_a_symlink_committed_at_dot_claude_requires_the_security_gate_and_is_named() {
+        const SENTENCE: &str =
+            "These files, which agents or tools take instructions from, changed:";
+        // The implementer rewrites README.md as it is (no change), then commits one inert
+        // symlink at `.claude`, to a plain folder name: the run's only change.
+        let mut step = tampering(|_, ws, _| {
+            std::os::unix::fs::symlink("tools", ws.join(".claude")).unwrap();
+            run_git(ws, &["add", "--", ".claude"]);
+            run_git(
+                ws,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "link",
+                ],
+            );
+        });
+        step.files = files(&[("README.md", "hello\n")]).files;
+        let mut w = gated(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [step]);
+        w.run();
+        let ran: Vec<&Json> = w
+            .run_started
+            .iter()
+            .filter(|a| a["kind"] == "security")
+            .collect();
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert_eq!(outcome(&w)["outcome"], "complete");
+        let base = &w.base;
+        let changed = run_git(
+            &w.repo,
+            &["diff", "--name-only", base, &format!("refs/heads/{RUN}")],
+        );
+        assert_eq!(changed, ".claude");
+        let mode = run_git(
+            &w.repo,
+            &["ls-tree", &format!("refs/heads/{RUN}"), ".claude"],
+        );
+        assert!(mode.starts_with("120000 blob "), "{mode}");
+        let report = read_text(&w.paths().report);
+        let item = format!("- {SENTENCE}\n  - .claude\n");
+        assert!(attention_of(&report).contains(&item), "{report}");
+    }
+
+    #[test]
+    fn test_a_gitlink_committed_at_dot_claude_requires_the_security_gate_and_is_named() {
+        const SENTENCE: &str =
+            "These files, which agents or tools take instructions from, changed:";
+        // The implementer rewrites README.md as it is (no change), then commits one inert
+        // gitlink at `.claude`: an index entry of mode 160000 naming the base commit, with no
+        // `.gitmodules` and nothing cloned. The run's only change.
+        let mut step = tampering(|_, ws, _| {
+            let base = run_git(ws, &["rev-parse", "HEAD"]);
+            let entry = format!("160000,{base},.claude");
+            run_git(ws, &["update-index", "--add", "--cacheinfo", &entry]);
+            run_git(
+                ws,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "gitlink",
+                ],
+            );
+        });
+        step.files = files(&[("README.md", "hello\n")]).files;
+        let mut w = gated(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [step]);
+        w.run();
+        let ran: Vec<&Json> = w
+            .run_started
+            .iter()
+            .filter(|a| a["kind"] == "security")
+            .collect();
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert_eq!(outcome(&w)["outcome"], "complete");
+        let base = &w.base;
+        let changed = run_git(
+            &w.repo,
+            &["diff", "--name-only", base, &format!("refs/heads/{RUN}")],
+        );
+        assert_eq!(changed, ".claude");
+        let mode = run_git(
+            &w.repo,
+            &["ls-tree", &format!("refs/heads/{RUN}"), ".claude"],
+        );
+        assert!(mode.starts_with("160000 commit "), "{mode}");
+        let report = read_text(&w.paths().report);
+        let item = format!("- {SENTENCE}\n  - .claude\n");
+        assert!(attention_of(&report).contains(&item), "{report}");
+    }
 }
 
 mod verification {
@@ -1779,20 +1927,26 @@ mod base_worktree_ownership {
         }};
     }
 
-    /// The state a crash right after the run's `git worktree add` leaves: the add recorded,
-    /// the worktree detached at the base, without the run's marker.
+    /// The state a crash right after the run's `git worktree add` leaves, made by the crash
+    /// point there (`after_base_worktree_add`) as `next` requests the evidence gate: the add
+    /// recorded, the creation record saved, the worktree detached at the base and locked with
+    /// the record's reason, without the run's marker.
     #[track_caller]
-    fn crash_window(w: &FakeSupervisor) -> PathBuf {
+    fn crash_window(w: &mut FakeSupervisor) -> PathBuf {
+        let a = drive_to_run(w, |a| a["gate"] == "final_review");
+        w.act(&a);
+        let r = next_crashing(w, "after_base_worktree_add");
+        assert_eq!(r.code, 97, "{r}");
         let path = base_wt(w);
-        append_event(
-            &run_dir(w),
-            "base_worktree_added",
-            [("path", Json::from(s(&path)))],
+        assert_eq!(w.events("base_worktree_added").len(), 1);
+        assert_empty!(w.events("base_worktree_ready"));
+        let creation = common::read_json(&run_dir(w).join("git-creation.json"));
+        let admin = PathBuf::from(run_git(&path, &["rev-parse", "--absolute-git-dir"]));
+        assert_eq!(
+            read_text(&admin.join("locked")).trim_end(),
+            text(&creation["reason"])
         );
-        run_git(
-            &w.repo,
-            &["worktree", "add", "--quiet", "--detach", s(&path), &w.base],
-        );
+        assert_eq!(run_git(&path, &["rev-parse", "HEAD"]), w.base);
         assert!(!marker(&path).exists());
         path
     }
@@ -1828,14 +1982,20 @@ mod base_worktree_ownership {
     #[test]
     fn test_a_foreign_worktree_replacing_the_runs_base_worktree_is_refused() {
         // While the first evidence worker runs, the run's base worktree is removed and an
-        // unrelated one added at its path; the worker ends without a report, so the evidence
-        // gate is requested again.
-        let replace = |world: &FakeSupervisor, _ws: &Path, _a: &Json| {
+        // unrelated one added at its path; the worker ends without a report. Recording its
+        // result is refused by the Git selection check, so the evidence gate is not requested
+        // again.
+        let held: Rc<RefCell<Option<fs::File>>> = Rc::new(RefCell::new(None));
+        let holder = Rc::clone(&held);
+        let replace = move |world: &FakeSupervisor, _ws: &Path, _a: &Json| {
             let path = base_wt(world);
             assert_eq!(
                 read_text(&marker(&path)).trim(),
                 text(&world.meta()["run_id"])
             );
+            // An open handle keeps the removed folder's inode number in use, so the foreign
+            // worktree gets another one, on ext4 as on APFS.
+            *holder.borrow_mut() = Some(fs::File::open(&path).unwrap());
             run_git(&world.repo, &["worktree", "remove", "--force", s(&path)]);
             foreign_worktree(world, &path);
         };
@@ -1850,16 +2010,20 @@ mod base_worktree_ownership {
             }],
         );
         let path = base_wt(&w);
-        assert_refused!(drive_until_refused(&mut w), path);
+        let r = drive_until_result_refused(&mut w);
+        assert_result_selection_refused(&w, &r, "run-evidence-1");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(r.stderr_text().contains(&*name), "{r}");
         assert_eq!(run_ids_with(&w, "evidence"), ["run-evidence-1"]);
         assert_untouched!(path);
+        drop(held);
     }
 
     #[test]
     fn test_a_base_worktree_left_by_a_crash_is_refused_once_it_holds_work() {
         let mut w = gated(&[card(1)]);
         w.start();
-        let path = crash_window(&w);
+        let path = crash_window(&mut w);
         git::write(
             &path,
             &[("valuable.txt", "written there while the run was down\n")],
@@ -1880,7 +2044,7 @@ mod base_worktree_ownership {
         for flag in ["--assume-unchanged", "--skip-worktree"] {
             let mut w = gated(&[card(1)]);
             w.start();
-            let path = crash_window(&w);
+            let path = crash_window(&mut w);
             git::write(&path, &[("README.md", "an edit someone hid from status\n")]);
             run_git(&path, &["update-index", flag, "README.md"]);
             assert_eq!(
@@ -1911,7 +2075,7 @@ mod base_worktree_ownership {
     fn test_a_base_worktree_added_before_a_crash_is_still_the_runs() {
         let mut w = gated(&[card(1)]);
         w.start();
-        let path = crash_window(&w);
+        let path = crash_window(&mut w);
         assert_eq!(finish_run(&mut w)["outcome"], "complete");
         assert_eq!(run_git(&path, &["rev-parse", "HEAD"]), w.base);
         assert_eq!(read_text(&marker(&path)).trim(), run_id(&w));
@@ -1924,6 +2088,51 @@ mod base_worktree_ownership {
             field(&passed, "gate"),
             jv(r#"["final_review", "evidence", "verify"]"#)
         );
+    }
+
+    #[test]
+    fn test_a_crash_window_worktree_without_a_creation_record_is_refused_untouched() {
+        // S1-R62: the add recorded and a clean checkout detached at the base, but made by a
+        // plain `git worktree add`, so no creation record was saved for it: never the run's.
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let path = base_wt(&w);
+        append_event(
+            &run_dir(&w),
+            "base_worktree_added",
+            [("path", Json::from(s(&path)))],
+        );
+        run_git(
+            &w.repo,
+            &["worktree", "add", "--quiet", "--detach", s(&path), &w.base],
+        );
+        let admin = PathBuf::from(run_git(&path, &["rev-parse", "--absolute-git-dir"]));
+        let files = |dir: &Path| -> BTreeMap<PathBuf, Vec<u8>> {
+            walk(dir)
+                .into_iter()
+                .filter(|p| p.is_file())
+                .map(|p| {
+                    let bytes = fs::read(&p).unwrap();
+                    (p, bytes)
+                })
+                .collect()
+        };
+        let before = (files(&path), files(&admin));
+        let r = drive_until_refused(&mut w);
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(
+            r.stderr_text(),
+            format!(
+                "error: {} is a worktree this run did not add; it is never reset for the \
+                 evidence gate; no attributable saved creation record exists. Move it aside \
+                 (git worktree move or remove), then run next again\n",
+                path.display()
+            ),
+            "{r}"
+        );
+        assert_eq!((files(&path), files(&admin)), before);
+        assert!(!marker(&path).exists());
+        assert_empty!(w.events("base_worktree_ready"));
     }
 
     #[test]
@@ -2505,5 +2714,234 @@ mod runner_finalize {
             run_git(&w.repo, &["show", &format!("{branch}:src/card1/{did}.txt")]),
             did
         );
+    }
+}
+
+/// leadhand's own copy of the run's commits (`<repo>/.git/leadhand/<run id>`), made by
+/// `start`: the wrap-up removes it after `report_written` once the run has ended complete,
+/// failed or cancelled; a blocked run keeps it, and resumes with it.
+mod copy_lifetime {
+    use super::*;
+
+    /// The run's copy.
+    #[track_caller]
+    fn copy_of(w: &FakeSupervisor) -> PathBuf {
+        w.repo.join(".git").join("leadhand").join(run_id(w))
+    }
+
+    /// Whether the bare repository `copy` holds the commit `sha`.
+    #[track_caller]
+    fn holds_commit(copy: &Path, sha: &str) -> bool {
+        let dir = format!("--git-dir={}", copy.display());
+        copy.is_dir()
+            && git::git_ok(
+                copy,
+                &[&dir, "cat-file", "-e", &format!("{sha}^{{commit}}")],
+            )
+    }
+
+    /// The copy is gone after the report, and nothing else is left in leadhand's folder.
+    #[track_caller]
+    fn assert_removed_after_the_report(w: &FakeSupervisor, copy: &Path) {
+        assert_eq!(w.events("report_written").len(), 1);
+        assert!(!copy.exists(), "{} is still there", copy.display());
+        let left: Vec<PathBuf> = fs::read_dir(copy.parent().unwrap())
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert_eq!(left, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn test_a_complete_run_removes_its_copy() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        assert_eq!(finish_run(&mut w)["outcome"], "complete");
+        assert_removed_after_the_report(&w, &copy);
+        // A later `next` gives the same `done`, with nothing to say about the copy.
+        let again = w.cli(&os_args!["next", run_dir(&w)]).ok();
+        assert_eq!(again.json()["action"], "done", "{again}");
+        assert_eq!(again.stderr_text(), "", "{again}");
+    }
+
+    #[test]
+    fn test_a_failed_run_removes_its_copy() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        let fail = || Step {
+            result: Some("fail".into()),
+            ..Step::default()
+        };
+        w.script(None, "verify", [fail(), fail(), fail()]);
+        assert_eq!(finish_run(&mut w)["outcome"], "failed");
+        assert_removed_after_the_report(&w, &copy);
+    }
+
+    #[test]
+    fn test_a_cancelled_run_removes_its_copy() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome", "qualifier"]),
+            jv(r#"["done", "incomplete", "cancelled"]"#),
+            "{done}"
+        );
+        assert_removed_after_the_report(&w, &copy);
+    }
+
+    #[test]
+    fn test_a_blocked_run_keeps_its_copy_until_it_ends_otherwise() {
+        let mut w = gated_with(&[card(1)], "[run]\nevidence = \"block\"\n");
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        let gap = || Step {
+            result: Some("fail".into()),
+            ..Step::default()
+        };
+        w.script(None, "evidence", [gap(), gap(), gap()]);
+        assert_eq!(finish_run(&mut w)["outcome"], "blocked");
+        assert_eq!(w.events("report_written").len(), 1);
+        assert!(holds_commit(&copy, &w.base));
+        relaunch(&w);
+        w.script(
+            None,
+            "evidence",
+            [Step {
+                result: Some("pass".into()),
+                ..Step::default()
+            }],
+        );
+        assert_eq!(finish_run(&mut w)["outcome"], "complete");
+        assert_eq!(w.events("report_written").len(), 2);
+        assert!(!copy.exists(), "{} is still there", copy.display());
+    }
+
+    /// A run whose copy was deleted ends failed, with the missing copy as its one reason: every
+    /// step reads the copy and none falls back to the shared store. Its report is written once,
+    /// and a later `next` gives `done` with nothing on stderr.
+    #[test]
+    fn test_a_run_without_its_copy_ends_failed_with_the_missing_copy_as_its_reason() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        let named = fs::canonicalize(&copy).unwrap();
+        fs::remove_dir_all(&copy).unwrap();
+        let done = finish_run(&mut w);
+        assert_eq!(done["outcome"], "failed", "{done}");
+        assert_eq!(strs(&done["reasons"]), [missing(&named)], "{done}");
+        assert_eq!(w.events("report_written").len(), 1);
+        assert!(!copy.exists());
+        let again = w.cli(&os_args!["next", run_dir(&w)]).ok();
+        assert_eq!(again.json()["action"], "done", "{again}");
+        assert_eq!(again.stderr_text(), "", "{again}");
+    }
+
+    /// The reason a run without its copy fails with: the copy's path named, as `start`
+    /// recorded the repository (`named`: the copy's real path, read before it was deleted).
+    fn missing(named: &Path) -> String {
+        format!(
+            "leadhand's copy of this run's commits is missing: {}",
+            named.display()
+        )
+    }
+
+    /// `next` and `act` until `next` prints `done` or fails: the actions, and the last `next`.
+    #[track_caller]
+    fn drive(w: &mut FakeSupervisor) -> (Vec<Json>, Out) {
+        let mut actions = Vec::new();
+        for _ in 0..80 {
+            let out = w.cli(&os_args!["next", run_dir(w)]);
+            if out.code != 0 {
+                return (actions, out);
+            }
+            let a = out.json();
+            actions.push(a.clone());
+            if a["action"] == "done" {
+                return (actions, out);
+            }
+            w.act(&a);
+        }
+        panic!("the run did not finish in 80 actions");
+    }
+
+    /// The run's `done`, and those of the commands after it: each exits 0 with nothing on
+    /// stderr, and the run stays failed with its one reason.
+    #[track_caller]
+    fn assert_failed_for_good(w: &FakeSupervisor, last: &Out, reason: &str) {
+        assert_eq!(last.code, 0, "{last}");
+        assert_eq!(last.stderr_text(), "", "{last}");
+        let done = last.json();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome", "qualifier"]),
+            jv(r#"["done", "failed", ""]"#),
+            "{done}"
+        );
+        assert_eq!(strs(&done["reasons"]), [reason], "{done}");
+        let ended = w.events("outcome");
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0]["next_step"], "none", "{ended:?}");
+        assert_eq!(w.events("report_written").len(), 1);
+        let again = w.cli(&os_args!["next", run_dir(w)]);
+        assert_eq!(again.code, 0, "{again}");
+        assert_eq!(again.stderr_text(), "", "{again}");
+        assert_json_eq!(
+            pick(&again.json(), &["action", "outcome", "reasons"]),
+            pick(&done, &["action", "outcome", "reasons"]),
+            "{again}"
+        );
+        let status = w.cli(&os_args!["status", run_dir(w)]);
+        assert_eq!(status.code, 0, "{status}");
+        assert_eq!(w.events("report_written").len(), 1);
+    }
+
+    /// A run whose copy is deleted after `start` fails at the first step that needs it, with
+    /// that one reason and no next step; the wrap-up follows, with nothing said about the
+    /// copy it can't remove (S1-R74).
+    #[test]
+    fn test_a_run_whose_copy_is_deleted_fails_at_the_first_step_that_needs_it() {
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        let named = fs::canonicalize(&copy).unwrap();
+        fs::remove_dir_all(&copy).unwrap();
+        let (actions, last) = drive(&mut w);
+        assert_failed_for_good(&w, &last, &missing(&named));
+        // The implementer's result is the first step that reads a commit: nothing after it is
+        // dispatched, and nothing is accepted.
+        let kinds: Vec<&str> = actions
+            .iter()
+            .filter(|a| a["action"] == "dispatch")
+            .map(|a| text(&a["kind"]))
+            .collect();
+        assert_eq!(kinds, ["implement"], "{actions:?}");
+        assert_eq!(w.events("accepted").len(), 0);
+        assert!(!copy.exists());
+    }
+
+    /// A `cancel` on a run without its copy ends the run too: the outcome can't take the run
+    /// branch's tip into the copy, so the run fails with the missing copy as its one reason.
+    #[test]
+    fn test_a_cancel_on_a_run_without_its_copy_ends_the_run() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let copy = copy_of(&w);
+        assert!(holds_commit(&copy, &w.base));
+        let named = fs::canonicalize(&copy).unwrap();
+        fs::remove_dir_all(&copy).unwrap();
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        let (actions, last) = drive(&mut w);
+        assert_failed_for_good(&w, &last, &missing(&named));
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(!copy.exists());
     }
 }

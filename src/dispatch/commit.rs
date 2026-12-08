@@ -11,6 +11,7 @@
 //! through the Git runner; the commit is unsigned and runs no hook.
 
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
@@ -25,7 +26,7 @@ use super::{DispatchRequest, UNTRACKED, field, read_json_object};
 use crate::briefs::{SCRATCH, scratch_dir};
 use crate::error::{Error, Result};
 use crate::git::{
-    Git, stage_work, status_entries, top_and_prefix, unhide_index_entries, workspace,
+    Git, Tree, stage_work, status_entries, top_and_prefix, unhide_index_entries, workspace,
 };
 use crate::pytext::{pure_path, py_isspace, py_splitlines, py_strip, real_path};
 use crate::safedir::SafeDir;
@@ -110,7 +111,7 @@ fn commit_work_with(
     }
     let mut changes = false;
     let calls = Calls {
-        ws: &req.cwd,
+        tree: Tree::load(&req.run_dir, &req.cwd),
         deadline,
         git,
     };
@@ -155,7 +156,9 @@ fn not_the_runs_worktree(req: &DispatchRequest) -> Option<PyStr> {
         .unwrap_or_default();
     let mut why = PyStr::from("refused: ");
     match workspace::meta_path(&meta, "repo") {
-        Some(repo) => why.push(&workspace::not_a_run_worktree(&repo, &req.cwd)?.problem),
+        Some(repo) => {
+            why.push(&workspace::recorded_worktree_problem(&meta, &repo, &req.cwd)?.problem)
+        }
         None => why.push_str("run.json names no repository"),
     }
     Some(why)
@@ -163,7 +166,7 @@ fn not_the_runs_worktree(req: &DispatchRequest) -> Option<PyStr> {
 
 /// The commit's own Git calls, bounded by the cancel's deadline.
 struct Calls<'a> {
-    ws: &'a Path,
+    tree: Result<Tree>,
     deadline: Option<Instant>,
     git: RunGit<'a>,
 }
@@ -183,7 +186,7 @@ impl Calls<'_> {
 
     /// Git in the workspace, with the next call's deadline.
     fn at(&self) -> Result<Git> {
-        Ok(Git::at(self.ws)?.with_deadline(self.bound()?))
+        Ok(Git::in_tree(self.tree.as_ref().map_err(Clone::clone)?)?.with_deadline(self.bound()?))
     }
 
     /// `run(*args, ok=...)`: a Git call; with `ok`, a non-zero exit is an error naming it.
@@ -246,27 +249,56 @@ fn paths_field(map: &PyMap<Box<RawValue>>, file: &Path) -> Result<Option<Vec<PyS
     }
 }
 
+/// An already-refused workspace is inspected without refreshing or unhiding its index.
+/// A hidden entry leaves its contents unknown, so it conservatively counts as changes.
+fn skipped_without_mutation(
+    req: &DispatchRequest,
+    calls: &Calls<'_>,
+    snap: &Option<Option<Vec<PyStr>>>,
+    why: impl Into<PyStr>,
+) -> Result<CommitOutcome> {
+    let out = calls.run(
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
+        true,
+    )?;
+    let (mut tracked, mut loose) = (false, Vec::new());
+    for entry in crate::git::split_nul(&out.stdout) {
+        match entry.strip_prefix(b"?? ") {
+            Some(path) => loose.push(PyStr::from_os(OsStr::from_bytes(path))),
+            None => tracked = true,
+        }
+    }
+    let earlier = snap.clone().flatten().unwrap_or_default();
+    let new = match snap {
+        None | Some(Some(_)) => {
+            untracked_to_take(&req.run_dir, &calls.at()?, &loose, calls.bound()?)?
+                .iter()
+                .any(|p| !earlier.contains(p))
+        }
+        Some(None) => false,
+    };
+    let hidden = crate::git::preserve::hidden_index_entries(&calls.at()?)?;
+    Ok(skipped(tracked || new || !hidden.is_empty(), why))
+}
+
 fn commit_steps(
     wd: &Path,
     req: &DispatchRequest,
     calls: &Calls<'_>,
     changes: &mut bool,
 ) -> Result<CommitOutcome> {
-    let ws = calls.ws;
     // Tracked changes, and the untracked files that were not there when Codex launched.
     let snap = untracked_record(wd)?;
-    let earlier: Vec<PyStr> = snap.clone().flatten().unwrap_or_default();
-    // An edit the worker hid behind assume-unchanged or skip-worktree is its work too.
-    unhide_index_entries(&calls.at()?)?;
-    let (tracked, loose) = status_entries(&calls.at()?)?;
-    let new: Vec<PyStr> = match &snap {
-        None | Some(Some(_)) => untracked_to_take(&req.run_dir, ws, &loose, calls.bound()?)?
-            .into_iter()
-            .filter(|p| !earlier.contains(p))
-            .collect(),
-        Some(None) => Vec::new(),
-    };
-    *changes = tracked || !new.is_empty();
+    // Establish branch and operation state before any index flags can be cleared. If a
+    // validation fails, the edits are unknown and must not pass for committed work.
+    *changes = true;
     let branch = req.branch.clone().unwrap_or_default();
     let r = calls.run(&["symbolic-ref", "--quiet", "--short", "HEAD"], false)?;
     let current = r.status.success().then(|| PyStr::from(stripped(&r.stdout)));
@@ -278,7 +310,9 @@ fn commit_steps(
         }
         why.push_str(", not ");
         why.push(&branch);
-        return Ok(skipped(*changes, why));
+        let out = skipped_without_mutation(req, calls, &snap, why)?;
+        *changes = out.changes;
+        return Ok(out);
     }
     for name in GIT_OPERATIONS {
         let out = calls.run(
@@ -291,13 +325,37 @@ fn commit_steps(
                 "git rev-parse --git-path {name} gave no path"
             )));
         }
-        if Path::new(&at).exists() {
-            return Ok(skipped(
-                *changes,
+        let registered = calls
+            .tree
+            .as_ref()
+            .map_err(Clone::clone)?
+            .git_dir
+            .join(name);
+        if crate::git::cards::operation_marker_present(&registered, Path::new(&at))? {
+            let out = skipped_without_mutation(
+                req,
+                calls,
+                &snap,
                 format!("a Git operation is in progress ({name})"),
-            ));
+            )?;
+            *changes = out.changes;
+            return Ok(out);
         }
     }
+    let earlier: Vec<PyStr> = snap.clone().flatten().unwrap_or_default();
+    // An edit the worker hid behind assume-unchanged or skip-worktree is its work too.
+    unhide_index_entries(&calls.at()?)?;
+    let (tracked, loose) = status_entries(&calls.at()?)?;
+    let new: Vec<PyStr> = match &snap {
+        None | Some(Some(_)) => {
+            untracked_to_take(&req.run_dir, &calls.at()?, &loose, calls.bound()?)?
+                .into_iter()
+                .filter(|p| !earlier.contains(p))
+                .collect()
+        }
+        Some(None) => Vec::new(),
+    };
+    *changes = tracked || !new.is_empty();
     let head_now = stripped(&calls.run(&["rev-parse", "--verify", "HEAD"], false)?.stdout);
     let intent = read_json_object(&wd.join(COMMIT_INTENT))?;
     if let Some(intent) = &intent {
@@ -327,7 +385,7 @@ fn commit_steps(
         };
         write_json_atomic(&wd.join(COMMIT_INTENT), &record)?;
     }
-    let (staged, gitlinks) = stage_work(ws, &new, calls.deadline)?;
+    let (staged, gitlinks) = stage_work(&calls.at()?, &new, calls.deadline)?;
     let gitlinks_skipped = (!gitlinks.is_empty()).then(|| gitlinks.clone());
     if !staged {
         let why = if gitlinks.is_empty() {
@@ -385,13 +443,13 @@ fn commit_steps(
 /// its checkout. An error when the checkout's top cannot be found (`timeout` bounds the call).
 pub fn untracked_to_take(
     run_dir: &Path,
-    ws: &Path,
+    git: &Git,
     paths: &[PyStr],
     timeout: Duration,
 ) -> Result<Vec<PyStr>> {
     let at_start = read_json_object(&run_dir.join(UNTRACKED_AT_START))?.unwrap_or_default();
     let start = paths_field(&at_start, &run_dir.join(UNTRACKED_AT_START))?.unwrap_or_default();
-    let (root, prefix) = top_and_prefix(&Git::at(ws)?.with_deadline(timeout))?;
+    let (root, prefix) = top_and_prefix(&git.with_deadline(timeout))?;
     let top = real_path(&root);
     let mut fenced: Vec<PyStr> = Vec::new();
     // <docs_dir>/runs/<run>
@@ -578,6 +636,7 @@ mod tests {
                 ws = ws.to_str().unwrap()
             );
             fs::write(run_dir.join("run.json"), meta).unwrap();
+            crate::git::fixture::record_tree(&run_dir, &ws).unwrap();
             World {
                 f,
                 repo,
@@ -631,7 +690,17 @@ mod tests {
         let w = World::new();
         let outside = w.f.root().join("not a checkout");
         fs::create_dir(&outside).unwrap();
-        let got = untracked_to_take(&w.run_dir, &outside, &["new.py".into()], COMMIT_TIMEOUT);
+        let got = untracked_to_take(
+            &w.run_dir,
+            &Git::in_tree(&Tree {
+                work: outside.clone(),
+                git_dir: outside.clone(),
+                common: outside,
+            })
+            .unwrap(),
+            &["new.py".into()],
+            COMMIT_TIMEOUT,
+        );
         assert!(got.is_err(), "{got:?}");
     }
 
@@ -704,6 +773,172 @@ mod tests {
             Some("no time left before the cancel deadline".into())
         );
         assert_eq!(w.head(), w.base);
+    }
+
+    #[test]
+    fn branch_and_operation_refusals_preserve_hidden_index_entries() {
+        for wrong_branch in [false, true] {
+            for edited in [false, true] {
+                let w = World::new();
+                let req = w.request();
+                if wrong_branch {
+                    w.f.git(&w.ws, &["switch", "-q", "-c", "other"]);
+                } else {
+                    let git_dir = w.f.git(&w.ws, &["rev-parse", "--absolute-git-dir"]);
+                    fs::write(
+                        Path::new(&git_dir).join("MERGE_HEAD"),
+                        format!("{}\n", w.base),
+                    )
+                    .unwrap();
+                }
+                w.f.git(&w.ws, &["update-index", "--assume-unchanged", "README.md"]);
+                if edited {
+                    w.f.write(&w.ws, &[("README.md", "hidden worker edit\n")]);
+                }
+                let flags = w.f.git(&w.ws, &["ls-files", "-v"]);
+                let index_path = PathBuf::from(w.f.git(
+                    &w.ws,
+                    &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+                ));
+                let index = fs::read(&index_path).unwrap();
+                let out = commit_work(&w.wd(), &req, None);
+                assert!(out.committed.is_none(), "{out:?}");
+                assert!(out.commit_error.is_none(), "{out:?}");
+                assert!(out.commit_skipped.is_some(), "{out:?}");
+                assert_eq!(w.f.git(&w.ws, &["ls-files", "-v"]), flags);
+                assert_eq!(fs::read(&index_path).unwrap(), index);
+                assert!(
+                    out.changes,
+                    "a hidden entry leaves the edit unknown: {out:?}"
+                );
+                assert_eq!(w.head(), w.base);
+                assert!(!w.wd().join(COMMIT_INTENT).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_dangling_operation_marker_preserves_the_index_and_refuses_commit() {
+        let w = World::new();
+        let req = w.request();
+        let git_dir = w.f.git(&w.ws, &["rev-parse", "--absolute-git-dir"]);
+        let marker = Path::new(&git_dir).join("MERGE_HEAD");
+        std::os::unix::fs::symlink("missing-operation-state", &marker).unwrap();
+        w.f.git(&w.ws, &["update-index", "--assume-unchanged", "README.md"]);
+        w.f.write(&w.ws, &[("README.md", "hidden worker edit\n")]);
+        let flags = w.f.git(&w.ws, &["ls-files", "-v"]);
+        let index_path = Path::new(&git_dir).join("index");
+        let index = fs::read(&index_path).unwrap();
+
+        let out = commit_work(&w.wd(), &req, None);
+
+        assert_eq!(fs::read(&index_path).unwrap(), index);
+        assert_eq!(w.f.git(&w.ws, &["ls-files", "-v"]), flags);
+        assert_eq!(out.committed, None, "{out:?}");
+        assert_eq!(out.commit_error, None, "{out:?}");
+        assert_eq!(
+            out.commit_skipped,
+            Some("a Git operation is in progress (MERGE_HEAD)".into())
+        );
+        assert!(out.changes);
+        assert_eq!(w.head(), w.base);
+        assert!(!w.wd().join(COMMIT_INTENT).exists());
+        assert!(
+            fs::symlink_metadata(marker)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn an_operation_metadata_error_preserves_the_index_and_refuses_commit() {
+        let w = World::new();
+        let req = w.request();
+        w.f.git(&w.ws, &["update-index", "--assume-unchanged", "README.md"]);
+        w.f.write(&w.ws, &[("README.md", "hidden worker edit\n")]);
+        let invalid_path = w.ws.join("README.md/MERGE_HEAD");
+        let git_dir = w.f.git(&w.ws, &["rev-parse", "--absolute-git-dir"]);
+        let index_path = Path::new(&git_dir).join("index");
+        let index = fs::read(&index_path).unwrap();
+        let invalid_marker = |git: &Git, args: &[&OsStr]| -> Result<Option<Output>> {
+            if args.contains(&OsStr::new("--git-path")) {
+                let mut stdout = invalid_path.as_os_str().as_bytes().to_vec();
+                stdout.push(b'\n');
+                return Ok(Some(Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout,
+                    stderr: Vec::new(),
+                }));
+            }
+            git.output_or_timeout(args)
+        };
+
+        let out = commit_work_with(&w.wd(), &req, None, &invalid_marker);
+
+        assert_eq!(fs::read(&index_path).unwrap(), index);
+        assert_eq!(out.committed, None, "{out:?}");
+        assert!(
+            out.commit_error
+                .as_ref()
+                .is_some_and(|e| e.contains("Not a directory")),
+            "{out:?}"
+        );
+        assert_eq!(out.commit_skipped, None);
+        assert!(out.changes);
+        assert_eq!(w.head(), w.base);
+        assert!(!w.wd().join(COMMIT_INTENT).exists());
+    }
+
+    #[test]
+    fn clean_branch_and_operation_refusals_report_no_changes() {
+        for wrong_branch in [false, true] {
+            let w = World::new();
+            let req = w.request();
+            if wrong_branch {
+                w.f.git(&w.ws, &["switch", "-q", "-c", "other"]);
+            } else {
+                let git_dir = w.f.git(&w.ws, &["rev-parse", "--absolute-git-dir"]);
+                fs::write(
+                    Path::new(&git_dir).join("MERGE_HEAD"),
+                    format!("{}\n", w.base),
+                )
+                .unwrap();
+            }
+            let out = commit_work(&w.wd(), &req, None);
+            assert_eq!(
+                (out.committed, out.changes, out.commit_error),
+                (None, false, None)
+            );
+            assert!(out.commit_skipped.is_some());
+            assert_eq!(w.head(), w.base);
+            assert!(!w.wd().join(COMMIT_INTENT).exists());
+        }
+    }
+
+    #[test]
+    fn valid_branch_still_commits_hidden_edits_and_keeps_no_change_semantics() {
+        for edited in [false, true] {
+            let w = World::new();
+            let req = w.request();
+            w.f.git(&w.ws, &["update-index", "--assume-unchanged", "README.md"]);
+            if edited {
+                w.f.write(&w.ws, &[("README.md", "hidden worker edit\n")]);
+            }
+            let out = commit_work(&w.wd(), &req, None);
+            assert_eq!(out.commit_error, None, "{out:?}");
+            assert_eq!(out.changes, edited, "{out:?}");
+            assert_eq!(out.committed.is_some(), edited, "{out:?}");
+            assert!(
+                w.f.git(&w.ws, &["ls-files", "-v"])
+                    .starts_with("H README.md")
+            );
+            if edited {
+                assert_eq!(commit_work(&w.wd(), &req, None).committed, out.committed);
+            } else {
+                assert_eq!(out.commit_skipped, Some("no changes".into()));
+            }
+        }
     }
 
     #[test]
@@ -869,7 +1104,13 @@ mod tests {
         .map(PyStr::from)
         .to_vec();
         assert_eq!(
-            untracked_to_take(&run_dir, &sub, &paths, COMMIT_TIMEOUT).unwrap(),
+            untracked_to_take(
+                &run_dir,
+                &crate::git::fixture::git_at(&sub).unwrap(),
+                &paths,
+                COMMIT_TIMEOUT
+            )
+            .unwrap(),
             vec![PyStr::from("src/new.py")]
         );
         let paths: Vec<PyStr> = [
@@ -881,11 +1122,23 @@ mod tests {
         .map(PyStr::from)
         .to_vec();
         assert_eq!(
-            untracked_to_take(&w.run_dir, &sub, &paths, COMMIT_TIMEOUT).unwrap(),
+            untracked_to_take(
+                &w.run_dir,
+                &crate::git::fixture::git_at(&sub).unwrap(),
+                &paths,
+                COMMIT_TIMEOUT
+            )
+            .unwrap(),
             vec![PyStr::from("src/new.py"), PyStr::from("src/pkg/deep.py")]
         );
         assert_eq!(
-            untracked_to_take(&w.run_dir, &w.ws, &paths, COMMIT_TIMEOUT).unwrap(),
+            untracked_to_take(
+                &w.run_dir,
+                &crate::git::fixture::git_at(&w.ws).unwrap(),
+                &paths,
+                COMMIT_TIMEOUT
+            )
+            .unwrap(),
             paths
         );
     }

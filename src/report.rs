@@ -134,22 +134,12 @@ fn branch_line(snap: &Snapshot) -> Option<PyStr> {
     let path = |p: &Option<PyStr>| p.as_ref().map(|p| PathBuf::from(p.to_os_lossy()));
     let ws = path(&meta.workspace.clone().flatten()).unwrap_or_default();
     let status = match path(&meta.repo) {
-        Some(repo) => release::branch_status(&repo, &ws, &branch),
+        Some(repo) => crate::git::Tree::load(&snap.root, &repo)
+            .and_then(|tree| crate::git::Git::in_tree(&tree))
+            .and_then(|git| release::branch_status(&git, &ws, &branch)),
         None => Err(Error::msg("run.json names no repository")),
     };
     release::report_line(&branch, &ws, &status)
-}
-
-/// The run branch tip as recorded: the last accepted commit, else the base.
-fn run_head(snap: &Snapshot) -> String {
-    snap.events
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            Event::Accepted(a) => a.sha.clone().filter(|s| !s.is_empty()),
-            _ => None,
-        })
-        .unwrap_or_else(|| snap.meta.base_sha.clone().unwrap_or_default())
 }
 
 /// The last result of each gate and the commit it examined; stale if that is not the run head.
@@ -164,7 +154,7 @@ fn evidence(snap: &Snapshot) -> Vec<PyStr> {
             }
         }
     }
-    let head = run_head(snap);
+    let head = status::run_head(snap);
     last.into_iter()
         .map(|(gate, g)| {
             let verdict = if g.passed == Some(true) {

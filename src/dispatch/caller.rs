@@ -22,8 +22,8 @@
 //! Paths compare as the Python compares them: `os.path.realpath` strings, byte for byte.
 //! Every refusal is the Python's text, `refused: …`.
 
-use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::value::RawValue;
@@ -32,9 +32,10 @@ use crate::briefs::SCRATCH;
 use crate::cli::Caller;
 use crate::error::{Error, Result};
 use crate::git::Git;
-use crate::git::workspace::{base_worktree_path, resolves_in_place};
+use crate::paths::{base_worktree_path, resolves_in_place};
+pub(crate) use crate::paths::{py_join, py_name, py_parent, py_str_of, relpath};
 use crate::procs::{self, Presence};
-use crate::pytext::{abspath, pure_path, py_float, py_repr, py_splitlines_bytes, real_path};
+use crate::pytext::{abspath, pure_path, py_repr, py_splitlines_bytes, real_path};
 use crate::wire::{PyMap, PyStr};
 
 use super::{DispatchRequest, REQUEST, read_json_object, read_request};
@@ -102,45 +103,6 @@ fn inside(path: &Path, root: &Path, strict: bool) -> bool {
         path.starts_with(b"/")
     } else {
         path.len() > root.len() && path.starts_with(root) && path[root.len()] == b'/'
-    }
-}
-
-/// `Path(p).name`, of the `pathlib` spelling.
-pub(crate) fn py_name(p: &Path) -> OsString {
-    let pure = pure_path(p.as_os_str()).into_os_string().into_vec();
-    let name = match pure.iter().rposition(|b| *b == b'/') {
-        Some(at) => &pure[at + 1..],
-        None if pure == b"." => b"",
-        None => &pure[..],
-    };
-    OsString::from_vec(name.to_vec())
-}
-
-/// `Path(p).parent`, of the `pathlib` spelling.
-pub(crate) fn py_parent(p: &Path) -> PathBuf {
-    let pure = pure_path(p.as_os_str()).into_os_string().into_vec();
-    let parent = match pure.iter().rposition(|b| *b == b'/') {
-        // `/x` and `//x` keep their root; `/` and `//` are their own parent.
-        Some(at) if pure[..at].iter().all(|b| *b == b'/') => {
-            if pure[at + 1..].is_empty() {
-                pure.clone()
-            } else {
-                pure[..=at].to_vec()
-            }
-        }
-        Some(at) => pure[..at].to_vec(),
-        None => b".".to_vec(),
-    };
-    PathBuf::from(OsString::from_vec(parent))
-}
-
-/// `Path(base) / name` for a relative `name`, as `pathlib` spells it (`.` drops away).
-pub(crate) fn py_join(base: &Path, name: &str) -> PathBuf {
-    let base = pure_path(base.as_os_str());
-    if base == Path::new(".") {
-        PathBuf::from(name)
-    } else {
-        base.join(name)
     }
 }
 
@@ -288,21 +250,6 @@ fn check_holder(real: &Path, shown_run: &Path, run_id: &PyStr) -> Result<()> {
     Ok(())
 }
 
-/// `str(value)` of a JSON value, for a message: text as it is, `True`/`False`, a number as
-/// Python prints it; anything else as its JSON text.
-pub(crate) fn py_str_of(raw: &RawValue) -> String {
-    let text = raw.get();
-    if let Ok(s) = serde_json::from_str::<PyStr>(text) {
-        return s.lossy().into_owned();
-    }
-    match text {
-        "true" => "True".into(),
-        "false" => "False".into(),
-        _ if serde_json::from_str::<i64>(text).is_ok() => text.into(),
-        _ => serde_json::from_str::<f64>(text).map_or_else(|_| text.into(), py_float),
-    }
-}
-
 /// `_allowed_cwds`: the run's workspace, and its evidence base worktree reached through no
 /// symlink below the repository (real paths).
 fn allowed_cwds(anchor: &Anchor, workspace: &PyStr, run_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -350,40 +297,30 @@ pub fn evidence_dirs(req: &DispatchRequest) -> Result<Vec<PathBuf>> {
             shown(&path)
         )));
     }
-    let listed = Git::at(&repo_path)?.run(&["worktree", "list", "--porcelain"].map(OsStr::new))?;
+    let not_a_worktree = || {
+        refuse(format!(
+            "the evidence base worktree {} is not a worktree of {}",
+            shown(&path),
+            repo.shown()
+        ))
+    };
+    match std::fs::symlink_metadata(path.join(".git")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(not_a_worktree()),
+        Err(e) => return Err(Error::io(&path.join(".git"), e)),
+        Ok(_) => {}
+    }
+    crate::git::Tree::from_meta(&meta, &path).map_err(|e| refuse(e.message))?;
+    let listed = Git::in_tree(&crate::git::Tree::from_meta(&meta, &repo_path)?)?
+        .run(&["worktree", "list", "--porcelain"].map(OsStr::new))?;
     let real = real_path(&path);
     let registered = py_splitlines_bytes(&listed).into_iter().any(|line| {
         line.strip_prefix(b"worktree ")
             .is_some_and(|p| real_path(Path::new(OsStr::from_bytes(p))) == real)
     });
     if !registered {
-        return Err(refuse(format!(
-            "the evidence base worktree {} is not a worktree of {}",
-            shown(&path),
-            repo.shown()
-        )));
+        return Err(not_a_worktree());
     }
     Ok(vec![real])
-}
-
-/// `os.path.relpath(path, start)` of two absolute, normalized paths.
-pub(crate) fn relpath(path: &Path, start: &Path) -> PathBuf {
-    let parts = |p: &Path| -> Vec<Vec<u8>> {
-        p.as_os_str()
-            .as_bytes()
-            .split(|b| *b == b'/')
-            .filter(|c| !c.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect()
-    };
-    let (start, path) = (parts(start), parts(path));
-    let common = start.iter().zip(&path).take_while(|(a, b)| a == b).count();
-    let mut rel: Vec<Vec<u8>> = vec![b"..".to_vec(); start.len() - common];
-    rel.extend(path[common..].iter().cloned());
-    if rel.is_empty() {
-        return PathBuf::from(".");
-    }
-    PathBuf::from(OsString::from_vec(rel.join(&b'/')))
 }
 
 /// `check_request`: refused when the request leaves the anchored run (another run
@@ -1269,6 +1206,17 @@ mod tests {
             let run = root.join(name);
             fs::create_dir(&run).unwrap();
             fs::write(run.join("run.json"), json).unwrap();
+            match *name {
+                "worktree run" => {
+                    crate::git::fixture::record_tree(&run, &worktrees.join("ws")).unwrap();
+                    crate::git::fixture::record_tree(&run, &worktrees.join("ws--base")).unwrap();
+                }
+                "run in place" => {
+                    crate::git::fixture::record_tree(&run, &worktrees.join("run in place--base"))
+                        .unwrap()
+                }
+                _ => {}
+            }
             for kind in [Some("evidence"), Some("review"), None] {
                 let mut req = World {
                     _tmp: tempfile::tempdir().unwrap(),

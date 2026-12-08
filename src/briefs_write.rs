@@ -571,6 +571,7 @@ fn substitute(kind: &str, template: &str, values: &[(String, PyStr)]) -> Result<
 pub struct BriefSpec<'a> {
     pub kind: &'a str,
     pub ws: &'a Path,
+    pub git_common: &'a Path,
     pub deck: &'a Deck,
     pub card: Option<&'a Card>,
     pub attempt: i64,
@@ -688,8 +689,7 @@ fn write_brief_from(spec: &BriefSpec, template: &str) -> Result<(PathBuf, PathBu
         ),
     ]);
     let mut text = substitute(kind, template, &values)?;
-    let common = crate::git::git_common_dir(spec.ws).map_err(Error::from)?;
-    crate::git::workspace::ensure_excluded(&common, &format!("{SCRATCH}/"))?;
+    crate::git::workspace::ensure_excluded(spec.git_common, &format!("{SCRATCH}/"))?;
     text = rstrip_newlines(&text);
     text.push_str("\n");
     if !spec.notes.is_empty() {
@@ -958,6 +958,7 @@ mod tests {
             write_brief(&BriefSpec {
                 kind,
                 ws: &self.ws,
+                git_common: &crate::git::git_common_dir(&self.ws).unwrap(),
                 deck: &self.deck,
                 card: with_card.then_some(&card),
                 attempt: 1,
@@ -1089,6 +1090,7 @@ mod tests {
             let spec = BriefSpec {
                 kind,
                 ws: &w.ws,
+                git_common: &crate::git::git_common_dir(&w.ws).unwrap(),
                 deck: &w.deck,
                 card: with_card.then_some(&card),
                 attempt: 2,

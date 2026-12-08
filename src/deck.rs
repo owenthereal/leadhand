@@ -647,7 +647,7 @@ pub fn check_deck(deck: &Deck, repo_top: &Path, config: &Config) -> Result<Vec<P
         );
     } else {
         let object = OsString::from(format!("{sha}^{{commit}}"));
-        let git = Git::try_at(repo_top)?.with_deadline(GIT_TIMEOUT);
+        let git = Git::discover(repo_top)?.with_deadline(GIT_TIMEOUT);
         if !git.ok(&[OsStr::new("cat-file"), OsStr::new("-e"), &object]) {
             add(
                 &mut out,

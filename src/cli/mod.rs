@@ -581,7 +581,7 @@ fn check_problems(
         repo_arg
     };
     let given = std::path::absolute(given).map_err(|e| Failure::io(given, e))?;
-    let top = crate::git::repo_identity(&given)?.top;
+    let top = crate::runsel::typed_repo(&given)?.top;
     let config = config::load_config(&top)?;
     let problems = deck::check_deck(&deck, &top, &config)?;
     Ok((deck.cards.len(), problems))
@@ -1103,7 +1103,7 @@ mod tests {
 
     #[test]
     fn version_is_the_release_version() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.1");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
     }
 
     fn caller(vars: &[(&str, &str)]) -> Result<Caller> {

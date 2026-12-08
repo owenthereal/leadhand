@@ -90,6 +90,8 @@ const TOP_KEYS: [&str; 11] = [
 ];
 
 const NOT_SUPPORTED: &str = "not supported in this version: ";
+pub(crate) const WORKTREE_CONFIG_REFUSAL: &str =
+    "not supported in this version: extensions.worktreeConfig";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Route {
@@ -335,7 +337,7 @@ fn unsupported_settings_with(
 
 /// The settings this version refuses in the repository at `repo_top` (the rest of
 /// `config.unsupported_settings`): a `docs_dir` inside the repository's checkout (ruling R48),
-/// and a sparse checkout (R63), which one command turns off.
+/// a sparse checkout (R63), and Git's per-worktree configuration (C4).
 pub fn unsupported_in_repo(config: &Config, repo_top: &Path) -> Result<Vec<Unsupported>> {
     let mut out = Vec::new();
     let root = real_path(repo_top);
@@ -347,7 +349,8 @@ pub fn unsupported_in_repo(config: &Config, repo_top: &Path) -> Result<Vec<Unsup
             fix: None,
         });
     }
-    if let Some(sparse) = crate::git::sparse_problem(repo_top)? {
+    let git = crate::git::Git::discover(repo_top)?;
+    if let Some(sparse) = crate::git::sparse_problem(&git)? {
         let fix = [
             OsStr::new("git"),
             OsStr::new("-C"),
@@ -359,8 +362,40 @@ pub fn unsupported_in_repo(config: &Config, repo_top: &Path) -> Result<Vec<Unsup
             message: PyStr::from_os_parts(&[OsStr::new(NOT_SUPPORTED), &sparse]),
             fix: Some(fix.map(OsStr::to_os_string).to_vec()),
         });
+    } else if worktree_config_enabled(&git)? {
+        let fix = [
+            OsStr::new("git"),
+            OsStr::new("-C"),
+            repo_top.as_os_str(),
+            OsStr::new("config"),
+            OsStr::new("--unset"),
+            OsStr::new("extensions.worktreeConfig"),
+        ];
+        out.push(Unsupported {
+            message: WORKTREE_CONFIG_REFUSAL.into(),
+            fix: Some(fix.map(OsStr::to_os_string).to_vec()),
+        });
     }
     Ok(out)
+}
+
+/// The extension belongs to the repository's common config. A worktree-local override
+/// must not mask an enabled extension when a run starts or resumes.
+pub(crate) fn worktree_config_enabled(git: &crate::git::Git) -> Result<bool> {
+    let args = [
+        "config",
+        "--local",
+        "--bool",
+        "--get",
+        "extensions.worktreeConfig",
+    ]
+    .map(OsStr::new);
+    let out = git.try_output(&args)?;
+    match out.status.code() {
+        Some(0) => Ok(out.stdout.trim_ascii() == b"true"),
+        Some(1) => Ok(false), // The key is absent.
+        _ => Err(git.failure_text(&args, &out)),
+    }
 }
 
 /// Settings this version reads but does not act on yet: a warning, not an error.

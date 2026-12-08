@@ -65,6 +65,8 @@ macro_rules! assert_nothing_created {
 mod start {
     use super::*;
     use crate::common::git::commit;
+    use crate::common::json::Json;
+    use crate::common::supervisor::CliOpts;
     use crate::common::{TIMEOUT, cli, run_argv, shlex_quote, shlex_split};
 
     #[test]
@@ -227,7 +229,7 @@ mod start {
     }
 
     #[test]
-    fn test_status_inside_worktree_uses_record_after_docs_dir_changes() {
+    fn test_status_inside_worktree_finds_no_run_after_docs_dir_changes() {
         let mut w = FakeSupervisor::new(&[crate::common::supervisor::card_with(
             1,
             crate::common::supervisor::CardOpts {
@@ -237,9 +239,11 @@ mod start {
         )]);
         let run_dir = w.start();
         let ws = w.workspace();
-        let named = cli(&os_args!["status", run_dir], &w.env, &w.tmp).ok();
-        // docs_dir moves after the start: a scan of the runs under it finds nothing, so only
-        // the record leads from the worktree to the run.
+        cli(&os_args!["status", run_dir], &w.env, &w.tmp).ok();
+        // docs_dir moves after the start: no run under it names the worktree, so there is no
+        // candidate, and the worktree's record, which only chooses among candidates, is not
+        // read (spec 1.9). `status` says it found no unfinished run under the new runs folder,
+        // and nothing more.
         fs::write(
             &w.config_file,
             format!("docs_dir = \"{}\"\n", s(&w.tmp.join("other docs"))),
@@ -247,16 +251,22 @@ mod start {
         .unwrap();
         let deep = ws.join("deep dir");
         fs::create_dir(&deep).unwrap();
+        let want = format!(
+            "error: no unfinished run of {} under {}\n",
+            s(&realpath(&w.repo)),
+            s(&w.tmp.join("other docs").join("runs"))
+        );
         for cwd in [&ws, &deep] {
-            let r = cli(&os_args!["status"], &w.env, cwd).ok();
-            assert_eq!(r.stdout, named.stdout, "cwd={}: {r}", cwd.display());
-            assert!(
-                r.stdout_text().contains("Card 1: Recorded run · "),
+            let r = cli(&os_args!["status"], &w.env, cwd);
+            assert_eq!(
+                (r.code, r.stdout_text(), r.stderr_text()),
+                (1, String::new(), want.clone()),
                 "cwd={}: {r}",
                 cwd.display()
             );
         }
-        // Without the record, the worktree's run is not found.
+        // The record was there all along (start wrote it); without it, the run is not found
+        // either.
         let record = admin_dir(&ws).join(RUN_RECORD);
         fs::remove_file(&record).unwrap_or_else(|e| panic!("removing {}: {e}", record.display()));
         let r = cli(&os_args!["status"], &w.env, &ws);
@@ -315,10 +325,187 @@ mod start {
         );
     }
 
+    /// A commit no branch holds, with the base's tree and the base as its parent: one a
+    /// replacement ref can name.
+    #[track_caller]
+    fn loose_commit(w: &FakeSupervisor, message: &str) -> String {
+        let tree = format!("{}^{{tree}}", w.base);
+        run_git(
+            &w.repo,
+            &["commit-tree", "-p", &w.base, "-m", message, &tree],
+        )
+    }
+
+    /// run.json's `replace_refs`, when it has one.
+    #[track_caller]
+    fn replace_refs(run_dir: &Path) -> Option<Json> {
+        read_json(&run_dir.join("run.json"))
+            .get("replace_refs")
+            .cloned()
+    }
+
+    #[test]
+    fn test_start_records_the_replacement_refs_present_at_start() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let other = loose_commit(&w, "a replacement for the base");
+        run_git(&w.repo, &["replace", &w.base, &other]);
+        let run_dir = w.start();
+        let name = format!("refs/replace/{}", w.base);
+        assert_eq!(
+            replace_refs(&run_dir),
+            Some(Json::object([(name.as_str(), other.as_str().into())]))
+        );
+    }
+
+    #[test]
+    fn test_start_records_no_replacement_refs_as_an_empty_object() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let run_dir = w.start();
+        assert_eq!(replace_refs(&run_dir), Some(Json::object([])));
+    }
+
+    #[test]
+    fn test_a_resumed_start_keeps_the_replacement_refs_the_first_recorded() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let first = loose_commit(&w, "the replacement at start");
+        run_git(&w.repo, &["replace", &w.base, &first]);
+        let interrupted = w.cli_with(
+            &os_args!["start", w.deck_path, "--repo", w.repo],
+            CliOpts {
+                crash: Some("after_run_worktree_add"),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(interrupted.code, 97, "{interrupted}");
+        // The replacement changes before the second `start` finishes the setup.
+        let later = loose_commit(&w, "a later replacement");
+        run_git(&w.repo, &["replace", "-f", &w.base, &later]);
+        let run_dir = w.start();
+        assert!(
+            read_json(&run_dir.join("run.json"))
+                .get("initializing")
+                .is_none()
+        );
+        let name = format!("refs/replace/{}", w.base);
+        assert_eq!(
+            replace_refs(&run_dir),
+            Some(Json::object([(name.as_str(), first.as_str().into())]))
+        );
+    }
+
+    /// Every ref in `repo` with the object it names, as `for-each-ref` lists them.
+    #[track_caller]
+    fn all_refs(repo: &Path) -> Vec<(String, String)> {
+        run_git(repo, &["for-each-ref", "--format=%(refname) %(objectname)"])
+            .lines()
+            .map(|l| {
+                let (name, sha) = l.split_once(' ').unwrap();
+                (name.to_string(), sha.to_string())
+            })
+            .collect()
+    }
+
+    /// refs-at-start.json's refs, in its order; it must exist.
+    #[track_caller]
+    fn refs_at_start(run_dir: &Path) -> Vec<(String, String)> {
+        let path = run_dir.join("refs-at-start.json");
+        assert!(path.is_file(), "start wrote no {}", path.display());
+        let Json::Obj(refs) = read_json(&path)["refs"].clone() else {
+            panic!("{} has no refs object", path.display())
+        };
+        refs.into_iter()
+            .map(|(k, v)| (String::from_utf8(k).unwrap(), v.as_str().unwrap().into()))
+            .collect()
+    }
+
+    #[test]
+    fn test_start_records_every_ref_outside_the_run() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let other = loose_commit(&w, "another line of work");
+        run_git(&w.repo, &["branch", "other", &other]);
+        run_git(&w.repo, &["tag", "v1", &w.base]);
+        run_git(
+            &w.repo,
+            &["update-ref", "refs/leadhand/0123456789ab/kept", &other],
+        );
+        run_git(&w.repo, &["replace", &w.base, &other]);
+        let run_dir = w.start();
+        let branch = read_json(&run_dir.join("run.json"))["branch"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let run_ref = format!("refs/heads/{branch}");
+        let recorded = refs_at_start(&run_dir);
+        // Every ref but the run branch (the run has no other yet), with its object.
+        let want: Vec<(String, String)> = all_refs(&w.repo)
+            .into_iter()
+            .filter(|(name, _)| *name != run_ref)
+            .collect();
+        assert_eq!(recorded, want);
+        for name in [
+            "refs/heads/main",
+            "refs/heads/other",
+            "refs/tags/v1",
+            "refs/leadhand/0123456789ab/kept",
+        ] {
+            assert!(
+                recorded.iter().any(|(n, _)| n == name),
+                "{name}: {recorded:?}"
+            );
+        }
+        let replace = format!("refs/replace/{}", w.base);
+        assert!(recorded.contains(&(replace, other.clone())), "{recorded:?}");
+        assert!(!recorded.iter().any(|(n, _)| *n == run_ref), "{recorded:?}");
+    }
+
+    #[test]
+    fn test_a_resumed_start_records_the_refs_when_the_run_starts() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let interrupted = w.cli_with(
+            &os_args!["start", w.deck_path, "--repo", w.repo],
+            CliOpts {
+                crash: Some("after_run_worktree_add"),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(interrupted.code, 97, "{interrupted}");
+        // A branch made before the second `start` finishes the setup is there when it starts.
+        run_git(&w.repo, &["branch", "made-in-between", &w.base]);
+        let run_dir = w.start();
+        assert!(
+            refs_at_start(&run_dir)
+                .iter()
+                .any(|(n, _)| n == "refs/heads/made-in-between")
+        );
+    }
+
     #[test]
     fn test_start_sparse_refusal_ends_with_fix_command() {
         let w = FakeSupervisor::new(&[card(1)]);
+        commit(
+            &w.repo,
+            &[("src/operator.txt", "the operator's tracked content\n")],
+            "operator content outside the sparse set",
+        );
+        fs::write(
+            w.repo.join("README.md"),
+            "the operator's uncommitted edit\n",
+        )
+        .unwrap();
+        let checkout = || {
+            (
+                run_git(&w.repo, &["symbolic-ref", "HEAD"]),
+                run_git(&w.repo, &["rev-parse", "HEAD"]),
+                run_git(&w.repo, &["ls-files", "--stage"]),
+                run_git(&w.repo, &["ls-files", "-v"]),
+                run_git(&w.repo, &["status", "--porcelain", "--untracked-files=all"]),
+                fs::read(w.repo.join("README.md")).unwrap(),
+                fs::read(w.repo.join("src/operator.txt")).unwrap(),
+            )
+        };
+        let original_checkout = checkout();
         let before = branches(&w.repo);
+        run_git(&w.repo, &["config", "extensions.worktreeConfig", "true"]);
         run_git(
             &w.repo,
             &["sparse-checkout", "set", "--no-cone", "/README.md"],
@@ -332,6 +519,7 @@ mod start {
             lines[0].contains(&format!("{NOT_SUPPORTED}{} is a sparse checkout", s(&repo))),
             "{r}"
         );
+        assert_nothing_created!(w, before);
         // The last line is the one command that turns it off, alone, and it works as printed.
         assert_eq!(
             lines[1..],
@@ -345,7 +533,125 @@ mod start {
         let argv: Vec<&OsStr> = words.iter().map(OsStr::new).collect();
         let done = run_argv(&argv, &w.env, &w.tmp, None, TIMEOUT);
         assert_eq!(done.code, 0, "{done}");
+        let r = start(&w, &[], None);
+        assert_eq!(r.code, 1, "{r}");
+        let extension_lines = common::lines(&r.stderr_text());
+        assert_eq!(
+            extension_lines,
+            [
+                format!("error: the deck has errors: {NOT_SUPPORTED}extensions.worktreeConfig"),
+                format!(
+                    "git -C {} config --unset extensions.worktreeConfig",
+                    shlex_quote(s(&repo))
+                ),
+            ],
+            "{r}"
+        );
+        assert_nothing_created!(w, before);
+        let words = shlex_split(extension_lines.last().unwrap()).expect("shell words");
+        let argv: Vec<&OsStr> = words.iter().map(OsStr::new).collect();
+        let done = run_argv(&argv, &w.env, &w.tmp, None, TIMEOUT);
+        assert_eq!(done.code, 0, "{done}");
         start(&w, &[], None).ok();
         assert_ne!(branches(&w.repo), before);
+        assert_eq!(checkout(), original_checkout);
+    }
+
+    /// The one run folder a `start` interrupted by `crash` left.
+    #[track_caller]
+    fn interrupted_start(w: &FakeSupervisor, crash: &str) -> PathBuf {
+        let r = w.cli_with(
+            &os_args!["start", w.deck_path, "--repo", w.repo],
+            CliOpts {
+                crash: Some(crash),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        let mut runs: Vec<PathBuf> = fs::read_dir(w.docs.join("runs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        runs.pop().unwrap()
+    }
+
+    /// leadhand's folder of copies in the world's repository, and its entries' names.
+    #[track_caller]
+    fn copies(w: &FakeSupervisor) -> (PathBuf, Vec<String>) {
+        let folder = w.repo.join(".git").join("leadhand");
+        let mut names: Vec<String> = fs::read_dir(&folder)
+            .map(|entries| {
+                entries
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        (folder, names)
+    }
+
+    /// `git <args>` reading only the bare repository `copy`.
+    #[track_caller]
+    fn in_copy(copy: &Path, args: &[&str]) -> String {
+        assert!(copy.is_dir(), "no copy at {}", copy.display());
+        let dir = format!("--git-dir={}", copy.display());
+        let mut argv = vec![dir.as_str()];
+        argv.extend(args);
+        run_git(copy, &argv)
+    }
+
+    #[test]
+    fn test_start_makes_the_runs_copy_with_the_base_before_its_worktree() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = FakeSupervisor::new(&[card(1)]);
+        let before = branches(&w.repo);
+        let root = interrupted_start(&w, "after_copy_create");
+        let run_id = read_json(&root.join("run.json"))["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (folder, names) = copies(&w);
+        assert_eq!(names, [run_id.as_str()]);
+        let copy = folder.join(&run_id);
+        let mode = fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o700);
+        assert_eq!(
+            in_copy(&copy, &["rev-parse", "--is-bare-repository"]),
+            "true"
+        );
+        assert_eq!(in_copy(&copy, &["cat-file", "-t", &w.base]), "commit");
+        assert_eq!(
+            in_copy(&copy, &["show", &format!("{}:README.md", w.base)]),
+            "hello"
+        );
+        // No worktree yet, and no run branch.
+        assert!(!w.repo.join(".worktrees").exists());
+        assert_eq!(branches(&w.repo), before);
+        let listed = run_git(&w.repo, &["worktree", "list", "--porcelain"]);
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    }
+
+    #[test]
+    fn test_a_start_interrupted_on_either_side_of_the_copy_ends_with_one_copy() {
+        for crash in ["before_copy_publish", "after_copy_create"] {
+            let mut w = FakeSupervisor::new(&[card(1)]);
+            let root = interrupted_start(&w, crash);
+            let run_id = read_json(&root.join("run.json"))["run_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let published = copies(&w).1.contains(&run_id);
+            assert_eq!(published, crash == "after_copy_create", "{crash}");
+            assert_eq!(w.start(), root, "{crash}");
+            let (folder, names) = copies(&w);
+            assert_eq!(names, [run_id.as_str()], "{crash}");
+            let copy = folder.join(&run_id);
+            assert_eq!(in_copy(&copy, &["cat-file", "-t", &w.base]), "commit");
+            let events = fs::read_to_string(root.join("events.jsonl")).unwrap();
+            assert_eq!(events.lines().count(), 1, "{crash}: {events}");
+            let next = w.cli(&os_args!["next", root]);
+            assert_eq!(next.json()["action"], "dispatch", "{crash}: {next}");
+        }
     }
 }

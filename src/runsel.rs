@@ -1,34 +1,137 @@
-//! Which run a command a person types means (spec, "Commands you type"; deliberate change 3).
+//! Which run a command a person types means (spec, "Commands you type"; deliberate change 3;
+//! spec 1.9).
 //!
 //! The run may be named by its directory, its `deck.md`, its run ID, its directory's name
-//! (`2026-11-10-retry-uploads`) or its slug (`retry-uploads`). With nothing named, it is, in
-//! this order:
+//! (`2026-11-10-retry-uploads`) or its slug (`retry-uploads`); a run named by ID, name or slug
+//! is looked for under the `docs_dir` of the repository the current directory belongs to.
+//! With nothing named, it is found from the current directory (spec 1.9):
 //!
-//! 1. the run whose worktree (its workspace or its evidence base worktree) contains the
-//!    current directory: the `leadhand-run-dir` record in that worktree's admin folder, when
-//!    the run's `run.json` names the worktree, else a scan of the runs under the main working
-//!    tree's `docs_dir`;
-//! 2. otherwise, the only unfinished run (no outcome, or blocked) of the repository containing
-//!    the current directory;
-//! 3. otherwise, an error listing the candidates, each with its exact command.
+//! 1. under a `.worktrees` folder, the repository is the parent of the outermost one, which
+//!    must be a main working tree, and no Git runs there: a worker controls the folders below
+//!    it, `.git` files included (`repo_above_worktrees`);
+//! 2. anywhere else, the repository is the one Git finds: that is the operator's own folder;
+//! 3. the configuration and `docs_dir` are that main working tree's (and the user's);
+//! 4. the run is one under `<docs_dir>/runs` whose recorded workspace or evidence base
+//!    worktree holds the current directory (of nested worktrees, the innermost);
+//! 5. the worktree's run record (`leadhand-run-dir`), read from the admin folder those runs'
+//!    `git_dirs` record for that worktree, only chooses among them: it is believed when it
+//!    names one of them, symlinks resolved, and a record that names anything else gets one
+//!    line on standard error. Several runs and no choice: the only unfinished one (no
+//!    outcome, or blocked), else an error listing them, each with its exact command.
+//!
+//! When no run's worktree holds the current directory, it is the only unfinished run of the
+//! repository, else an error listing the candidates. Rules 1 and 2 also give the repository
+//! of `check --repo` and `start --repo` (`typed_repo`).
 //!
 //! The record is never `leadhand-run`, the evidence worktree's ownership marker, which lookup
 //! never reads.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::value::RawValue;
 
 use crate::cli::human;
 use crate::config;
-use crate::error::{Error, Result};
-use crate::git::{self, LinkedWorktree};
+use crate::error::{Error, Failure, Result};
+use crate::git::workspace::{fix_refusal, start_new_command};
+use crate::git::{self, RepoIdentity};
 use crate::pytext::{pure_path, real_path};
+use crate::safedir::SafeDir;
 use crate::state::{Event, RunMeta, read_events, read_run_meta, run_paths};
 use crate::testing;
+use crate::wire::{PyMap, PyStr};
 
 /// The run record in a run worktree's admin folder: the run directory's path.
 pub const RUN_RECORD: &str = "leadhand-run-dir";
+
+/// The most bytes of a run record that are read: a path and its newline.
+const RECORD_MAX: u64 = 1 << 16;
+
+/// Why `run`, `launch-line` and `next` refuse a run whose `run.json` records no `git_common`:
+/// it has no recorded Git paths, and nothing vouches for the ones its worktree names (spec
+/// 1.9, "Older runs").
+pub const OLDER_RUN: &str =
+    "this run was started by a leadhand before 0.3.0 and can't be continued";
+
+/// The refusal of a run started before 0.3.0 (`run.json` has no `git_common`): `error:
+/// OLDER_RUN`, then the command that starts a new run of its deck alone on the last line;
+/// `None` for a run that records its Git paths. `meta` is run.json's entries, `cli` the CLI's
+/// path.
+pub fn older_run(meta: &PyMap<Box<RawValue>>, cli: &Path) -> Option<Vec<u8>> {
+    if meta.get(&PyStr::from("git_common")).is_some() {
+        return None;
+    }
+    Some(fix_refusal(
+        OLDER_RUN.as_bytes(),
+        &start_new_command(meta, cli),
+    ))
+}
+
+/// The repository above a `.worktrees` folder (spec 1.9, rule 1): for `path`, resolved first,
+/// with a component named `.worktrees`, the parent of the outermost one, which must be a main
+/// working tree: its `.git` opens as a folder with no symlink followed. `None` when no
+/// component has that name; an error when one does and the parent isn't a main working tree.
+/// No Git runs: a worker can make a `.worktrees` folder, or a `.git`, only below its own
+/// worktree, never above it.
+pub fn repo_above_worktrees(path: &Path) -> Result<Option<PathBuf>> {
+    above_worktrees(&real_path(path)).map_err(Error::from)
+}
+
+/// `repo_above_worktrees` for a resolved path, its refusal's text lossless.
+fn above_worktrees(path: &Path) -> std::result::Result<Option<PathBuf>, Failure> {
+    let mut parent = PathBuf::new();
+    for part in path.components() {
+        if part == Component::Normal(OsStr::new(".worktrees")) {
+            return match SafeDir::open_under(&parent, &[OsStr::new(".git")]) {
+                Ok(Some(_)) => Ok(Some(parent)),
+                Ok(None) => Err(not_main(&parent, "it has no .git folder")),
+                Err(_) => Err(not_main(
+                    &parent,
+                    "its .git can't be opened as a folder without following a symlink",
+                )),
+            };
+        }
+        parent.push(part);
+    }
+    Ok(None)
+}
+
+fn not_main(parent: &Path, why: &str) -> Failure {
+    Failure::of(&[
+        parent.as_os_str(),
+        OsStr::new(" holds the .worktrees folder but is not a main working tree: "),
+        OsStr::new(why),
+    ])
+}
+
+/// The repository of a path a person typed, the current directory or `--repo` (spec 1.9,
+/// rules 1 and 2): under a `.worktrees` folder, the parent of the outermost one, taken by path
+/// (`repo_above_worktrees`; its Git common directory is its `.git`); anywhere else, the
+/// repository Git finds from `path` (`git::repo_identity`). Its configuration and `docs_dir`
+/// are its main working tree's (rule 3).
+pub fn typed_repo(path: &Path) -> std::result::Result<RepoIdentity, Failure> {
+    match above_worktrees(&real_path(path))? {
+        Some(top) => Ok(RepoIdentity {
+            common_dir: top.join(".git"),
+            top,
+        }),
+        None => git::repo_identity(path),
+    }
+}
+
+/// The main working tree of the repository the current directory `cwd` belongs to, by
+/// `typed_repo`'s rules: `Err(Some(why))` under a `.worktrees` folder whose parent is not a
+/// main working tree, `Err(None)` where Git finds no repository.
+fn cwd_top(cwd: &Path) -> std::result::Result<PathBuf, Option<Failure>> {
+    match above_worktrees(&real_path(cwd)) {
+        Ok(Some(top)) => Ok(top),
+        Ok(None) => git::repo_identity(cwd).map(|id| id.top).map_err(|_| None),
+        Err(why) => Err(Some(why)),
+    }
+}
 
 /// How a run was named.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,15 +282,18 @@ fn one_named(command: &Command, arg: &OsStr, runs: &Path, found: Vec<Run>) -> Re
 
 /// `<docs_dir>/runs` of the repository containing `cwd`, for a run named by ID or name.
 fn runs_dir_for(cwd: &Path, arg: &OsStr) -> Result<PathBuf> {
-    let top = git::repo_identity(cwd)
-        .map_err(|_| {
-            Error::msg(format!(
-                "no run named {}: {} is not in a Git repository (name the run directory)",
-                arg.to_string_lossy(),
-                cwd.display()
-            ))
-        })?
-        .top;
+    let top = cwd_top(cwd).map_err(|why| {
+        let why = why.map_or_else(
+            || {
+                format!(
+                    "{} is not in a Git repository (name the run directory)",
+                    cwd.display()
+                )
+            },
+            |why| why.to_string(),
+        );
+        Error::msg(format!("no run named {}: {why}", arg.to_string_lossy()))
+    })?;
     runs_dir(&top)
 }
 
@@ -197,56 +303,202 @@ fn runs_dir(top: &Path) -> Result<PathBuf> {
     Ok(config::docs_dir_for(&config, top).join("runs"))
 }
 
+/// The run from the current directory `cwd` (spec 1.9's five rules): a record that was there
+/// but named none of the worktree's runs is said to be ignored, on standard error.
 fn from_cwd(command: &Command, cwd: &Path) -> Result<PathBuf> {
-    let not_in_repo = || {
-        Error::msg(format!(
-            "no run found from {}: it is not in a Git repository (name the run directory)",
-            cwd.display()
-        ))
-    };
-    let linked = git::linked_worktree(cwd).map_err(|_| not_in_repo())?;
-    let top = match linked {
-        Some(wt) => {
-            if let Some(run) = recorded_run(&wt) {
-                return Ok(run);
-            }
-            let runs = runs_dir(&wt.repo.top)?;
-            if let Some(run) = worktree_run(command, &wt, &list_runs(&runs))? {
-                return Ok(run);
-            }
-            wt.repo.top
-        }
-        None => git::repo_identity(cwd).map_err(|_| not_in_repo())?.top,
-    };
+    let top = cwd_top(cwd).map_err(|why| {
+        let why = why.map_or_else(
+            || "it is not in a Git repository (name the run directory)".to_string(),
+            |why| why.to_string(),
+        );
+        Error::msg(format!("no run found from {}: {why}", cwd.display()))
+    })?;
     let runs = runs_dir(&top)?;
-    repo_run(command, &top, &runs, list_runs(&runs))
+    let selected = select_from(command, &real_path(cwd), &top, &runs, list_runs(&runs));
+    if selected.ignored_record {
+        let mut line = b"leadhand: ignored this worktree's run record: it isn't under ".to_vec();
+        line.extend_from_slice(runs.as_os_str().as_bytes());
+        line.push(b'\n');
+        let mut err = std::io::stderr().lock();
+        err.write_all(&crate::display::shown_bytes(&line))?;
+        err.flush()?;
+    }
+    selected.run
 }
 
-/// The run the worktree's record names, when that run's `run.json` names the worktree.
-fn recorded_run(wt: &LinkedWorktree) -> Option<PathBuf> {
-    let bytes = std::fs::read(wt.git_dir.join(RUN_RECORD)).ok()?;
-    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    let dir = PathBuf::from(OsStr::from_bytes(bytes));
-    let meta = read_run_meta(&run_paths(&dir)).ok()?;
-    names_worktree(&dir, &meta, &wt.top).then_some(dir)
+/// What the selection from the current directory found: the run, or why there is none, and
+/// whether the worktree's run record was there but named none of the worktree's runs.
+struct Selected {
+    run: Result<PathBuf>,
+    ignored_record: bool,
 }
 
-/// Whether the run at `dir` has `worktree` as its workspace or its evidence base worktree.
-fn names_worktree(dir: &Path, meta: &RunMeta, worktree: &Path) -> bool {
-    let worktree = real_path(worktree);
+/// Rules 4 and 5 from the resolved current directory `cwd`: among `runs`, those under
+/// `runs_dir`, the runs whose worktree holds `cwd`, the record choosing among them; when there
+/// are none, the only unfinished run of the repository whose main working tree is `top`.
+fn select_from(
+    command: &Command,
+    cwd: &Path,
+    top: &Path,
+    runs_dir: &Path,
+    runs: Vec<Run>,
+) -> Selected {
+    if let Some((worktree, mine)) = worktree_runs(&runs, cwd) {
+        let record = read_record(&worktree, &mine);
+        let run = match record.chosen {
+            Some(run) => Ok(run.dir.clone()),
+            None => worktree_run(command, &worktree, &mine),
+        };
+        return Selected {
+            run,
+            ignored_record: record.ignored,
+        };
+    }
+    Selected {
+        run: repo_run(command, top, runs_dir, runs),
+        ignored_record: false,
+    }
+}
+
+/// The innermost worktree, of those of `runs` that hold `cwd` (a resolved path), with the runs
+/// whose worktree it is; `None` when no run's worktree holds `cwd`.
+fn worktree_runs<'a>(runs: &'a [Run], cwd: &Path) -> Option<(PathBuf, Vec<&'a Run>)> {
+    let mut found: Option<(PathBuf, Vec<&Run>)> = None;
+    for run in runs {
+        let Some(worktree) = run
+            .meta
+            .as_ref()
+            .and_then(|meta| holding_worktree(&run.dir, meta, cwd))
+        else {
+            continue;
+        };
+        // Both hold `cwd`, so one holds the other.
+        match &mut found {
+            Some((inner, mine)) if *inner == worktree => mine.push(run),
+            Some((inner, _)) if inner.starts_with(&worktree) => {}
+            _ => found = Some((worktree, vec![run])),
+        }
+    }
+    found
+}
+
+/// The worktree of the run at `dir` that holds `cwd` (a resolved path), resolved: its
+/// workspace, unless that is its repository (an in-place run), or its evidence base worktree;
+/// the deeper one when both do. Only absolute recorded paths count.
+fn holding_worktree(dir: &Path, meta: &RunMeta, cwd: &Path) -> Option<PathBuf> {
+    let absolute = |text: &PyStr| {
+        let path = PathBuf::from(text.to_os().ok()?);
+        path.is_absolute().then(|| real_path(&path))
+    };
+    let repo = meta.repo.as_ref().and_then(absolute);
     let workspace = meta
         .workspace
         .clone()
         .flatten()
-        .and_then(|w| w.to_os().ok())
-        .map(PathBuf::from);
-    if workspace
-        .as_deref()
-        .is_some_and(|w| real_path(w) == worktree)
-    {
-        return true;
+        .and_then(|w| absolute(&w))
+        .filter(|w| Some(w) != repo.as_ref());
+    let base = base_worktree_path(dir, meta)
+        .filter(|base| base.is_absolute())
+        .map(|base| real_path(&base));
+    [workspace, base]
+        .into_iter()
+        .flatten()
+        .filter(|worktree| cwd.starts_with(worktree))
+        .max_by_key(|worktree| worktree.components().count())
+}
+
+/// What the worktree's run record said: the run it chose among the worktree's runs, and
+/// whether a record was there that named none of them.
+struct Reading<'a> {
+    chosen: Option<&'a Run>,
+    ignored: bool,
+}
+
+/// The worktree's run record (rule 5), read from the admin folder each of `mine` records for
+/// `worktree` in its `git_dirs`, never from where the worktree's own `.git` points. The record
+/// is untrusted: it only chooses among `mine`, believed when the path it names is, symlinks
+/// resolved, one of theirs. Records that choose different runs choose none.
+fn read_record<'a>(worktree: &Path, mine: &[&'a Run]) -> Reading<'a> {
+    let dirs: Vec<PathBuf> = mine.iter().map(|run| real_path(&run.dir)).collect();
+    let mut admins: Vec<(PathBuf, OsString)> = Vec::new();
+    for run in mine {
+        if let Some(admin) = run.meta.as_ref().and_then(|m| recorded_admin(m, worktree))
+            && !admins.contains(&admin)
+        {
+            admins.push(admin);
+        }
     }
-    base_worktree_path(dir, meta).is_some_and(|base| real_path(&base) == worktree)
+    let (mut chosen, mut split, mut ignored) = (None, false, false);
+    for (common, name) in &admins {
+        match record_at(common, name) {
+            Record::Absent => {}
+            Record::Names(path) => {
+                let named = real_path(&path);
+                match dirs.iter().position(|dir| *dir == named) {
+                    Some(i) if chosen.is_none_or(|c| c == i) => chosen = Some(i),
+                    Some(_) => split = true,
+                    None => ignored = true,
+                }
+            }
+            Record::Unusable => ignored = true,
+        }
+    }
+    Reading {
+        chosen: chosen.filter(|_| !split).map(|i| mine[i]),
+        ignored,
+    }
+}
+
+/// The admin folder `meta`'s `git_dirs` records for `worktree` (a resolved path), as its Git
+/// common directory and its name there: only one that is directly in `<git_common>/worktrees`,
+/// both absolute, and only when exactly one entry is that worktree.
+fn recorded_admin(meta: &RunMeta, worktree: &Path) -> Option<(PathBuf, OsString)> {
+    let common = meta.git_common.as_ref().filter(|c| c.is_absolute())?;
+    let mut entries = meta.git_dirs.0.iter().filter(|(work, _)| {
+        work.to_os()
+            .ok()
+            .map(PathBuf::from)
+            .is_some_and(|work| work.is_absolute() && real_path(&work) == worktree)
+    });
+    let (_, admin) = entries.next()?;
+    if entries.next().is_some() || !admin.is_absolute() {
+        return None;
+    }
+    let name = admin.file_name()?;
+    (admin.parent() == Some(common.join("worktrees").as_path()))
+        .then(|| (common.clone(), name.to_os_string()))
+}
+
+/// A run record as read.
+enum Record {
+    /// No record there (nor the admin folder).
+    Absent,
+    /// The absolute path it names.
+    Names(PathBuf),
+    /// Something there that names no absolute path: a symlink, a FIFO or anything else that
+    /// is not a regular file, a file over `RECORD_MAX`, or a relative path.
+    Unusable,
+}
+
+/// The run record in `<common>/worktrees/<name>`, reached from `common` without following a
+/// symlink and read as a regular file, without blocking.
+fn record_at(common: &Path, name: &OsStr) -> Record {
+    let Ok(Some(admin)) = SafeDir::open_under(common, &[OsStr::new("worktrees"), name]) else {
+        return Record::Absent;
+    };
+    match admin.read_file(OsStr::new(RUN_RECORD), RECORD_MAX) {
+        Ok(None) => Record::Absent,
+        Ok(Some(bytes)) => {
+            let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+            let path = PathBuf::from(OsStr::from_bytes(bytes));
+            if path.is_absolute() {
+                Record::Names(path)
+            } else {
+                Record::Unusable
+            }
+        }
+        Err(_) => Record::Unusable,
+    }
 }
 
 /// The evidence base worktree of the run at `dir` (`git::workspace::base_worktree_path`), when
@@ -267,30 +519,21 @@ fn base_worktree_path(dir: &Path, meta: &RunMeta) -> Option<PathBuf> {
     ))
 }
 
-/// The run among `runs` whose worktree is `wt`, if any: the only one, else the only
-/// unfinished one; several unfinished ones are listed.
-fn worktree_run(command: &Command, wt: &LinkedWorktree, runs: &[Run]) -> Result<Option<PathBuf>> {
-    let mine: Vec<&Run> = runs
-        .iter()
-        .filter(|r| {
-            r.meta
-                .as_ref()
-                .is_some_and(|m| names_worktree(&r.dir, m, &wt.top))
-        })
-        .collect();
+/// The run among `mine`, the runs of `worktree`, when the record chose none: the only one,
+/// else the only unfinished one; otherwise they are listed.
+fn worktree_run(command: &Command, worktree: &Path, mine: &[&Run]) -> Result<PathBuf> {
     let open: Vec<&Run> = mine
         .iter()
         .copied()
         .filter(|r| unfinished(&r.dir))
         .collect();
-    match (&mine[..], &open[..]) {
-        ([], _) => Ok(None),
-        ([one], _) | (_, [one]) => Ok(Some(one.dir.clone())),
+    match (mine, &open[..]) {
+        ([one], _) | (_, [one]) => Ok(one.dir.clone()),
         _ => Err(candidates(
             &format!(
                 "{} runs use the worktree {}; name the one you mean:",
                 mine.len(),
-                wt.top.display()
+                worktree.display()
             ),
             command,
             mine.iter().map(|r| r.dir.as_path()),
@@ -399,7 +642,6 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::git::fixture::Fixture;
 
     fn os(s: &str) -> OsString {
         OsString::from(s)
@@ -524,68 +766,342 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_worktree_finds_its_run_by_record_or_by_scan() {
-        let f = Fixture::new();
-        let repo = f.make_repo("my repo");
-        f.commit(&repo, &[("src/x.txt", "x\n")], "src");
-        let ws = repo.join(".worktrees/retry");
-        let base = repo.join(".worktrees/retry--base");
-        for (path, branch) in [(&ws, "run"), (&base, "base")] {
-            f.git(
-                &repo,
-                &[
-                    "worktree",
-                    "add",
-                    "--quiet",
-                    "-b",
-                    branch,
-                    path.to_str().unwrap(),
-                ],
-            );
+    /// A repository `my repo` whose `.git` is a folder, in a resolved temp folder, with its
+    /// runs under `docs/runs`. Its worktrees are plain folders: the selection never asks Git.
+    struct Layout {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        repo: PathBuf,
+        common: PathBuf,
+        runs: PathBuf,
+    }
+
+    impl Layout {
+        fn new() -> Layout {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            let repo = root.join("my repo");
+            let common = repo.join(".git");
+            fs::create_dir_all(common.join("worktrees")).unwrap();
+            let runs = root.join("docs/runs");
+            fs::create_dir_all(&runs).unwrap();
+            Layout {
+                _tmp: tmp,
+                root,
+                repo,
+                common,
+                runs,
+            }
         }
-        let runs = f.root().join("docs/runs");
-        let mine = make_run(&runs, "2026-01-02-retry", &repo, &ws, OPEN);
-        make_run(
-            &runs,
-            "2026-01-03-other",
-            &repo,
-            &repo.join(".worktrees/other"),
-            OPEN,
-        );
-        for dir in [&ws, &ws.join("src"), &base] {
-            let wt = git::linked_worktree(dir).unwrap().unwrap();
-            assert_eq!(recorded_run(&wt), None);
-            assert_eq!(
-                worktree_run(&Command::named("status"), &wt, &list_runs(&runs)).unwrap(),
-                Some(mine.clone()),
-                "{dir:?}"
-            );
+
+        /// The worktree `<repo>/.worktrees/<name>` and its admin folder
+        /// `<common>/worktrees/<name>`, which the worktree's `.git` file names.
+        fn worktree(&self, name: &str) -> (PathBuf, PathBuf) {
+            let ws = self.repo.join(".worktrees").join(name);
+            let admin = self.common.join("worktrees").join(name);
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&admin).unwrap();
+            fs::write(ws.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+            (ws, admin)
         }
-        // The record is read when present, and believed only when that run names the worktree.
-        let wt = git::linked_worktree(&ws).unwrap().unwrap();
-        let elsewhere = f.root().join("moved docs/runs/2026-01-02-retry");
-        fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
-        fs::rename(&mine, &elsewhere).unwrap();
+
+        /// The run `name` under the runs folder, its workspace `ws`, recording each of `trees`
+        /// (a worktree and its admin folder) in `git_dirs`, and its events.
+        fn run(&self, name: &str, ws: &Path, trees: &[(&Path, &Path)], events: &str) -> PathBuf {
+            let dir = self.runs.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let git_dirs: serde_json::Map<String, serde_json::Value> = trees
+                .iter()
+                .map(|(wt, admin)| (path_text(wt), path_text(admin).into()))
+                .collect();
+            let meta = serde_json::json!({
+                "run_id": format!("{:0>12}", name.len()),
+                "repo": path_text(&self.repo),
+                "git_common": path_text(&self.common),
+                "git_dirs": git_dirs,
+                "workspace": path_text(ws),
+                "slug": "retry",
+            });
+            fs::write(dir.join("run.json"), meta.to_string()).unwrap();
+            fs::write(dir.join("events.jsonl"), events).unwrap();
+            dir
+        }
+
+        /// What `status` typed in `cwd` selects.
+        fn select(&self, cwd: &Path) -> Selected {
+            self.select_in(cwd, &self.runs)
+        }
+
+        /// `select`, with the runs folder named `runs`.
+        fn select_in(&self, cwd: &Path, runs: &Path) -> Selected {
+            let command = Command::named("status");
+            select_from(&command, &real_path(cwd), &self.repo, runs, list_runs(runs))
+        }
+    }
+
+    fn path_text(path: &Path) -> String {
+        path.to_str().unwrap().to_string()
+    }
+
+    /// The worktree's run record in its admin folder: `dir`'s bytes and a newline.
+    fn record(admin: &Path, dir: &Path) {
         fs::write(
-            wt.git_dir.join(RUN_RECORD),
-            elsewhere.as_os_str().as_bytes(),
+            admin.join(RUN_RECORD),
+            [dir.as_os_str().as_bytes(), b"\n"].concat(),
         )
         .unwrap();
-        assert_eq!(recorded_run(&wt), Some(elsewhere.clone()));
-        let stranger = make_run(
-            &runs,
-            "2026-01-05-stranger",
-            &repo,
-            &repo.join(".worktrees/z"),
-            OPEN,
+    }
+
+    #[track_caller]
+    fn assert_listed(s: &Selected, worktree: &Path) {
+        let e = s.run.as_ref().unwrap_err();
+        let head = format!("2 runs use the worktree {}; ", worktree.display());
+        assert!(e.message.starts_with(&head), "{e}");
+    }
+
+    #[test]
+    fn repo_above_worktrees_is_the_parent_of_the_outermost_worktrees_folder() {
+        let l = Layout::new();
+        let wt = l.repo.join(".worktrees/x");
+        fs::create_dir_all(wt.join("sub")).unwrap();
+        for path in [
+            l.repo.join(".worktrees"),
+            wt.clone(),
+            wt.join("sub"),
+            wt.join("not made yet"),
+        ] {
+            assert_eq!(
+                repo_above_worktrees(&path).unwrap(),
+                Some(l.repo.clone()),
+                "{path:?}"
+            );
+        }
+        for path in [
+            l.repo.clone(),
+            l.repo.join("src"),
+            l.root.clone(),
+            l.common.join("worktrees/x"),
+        ] {
+            assert_eq!(repo_above_worktrees(&path).unwrap(), None, "{path:?}");
+        }
+        // The outermost decides, even when an inner one's parent has a `.git` folder.
+        let inner = wt.join("a");
+        fs::create_dir_all(inner.join(".git")).unwrap();
+        fs::create_dir_all(inner.join(".worktrees/b")).unwrap();
+        assert_eq!(
+            repo_above_worktrees(&inner.join(".worktrees/b")).unwrap(),
+            Some(l.repo.clone())
         );
-        fs::write(wt.git_dir.join(RUN_RECORD), stranger.as_os_str().as_bytes()).unwrap();
-        assert_eq!(recorded_run(&wt), None);
+        // A path given through a symlink is resolved first.
+        let link = l.root.join("ws link");
+        std::os::unix::fs::symlink(&wt, &link).unwrap();
+        assert_eq!(
+            repo_above_worktrees(&link.join("sub")).unwrap(),
+            Some(l.repo.clone())
+        );
+        // A parent that is not a main working tree: no `.git`, a `.git` file (a linked
+        // worktree's or a submodule's), or a `.git` symlink to a real one.
+        let plain = l.root.join("plain");
+        fs::create_dir_all(plain.join(".worktrees/x/inner/.git")).unwrap();
+        fs::create_dir_all(plain.join(".worktrees/x/inner/.worktrees/y")).unwrap();
+        let linked = l.root.join("linked");
+        fs::create_dir_all(linked.join(".worktrees/x")).unwrap();
+        fs::write(linked.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        let symlinked = l.root.join("symlinked");
+        fs::create_dir_all(symlinked.join(".worktrees/x")).unwrap();
+        std::os::unix::fs::symlink(&l.common, symlinked.join(".git")).unwrap();
+        for (path, parent) in [
+            (plain.join(".worktrees/x"), &plain),
+            (plain.join(".worktrees/x/inner/.worktrees/y"), &plain),
+            (linked.join(".worktrees/x"), &linked),
+            (symlinked.join(".worktrees/x"), &symlinked),
+        ] {
+            let e = repo_above_worktrees(&path).unwrap_err();
+            let want = format!(
+                "{} holds the .worktrees folder but is not a main working tree",
+                parent.display()
+            );
+            assert!(e.message.contains(&want), "{path:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_worktree_finds_its_run_by_scan_or_by_its_record() {
+        let l = Layout::new();
+        let (ws, admin) = l.worktree("retry");
+        let (base, base_admin) = l.worktree("retry--base");
+        let trees = [(&*ws, &*admin), (&*base, &*base_admin)];
+        let mine = l.run("2026-01-02-retry", &ws, &trees, OPEN);
+        let (other, other_admin) = l.worktree("other");
+        l.run("2026-01-03-other", &other, &[(&other, &other_admin)], OPEN);
+        // By scan: from the workspace, a folder in it, and its evidence base worktree.
+        fs::create_dir(ws.join("src")).unwrap();
+        for cwd in [&ws, &ws.join("src"), &base] {
+            let s = l.select(cwd);
+            assert!(!s.ignored_record, "{cwd:?}");
+            assert_eq!(s.run.unwrap(), mine, "{cwd:?}");
+        }
+        // No worktree holds the repository or its `.worktrees` folder: the repository's only
+        // unfinished run, and here there are two.
+        for cwd in [&l.repo, &l.repo.join(".worktrees")] {
+            let e = l.select(cwd).run.unwrap_err();
+            assert!(e.message.starts_with("2 unfinished runs of "), "{e}");
+        }
+        // Two runs of one worktree: listed, until the record in that worktree's admin folder
+        // chooses one.
+        let twin = l.run("2026-01-04-retry", &ws, &trees, OPEN);
+        assert_listed(&l.select(&ws), &ws);
+        assert_listed(&l.select(&base), &base);
+        for (cwd, admin) in [(&ws, &admin), (&base, &base_admin)] {
+            for chosen in [&twin, &mine] {
+                record(admin, chosen);
+                let s = l.select(cwd);
+                assert!(!s.ignored_record, "{cwd:?}");
+                assert_eq!(&s.run.unwrap(), chosen, "{cwd:?}");
+            }
+        }
+        // With no record, the only unfinished one; the record may still choose a finished one.
+        fs::write(twin.join("events.jsonl"), DONE).unwrap();
+        fs::remove_file(admin.join(RUN_RECORD)).unwrap();
+        assert_eq!(l.select(&ws).run.unwrap(), mine);
+        record(&admin, &twin);
+        assert_eq!(l.select(&ws).run.unwrap(), twin);
+    }
+
+    #[test]
+    fn the_record_only_chooses_among_the_runs_of_the_worktree() {
+        let l = Layout::new();
+        let (ws, admin) = l.worktree("retry");
+        let trees = [(&*ws, &*admin)];
+        let mine = l.run("2026-01-02-retry", &ws, &trees, OPEN);
+        let (other, other_admin) = l.worktree("other");
+        let stranger = l.run("2026-01-03-other", &other, &[(&other, &other_admin)], OPEN);
+        // A run outside the runs folder whose run.json names this worktree.
+        let moved = l.root.join("moved docs/runs/2026-01-02-retry");
+        fs::create_dir_all(&moved).unwrap();
+        for file in ["run.json", "events.jsonl"] {
+            fs::copy(mine.join(file), moved.join(file)).unwrap();
+        }
+        let named: [&Path; 4] = [
+            &moved,
+            &stranger,
+            Path::new("relative/2026-01-02-retry"),
+            &l.root.join("no such run"),
+        ];
+        // One run of the worktree: it, whatever the record names; a record naming anything
+        // else is ignored, and said to be.
+        for dir in named {
+            record(&admin, dir);
+            let s = l.select(&ws);
+            assert!(s.ignored_record, "{dir:?}");
+            assert_eq!(s.run.unwrap(), mine, "{dir:?}");
+        }
+        // Two: such a record chooses neither.
+        let twin = l.run("2026-01-04-retry", &ws, &trees, OPEN);
+        for dir in named {
+            record(&admin, dir);
+            let s = l.select(&ws);
+            assert!(s.ignored_record, "{dir:?}");
+            assert_listed(&s, &ws);
+        }
+        // A record that is not a regular file is not followed, nor read.
+        let elsewhere = l.root.join("record elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        record(&elsewhere, &twin);
+        fs::remove_file(admin.join(RUN_RECORD)).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join(RUN_RECORD), admin.join(RUN_RECORD)).unwrap();
+        let s = l.select(&ws);
+        assert!(s.ignored_record);
+        assert_listed(&s, &ws);
+        fs::remove_file(admin.join(RUN_RECORD)).unwrap();
+        fs::create_dir(admin.join(RUN_RECORD)).unwrap();
+        let s = l.select(&ws);
+        assert!(s.ignored_record);
+        assert_listed(&s, &ws);
+        fs::remove_dir(admin.join(RUN_RECORD)).unwrap();
         // The ownership marker is not the record.
-        fs::remove_file(wt.git_dir.join(RUN_RECORD)).unwrap();
-        fs::write(wt.git_dir.join("leadhand-run"), "000000000016").unwrap();
-        assert_eq!(recorded_run(&wt), None);
+        fs::write(admin.join("leadhand-run"), "000000000016\n").unwrap();
+        let s = l.select(&ws);
+        assert!(!s.ignored_record);
+        assert_listed(&s, &ws);
+        // The record is read only from the admin folder the runs record: not from the one
+        // the worktree's `.git` names, nor from one outside their git_common's worktrees.
+        let (_, decoy_admin) = l.worktree("decoy");
+        record(&decoy_admin, &twin);
+        fs::write(
+            ws.join(".git"),
+            format!("gitdir: {}\n", decoy_admin.display()),
+        )
+        .unwrap();
+        let s = l.select(&ws);
+        assert!(!s.ignored_record);
+        assert_listed(&s, &ws);
+        let loose = l.root.join("loose admin");
+        fs::create_dir(&loose).unwrap();
+        record(&loose, &twin);
+        for name in ["2026-01-02-retry", "2026-01-04-retry"] {
+            l.run(name, &ws, &[(&ws, &loose)], OPEN);
+        }
+        let s = l.select(&ws);
+        assert!(!s.ignored_record);
+        assert_listed(&s, &ws);
+    }
+
+    #[test]
+    fn the_record_and_the_runs_folder_are_compared_with_symlinks_resolved() {
+        let l = Layout::new();
+        let (ws, admin) = l.worktree("retry");
+        let trees = [(&*ws, &*admin)];
+        l.run("2026-01-02-retry", &ws, &trees, OPEN);
+        let twin = l.run("2026-01-04-retry", &ws, &trees, OPEN);
+        let link = l.root.join("docs link");
+        std::os::unix::fs::symlink(l.root.join("docs"), &link).unwrap();
+        let linked_runs = link.join("runs");
+        let linked_twin = linked_runs.join("2026-01-04-retry");
+        // The runs folder through the symlink, the record by the real path: believed, and the
+        // run named as the runs folder names it.
+        record(&admin, &twin);
+        let s = l.select_in(&ws, &linked_runs);
+        assert!(!s.ignored_record);
+        assert_eq!(s.run.unwrap(), linked_twin);
+        // The record through the symlink, the runs folder real.
+        record(&admin, &linked_twin);
+        let s = l.select(&ws);
+        assert!(!s.ignored_record);
+        assert_eq!(s.run.unwrap(), twin);
+        // The worktree recorded through a symlink, and typed through another.
+        let repo_link = l.root.join("repo link");
+        std::os::unix::fs::symlink(&l.repo, &repo_link).unwrap();
+        let ws_link = repo_link.join(".worktrees/retry");
+        for name in ["2026-01-02-retry", "2026-01-04-retry"] {
+            l.run(name, &ws_link, &[(&ws_link, &admin)], OPEN);
+        }
+        let typed = l.root.join("typed link");
+        std::os::unix::fs::symlink(&ws, &typed).unwrap();
+        let s = l.select(&typed);
+        assert!(!s.ignored_record);
+        assert_eq!(s.run.unwrap(), twin);
+    }
+
+    #[test]
+    fn an_in_place_run_holds_no_worktree_and_the_innermost_worktree_is_the_one() {
+        let l = Layout::new();
+        let (ws, admin) = l.worktree("retry");
+        let mine = l.run("2026-01-02-retry", &ws, &[(&ws, &admin)], OPEN);
+        // An in-place run's workspace is the repository itself, which holds no worktree's
+        // folder: from a folder no run's worktree holds, both runs are the repository's.
+        l.run("2026-01-03-in-place", &l.repo, &[], OPEN);
+        let stray = l.repo.join(".worktrees/stray");
+        fs::create_dir_all(&stray).unwrap();
+        let e = l.select(&stray).run.unwrap_err();
+        assert!(e.message.starts_with("2 unfinished runs of "), "{e}");
+        assert_eq!(l.select(&ws).run.unwrap(), mine);
+        // A run whose workspace lies inside another run's: from in there, the inner one.
+        let nested = ws.join("nested");
+        fs::create_dir_all(nested.join("src")).unwrap();
+        let inner = l.run("2026-01-04-nested", &nested, &[], OPEN);
+        assert_eq!(l.select(&nested.join("src")).run.unwrap(), inner);
+        assert_eq!(l.select(&ws).run.unwrap(), mine);
     }
 
     #[test]

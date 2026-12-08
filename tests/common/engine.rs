@@ -5,18 +5,23 @@
 //! those of the Python `contract_integration` (`NOTE`, `parked_world`, `unpark`, with `requested`,
 //! `found_by` and `found`, which the Python `contract_worktree_safety` defines again) and of
 //! the Python `contract_finish` (`base_wt`, `marker`, `gate_names`, `drive_to_run`,
-//! `drive_until_refused`, `to_last_step`) that later files import; and the step literals the
-//! files script (`with_status`, `with_verdict`, `files`, `tampering`), with the small helpers
+//! `drive_until_refused`, `to_last_step`) that later files import, with
+//! `drive_until_result_refused` and `assert_result_selection_refused` for a refusal that
+//! arrives at `record … result`; and the step literals the files script (`with_status`,
+//! `with_verdict`, `files`, `tampering`), with the small helpers
 //! those files share (`gated`, `gated_with`, `run_id`, `seq`, `last`, `write_script`,
 //! `path_before`).
 
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::git::run_git;
 use super::json::Json;
-use super::supervisor::{CliOpts, FakeSupervisor, Options, Step, card, run_dir, text, truthy};
-use super::{Out, is_bin_command, process_env, shlex_quote};
+use super::supervisor::{
+    CliOpts, FakeSupervisor, Options, Step, card, os_path, run_dir, text, truthy,
+};
+use super::{Out, is_bin_command, lines, process_env, shlex_quote, shlex_split};
 
 /// The run branch of the demo deck.
 pub const RUN: &str = "leadhand/demo";
@@ -422,6 +427,99 @@ pub fn drive_until_refused(w: &mut FakeSupervisor) -> Out {
         w.act(&a);
     }
     panic!("`next` was never refused in {limit} actions");
+}
+
+/// Acts on every action until a dispatch's `record … result` is refused (within 80 actions);
+/// returns that refusal. Every `next` must succeed.
+#[track_caller]
+pub fn drive_until_result_refused(w: &mut FakeSupervisor) -> Out {
+    let limit = 80;
+    let rd = run_dir(w);
+    for _ in 0..limit {
+        let a = w.next();
+        if a["action"] == "done" {
+            panic!("the run ended without the refusal: {a}");
+        }
+        if a["action"] != "dispatch" {
+            w.act(&a);
+            continue;
+        }
+        // `act`'s dispatch, with the result's `record` returned rather than required to pass.
+        let worker = w.launch(&a);
+        let Some(reply) = w.perform(&a, &worker) else {
+            continue;
+        };
+        let reply_file = os_path(&a["reply_file"]);
+        let folder = reply_file.parent().expect("the reply file's folder");
+        fs::create_dir_all(folder).unwrap_or_else(|e| panic!("making {}: {e}", folder.display()));
+        fs::write(&reply_file, reply)
+            .unwrap_or_else(|e| panic!("writing {}: {e}", reply_file.display()));
+        let r = w.engine_cli(&[
+            OsStr::new("record"),
+            rd.as_os_str(),
+            OsStr::new("result"),
+            OsStr::new("--dispatch"),
+            OsStr::new(text(&a["dispatch_id"])),
+            OsStr::new("--worker"),
+            OsStr::new(&worker),
+            OsStr::new("--reply-file"),
+            reply_file.as_os_str(),
+        ]);
+        if r.code != 0 {
+            return r;
+        }
+    }
+    panic!("no `record … result` was refused in {limit} actions");
+}
+
+/// `r` is the `record … result` of `dispatch_id` refused by the Git selection check: exit 1,
+/// `error: Git selection refused: …; leadhand will not run Git there. Start a new run of the
+/// deck with:`, then alone on the last line the command that starts a new run of the deck.
+#[track_caller]
+pub fn assert_result_selection_refused(w: &FakeSupervisor, r: &Out, dispatch_id: &str) {
+    assert_eq!(r.code, 1, "{r}");
+    let rd = run_dir(w);
+    let called: Vec<&OsStr> = r
+        .argv
+        .iter()
+        .skip(1)
+        .take(5)
+        .map(OsString::as_os_str)
+        .collect();
+    assert_eq!(
+        called,
+        [
+            OsStr::new("record"),
+            rd.as_os_str(),
+            OsStr::new("result"),
+            OsStr::new("--dispatch"),
+            OsStr::new(dispatch_id)
+        ],
+        "{r}"
+    );
+    let lines = lines(&r.stderr_text());
+    assert_eq!(lines.len(), 2, "{r}");
+    assert!(
+        lines[0].starts_with("error: Git selection refused: "),
+        "{r}"
+    );
+    assert!(
+        lines[0].ends_with("; leadhand will not run Git there. Start a new run of the deck with:"),
+        "{r}"
+    );
+    let argv = shlex_split(&lines[1]).expect("a shell line");
+    let meta = w.meta();
+    assert_eq!(
+        argv[1..],
+        [
+            "start",
+            text(&meta["deck_source"]),
+            "--repo",
+            text(&meta["repo"]),
+            "--new"
+        ],
+        "{r}"
+    );
 }
 
 /// Acts on every action up to and including the run's verify gate: the next `next` ends the
