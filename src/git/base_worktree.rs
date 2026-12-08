@@ -500,12 +500,16 @@ mod tests {
         let path = out.unwrap();
         let run = f.root().join("run dir");
         let before = crate::state::read_run_meta(&crate::state::run_paths(&run)).unwrap();
+        // An open handle keeps the removed folder's inode number in use, so the re-added
+        // folder gets another one, on ext4 as on APFS.
+        let held = std::fs::File::open(&path).unwrap();
         f.git(&repo, &["worktree", "remove", path.to_str().unwrap()]);
         let (out, seen) = prepared(&f, &repo, false);
         assert_eq!(out.unwrap(), path);
         assert_eq!(seen, [Record::Added, Record::Ready]);
         let after = crate::state::read_run_meta(&crate::state::run_paths(&run)).unwrap();
         assert_ne!(before.git_identities, after.git_identities);
+        drop(held);
         let (out, seen) = prepared(&f, &repo, false);
         assert_eq!(out.unwrap(), path);
         assert!(seen.is_empty());
