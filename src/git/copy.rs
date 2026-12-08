@@ -1,16 +1,19 @@
 //! leadhand's own copy of the history a run trusts (spec 1.8, "Verified history", C32, R13,
-//! R18): a bare repository at `<common>/leadhand/<run id>`, made at `start` with the base, which
-//! only leadhand writes. Everything leadhand later reads of a run's commits comes from it, never
-//! from the shared store again.
+//! R18): a bare repository at `<common>/leadhand/<run id>`, made at `start` with the base, into
+//! which only leadhand fetches. It isn't write-protected, so a worker who can write the common
+//! folder can write it too (`docs/compatibility.md`'s known limit for the copy). Everything
+//! leadhand later reads of a run's commits comes from it, never from the shared store again.
 //!
-//! - **Objects enter only by fetch.** `git fetch` from `<common>`, named by its path (never a
-//!   remote the repository's config names), with the sealed environment and the pinned settings
-//!   of every leadhand Git call, and only Git's local transport (`GIT_ALLOW_PROTOCOL=file`,
-//!   whatever the copy's `config` says). A fetch re-hashes every object it receives, so nothing
-//!   sits in the copy under an ID that isn't its own. A fetch never borrows the shared store: no
-//!   alternates, no hard links. Every Git call on the copy is `Git::own`, so an inherited
-//!   `GIT_ALTERNATE_OBJECT_DIRECTORIES` never lends it another store's objects either (reads of
-//!   the shared store stay `Git::bare`). Replacement refs are ignored on both sides:
+//! - **leadhand's objects enter only by fetch.** `git fetch` from `<common>`, named by its path
+//!   (never a remote the repository's config names), with the sealed environment and the pinned
+//!   settings of every leadhand Git call. A fetch re-hashes every object it receives, so each
+//!   object leadhand takes is checked against its ID; one already in the copy is not checked
+//!   again. A fetch never borrows the shared store: no alternates, no hard links. Every Git call
+//!   on the copy is `Git::own`, so an inherited `GIT_ALTERNATE_OBJECT_DIRECTORIES` never lends
+//!   it another store's objects either (reads of the shared store stay `Git::bare`), and,
+//!   whatever the copy's `config` says, none fetches a missing object lazily from a promisor
+//!   remote (`GIT_NO_LAZY_FETCH=1`) or uses a transport but Git's local one
+//!   (`GIT_ALLOW_PROTOCOL=file`). Replacement refs are ignored on both sides:
 //!   `GIT_NO_REPLACE_OBJECTS` on this side; Git's local transport strips that variable from
 //!   upload-pack's environment, and upload-pack and pack-objects ignore replacement refs
 //!   themselves.
@@ -103,7 +106,7 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-/// A run's copy: a bare repository only leadhand writes.
+/// A run's copy: a bare repository only leadhand fetches into.
 #[derive(Debug)]
 pub struct Copy {
     common: PathBuf,
@@ -430,16 +433,17 @@ fn history(shared: &Git, base: &str) -> Result<Vec<OsString>> {
 }
 
 /// `git fetch <common> <sha>:<to>`, with `extra` before the repository; `OBJECTS_CHANGED` when
-/// Git fails. Only Git's local transport may run (`GIT_ALLOW_PROTOCOL=file`, which wins over
-/// any `protocol.*.allow` setting), so a `url.<x>.insteadOf` planted in the copy's `config`
-/// can point the fetch at another local repository but never at another transport.
+/// Git fails. `git` is the copy's `Git::own`, so only Git's local transport may run
+/// (`GIT_ALLOW_PROTOCOL=file`, which wins over any `protocol.*.allow` setting): a
+/// `url.<x>.insteadOf` planted in the copy's `config` can point the fetch at another local
+/// repository but never at another transport.
 fn fetch(git: &Git, common: &Path, sha: &str, to: &str, extra: &[OsString]) -> Result<()> {
     let refspec = OsString::from(format!("{sha}:{to}"));
     let mut args: Vec<&OsStr> = FETCH.iter().map(OsStr::new).collect();
     args.extend(extra.iter().map(OsString::as_os_str));
     args.extend([common.as_os_str(), refspec.as_os_str()]);
     git.with_deadline(FETCH_TIMEOUT)
-        .run_env(&args, &[("GIT_ALLOW_PROTOCOL", os("file"))])
+        .run(&args)
         .map(drop)
         .map_err(|_| objects_changed())
 }
@@ -1112,6 +1116,50 @@ mod tests {
             events.contains(r#""msg":"transport 'https' not allowed""#),
             "{events}"
         );
+    }
+
+    // The same, through Git's lazy fetch (the fix wave's re-review, I-1): a promisor remote
+    // planted in the copy's `config` makes any read of an object the copy lacks start a fetch
+    // from it, outside leadhand's own fetch. Inert as above: an `.invalid` https URL, nothing
+    // that runs a command.
+    #[test]
+    fn a_planted_promisor_remote_in_the_copys_config_starts_no_lazy_fetch() {
+        let w = world();
+        let copy = Copy::create(&w.common, RUN, &w.base).unwrap();
+        let tip = card(&w.f, &w.repo).pop().unwrap();
+        let path = Copy::path(&w.common, RUN).unwrap();
+        let dir = format!("--git-dir={}", path.display());
+        for (key, value) in [
+            ("remote.p.url", "https://example.invalid/r"),
+            ("remote.p.promisor", "true"),
+            ("extensions.partialClone", "p"),
+        ] {
+            w.f.git(&path, &[&dir, "config", key, value]);
+        }
+        let log = w.f.root().join("trace2.json");
+        let mut vars = w.f.hermetic_env();
+        vars.push((
+            "GIT_TRACE2_EVENT".into(),
+            Some(log.clone().into_os_string()),
+        ));
+        crate::git::runner::set_test_env(vars);
+        let held = copy.has(&tip);
+        let taken = copy.take(&tip);
+        crate::git::runner::set_test_env(w.f.hermetic_env());
+        assert!(!held, "the copy held the card's tip before taking it");
+        let events = std::fs::read_to_string(&log).unwrap();
+        let started: Vec<&str> = events
+            .lines()
+            .filter(|l| l.contains(r#""event":"child_start""#))
+            .filter(|l| l.contains("fetch.negotiationAlgorithm=noop") || l.contains("remote-https"))
+            .collect();
+        assert!(
+            started.is_empty(),
+            "a lazy fetch or a transport started: {started:#?}"
+        );
+        // The planted remote aside, the commit is taken from the shared store as ever.
+        assert_eq!(taken, Ok(()));
+        assert!(copy.has(&tip));
     }
 
     #[test]

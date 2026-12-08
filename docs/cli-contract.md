@@ -420,14 +420,16 @@ run ends again (a resumed blocked run):
   - leadhand puts objects in it only by `git fetch`, which names the common folder by its path.
     The fetch re-hashes every object it receives, so each object is checked against its ID when
     leadhand takes it. An object or ref already in the copy is not checked again: a commit that
-    a ref of the copy already reaches is not fetched. The fetch reads the copy's own `config`,
-    as every Git call on the copy does (`docs/compatibility.md`, M2 under the known limits),
-    and may use only Git's local transport (`GIT_ALLOW_PROTOCOL=file`): a `url.<x>.insteadOf`
-    there can point it at another local repository, whose objects are checked against their
-    IDs as any fetched object is, but never at another transport. The copy has no alternates
-    and no hard links into the shared store, and replacement refs reach it from neither side.
-    Every Git call on the copy sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited
-    one lends it nothing.
+    a ref of the copy already reaches is not fetched. Every Git call leadhand makes on the copy,
+    the fetch included, reads the copy's own `config` (`docs/compatibility.md`, M2 under the
+    known limits), and every one sets `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=file`:
+    whatever that `config` says, none fetches a missing object lazily from a promisor remote,
+    and none uses a transport but Git's local one. A `url.<x>.insteadOf` there can point the
+    fetch at another local repository, whose objects are checked against their IDs as any
+    fetched object is, but never at another transport. The copy has no alternates and no hard
+    links into the shared store, and replacement refs reach it from neither side. Every Git
+    call on the copy sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one lends
+    it nothing.
   - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
     taken with every commit from the base to it.
   - A commit that can't be fetched whole fails with `the repository's objects no longer match

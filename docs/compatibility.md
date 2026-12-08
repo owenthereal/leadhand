@@ -575,10 +575,13 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   run's copy of its commits has a `config` of its own
   (`<git common dir>/leadhand/<run id>/config`), which every Git call on the copy reads, its
   fetches included: a worker who can write under the common Git directory could change it as
-  it could the repository's config. A fetch into the copy may use only Git's local transport
-  (`GIT_ALLOW_PROTOCOL=file`), so a `url.<x>.insteadOf` planted there can point it at another
-  local repository, never at another transport; what it takes is still checked against the
-  commit's ID.
+  it could the repository's config. Every Git call leadhand makes on the copy may use only
+  Git's local transport (`GIT_ALLOW_PROTOCOL=file`) and never fetches a missing object lazily
+  (`GIT_NO_LAZY_FETCH=1`), whatever that `config` says: a promisor remote planted there starts
+  no fetch, and a `url.<x>.insteadOf` planted there can point leadhand's fetch at another local
+  repository, never at another transport; what it takes is still checked against the commit's
+  ID. (Git before 2.45 doesn't know `GIT_NO_LAZY_FETCH`: there a planted promisor remote can
+  still start a lazy fetch, but only from a local repository.)
 - The run's copy of its commits (C32): it sits under the common Git directory and isn't
   write-protected, so a worker who can write there can plant objects and refs in it. Leadhand
   checks an object against its ID only when its fetch takes it: a commit a ref of the copy
