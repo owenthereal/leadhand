@@ -1103,7 +1103,7 @@ mod tests {
 
     #[test]
     fn version_is_the_release_version() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.1");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
     }
 
     fn caller(vars: &[(&str, &str)]) -> Result<Caller> {

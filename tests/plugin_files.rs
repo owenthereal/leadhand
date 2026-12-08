@@ -801,11 +801,11 @@ fn git_discover_is_called_only_where_no_run_exists() {
     assert!(found > 0, "no production Git::discover calls were checked");
 }
 
-/// Ruling S3-R13: every manifest is valid JSON at version 0.2.1, and so is the package. The
-/// 0.2.1 release moved this pin with the manifests.
+/// Ruling S3-R13: every manifest is valid JSON at version 0.3.0, and so is the package. The
+/// 0.3.0 release moved this pin with the manifests.
 #[test]
-fn manifests_are_valid_json_with_version_0_2_1() {
-    const VERSION: &str = "0.2.1";
+fn manifests_are_valid_json_with_version_0_3_0() {
+    const VERSION: &str = "0.3.0";
     let root = common::plugin::root();
     let json = |rel: &str| -> serde_json::Value {
         serde_json::from_str(&common::plugin::read(&root.join(rel)))
