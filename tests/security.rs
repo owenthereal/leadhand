@@ -1143,6 +1143,39 @@ mod r5_replacement_refs {
         write_text(&path, json::dumps(&Json::Obj(members)));
     }
 
+    /// Before `start`, `refs/replace/<README.md's blob>` names another blob the fixture writes,
+    /// so `start` records it in `replace_refs` and no handback counts it as a violation. The run's
+    /// worktree, which leadhand checks out from the shared store, not from its copy, holds
+    /// README.md's real bytes: leadhand's own Git calls ignore replacement refs.
+    #[test]
+    fn test_a_replacement_ref_recorded_at_start_changes_no_checkout() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let real = run_git(&w.repo, &["rev-parse", &format!("{}:README.md", w.base)]);
+        let file = w.repo.parent().unwrap().join("replacement README.md");
+        write_text(&file, "the replacement\n");
+        let other = run_git(&w.repo, &["hash-object", "-w", file.to_str().unwrap()]);
+        run_git(&w.repo, &["replace", &real, &other]);
+        // Git that honours the replacement reads the other blob at the base.
+        assert_eq!(
+            run_git(
+                &w.repo,
+                &["cat-file", "-p", &format!("{}:README.md", w.base)]
+            ),
+            "the replacement"
+        );
+        w.start();
+        let name = format!("refs/replace/{real}");
+        assert_json_eq!(
+            w.meta()["replace_refs"],
+            Json::object([(name.as_str(), Json::from(other.as_str()))])
+        );
+        assert_eq!(
+            read_text(&w.workspace().join("README.md")),
+            "hello\n",
+            "the run's worktree was checked out through the replacement"
+        );
+    }
+
     /// With `refs/replace/<base>` naming a commit whose tree already holds the card's sensitive
     /// change, the security gate is still required: leadhand reads the true changed paths. (A
     /// review brief names its diff range by commit IDs only, which a replacement leaves as is.)
