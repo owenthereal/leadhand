@@ -272,13 +272,26 @@ fn worker_bash(
             return Err(deny(rule::WORKER_BASH_PUBLISH, why));
         }
     }
-    let mut settings = seen
-        .assignments
-        .iter()
-        .chain(seen.commands.iter().flatten());
-    if settings.any(|word| gives_git_an_alias(word))
-        || seen.rough.iter().any(|text| may_give_git_an_alias(text))
+    let leading = seen.assignments.iter().map(|word| (word, Stand::Leading));
+    let given = seen.commands.iter().flat_map(|words| {
+        let place = match words
+            .iter()
+            .any(|word| SETTERS.contains(&name_of(word).as_str()))
+        {
+            true => Stand::Given,
+            false => Stand::Other,
+        };
+        words.iter().map(move |word| (word, place))
+    });
+    if let Some((word, _)) = leading
+        .chain(given)
+        .find(|(word, place)| gives_git_an_alias(word, *place))
     {
+        let why =
+            format!("it gives git an alias through its environment, which may be a push: {word:?}");
+        return Err(deny(rule::WORKER_BASH_PUBLISH, why));
+    }
+    if seen.rough.iter().any(|text| may_give_git_an_alias(text)) {
         let why = "it gives git an alias through its environment, which may be a push";
         return Err(deny(rule::WORKER_BASH_PUBLISH, why));
     }
@@ -468,22 +481,67 @@ fn publishes(words: &[String]) -> Option<String> {
 /// substitution, braces, a pattern or a home folder.
 const UNSURE: [char; 8] = ['$', '`', '{', '}', '*', '?', '[', '~'];
 
-/// `word`, an assignment or a command's word, sets a variable through which git reads its
-/// configuration from the environment (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>`), or one
-/// whose name only a shell can tell, to a value that names an alias or that only a shell can
-/// tell. An alias given so may be a push, as one given with `-c alias.*` may.
-fn gives_git_an_alias(word: &str) -> bool {
+/// Commands whose words may set a variable for what they run or for the shell, so that a
+/// word of theirs whose name only a shell can tell may be a setting.
+const SETTERS: [&str; 7] = [
+    "declare", "env", "export", "local", "readonly", "sudo", "typeset",
+];
+
+/// Where a word with an `=` in it stands.
+#[derive(Clone, Copy)]
+enum Stand {
+    /// Before a command word, where a shell reads it as an assignment, so that `NAME[…]=`
+    /// there sets a part of `NAME`.
+    Leading,
+    /// In a command one of whose words is one of [`SETTERS`].
+    Given,
+    /// Anywhere else, where it is program text, a URL or a pattern as often as not.
+    Other,
+}
+
+/// `word` sets a variable through which git reads its configuration from the environment
+/// (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>`), or, where it may be a setting, one whose
+/// name only a shell can tell, to a value that names an alias or that only a shell can tell;
+/// or it sets a part of such a variable, by `+=` or a subscript, as zsh does, so that its
+/// value is not all git reads. An alias given so may be a push, as one given with
+/// `-c alias.*` may.
+fn gives_git_an_alias(word: &str, stand: Stand) -> bool {
     let Some((name, value)) = word.split_once('=') else {
         return false;
     };
-    let name = name.strip_suffix('+').unwrap_or(name);
+    let (name, appended) = match name.strip_suffix('+') {
+        Some(name) => (name, true),
+        None => (name, false),
+    };
+    // `NAME[…]`: the variable it sets a part of.
+    let subscripted = name
+        .split_once('[')
+        .map(|(named, _)| named)
+        .filter(|named| name.ends_with(']') && is_name(named));
     let numbered = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let git_reads = |name: &str| {
+        name == "GIT_CONFIG_PARAMETERS"
+            || name.strip_prefix("GIT_CONFIG_KEY_").is_some_and(numbered)
+    };
+    if git_reads(subscripted.unwrap_or(name)) && (appended || subscripted.is_some()) {
+        return true;
+    }
     // A name only a shell can tell may be one of them once it is expanded, as
-    // `GIT_CONFIG_{KEY,X}_0` is.
-    let reads_config = name == "GIT_CONFIG_PARAMETERS"
-        || name.strip_prefix("GIT_CONFIG_KEY_").is_some_and(numbered)
-        || name.contains(UNSURE);
-    reads_config && (value.to_ascii_lowercase().contains("alias.") || value.contains(UNSURE))
+    // `GIT_CONFIG_{KEY,X}_0` is; but a subscript before a command word is no pattern.
+    let unsure_name = match stand {
+        Stand::Leading => subscripted.is_none() && name.contains(UNSURE),
+        Stand::Given => name.contains(UNSURE),
+        Stand::Other => false,
+    };
+    (git_reads(name) || unsure_name)
+        && (value.to_ascii_lowercase().contains("alias.") || value.contains(UNSURE))
+}
+
+/// `text` is a shell variable's name: letters, digits and `_`, not starting with a digit.
+fn is_name(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with(|c: char| c.is_ascii_digit())
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// `text`, read roughly, may give git an alias through its environment: it names a variable
@@ -6029,6 +6087,21 @@ mod tests {
             "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0{,.}=alias.p GIT_CONFIG_VALUE_0=push git p",
             "sh -c 'cd . && env GIT_CONFIG_{KEY,X}_0=alias.p GIT_CONFIG_COUNT=1 \
              GIT_CONFIG_VALUE_0=push git p # x'",
+            // By the other commands that set a variable for git.
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_{KEY_0,X-}=alias.p GIT_CONFIG_VALUE_0=push; git p",
+            "declare -x GIT_CONFIG_{KEY_0,X-}=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push; git p",
+            "nice env GIT_CONFIG_{KEY_0,X-}=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            "/usr/bin/env GIT_CONFIG_KEY_0{,.}=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            "sh -c 'cd . && export GIT_CONFIG_{KEY,X}_0=alias.p GIT_CONFIG_COUNT=1 \
+             GIT_CONFIG_VALUE_0=push; git p # x'",
+            // A subscript in what `env` is given is a pattern a file may match.
+            "env GIT_CONFIG_KEY_[0]=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            // Set a part at a time, as zsh appends to a value and sets a part of it.
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=ali GIT_CONFIG_KEY_0+=as.p GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=Xlias.p GIT_CONFIG_KEY_0[1]=a GIT_CONFIG_VALUE_0=push \
+             git p",
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=Xlias.p GIT_CONFIG_VALUE_0=push; \
+             export GIT_CONFIG_KEY_0[1]=a; git p",
             // Read roughly: a value a blank parts is kept whole.
             "sh -c \"cd . && GIT_CONFIG_PARAMETERS=\\\"'core.pager=cat' 'alias.p=push'\\\" git p # x\"",
             "sh -c 'cd . && GIT_CONFIG_PARAMETERS=\"a.b=c ALIAS.p=push\" git p # x'",
@@ -6117,5 +6190,48 @@ mod tests {
                 command,
             );
         }
+    }
+
+    /// A name only a shell can tell is taken for one of git's only where a variable is set: in
+    /// an assignment before a command word, and in what `env`, `export` and the like are
+    /// given. Elsewhere a word with an `=` in it is program text, a URL or a pattern.
+    #[test]
+    fn a_word_with_an_equals_sign_sets_nothing_for_git_unless_it_is_a_setting() {
+        let facts = facts();
+        for command in [
+            "jq --arg v x '.[] | select(.a==$v)' f.json",
+            "jq --arg n x '.items[0].name = $n' f.json",
+            "curl -s \"https://example.com/x?page=$N\"",
+            "grep -E '^[a-z_]+=\\$' f",
+            "sed -n 's/^\\(.*\\)=\\(.*\\)$/\\1/p' f",
+            "awk '$1==\"x\" {print $2}' f",
+            "awk 'BEGIN{FS=\"=\"} {print $1}' f",
+            // An array element, which no shell exports, set before a command word.
+            "printf '%s\\n' \"a[1]=$b\"",
+        ] {
+            passes(bash(Agent::Implementer, command, &facts), command);
+        }
+        // The refusal names the word, so a worker can tell what to change.
+        let command = "env GIT_CONFIG_{KEY_0,X-}=alias.p GIT_CONFIG_COUNT=1 \
+                       GIT_CONFIG_VALUE_0=push git p";
+        match bash(Agent::Implementer, command, &facts) {
+            Decision::Deny(refusal) if refusal.rule == "worker.bash.publish" => assert!(
+                refusal.reason.contains("\"GIT_CONFIG_{KEY_0,X-}=alias.p\""),
+                "{}",
+                refusal.reason
+            ),
+            other => panic!("{command}: {other:?}"),
+        }
+        // What it names of the call is escaped, as every reason's quote is.
+        let command = "env \"GIT_CONFIG_{KEY_0,X-}=alias.p\u{1b}[31m\u{202e}\" git p";
+        let Decision::Deny(refusal) = bash(Agent::Implementer, command, &facts) else {
+            panic!("{command:?}");
+        };
+        let unsafe_char = |c: char| c.is_control() || c == '\u{202e}';
+        assert!(
+            !refusal.reason.contains(unsafe_char),
+            "{:?}",
+            refusal.reason
+        );
     }
 }

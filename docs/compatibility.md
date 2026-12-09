@@ -113,9 +113,14 @@ From hook inputs saved with Claude Code 2.1.334 (`tests/fixtures/guard/hook-inpu
   command line too: `-c alias.*` or `--config-env=alias.*`, a `-c` or `--config-env` value
   only a shell can tell (one holding `$`, a backquote, `{`, `}`, `*`, `?`, `[` or `~`), and
   `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>` or a name only a shell can tell set to a value
-  that names an alias or that only a shell can tell. `gh` as a command word stays refused. It
-  is a policy check: an alias in a configuration file, or a value a command reads from a
-  file, gets past it.
+  that names an alias or that only a shell can tell, and either of git's two set a part at a
+  time (`+=`, or a subscript, as zsh allows). A name only a shell can tell counts only where a
+  variable is set: before a command word, and in a command that holds `env`, `export`,
+  `declare`, `typeset`, `local`, `readonly` or `sudo`. Elsewhere, as in a `jq` or `awk`
+  program, a URL or a pattern, it doesn't, and before a command word `NAME[…]=` is read as
+  setting a part of `NAME`. A refusal names the word. `gh` as a command word stays refused.
+  It is a policy check: an alias in a configuration file, or a value a command reads from a
+  file or builds from its input (`xargs env`, say), gets past it.
 - Known refusal of honest work: quoting doesn't help a `-c` or `--config-env` value, which
   is refused when it holds one of those characters even in quotes (`git -c
   core.sshCommand='ssh -i ~/.ssh/k' fetch`). Set the value with `git config` in a command of
