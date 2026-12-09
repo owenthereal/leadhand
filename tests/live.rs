@@ -31,9 +31,10 @@
 //!   `$LEADHAND_LIVE_OUT/reprobe/`: `live_reprobe_settings` (F2, F4, F9),
 //!   `live_reprobe_native_tools` (F6 native tools), `live_reprobe_selection_entry` (F6, a Git
 //!   selection entry), `live_reprobe_lifetime_guarded` and `live_reprobe_lifetime_unguarded`
-//!   (F6 worker and descendant lifetime), `live_reprobe_search_links` (I1) and
-//!   `live_reprobe_f12` (F12). Run each alone, with `-- --ignored --exact <test>`. Their
-//!   verdicts' unit tests run in every test run.
+//!   (F6 worker and descendant lifetime), `live_reprobe_search_links` (I1),
+//!   `live_reprobe_f12` (F12) and `live_reprobe_provenance` (F6 provenance: the launch probe
+//!   program, run by the leadhand binary at `LEADHAND_BIN`). Run each alone, with `--
+//!   --ignored --exact <test>`. Their verdicts' unit tests run in every test run.
 //!
 //! A test fails when a check's verdict is FAIL, when the push probe has a FAIL or REFUSED
 //! section, or when no check ran; OBSERVED and INCONCLUSIVE are findings, not failures (the
@@ -146,4 +147,10 @@ fn live_reprobe_search_links() {
 #[ignore = "live: runs the real claude; see tests/live/reprobe.rs"]
 fn live_reprobe_f12() {
     reprobe::main("live_reprobe_f12");
+}
+
+#[test]
+#[ignore = "live: runs the real claude; see tests/live/reprobe.rs"]
+fn live_reprobe_provenance() {
+    reprobe::main("live_reprobe_provenance");
 }

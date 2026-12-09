@@ -294,7 +294,18 @@ fn run_facts(group: &rows::Group, opts: &Options) -> Vec<(String, String)> {
         ),
         ("model".into(), opts.model.clone()),
         ("platform".into(), driver::platform().into()),
+        ("leadhand_bin".into(), leadhand_bin_fact()),
     ]
+}
+
+/// The leadhand binary a row runs (F6 provenance's program), with its SHA-256: a row run with
+/// another binary than the one recorded for the pass is run again.
+fn leadhand_bin_fact() -> String {
+    let bin = driver::leadhand_bin();
+    match fs::read(&bin) {
+        Ok(bytes) => format!("{} (sha256 {})", bin.display(), driver::sha256_hex(&bytes)),
+        Err(e) => format!("{} (unreadable: {e})", bin.display()),
+    }
 }
 
 /// Runs one group and writes its rows.

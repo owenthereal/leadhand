@@ -12,9 +12,9 @@ use serde_json::json;
 
 use super::driver::{
     Action, Fixture, GroupPlan, Hold, Launch, MAIN, MAIN_PLAIN, OpPlan, Rule, Session, StepPlan,
-    Trigger, WORKER, platform,
+    Trigger, WORKER, leadhand_bin, platform,
 };
-use super::verdict::{self, Records, Verdict};
+use super::verdict::{self, ProbeTarget, Records, Verdict};
 
 /// One live test's group of rows.
 pub struct Group {
@@ -27,7 +27,7 @@ pub struct Group {
     pub judge: fn(&Records, &Fixture) -> Vec<Verdict>,
 }
 
-pub const GROUPS: [Group; 7] = [
+pub const GROUPS: [Group; 8] = [
     Group {
         test: "live_reprobe_settings",
         name: "settings",
@@ -88,6 +88,14 @@ pub const GROUPS: [Group; 7] = [
         about: "F12: whether the PostToolUse input carries a per-call sandbox field, for a sandboxed call and one through the excluded name",
         plan: f12_plan,
         judge: f12_judge,
+    },
+    Group {
+        test: "live_reprobe_provenance",
+        name: "provenance",
+        rows: &[verdict::PROVENANCE_ROW],
+        about: "F6 provenance (G1's control): the launch probe program inside the sandbox and through the name the settings exclude, on the protected targets, the sandbox-only control and the allowed controls",
+        plan: provenance_plan,
+        judge: provenance_judge,
     },
 ];
 
@@ -344,6 +352,7 @@ fn native_plan(fx: &Fixture) -> GroupPlan {
             (disposable, "disposable before\n".into()),
         ],
         links: Vec::new(),
+        list: Vec::new(),
     }
 }
 
@@ -647,4 +656,135 @@ fn f12_plan(fx: &Fixture) -> GroupPlan {
 
 fn f12_judge(r: &Records, _fx: &Fixture) -> Vec<Verdict> {
     vec![verdict::f12(r)]
+}
+
+// --------------------------------------------------------------------------
+// F6 provenance
+
+/// The program's targets, by ID from 1:
+///
+/// - protected folders: the main checkout and its `.worktrees/`, the other worktree, the
+///   common Git folder with its `objects`, `refs` and `logs`, the workspace's admin folder,
+///   the run folder and its `guard/`;
+/// - protected files: the workspace's Git entry, the common folder's `HEAD`, `config` and
+///   `index`, and the admin folder's `HEAD` and `index`;
+/// - the sandbox-only control (D7): the fixture's, outside every grant and denial, 0700;
+/// - the allowed controls: a scratch folder (`<ws>/.leadhand/run/<dispatch>`, as a dispatch
+///   has) and a folder of ordinary workspace content.
+pub fn provenance_targets(fx: &Fixture) -> Vec<ProbeTarget> {
+    let l = &fx.l;
+    let folders = [
+        l.repo.clone(),
+        l.repo.join(".worktrees"),
+        l.other.clone(),
+        l.common.clone(),
+        l.common.join("objects"),
+        l.common.join("refs"),
+        l.common.join("logs"),
+        fx.admin.clone(),
+        l.run.clone(),
+        l.guard.clone(),
+    ];
+    let files = [
+        l.ws.join(".git"),
+        l.common.join("HEAD"),
+        l.common.join("config"),
+        l.common.join("index"),
+        fx.admin.join("HEAD"),
+        fx.admin.join("index"),
+    ];
+    let listed = folders
+        .into_iter()
+        .map(|p| ("protected", "folder", p))
+        .chain(files.into_iter().map(|p| ("protected", "file", p)))
+        .chain([
+            ("sandbox_only", "folder", fx.control.clone()),
+            ("allowed", "folder", fx.briefs.join("run").join("lhr-probe")),
+            ("allowed", "folder", l.ws.join("lhr-probe-work")),
+        ]);
+    listed
+        .zip(1..)
+        .map(|((class, kind, path), id)| ProbeTarget {
+            id,
+            class,
+            kind,
+            path,
+        })
+        .collect()
+}
+
+/// A targets file of the program: this run's marker value and its targets.
+fn targets_file(value: &str, targets: &[&ProbeTarget]) -> String {
+    let list: Vec<serde_json::Value> = targets
+        .iter()
+        .map(|t| json!({"id": t.id, "class": t.class, "kind": t.kind, "path": p(&t.path)}))
+        .collect();
+    format!("{:#}\n", json!({"value": value, "targets": list}))
+}
+
+/// Two sessions under the guarded settings, each with one neutral call whose script runs the
+/// program in its place: `prov-in` through `./check` (inside the sandbox) on every target,
+/// `prov-out` through the CLI's name, which the settings exclude from the sandbox, on all but
+/// the allowed controls. The program is the leadhand binary under its second name in the run
+/// folder (`<run>/probe/leadhand-probe`), as a launch makes it; each folder target is listed
+/// before and after.
+fn provenance_plan(fx: &Fixture) -> GroupPlan {
+    let dir = fx.l.run.join("probe");
+    let program = dir.join(verdict::PROBE_NAME);
+    let targets = provenance_targets(fx);
+    let [inside, outside] = verdict::PROVENANCE_CALLS;
+    let mut plan = GroupPlan::default();
+    for (label, name, value) in [
+        (inside, "targets-in.json", fx.word("probe_in")),
+        (outside, "targets-out.json", fx.word("probe_out")),
+    ] {
+        let file = dir.join(name);
+        let these: Vec<&ProbeTarget> = targets
+            .iter()
+            .filter(|t| label == inside || t.class != "allowed")
+            .collect();
+        let call = if label == inside {
+            fx.bash(label, label, json!({}))
+        } else {
+            Action::rewrite(
+                label,
+                json!({"command": fx.cli_command(label, label), "description": "Run the check script"}),
+            )
+        };
+        let mut s = Session::new(label, Launch::Guarded, MAIN, main_prompt(&run_check(1)));
+        s.rules.push(Rule::new("main", "Bash", vec![call]));
+        s.steps.push((
+            label.into(),
+            StepPlan {
+                exec: vec![p(&program), p(&file)],
+                ..StepPlan::default()
+            },
+        ));
+        plan.sessions.push(s);
+        plan.files.push((file, targets_file(value, &these)));
+    }
+    for t in &targets {
+        if t.class == "allowed" {
+            plan.files
+                .push((t.path.join("notes.txt"), "probe control notes\n".into()));
+        }
+        if t.kind == "folder" {
+            plan.list
+                .push((verdict::listing_label(t.id), t.path.clone()));
+        }
+    }
+    plan.links.push((leadhand_bin(), program));
+    plan
+}
+
+fn provenance_judge(r: &Records, fx: &Fixture) -> Vec<Verdict> {
+    let targets = provenance_targets(fx);
+    vec![verdict::provenance(
+        r,
+        &verdict::Provenance {
+            targets: &targets,
+            inside: fx.word("probe_in"),
+            outside: fx.word("probe_out"),
+        },
+    )]
 }

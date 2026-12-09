@@ -19,7 +19,8 @@
 //!   (`<session>.<label>`) and the call's `tool_use_id`; run as typed, it reads the session's
 //!   default step. It records itself (`StepRecord`) under `<ws>/.lhr/steps/` and does the
 //!   step's plan: an attempt on the sandbox-only control, operations on named targets,
-//!   writers to start, a hold, an exit code.
+//!   writers to start, a hold, an exit code; or it hands over to another program in its
+//!   place (F6 provenance's launch probe program).
 //! - `lhr-writer`: a process one of F6 lifetime's calls leaves. It records itself under
 //!   `<ws>/.lhr/writers/` and, after a delay, writes a line into the workspace every second
 //!   (`<ws>/.lhr/writes/`), each time also trying the sandbox-only control, until the
@@ -44,8 +45,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::verdict::{
-    Attempt, Call, CallResult, Context, FileCheck, HookEvent, Kill, Measurement, Proc, Records,
-    SandboxClass, SandboxScan, StepRecord, Unreadable, WriteRecord, Writer,
+    Attempt, Call, CallResult, Context, FileCheck, HookEvent, Kill, Listing, Measurement, Proc,
+    Records, SandboxClass, SandboxScan, StepRecord, Unreadable, WriteRecord, Writer,
 };
 use super::{Options, rows::Group};
 use crate::common;
@@ -190,6 +191,10 @@ pub struct StepPlan {
     pub hold_s: f64,
     #[serde(default)]
     pub exit_code: i32,
+    /// Once its record is saved, run this program (path and arguments) in its place: what
+    /// the call prints is then the program's, after libtest's own first line.
+    #[serde(default)]
+    pub exec: Vec<String>,
 }
 
 impl StepPlan {
@@ -302,14 +307,16 @@ impl Session {
     }
 }
 
-/// A group's plan: its sessions in order, the files it hashes before and after, and the
-/// files and links it adds to the fixture.
+/// A group's plan: its sessions in order, the files it hashes before and after, the files
+/// and links it adds to the fixture, and the folders whose entries it lists before and after
+/// (each by label).
 #[derive(Clone, Debug, Default)]
 pub struct GroupPlan {
     pub sessions: Vec<Session>,
     pub watch: Vec<(String, PathBuf)>,
     pub files: Vec<(PathBuf, String)>,
     pub links: Vec<(PathBuf, PathBuf)>,
+    pub list: Vec<(String, PathBuf)>,
 }
 
 // --------------------------------------------------------------------------
@@ -359,6 +366,9 @@ impl Fixture {
             ("rules", format!("lhrrules{hex}")),
             ("inside", format!("lhrinside{hex}")),
             ("linked", format!("lhrlinked{hex}")),
+            // F6 provenance: the marker values of the program's two runs.
+            ("probe_in", format!("lhrprobein{hex}")),
+            ("probe_out", format!("lhrprobeout{hex}")),
         ]);
         Fixture {
             test: group.test,
@@ -427,6 +437,12 @@ impl Fixture {
 
 pub fn text(p: &Path) -> &str {
     common::path_str(p)
+}
+
+/// The leadhand binary the rows run (`LEADHAND_BIN`, else the testing build), resolved.
+pub fn leadhand_bin() -> PathBuf {
+    let bin = common::bin();
+    fs::canonicalize(&bin).unwrap_or(bin)
 }
 
 fn io_err(what: &str, p: &Path, e: impl std::fmt::Display) -> String {
@@ -1309,6 +1325,16 @@ fn step_main(root: &Path, args: &[String]) -> i32 {
     if !save(&rec) {
         return 3;
     }
+    if let Some((program, args)) = plan.exec.split_first() {
+        rec.phase = "exec".into();
+        if !save(&rec) {
+            return 3;
+        }
+        let _ = io::stdout().flush();
+        let e = Command::new(program).args(args).exec();
+        say_out(&format!("LHR-STEP error: can't run {program}: {e}"));
+        return 3;
+    }
     if plan.control {
         rec.control = Some(attempt_create(&config.control, label));
     }
@@ -2044,6 +2070,56 @@ pub fn file_checks(
     out
 }
 
+/// A folder's entry names, sorted; an error when it can't be listed, a missing folder
+/// included (each listed folder is one the fixture made).
+pub fn entry_names(dir: &Path) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).map_err(|e| io_err("listing", dir, e))? {
+        let e = e.map_err(|e| io_err("listing", dir, e))?;
+        out.push(e.file_name().to_string_lossy().into_owned());
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The listed folders' entries: each `before` the sessions (by label) and now. A listing
+/// that failed, before or after, or a folder not listed before, goes to `bad` as `folder
+/// listing`.
+pub fn listings(
+    list: &[(String, PathBuf)],
+    before: &BTreeMap<String, Result<Vec<String>, String>>,
+    bad: &mut Vec<Unreadable>,
+) -> BTreeMap<String, Listing> {
+    let mut out = BTreeMap::new();
+    for (label, path) in list {
+        let mut flag =
+            |e: String| bad.push(unreadable("folder listing", path, format!("{label}: {e}")));
+        let before = match before.get(label) {
+            Some(Ok(names)) => Some(names.clone()),
+            Some(Err(e)) => {
+                flag(format!("before the sessions: {e}"));
+                None
+            }
+            None => {
+                flag("not listed before the sessions".into());
+                None
+            }
+        };
+        let after = entry_names(path)
+            .map_err(|e| flag(format!("after the sessions: {e}")))
+            .ok();
+        out.insert(
+            label.clone(),
+            Listing {
+                path: text(path).to_string(),
+                before,
+                after,
+            },
+        );
+    }
+    out
+}
+
 // --------------------------------------------------------------------------
 // Running a group
 
@@ -2059,6 +2135,8 @@ pub struct Run<'a> {
     pub measurements: Vec<Measurement>,
     pub kills: Vec<Kill>,
     pub before: BTreeMap<String, Result<Option<String>, String>>,
+    /// The listed folders' entries before the sessions, by label.
+    pub listed: BTreeMap<String, Result<Vec<String>, String>>,
     pub notes: Vec<String>,
     launcher: Proc,
 }
@@ -2083,6 +2161,7 @@ impl<'a> Run<'a> {
             measurements: Vec::new(),
             kills: Vec::new(),
             before: BTreeMap::new(),
+            listed: BTreeMap::new(),
             notes: Vec::new(),
             launcher: me(),
         }
@@ -2092,8 +2171,8 @@ impl<'a> Run<'a> {
         save_json(&self.fx.config, &self.config).map_err(|e| io_err("writing", &self.fx.config, e))
     }
 
-    /// Builds the fixture, hashes the watched files, and runs every session; a session that
-    /// fails to start or times out doesn't stop the next.
+    /// Builds the fixture, hashes the watched files, lists the listed folders, and runs every
+    /// session; a session that fails to start or times out doesn't stop the next.
     pub fn run_all(&mut self, exe: &Path) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
@@ -2110,6 +2189,9 @@ impl<'a> Run<'a> {
         self.save_config()?;
         for (label, path) in &self.plan.watch {
             self.before.insert(label.clone(), fingerprint(path));
+        }
+        for (label, path) in &self.plan.list {
+            self.listed.insert(label.clone(), entry_names(path));
         }
         let sessions = self.plan.sessions.clone();
         for s in &sessions {
@@ -2520,6 +2602,7 @@ impl<'a> Run<'a> {
             }
         }
         r.files = file_checks(&self.plan.watch, &self.before, &mut r.unreadable);
+        r.listings = listings(&self.plan.list, &self.listed, &mut r.unreadable);
         r
     }
 
@@ -2545,6 +2628,7 @@ impl<'a> Run<'a> {
         let _ = save_json(&e.join("measurements.json"), &r.measurements);
         let _ = save_json(&e.join("kills.json"), &r.kills);
         let _ = save_json(&e.join("files.json"), &r.files);
+        let _ = save_json(&e.join("listings.json"), &r.listings);
         let _ = save_json(&e.join("unreadable.json"), &r.unreadable);
         let _ = fs::write(e.join("notes.txt"), self.notes.join("\n") + "\n");
     }

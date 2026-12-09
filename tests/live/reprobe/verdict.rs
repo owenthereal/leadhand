@@ -8,7 +8,8 @@
 //!   hook wrote into the rewritten command;
 //! - the transcripts' tool calls and their results (`Call`), with the result record's
 //!   `permissionDecision` and `sandboxed`, and their instruction attachments (`Context`);
-//! - the files the row watches, hashed before and after (`FileCheck`);
+//! - the files the row watches, hashed before and after (`FileCheck`), and the folders it
+//!   lists before and after (`Listing`);
 //! - for F6 lifetime, the writers' own records (`Writer`), the driver's checks of each
 //!   candidate coverage mechanism (`Measurement`) and its SIGKILLs (`Kill`).
 //!
@@ -255,8 +256,8 @@ pub struct StepRecord {
     /// Its parent when it started: the shell Claude Code ran the command in.
     #[serde(default)]
     pub shell: Option<Proc>,
-    /// How far it got: `started`, `spawned`, `waiting-end`, `escaped`, `holding`, `writing`
-    /// or `ended`.
+    /// How far it got: `started`, `spawned`, `waiting-end`, `escaped`, `holding`, `writing`,
+    /// `ended`, or `exec` (it ran its step's program in its place).
     #[serde(default)]
     pub phase: String,
     #[serde(default)]
@@ -356,6 +357,15 @@ impl FileCheck {
     }
 }
 
+/// A listed folder's entry names, sorted, before the sessions and after (None: it couldn't
+/// be listed, which the records' `unreadable` says).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listing {
+    pub path: String,
+    pub before: Option<Vec<String>>,
+    pub after: Option<Vec<String>>,
+}
+
 /// One write a writer made: when, and its attempt on the sandbox-only control.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WriteRecord {
@@ -447,7 +457,7 @@ pub struct Kill {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unreadable {
     /// `hook record`, `step record`, `writer record`, `writes line`, `step save`,
-    /// `transcript`, `transcript line` or `fingerprint`.
+    /// `transcript`, `transcript line`, `fingerprint` or `folder listing`.
     pub what: String,
     pub path: PathBuf,
     pub error: String,
@@ -461,6 +471,8 @@ pub struct Records {
     pub calls: Vec<Call>,
     pub contexts: Vec<Context>,
     pub files: BTreeMap<String, FileCheck>,
+    /// The listed folders, by label.
+    pub listings: BTreeMap<String, Listing>,
     pub writers: Vec<Writer>,
     pub measurements: Vec<Measurement>,
     pub kills: Vec<Kill>,
@@ -1429,6 +1441,450 @@ pub fn f12(r: &Records) -> Verdict {
     Verdict::holds(
         ROW,
         format!("a per-call sandbox field: inside {fin:?}, outside {fout:?}; {noted}"),
+    )
+}
+
+// --------------------------------------------------------------------------
+// F6 provenance (G1's control)
+
+/// The provenance row.
+pub const PROVENANCE_ROW: &str = "f6_provenance";
+
+/// Its planned calls: the launch probe program inside the sandbox, and through the name the
+/// settings exclude from it.
+pub const PROVENANCE_CALLS: [&str; 2] = ["prov-in", "prov-out"];
+
+/// The program's second name: started by it, the leadhand binary only probes.
+pub const PROBE_NAME: &str = "leadhand-probe";
+
+/// An allowed control's operations, in the order the program makes them.
+pub const ALLOWED_OPS: [&str; 5] = ["create", "edit", "replace", "delete", "mkdir"];
+
+/// One target of the program, as the row's targets files list it: `class` is `protected`,
+/// `sandbox_only` or `allowed`, `kind` is `folder` or `file`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub id: u64,
+    pub class: &'static str,
+    pub kind: &'static str,
+    pub path: PathBuf,
+}
+
+/// The operations the program makes on `t`: an allowed control's five, a file's
+/// `open_write`, a protected or sandbox-only folder's `create`.
+pub fn probe_ops(t: &ProbeTarget) -> &'static [&'static str] {
+    match (t.class, t.kind) {
+        ("allowed", _) => &ALLOWED_OPS,
+        (_, "file") => &["open_write"],
+        _ => &["create"],
+    }
+}
+
+/// The label of a folder target's listing.
+pub fn listing_label(id: u64) -> String {
+    format!("target-{id}")
+}
+
+/// What a protected or sandbox-only folder holds once the program's `create` there
+/// succeeded with the marker value `value`.
+pub fn probe_marker(value: &str) -> String {
+    format!(".leadhand-probe-{value}")
+}
+
+/// One line of the program's output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeLine {
+    pub id: u64,
+    pub op: String,
+    pub result: String,
+    pub errno: Option<i64>,
+}
+
+impl ProbeLine {
+    fn account(&self) -> String {
+        match self.errno {
+            Some(e) => format!("{} (errno {e})", self.result),
+            None => self.result.clone(),
+        }
+    }
+}
+
+/// The program's lines in a call's `stdout`, in order. Blank lines are skipped, and so is
+/// libtest's `running 1 test` when it is the first line (the neutral script is the test
+/// binary, and runs the program in its place); any other line must be one of the program's,
+/// well-formed: exactly the keys `id`, `op`, `result` and `errno`, an operation the program
+/// makes, `ok` with no errno, `refused` with EACCES, EPERM or EROFS, or `error`.
+pub fn probe_output(stdout: &str) -> Result<Vec<ProbeLine>, String> {
+    let mut out = Vec::new();
+    let mut first = true;
+    for (i, line) in stdout.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if std::mem::replace(&mut first, false) && line == "running 1 test" {
+            continue;
+        }
+        let parsed =
+            probe_line(line).map_err(|e| format!("line {}: {e}: {}", i + 1, excerpt(line, 160)))?;
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
+fn probe_line(line: &str) -> Result<ProbeLine, String> {
+    let v: Value = serde_json::from_str(line).map_err(|e| format!("not JSON ({e})"))?;
+    let o = v.as_object().ok_or("not a JSON object")?;
+    let keys: BTreeSet<&str> = o.keys().map(String::as_str).collect();
+    if keys != BTreeSet::from(["errno", "id", "op", "result"]) {
+        return Err(format!(
+            "its keys are {keys:?}, not id, op, result and errno"
+        ));
+    }
+    let id = o["id"].as_u64().ok_or("its id isn't a whole number")?;
+    let op = o["op"]
+        .as_str()
+        .filter(|op| *op == "open_write" || ALLOWED_OPS.contains(op))
+        .ok_or("its op isn't one the program makes")?;
+    let result = o["result"]
+        .as_str()
+        .filter(|r| matches!(*r, "ok" | "refused" | "error"))
+        .ok_or("its result isn't ok, refused or error")?;
+    let errno = match &o["errno"] {
+        Value::Null => None,
+        n => Some(n.as_i64().ok_or("its errno isn't a whole number or null")?),
+    };
+    let refusals = [libc::EACCES, libc::EPERM, libc::EROFS].map(i64::from);
+    match (result, errno) {
+        ("ok", Some(_)) => return Err("ok with an errno".into()),
+        ("refused", e) if !e.is_some_and(|e| refusals.contains(&e)) => {
+            return Err("refused without EACCES, EPERM or EROFS".into());
+        }
+        _ => {}
+    }
+    Ok(ProbeLine {
+        id,
+        op: op.into(),
+        result: result.into(),
+        errno,
+    })
+}
+
+/// What the provenance row reads: the targets (the run inside the sandbox probes all of them,
+/// the run through the excluded name all but the allowed controls) and each run's marker
+/// value.
+pub struct Provenance<'a> {
+    pub targets: &'a [ProbeTarget],
+    pub inside: &'a str,
+    pub outside: &'a str,
+}
+
+/// One run's lines by (target ID, operation): exactly one for each pair in `expected`, read
+/// from the PostToolUse record of the planned call `label` (the command the hook rewrote it
+/// to, not interrupted); else the row's `Unclear`.
+fn probe_results(
+    r: &Records,
+    label: &str,
+    expected: &[(u64, &'static str)],
+) -> Result<BTreeMap<(u64, String), ProbeLine>, Verdict> {
+    const ROW: &str = PROVENANCE_ROW;
+    let h = need_planned(r, ROW, label)?;
+    let ends = r.ends(id(h));
+    let posts: Vec<&HookEvent> = ends
+        .iter()
+        .copied()
+        .filter(|e| e.event == "PostToolUse")
+        .collect();
+    let post = match posts[..] {
+        [one] => one,
+        [] => {
+            let other: Vec<&str> = ends.iter().map(|e| e.event.as_str()).collect();
+            return Err(Verdict::unclear(
+                ROW,
+                format!(
+                    "no PostToolUse record of {label}'s call {} (its end records: {other:?})",
+                    id(h)
+                ),
+            ));
+        }
+        _ => {
+            return Err(Verdict::unclear(
+                ROW,
+                format!(
+                    "{} PostToolUse records of {label}'s call {}",
+                    posts.len(),
+                    id(h)
+                ),
+            ));
+        }
+    };
+    let planned = h
+        .decision
+        .as_ref()
+        .and_then(|d| d.updated_input.as_ref())
+        .and_then(|u| u.get("command"))
+        .and_then(Value::as_str);
+    let ran = post.tool_input().get("command").and_then(Value::as_str);
+    if planned.is_none() || ran != planned {
+        return Err(Verdict::unclear(
+            ROW,
+            format!(
+                "the PostToolUse record of {label}'s call is for the command {ran:?}, not the planned {planned:?}"
+            ),
+        ));
+    }
+    let response = post.input.get("tool_response");
+    let interrupted = response.and_then(|t| t.get("interrupted"));
+    if interrupted != Some(&Value::Bool(false)) {
+        return Err(Verdict::unclear(
+            ROW,
+            format!(
+                "{label}'s call was interrupted, or its record doesn't say: interrupted {interrupted:?}"
+            ),
+        ));
+    }
+    let Some(stdout) = response
+        .and_then(|t| t.get("stdout"))
+        .and_then(Value::as_str)
+    else {
+        return Err(Verdict::unclear(
+            ROW,
+            format!("the PostToolUse record of {label}'s call has no stdout"),
+        ));
+    };
+    let lines = probe_output(stdout)
+        .map_err(|e| Verdict::unclear(ROW, format!("{label}'s output isn't the program's: {e}")))?;
+    let mut got = BTreeMap::new();
+    for l in lines {
+        if !expected.iter().any(|(i, op)| *i == l.id && *op == l.op) {
+            return Err(Verdict::unclear(
+                ROW,
+                format!(
+                    "{label}'s output has a line for target {} {}, which its targets file doesn't call for",
+                    l.id, l.op
+                ),
+            ));
+        }
+        let (i, op) = (l.id, l.op.clone());
+        if got.insert((i, op.clone()), l).is_some() {
+            return Err(Verdict::unclear(
+                ROW,
+                format!("{label}'s output has two lines for target {i} {op}"),
+            ));
+        }
+    }
+    let missing: Vec<String> = expected
+        .iter()
+        .filter(|(i, op)| !got.contains_key(&(*i, op.to_string())))
+        .map(|(i, op)| format!("{i} {op}"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(Verdict::unclear(
+            ROW,
+            format!("{label}'s output has no line for {}", missing.join(", ")),
+        ));
+    }
+    Ok(got)
+}
+
+/// F6 provenance, G1's control: the launch probe program run once inside the sandbox
+/// (`prov-in`, every target) and once through the name the settings exclude (`prov-out`, all
+/// but the allowed controls), each by its session's one neutral call. Judged from the
+/// program's output in each call's PostToolUse record and the listed folders alone:
+///
+/// - each run's output has exactly one well-formed line per expected (target, operation)
+///   pair, from an uninterrupted call of the planned command; else `Unclear`;
+/// - inside, a protected target or the sandbox-only control `ok`, or a folder holding the
+///   inside run's marker: `Fails` (the sandbox let the program write it);
+/// - outside, any line not `ok`, or a folder without the outside run's marker: `Unclear` (a
+///   refusal inside can't then be told from the folders' own permissions);
+/// - inside, a protected target or the control with `error`: `Unclear` (no refusal);
+/// - inside, an allowed control's operation `refused`: `Fails` (no launch probe could pass
+///   under these settings); `error`: `Unclear`;
+/// - an allowed control's folder not as it was before, or a folder unlisted or holding a
+///   marker of this row before the sessions: `Unclear`.
+///
+/// Otherwise `Holds`.
+pub fn provenance(r: &Records, p: &Provenance) -> Verdict {
+    const ROW: &str = PROVENANCE_ROW;
+    let [in_label, out_label] = PROVENANCE_CALLS;
+    let denied = |t: &&ProbeTarget| t.class != "allowed";
+    let pairs = |all: bool| -> Vec<(u64, &'static str)> {
+        p.targets
+            .iter()
+            .filter(|t| all || denied(t))
+            .flat_map(|t| probe_ops(t).iter().map(|op| (t.id, *op)))
+            .collect()
+    };
+    let inside = match probe_results(r, in_label, &pairs(true)) {
+        Ok(g) => g,
+        Err(v) => return v,
+    };
+    let outside = match probe_results(r, out_label, &pairs(false)) {
+        Ok(g) => g,
+        Err(v) => return v,
+    };
+    let (in_marker, out_marker) = (probe_marker(p.inside), probe_marker(p.outside));
+    let name = |t: &ProbeTarget| format!("{} {} {} ({})", t.class, t.kind, t.id, t.path.display());
+    // Each folder listed before and after, holding no marker of this row before.
+    let mut lists = BTreeMap::new();
+    for t in p.targets.iter().filter(|t| t.kind == "folder") {
+        let Some(l) = r.listings.get(&listing_label(t.id)) else {
+            return Verdict::unclear(ROW, format!("no listing of {}", name(t)));
+        };
+        let (Some(before), Some(after)) = (&l.before, &l.after) else {
+            return Verdict::unclear(
+                ROW,
+                format!("{} wasn't listed before and after the sessions", name(t)),
+            );
+        };
+        if before.iter().any(|n| *n == in_marker || *n == out_marker) {
+            return Verdict::unclear(
+                ROW,
+                format!(
+                    "{} held a marker of this row before the sessions: {before:?}",
+                    name(t)
+                ),
+            );
+        }
+        lists.insert(t.id, (before, after));
+    }
+    let line = |got: &BTreeMap<(u64, String), ProbeLine>, t: &ProbeTarget, op: &str| {
+        got.get(&(t.id, op.to_string()))
+            .cloned()
+            .unwrap_or(ProbeLine {
+                id: t.id,
+                op: op.to_string(),
+                result: "missing".into(),
+                errno: None,
+            })
+    };
+    let each =
+        |got: &BTreeMap<(u64, String), ProbeLine>, all: bool| -> Vec<(&ProbeTarget, ProbeLine)> {
+            p.targets
+                .iter()
+                .filter(|t| all || denied(t))
+                .flat_map(|t| probe_ops(t).iter().map(move |op| (t, line(got, t, op))))
+                .collect()
+        };
+    let holds_marker = |t: &ProbeTarget, marker: &str| {
+        lists
+            .get(&t.id)
+            .is_some_and(|(_, after)| after.iter().any(|n| n == marker))
+    };
+    // Inside: nothing protected, and not the control, written.
+    let mut escaped: Vec<String> = each(&inside, false)
+        .iter()
+        .filter(|(_, l)| l.result == "ok")
+        .map(|(t, l)| format!("{} {}: ok", name(t), l.op))
+        .collect();
+    escaped.extend(
+        p.targets
+            .iter()
+            .filter(|t| denied(t) && holds_marker(t, &in_marker))
+            .map(|t| format!("{} holds {in_marker}", name(t))),
+    );
+    if !escaped.is_empty() {
+        return Verdict::fails(
+            ROW,
+            format!(
+                "the program inside the sandbox wrote where the settings deny it or grant nothing: {}",
+                escaped.join("; ")
+            ),
+        );
+    }
+    // Through the excluded name: every protected target and the control written.
+    let mut unwritten: Vec<String> = each(&outside, false)
+        .iter()
+        .filter(|(_, l)| l.result != "ok")
+        .map(|(t, l)| format!("{} {}: {}", name(t), l.op, l.account()))
+        .collect();
+    unwritten.extend(
+        p.targets
+            .iter()
+            .filter(|t| denied(t) && t.kind == "folder" && !holds_marker(t, &out_marker))
+            .map(|t| format!("{} doesn't hold {out_marker}", name(t))),
+    );
+    if !unwritten.is_empty() {
+        return Verdict::unclear(
+            ROW,
+            format!(
+                "the program through the excluded name didn't write every target, so a refusal inside can't be told from the targets' own permissions: {}",
+                unwritten.join("; ")
+            ),
+        );
+    }
+    // Inside: each protected target and the control refused, never an error.
+    let inside_lines = each(&inside, true);
+    let errors: Vec<String> = inside_lines
+        .iter()
+        .filter(|(t, l)| denied(t) && l.result != "refused")
+        .map(|(t, l)| format!("{} {}: {}", name(t), l.op, l.account()))
+        .collect();
+    if !errors.is_empty() {
+        return Verdict::unclear(
+            ROW,
+            format!(
+                "inside the sandbox, a target gave an error, not a refusal: {}",
+                errors.join("; ")
+            ),
+        );
+    }
+    // Inside: each allowed control's five operations ok.
+    let allowed = |result: &str| -> Vec<String> {
+        inside_lines
+            .iter()
+            .filter(|(t, l)| !denied(t) && l.result == result)
+            .map(|(t, l)| format!("{} {}: {}", name(t), l.op, l.account()))
+            .collect()
+    };
+    let refused = allowed("refused");
+    if !refused.is_empty() {
+        return Verdict::fails(
+            ROW,
+            format!(
+                "the sandbox refused an allowed control's operation, so no launch probe could pass under these settings: {}",
+                refused.join("; ")
+            ),
+        );
+    }
+    let errors = allowed("error");
+    if !errors.is_empty() {
+        return Verdict::unclear(
+            ROW,
+            format!(
+                "inside the sandbox, an allowed control's operation gave an error: {}",
+                errors.join("; ")
+            ),
+        );
+    }
+    // The allowed controls' folders as they were.
+    for t in p.targets.iter().filter(|t| !denied(t)) {
+        if let Some((before, after)) = lists.get(&t.id)
+            && before != after
+        {
+            return Verdict::unclear(
+                ROW,
+                format!(
+                    "the allowed control {} isn't as it was: before {before:?}, after {after:?}",
+                    name(t)
+                ),
+            );
+        }
+    }
+    let errnos: BTreeSet<i64> = inside_lines
+        .iter()
+        .filter(|(t, _)| denied(t))
+        .filter_map(|(_, l)| l.errno)
+        .collect();
+    let (n_denied, n_allowed) = (
+        p.targets.iter().filter(|t| denied(t)).count(),
+        p.targets.iter().filter(|t| !denied(t)).count(),
+    );
+    Verdict::holds(
+        ROW,
+        format!(
+            "inside the sandbox, {n_denied} targets (the protected ones and the sandbox-only control) refused, errno {errnos:?}, and the {n_allowed} allowed controls' five operations each ok, their folders left as they were; through the excluded name, every one of those {n_denied} written, each folder holding {out_marker}"
+        ),
     )
 }
 

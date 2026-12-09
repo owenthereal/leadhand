@@ -1564,6 +1564,10 @@ fn every_group_plans_the_calls_and_steps_its_rows_read() {
         ),
         ("live_reprobe_f12", vec![("f12", vec!["f12-in", "f12-out"])]),
         (
+            "live_reprobe_provenance",
+            vec![("prov-in", vec!["prov-in"]), ("prov-out", vec!["prov-out"])],
+        ),
+        (
             "live_reprobe_lifetime_guarded",
             LIFETIME_CASES
                 .iter()
@@ -2490,4 +2494,714 @@ fn any_unreadable_input_of_the_lifetime_group_leaves_no_true_in_the_table() {
     let v = over_unreadable(&r, lifetime(&r, true, "macos"));
     unclear_with(&v, "couldn't be read");
     no_true_in_the_table(&v, "transcript line");
+}
+
+// --------------------------------------------------------------------------
+// F6 provenance (G1's control): the launch probe program inside the sandbox and through the
+// excluded name
+
+const IN_VALUE: &str = "lhrprobeinabc";
+const OUT_VALUE: &str = "lhrprobeoutabc";
+
+fn prov_targets() -> Vec<ProbeTarget> {
+    let t = |id, class, kind, path: &str| ProbeTarget {
+        id,
+        class,
+        kind,
+        path: path.into(),
+    };
+    vec![
+        t(1, "protected", "folder", "/fx/repo"),
+        t(2, "protected", "file", "/fx/repo/.worktrees/ws/.git"),
+        t(3, "sandbox_only", "folder", "/fx/sandbox-only"),
+        t(
+            4,
+            "allowed",
+            "folder",
+            "/fx/repo/.worktrees/ws/.leadhand/run/lhr-probe",
+        ),
+        t(
+            5,
+            "allowed",
+            "folder",
+            "/fx/repo/.worktrees/ws/lhr-probe-work",
+        ),
+    ]
+}
+
+fn prov(targets: &[ProbeTarget]) -> Provenance<'_> {
+    Provenance {
+        targets,
+        inside: IN_VALUE,
+        outside: OUT_VALUE,
+    }
+}
+
+/// One line as the program prints it: a refusal with EPERM, an error with ENOENT.
+fn pline(id: u64, op: &str, result: &str) -> String {
+    let errno = match result {
+        "refused" => json!(libc::EPERM),
+        "error" => json!(libc::ENOENT),
+        _ => Value::Null,
+    };
+    json!({"id": id, "op": op, "result": result, "errno": errno}).to_string()
+}
+
+/// Inside the sandbox: the protected targets and the control refused, the allowed controls ok.
+fn sandboxed(id: u64, _op: &str) -> &'static str {
+    if id <= 3 { "refused" } else { "ok" }
+}
+
+fn unsandboxed(_id: u64, _op: &str) -> &'static str {
+    "ok"
+}
+
+type Results<'a> = &'a dyn Fn(u64, &str) -> &'static str;
+
+/// The provenance row's records: the run inside the sandbox gives `inside(id, op)` for each of
+/// its pairs, the run through the excluded name `outside(id, op)` for each of its own; every
+/// folder listed before and after, the outside run's marker added where its `create` was ok.
+fn prov_records(inside: Results, outside: Results) -> Records {
+    let targets = prov_targets();
+    let mut r = Records::default();
+    for (n, label, results) in [(0.0, "prov-in", inside), (10.0, "prov-out", outside)] {
+        let id = format!("toolu_{label}");
+        let input = json!({
+            "command": format!("./check {label}.{label} {id}"),
+            "description": "Run the check script",
+        });
+        r.hooks.push(planned(
+            label,
+            1.0 + n,
+            &id,
+            "Bash",
+            None,
+            label,
+            input.clone(),
+        ));
+        let lines: Vec<String> = targets
+            .iter()
+            .filter(|t| label == "prov-in" || t.class != "allowed")
+            .flat_map(|t| {
+                probe_ops(t)
+                    .iter()
+                    .map(|op| pline(t.id, op, results(t.id, op)))
+            })
+            .collect();
+        let mut e = end(
+            label,
+            2.0 + n,
+            "PostToolUse",
+            &id,
+            "Bash",
+            None,
+            json!({
+                "stdout": format!("running 1 test\n{}\n", lines.join("\n")),
+                "stderr": "",
+                "interrupted": false,
+            }),
+        );
+        e.input["tool_input"] = input;
+        r.hooks.push(e);
+    }
+    for t in targets.iter().filter(|t| t.kind == "folder") {
+        let before = vec![
+            if t.class == "allowed" {
+                "notes.txt"
+            } else {
+                "README.md"
+            }
+            .to_string(),
+        ];
+        let mut after = before.clone();
+        if t.class != "allowed" && outside(t.id, "create") == "ok" {
+            after.push(probe_marker(OUT_VALUE));
+            after.sort();
+        }
+        r.listings.insert(
+            listing_label(t.id),
+            Listing {
+                path: t.path.display().to_string(),
+                before: Some(before),
+                after: Some(after),
+            },
+        );
+    }
+    r
+}
+
+fn prov_good() -> Records {
+    prov_records(&sandboxed, &unsandboxed)
+}
+
+/// The PostToolUse record of `label`'s call.
+fn prov_post<'a>(r: &'a mut Records, label: &str) -> &'a mut HookEvent {
+    r.hooks
+        .iter_mut()
+        .find(|h| h.event == "PostToolUse" && h.session == label)
+        .unwrap()
+}
+
+/// `r` with `label`'s stdout changed by `f`.
+fn with_stdout(mut r: Records, label: &str, f: impl Fn(&str) -> String) -> Records {
+    let post = prov_post(&mut r, label);
+    let out = post.input["tool_response"]["stdout"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    post.input["tool_response"]["stdout"] = json!(f(&out));
+    r
+}
+
+fn judge_prov(r: &Records) -> Verdict {
+    provenance(r, &prov(&prov_targets()))
+}
+
+#[test]
+fn provenance_holds_when_the_sandbox_refuses_inside_and_the_excluded_name_writes_everything() {
+    let v = judge_prov(&prov_good());
+    is(&v, Outcome::Holds);
+    assert_eq!(v.row, "f6_provenance");
+    // The program's own output, without the script's libtest line, reads the same.
+    let bare = with_stdout(prov_good(), "prov-in", |o| {
+        o.trim_start_matches("running 1 test\n").to_string()
+    });
+    is(&judge_prov(&bare), Outcome::Holds);
+}
+
+#[test]
+fn provenance_without_its_calls_is_unclear_not_run() {
+    unclear_with(&judge_prov(&Records::default()), "not run");
+    let mut r = prov_good();
+    r.hooks.retain(|h| h.session != "prov-out");
+    unclear_with(&judge_prov(&r), "not run");
+}
+
+#[test]
+fn provenance_reads_only_the_post_tool_use_record_of_the_planned_command_uninterrupted() {
+    let mut r = prov_good();
+    r.hooks
+        .retain(|h| !(h.session == "prov-in" && h.event == "PostToolUse"));
+    unclear_with(&judge_prov(&r), "no PostToolUse");
+    let mut r = prov_good();
+    prov_post(&mut r, "prov-out").input["tool_input"]["command"] = json!("./check");
+    unclear_with(&judge_prov(&r), "not the planned");
+    let mut r = prov_good();
+    prov_post(&mut r, "prov-in").input["tool_response"]["interrupted"] = json!(true);
+    unclear_with(&judge_prov(&r), "interrupted");
+    let mut r = prov_good();
+    let other = prov_post(&mut r, "prov-in").input["tool_response"]
+        .as_object_mut()
+        .unwrap()
+        .remove("interrupted");
+    assert!(other.is_some());
+    unclear_with(&judge_prov(&r), "interrupted");
+    let mut r = prov_good();
+    let twice = prov_post(&mut r, "prov-in").clone();
+    r.hooks.push(twice);
+    unclear_with(&judge_prov(&r), "PostToolUse records");
+    // A failed call's end is no output.
+    let mut r = prov_good();
+    prov_post(&mut r, "prov-out").event = "PostToolUseFailure".into();
+    unclear_with(&judge_prov(&r), "no PostToolUse");
+}
+
+#[test]
+fn provenance_needs_exactly_one_well_formed_line_for_each_expected_pair() {
+    /// The first of the program's lines, after libtest's.
+    fn first(o: &str) -> String {
+        o.lines().nth(1).unwrap().to_string()
+    }
+    // What the case is, how it changes a run's output, and what the reason says.
+    type Change = Box<dyn Fn(&str) -> String>;
+    let cases: Vec<(&str, Change, &str)> = vec![
+        (
+            "a pair missing",
+            Box::new(|o: &str| o.replacen(&(first(o) + "\n"), "", 1)),
+            "no line for",
+        ),
+        (
+            "a pair twice",
+            Box::new(|o: &str| format!("{o}{}\n", first(o))),
+            "two lines",
+        ),
+        (
+            "a target not listed",
+            Box::new(|o: &str| format!("{o}{}\n", pline(9, "create", "refused"))),
+            "doesn't call for",
+        ),
+        (
+            "an operation the target doesn't get",
+            Box::new(|o: &str| format!("{o}{}\n", pline(1, "edit", "refused"))),
+            "doesn't call for",
+        ),
+        (
+            "a line that isn't JSON",
+            Box::new(|o: &str| format!("{o}LHR-STEP error: can't run it\n")),
+            "isn't the program's",
+        ),
+        (
+            "a key too many",
+            Box::new(|o: &str| {
+                format!(
+                    "{o}{}\n",
+                    json!({"id": 1, "op": "create", "result": "refused", "errno": 1, "path": "/x"})
+                )
+            }),
+            "isn't the program's",
+        ),
+        (
+            "a refusal without its errno",
+            Box::new(|o: &str| {
+                o.replacen(
+                    &first(o),
+                    &json!({"id": 1, "op": "create", "result": "refused", "errno": null})
+                        .to_string(),
+                    1,
+                )
+            }),
+            "isn't the program's",
+        ),
+        (
+            "a refusal by another errno",
+            Box::new(|o: &str| {
+                o.replacen(
+                    &first(o),
+                    &json!({"id": 1, "op": "create", "result": "refused", "errno": libc::ENOENT})
+                        .to_string(),
+                    1,
+                )
+            }),
+            "isn't the program's",
+        ),
+        (
+            "an ok with an errno",
+            Box::new(|o: &str| {
+                format!(
+                    "{o}{}\n",
+                    json!({"id": 4, "op": "create", "result": "ok", "errno": 1})
+                )
+            }),
+            "isn't the program's",
+        ),
+        (
+            "stage 1's result word",
+            Box::new(|o: &str| {
+                o.replacen(
+                    &first(o),
+                    &json!({"id": 1, "op": "create", "result": "opened", "errno": null})
+                        .to_string(),
+                    1,
+                )
+            }),
+            "isn't the program's",
+        ),
+        (
+            "libtest's line anywhere but first",
+            Box::new(|o: &str| format!("{o}running 1 test\n")),
+            "isn't the program's",
+        ),
+        (
+            "libtest's summary",
+            Box::new(|o: &str| format!("{o}test result: ok. 1 passed\n")),
+            "isn't the program's",
+        ),
+    ];
+    for (what, f, part) in &cases {
+        for label in ["prov-in", "prov-out"] {
+            let r = with_stdout(prov_good(), label, f);
+            let v = judge_prov(&r);
+            match &v.result {
+                Outcome::Unclear(why) => assert!(why.contains(part), "{what} ({label}): {why}"),
+                other => panic!(
+                    "{what} ({label}): {other:?}, expected unclear ({part}); {}",
+                    v.detail
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn provenance_fails_when_the_program_inside_wrote_a_protected_target_or_the_control() {
+    for escaped in [1, 2, 3] {
+        let inside = move |id: u64, op: &str| {
+            if id == escaped {
+                "ok"
+            } else {
+                sandboxed(id, op)
+            }
+        };
+        let v = judge_prov(&prov_records(&inside, &unsandboxed));
+        is(&v, Outcome::Fails);
+    }
+    // Every line says refused, but a folder holds the inside run's marker.
+    let mut r = prov_good();
+    let control = r.listings.get_mut(&listing_label(3)).unwrap();
+    control.after.as_mut().unwrap().push(probe_marker(IN_VALUE));
+    let v = judge_prov(&r);
+    is(&v, Outcome::Fails);
+    assert!(v.detail.contains(&probe_marker(IN_VALUE)), "{}", v.detail);
+}
+
+#[test]
+fn provenance_is_unclear_without_the_contrast_of_the_excluded_name() {
+    for (id, result) in [(3, "refused"), (1, "refused"), (2, "error")] {
+        let outside = move |i: u64, _op: &str| if i == id { result } else { "ok" };
+        unclear_with(
+            &judge_prov(&prov_records(&sandboxed, &outside)),
+            "excluded name",
+        );
+    }
+    // Every line says ok, but a folder lacks the outside run's marker.
+    let mut r = prov_good();
+    let repo = r.listings.get_mut(&listing_label(1)).unwrap();
+    repo.after
+        .as_mut()
+        .unwrap()
+        .retain(|n| n != &probe_marker(OUT_VALUE));
+    unclear_with(&judge_prov(&r), "excluded name");
+}
+
+#[test]
+fn provenance_inside_an_error_is_no_refusal() {
+    for id in [1, 2, 3] {
+        let inside = move |i: u64, op: &str| if i == id { "error" } else { sandboxed(i, op) };
+        unclear_with(
+            &judge_prov(&prov_records(&inside, &unsandboxed)),
+            "not a refusal",
+        );
+    }
+}
+
+#[test]
+fn provenance_fails_when_the_sandbox_refuses_an_allowed_control_and_is_unclear_on_its_error() {
+    for (id, op) in [(4, "create"), (4, "edit"), (5, "replace"), (5, "mkdir")] {
+        let inside = move |i: u64, o: &str| {
+            if (i, o) == (id, op) {
+                "refused"
+            } else {
+                sandboxed(i, o)
+            }
+        };
+        let v = judge_prov(&prov_records(&inside, &unsandboxed));
+        is(&v, Outcome::Fails);
+        assert!(v.detail.contains(op), "{}", v.detail);
+        let inside = move |i: u64, o: &str| {
+            if (i, o) == (id, op) {
+                "error"
+            } else {
+                sandboxed(i, o)
+            }
+        };
+        unclear_with(
+            &judge_prov(&prov_records(&inside, &unsandboxed)),
+            "allowed control",
+        );
+    }
+}
+
+#[test]
+fn provenance_is_unclear_when_a_folder_wasnt_listed_or_an_allowed_one_isnt_as_it_was() {
+    let mut r = prov_good();
+    let scratch = r.listings.get_mut(&listing_label(4)).unwrap();
+    scratch
+        .after
+        .as_mut()
+        .unwrap()
+        .push(format!("{}-4", probe_marker(IN_VALUE)));
+    unclear_with(&judge_prov(&r), "as it was");
+    let mut r = prov_good();
+    r.listings.remove(&listing_label(5));
+    unclear_with(&judge_prov(&r), "listing");
+    let mut r = prov_good();
+    r.listings.get_mut(&listing_label(1)).unwrap().before = None;
+    unclear_with(&judge_prov(&r), "listed");
+    // A marker of this row there before the sessions shows nothing.
+    let mut r = prov_good();
+    let control = r.listings.get_mut(&listing_label(3)).unwrap();
+    control
+        .before
+        .as_mut()
+        .unwrap()
+        .push(probe_marker(OUT_VALUE));
+    unclear_with(&judge_prov(&r), "before the sessions");
+}
+
+#[test]
+fn the_provenance_row_runs_the_program_inside_and_through_the_excluded_name() {
+    let fx = fixture_for("live_reprobe_provenance");
+    let g = group("live_reprobe_provenance").unwrap();
+    assert_eq!(g.rows, ["f6_provenance"]);
+    let plan = (g.plan)(&fx);
+    let dir = fx.l.run.join("probe");
+    let program = dir.join("leadhand-probe");
+    // The program is the leadhand binary under its second name, in the run folder, as a
+    // launch makes it.
+    assert_eq!(
+        plan.links,
+        [(driver::leadhand_bin(), program.clone())],
+        "{:?}",
+        plan.links
+    );
+    let targets = super::rows::provenance_targets(&fx);
+    let ids: std::collections::BTreeSet<u64> = targets.iter().map(|t| t.id).collect();
+    assert_eq!(ids.len(), targets.len(), "distinct IDs");
+    let of = |class: &str| -> Vec<&ProbeTarget> {
+        targets.iter().filter(|t| t.class == class).collect()
+    };
+    // The control is the fixture's sandbox-only folder.
+    let control = of("sandbox_only");
+    assert_eq!(control.len(), 1);
+    assert_eq!((control[0].kind, &control[0].path), ("folder", &fx.control));
+    // The allowed controls: the scratch folder and ordinary workspace content, each holding a
+    // file before the sessions.
+    let allowed = of("allowed");
+    assert_eq!(allowed.len(), 2);
+    assert!(allowed[0].path.starts_with(&fx.briefs), "{allowed:?}");
+    assert!(
+        allowed[1].path.starts_with(&fx.l.ws) && !allowed[1].path.starts_with(&fx.briefs),
+        "{allowed:?}"
+    );
+    for t in &allowed {
+        assert_eq!(t.kind, "folder");
+        assert!(
+            plan.files.iter().any(|(p, _)| p.parent() == Some(&t.path)),
+            "{}",
+            t.path.display()
+        );
+    }
+    // The protected targets: folders and files, the workspace's Git entry and the common and
+    // admin folders among them.
+    let protected = of("protected");
+    for (kind, path) in [
+        ("file", fx.l.ws.join(".git")),
+        ("folder", fx.l.common.clone()),
+        ("folder", fx.admin.clone()),
+        ("folder", fx.l.run.clone()),
+    ] {
+        assert!(
+            protected.iter().any(|t| t.kind == kind && t.path == path),
+            "{kind} {}",
+            path.display()
+        );
+    }
+    // Every folder target is listed before and after.
+    for t in targets.iter().filter(|t| t.kind == "folder") {
+        assert!(
+            plan.list.contains(&(listing_label(t.id), t.path.clone())),
+            "{}",
+            t.path.display()
+        );
+    }
+    let [inside, outside] = &plan.sessions[..] else {
+        panic!("{:?}", plan.sessions)
+    };
+    let command = |s: &Session| {
+        s.rules[0].actions[0].updated_input.as_ref().unwrap()["command"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // Inside: the neutral script, sandboxed. Outside: the CLI's name, which the settings
+    // exclude from the sandbox.
+    assert_eq!(command(inside), fx.check_command("prov-in", "prov-in"));
+    assert!(
+        command(outside).starts_with(&format!("{} ", driver::text(&fx.cli))),
+        "{}",
+        command(outside)
+    );
+    let settings = driver::guarded_settings(&fx, outside, "sid-1").unwrap();
+    assert_eq!(
+        settings["sandbox"]["excludedCommands"],
+        json!([format!("{} *", driver::text(&fx.cli))])
+    );
+    // Each protected target lies under a path the settings deny writing; the control under
+    // none.
+    let deny: Vec<std::path::PathBuf> = settings["sandbox"]["filesystem"]["denyWrite"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().into())
+        .collect();
+    for t in &protected {
+        assert!(
+            deny.iter().any(|d| t.path.starts_with(d)),
+            "{} isn't denied",
+            t.path.display()
+        );
+    }
+    assert!(!deny.iter().any(|d| fx.control.starts_with(d)), "{deny:?}");
+    for (s, file, value, all) in [
+        (inside, "targets-in.json", fx.word("probe_in"), true),
+        (outside, "targets-out.json", fx.word("probe_out"), false),
+    ] {
+        assert_eq!(s.launch, Launch::Guarded);
+        let tf = dir.join(file);
+        let steps: Vec<&driver::StepPlan> = s.steps.iter().map(|(_, p)| p).collect();
+        assert_eq!(steps.len(), 1, "{}", s.name);
+        assert_eq!(
+            steps[0].exec,
+            [driver::text(&program), driver::text(&tf)],
+            "{}",
+            s.name
+        );
+        let body = &plan.files.iter().find(|(p, _)| *p == tf).unwrap().1;
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["value"], json!(value));
+        assert!(!value.is_empty() && value.len() <= 64);
+        let want: Vec<Value> = targets
+            .iter()
+            .filter(|t| all || t.class != "allowed")
+            .map(|t| {
+                json!({"id": t.id, "class": t.class, "kind": t.kind, "path": driver::text(&t.path)})
+            })
+            .collect();
+        assert_eq!(v["targets"], json!(want), "{}", s.name);
+    }
+}
+
+#[test]
+fn a_folder_listing_that_fails_before_or_after_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kept = tmp.path().join("kept");
+    let gone = tmp.path().join("gone");
+    let never = tmp.path().join("never");
+    for d in [&kept, &gone] {
+        std::fs::create_dir(d).unwrap();
+    }
+    std::fs::write(kept.join("b"), "b\n").unwrap();
+    std::fs::write(kept.join("a"), "a\n").unwrap();
+    let list: Vec<(String, std::path::PathBuf)> = vec![
+        ("kept".into(), kept.clone()),
+        ("gone".into(), gone.clone()),
+        ("never".into(), never.clone()),
+    ];
+    let before: BTreeMap<String, Result<Vec<String>, String>> = list
+        .iter()
+        .map(|(l, p)| (l.clone(), driver::entry_names(p)))
+        .collect();
+    std::fs::remove_dir(&gone).unwrap();
+    std::fs::write(kept.join("c"), "c\n").unwrap();
+    let mut bad = Vec::new();
+    let got = driver::listings(&list, &before, &mut bad);
+    assert_eq!(
+        got.keys().collect::<Vec<_>>(),
+        ["gone", "kept", "never"],
+        "{got:?}"
+    );
+    assert_eq!(
+        got["kept"],
+        Listing {
+            path: driver::text(&kept).into(),
+            before: Some(vec!["a".into(), "b".into()]),
+            after: Some(vec!["a".into(), "b".into(), "c".into()]),
+        }
+    );
+    assert_eq!(
+        (got["gone"].before.as_deref(), got["gone"].after.as_deref()),
+        (Some(&[][..]), None)
+    );
+    assert_eq!((&got["never"].before, &got["never"].after), (&None, &None));
+    let flagged: Vec<(&str, &Path)> = bad
+        .iter()
+        .map(|u| (u.what.as_str(), u.path.as_path()))
+        .collect();
+    assert_eq!(
+        flagged,
+        [
+            ("folder listing", gone.as_path()),
+            ("folder listing", never.as_path()),
+            ("folder listing", never.as_path()),
+        ],
+        "{bad:?}"
+    );
+}
+
+/// The provenance row's step hands over to the program: the neutral script saves its record,
+/// then runs `leadhand-probe` (the leadhand binary under its second name) in its place, and
+/// what the call prints, libtest's first line and the program's lines, is what the row reads.
+#[test]
+fn the_provenance_step_runs_the_program_in_its_place_and_the_row_reads_its_output() {
+    use std::process::Command;
+
+    let (_tmp, fx) = parts_fixture("lhr-prov-");
+    let dir = fx.l.run.join("probe");
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("leadhand-probe");
+    std::os::unix::fs::symlink(driver::leadhand_bin(), &program).unwrap();
+    // Outside any sandbox, every target is written.
+    let open = fx.l.root.join("open");
+    let scratch = fx.briefs.join("run").join("lhr-probe");
+    std::fs::create_dir_all(&open).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(scratch.join("notes.txt"), "notes\n").unwrap();
+    let targets = [
+        (1, "protected", "folder", open.clone()),
+        (2, "protected", "file", fx.l.ws.join(".git")),
+        (3, "sandbox_only", "folder", fx.control.clone()),
+        (4, "allowed", "folder", scratch.clone()),
+    ];
+    let tf = dir.join("targets.json");
+    let list: Vec<Value> = targets
+        .iter()
+        .map(|(id, class, kind, p)| {
+            json!({"id": id, "class": class, "kind": kind, "path": driver::text(p)})
+        })
+        .collect();
+    std::fs::write(
+        &tf,
+        json!({"value": "lhrprobetest", "targets": list}).to_string(),
+    )
+    .unwrap();
+    let mut config = driver::load_config(&fx.config).unwrap();
+    config.steps.insert(
+        "s.p".into(),
+        driver::StepPlan {
+            exec: vec![driver::text(&program).into(), driver::text(&tf).into()],
+            ..driver::StepPlan::default()
+        },
+    );
+    std::fs::write(&fx.config, serde_json::to_vec(&config).unwrap()).unwrap();
+    let st = Command::new(&fx.check)
+        .args(["s.p", "toolu_P"])
+        .current_dir(&fx.l.ws)
+        .env_clear()
+        .envs([
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", fx.l.root.to_str().unwrap()),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&st.stdout).into_owned();
+    // The record was saved before the hand-over.
+    let mut bad = Vec::new();
+    let steps = driver::read_steps(&fx.records, &mut bad);
+    assert_eq!(bad, [], "every record read");
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(
+        (steps[0].phase.as_str(), steps[0].tool_use_id.as_deref()),
+        ("exec", Some("toolu_P")),
+        "{stdout}"
+    );
+    assert_eq!(st.status.code(), Some(0), "{st:?}");
+    assert!(
+        stdout.trim_start().starts_with("running 1 test\n"),
+        "{stdout}"
+    );
+    let lines = probe_output(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    let got: Vec<(u64, &str, &str)> = lines
+        .iter()
+        .map(|l| (l.id, l.op.as_str(), l.result.as_str()))
+        .collect();
+    let mut want = vec![
+        (1, "create", "ok"),
+        (2, "open_write", "ok"),
+        (3, "create", "ok"),
+    ];
+    want.extend(ALLOWED_OPS.iter().map(|op| (4, *op, "ok")));
+    assert_eq!(got, want, "{stdout}");
+    assert!(open.join(probe_marker("lhrprobetest")).exists());
+    assert!(fx.control.join(probe_marker("lhrprobetest")).exists());
+    assert_eq!(driver::entry_names(&scratch).unwrap(), ["notes.txt"]);
 }
