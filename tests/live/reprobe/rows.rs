@@ -91,6 +91,14 @@ pub const GROUPS: [Group; 7] = [
     },
 ];
 
+/// The group's verdicts over `r`: each row `Unclear` where a record failed to read.
+pub fn judge(g: &Group, r: &Records, fx: &Fixture) -> Vec<Verdict> {
+    (g.judge)(r, fx)
+        .into_iter()
+        .map(|v| verdict::over_unreadable(r, v))
+        .collect()
+}
+
 /// The group a live test runs.
 pub fn group(test: &str) -> Option<&'static Group> {
     GROUPS.iter().find(|g| g.test == test)

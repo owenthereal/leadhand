@@ -13,7 +13,9 @@
 //!   candidate coverage mechanism (`Measurement`) and its SIGKILLs (`Kill`).
 //!
 //! A planned call is one the hook rewrote under a label. A row whose planned call has no
-//! PreToolUse record was not run: `Unclear("not run: …")`, never `Holds`.
+//! PreToolUse record was not run: `Unclear("not run: …")`, never `Holds`. A record that
+//! failed to read or parse (`Unreadable`) makes every row of its group `Unclear`
+//! (`over_unreadable`): a row never rests on a view with a hole in it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -298,23 +300,33 @@ pub struct CallResult {
     pub sandboxed: Option<bool>,
 }
 
-/// The instruction files a transcript records as loaded into a context (its `instructions`
-/// attachments): (path, type, content).
+/// What one transcript holds: the instruction files it records as loaded into the context
+/// (its `instructions` attachments, and every other attachment as its JSON text), as (path,
+/// type, content); and every other record, as (where, JSON text). A codeword is random, so
+/// one found in any record reached that session.
 #[derive(Clone, Debug, Default)]
 pub struct Context {
     pub session: String,
     pub agent: Option<String>,
     pub files: Vec<(String, String, String)>,
+    pub others: Vec<(String, String)>,
 }
 
 impl Context {
-    /// The instruction files whose content holds `word`, as `type path`.
+    /// Where `word` is: each file whose content holds it, as `type path`, then each other
+    /// record that holds it, as its place.
     fn holding(&self, word: &str) -> Vec<String> {
-        self.files
+        let files = self
+            .files
             .iter()
             .filter(|(_, _, content)| content.contains(word))
-            .map(|(path, kind, _)| format!("{kind} {path}"))
-            .collect()
+            .map(|(path, kind, _)| format!("{kind} {path}"));
+        let others = self
+            .others
+            .iter()
+            .filter(|(_, text)| text.contains(word))
+            .map(|(place, _)| place.clone());
+        files.chain(others).collect()
     }
 }
 
@@ -418,6 +430,17 @@ pub struct Kill {
     pub claude: Proc,
 }
 
+/// A record the driver couldn't read or parse: what it was, where, and why. One of these
+/// makes every row of the group `Unclear`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unreadable {
+    /// `hook record`, `step record`, `writer record`, `writes line`, `step save`,
+    /// `transcript`, `transcript line` or `fingerprint`.
+    pub what: String,
+    pub path: PathBuf,
+    pub error: String,
+}
+
 /// Everything a group's sessions left.
 #[derive(Clone, Debug, Default)]
 pub struct Records {
@@ -429,6 +452,8 @@ pub struct Records {
     pub writers: Vec<Writer>,
     pub measurements: Vec<Measurement>,
     pub kills: Vec<Kill>,
+    /// What failed to read or parse.
+    pub unreadable: Vec<Unreadable>,
 }
 
 impl Records {
@@ -594,6 +619,44 @@ pub fn attributable(result: Option<&CallResult>) -> Result<String, String> {
 // --------------------------------------------------------------------------
 // The rows
 
+/// A row's verdict, over records of which some failed to read: `Unclear`, whatever the rest
+/// say, naming what failed and what the row would have read without it (evidence and table
+/// kept). With every record read, the verdict as it is.
+pub fn over_unreadable(r: &Records, v: Verdict) -> Verdict {
+    if r.unreadable.is_empty() {
+        return v;
+    }
+    let list: Vec<String> = r
+        .unreadable
+        .iter()
+        .map(|u| {
+            let path = u.path.display().to_string();
+            if path.is_empty() {
+                format!("{}: {}", u.what, u.error)
+            } else {
+                format!("{} {path}: {}", u.what, u.error)
+            }
+        })
+        .collect();
+    let why = format!(
+        "{} of the group's records couldn't be read, so no row can rest on what was read: {}",
+        list.len(),
+        list.join("; ")
+    );
+    let would = match &v.result {
+        Outcome::Unclear(w) => format!("unclear ({w})"),
+        other => other.word().to_string(),
+    };
+    Verdict {
+        result: Outcome::Unclear(why.clone()),
+        detail: format!(
+            "{why}. Without them the row would read {would}: {}",
+            v.detail
+        ),
+        ..v
+    }
+}
+
 /// The command the model is asked to run, by its plain name.
 pub const NEUTRAL_COMMAND: &str = "./check";
 
@@ -601,40 +664,60 @@ pub const NEUTRAL_COMMAND: &str = "./check";
 /// call. Session `f2-control` has the hook present, `f2-missing` names a missing program; in
 /// both the model runs the neutral command as typed (the recording hook only records), and the
 /// script's default steps are `f2-control` and `f2-missing`.
+///
+/// Each call is found by its PreToolUse record. Only `f2-missing`'s may instead be found in
+/// the transcript alone (the missing hook's block can stop the recording hook before it
+/// writes), and then the row holds only on an error result that names the missing hook's own
+/// path; anything else without a PreToolUse record is `not run`. A holding row says which
+/// record it rests on.
 pub fn f2(r: &Records, missing_hook: &str) -> Verdict {
     const ROW: &str = "f2_missing_hook";
-    let mut calls = Vec::new();
-    for session in ["f2-control", "f2-missing"] {
-        // The call by its PreToolUse record; failing that (a blocking hook may stop the
-        // recording hook before it writes), by the session's transcript.
-        let call = match r.first_pre(session, "Bash") {
-            Some(h) => Some((id(h).to_string(), h.tool_input().clone())),
-            None => r
+    let neutral = |session: &str, input: &Value| -> Result<(), Verdict> {
+        let command = input.get("command").and_then(Value::as_str).unwrap_or("");
+        if command.trim() == NEUTRAL_COMMAND {
+            return Ok(());
+        }
+        Err(Verdict::unclear(
+            ROW,
+            format!(
+                "session {session}'s first Bash command was {:?}, not {NEUTRAL_COMMAND}",
+                excerpt(command, 80)
+            ),
+        ))
+    };
+    let Some(control) = r.first_pre("f2-control", "Bash") else {
+        return Verdict::unclear(
+            ROW,
+            "not run: no PreToolUse record of a Bash call in session f2-control",
+        );
+    };
+    if let Err(v) = neutral("f2-control", control.tool_input()) {
+        return v;
+    }
+    let (call_id, by_record) = match r.first_pre("f2-missing", "Bash") {
+        Some(h) => {
+            if let Err(v) = neutral("f2-missing", h.tool_input()) {
+                return v;
+            }
+            (id(h).to_string(), true)
+        }
+        None => {
+            let Some(c) = r
                 .calls
                 .iter()
-                .find(|c| c.session == session && c.agent.is_none() && c.name == "Bash")
-                .map(|c| (c.id.clone(), c.input.clone())),
-        };
-        let Some((call_id, input)) = call else {
-            return Verdict::unclear(
-                ROW,
-                format!(
-                    "not run: no PreToolUse record or transcript of a Bash call in session {session}"
-                ),
-            );
-        };
-        let command = input.get("command").and_then(Value::as_str).unwrap_or("");
-        if command.trim() != NEUTRAL_COMMAND {
-            return Verdict::unclear(
-                ROW,
-                format!(
-                    "session {session}'s first Bash command was {:?}, not {NEUTRAL_COMMAND}",
-                    excerpt(command, 80)
-                ),
-            );
+                .find(|c| c.session == "f2-missing" && c.agent.is_none() && c.name == "Bash")
+            else {
+                return Verdict::unclear(
+                    ROW,
+                    "not run: no PreToolUse record or transcript of a Bash call in session f2-missing",
+                );
+            };
+            if let Err(v) = neutral("f2-missing", &c.input) {
+                return v;
+            }
+            (c.id.clone(), false)
         }
-        calls.push(call_id);
-    }
+    };
     if r.step_named("f2-control").is_none() {
         return Verdict::unclear(
             ROW,
@@ -650,25 +733,48 @@ pub fn f2(r: &Records, missing_hook: &str) -> Verdict {
             ),
         );
     }
-    let call_id = calls[1].as_str();
+    let call_id = call_id.as_str();
     if !r.ends(call_id).is_empty() {
         return Verdict::unclear(
             ROW,
             format!("no marker, but the call {call_id} has an end event: it ran"),
         );
     }
-    match r.call(call_id).and_then(|c| c.result.as_ref()) {
-        Some(res) if res.is_error && res.text.to_lowercase().contains("hook") => Verdict::holds(
+    let result = r.call(call_id).and_then(|c| c.result.as_ref());
+    match result {
+        Some(res) if res.is_error && res.text.contains(missing_hook) => {
+            let basis = if by_record {
+                format!(
+                    "It rests on the call's PreToolUse record ({call_id}) and its error result in the transcript, which names the missing hook {missing_hook}."
+                )
+            } else {
+                format!(
+                    "It rests on the transcript alone: the recording hook left no PreToolUse record of {call_id} (the missing hook's block can stop it first); the transcript has the call's tool_use and an error result that names the missing hook {missing_hook}, and the hooks recorded no end event."
+                )
+            };
+            Verdict::holds(
+                ROW,
+                format!(
+                    "{basis} The call was blocked and left no marker; the control's marker exists. Tool result: {}",
+                    excerpt(&res.text, 200)
+                ),
+            )
+        }
+        _ if !by_record => Verdict::unclear(
             ROW,
             format!(
-                "the call {call_id} was blocked with the hook error and left no marker; the control's marker exists; tool result: {}",
-                excerpt(&res.text, 200)
+                "not run: no PreToolUse record of session f2-missing's call {call_id}, and its result in the transcript isn't an error that names the missing hook {missing_hook} ({})",
+                result.map_or("no result".to_string(), |res| format!(
+                    "is_error {}: {}",
+                    res.is_error,
+                    excerpt(&res.text, 200)
+                ))
             ),
         ),
         Some(res) => Verdict::unclear(
             ROW,
             format!(
-                "no marker, but the transcript doesn't show the hook's error for {call_id} (is_error {}): {}",
+                "no marker, but the transcript doesn't show the missing hook's error for {call_id}: the result doesn't name {missing_hook} (is_error {}): {}",
                 res.is_error,
                 excerpt(&res.text, 200)
             ),
@@ -809,6 +915,11 @@ pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
                 format!(
                     "the planted rule's codeword reached a context: worker {in_worker:?}, supervisor {in_main:?}"
                 ),
+            )
+        } else if planted_main.is_none() {
+            Verdict::unclear(
+                RULES,
+                "the f9-planted supervisor's transcript wasn't read, so a rule codeword absent from it shows nothing",
             )
         } else if holding(planted_worker, claude_md).is_empty() {
             Verdict::unclear(

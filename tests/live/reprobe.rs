@@ -323,7 +323,7 @@ fn run(group: &'static rows::Group, opts: &Options) -> Vec<Verdict> {
     run.stop_everything();
     let records = run.records();
     run.keep_evidence(&records);
-    let mut verdicts = (group.judge)(&records, &fx);
+    let mut verdicts = rows::judge(group, &records, &fx);
     let notes = run.notes.join("; ");
     for v in &mut verdicts {
         v.evidence.push(evidence.clone());

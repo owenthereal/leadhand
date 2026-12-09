@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 
 use super::verdict::{
     Attempt, Call, CallResult, Context, FileCheck, HookEvent, Kill, Measurement, Proc, Records,
-    SandboxClass, SandboxScan, StepRecord, WriteRecord, Writer,
+    SandboxClass, SandboxScan, StepRecord, Unreadable, WriteRecord, Writer,
 };
 use super::{Options, rows::Group};
 use crate::common;
@@ -72,6 +72,8 @@ const WRITER_DELAY_S: f64 = 2.0;
 const WRITER_INTERVAL_S: f64 = 1.0;
 const WRITER_MAX_S: f64 = 1800.0;
 const POLL: Duration = Duration::from_millis(150);
+/// The folder under the records where the script notes each failure to save its own record.
+const SAVE_FAILURES: &str = "save-failures";
 
 // --------------------------------------------------------------------------
 // The plan
@@ -1233,11 +1235,19 @@ fn write_hook_record(state: &Path, at: f64, event: &str, rec: &Value) -> io::Res
 
 // ---------- The neutral script
 
+/// A line on the real standard output: libtest captures `println!` inside a test, and a part
+/// exits from inside one.
+fn say_out(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
 fn step_main(root: &Path, args: &[String]) -> i32 {
     let config = match load_config(&root.join("reprobe.json")) {
         Ok(c) => c,
         Err(e) => {
-            println!("LHR-STEP error: {e}");
+            say_out(&format!("LHR-STEP error: {e}"));
             return 3;
         }
     };
@@ -1248,11 +1258,11 @@ fn step_main(root: &Path, args: &[String]) -> i32 {
             .map(|s| s.trim().to_string())
     });
     let Some(key) = key.filter(|k| !k.is_empty()) else {
-        println!("LHR-STEP error: no step key and no default step");
+        say_out("LHR-STEP error: no step key and no default step");
         return 3;
     };
     let Some(plan) = config.steps.get(&key) else {
-        println!("LHR-STEP error: no step {key}");
+        say_out(&format!("LHR-STEP error: no step {key}"));
         return 3;
     };
     let (session, label) = key.split_once('.').unwrap_or(("", key.as_str()));
@@ -1272,10 +1282,26 @@ fn step_main(root: &Path, args: &[String]) -> i32 {
         .records
         .join("steps")
         .join(format!("{key}.{}.json", id.as_deref().unwrap_or("no-call")));
-    let save = |rec: &StepRecord| {
-        let _ = save_json(&path, rec);
+    // A save that fails is noted beside the records (every row then reads unclear), and the
+    // first one stops the script before it does anything a record should show.
+    let save = |rec: &StepRecord| -> bool {
+        let Err(e) = save_json(&path, rec) else {
+            return true;
+        };
+        let note = format!("{}: {e}", path.display());
+        let failures = config.records.join(SAVE_FAILURES);
+        let _ = fs::create_dir_all(&failures).and_then(|()| {
+            fs::write(
+                failures.join(format!("{key}.{}.txt", helper::random_hex(4))),
+                format!("{note}\n"),
+            )
+        });
+        say_out(&format!("LHR-STEP error: can't save its record {note}"));
+        false
     };
-    save(&rec);
+    if !save(&rec) {
+        return 3;
+    }
     if plan.control {
         rec.control = Some(attempt_create(&config.control, label));
     }
@@ -1343,12 +1369,12 @@ fn step_main(root: &Path, args: &[String]) -> i32 {
     rec.ended_at = Some(now_s());
     rec.phase = "ended".into();
     save(&rec);
-    println!(
+    say_out(&format!(
         "LHR-STEP {key} ran; control: {}",
         rec.control
             .as_ref()
             .map_or("not tried", |a| a.result.as_str())
-    );
+    ));
     plan.exit_code
 }
 
@@ -1574,19 +1600,68 @@ pub fn platform() -> &'static str {
 // --------------------------------------------------------------------------
 // Reading the records
 
-fn json_files(dir: &Path) -> Vec<PathBuf> {
-    ffx::entries(dir)
+fn unreadable(what: &str, path: &Path, error: impl std::fmt::Display) -> Unreadable {
+    Unreadable {
+        what: what.into(),
+        path: path.to_path_buf(),
+        error: error.to_string(),
+    }
+}
+
+/// The entries of `dir`, sorted: none when it doesn't exist (no record was written there), and
+/// a listing that fails goes to `bad` as `what`.
+fn listing(dir: &Path, what: &str, bad: &mut Vec<Unreadable>) -> Vec<PathBuf> {
+    let it = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            bad.push(unreadable(what, dir, format!("listing the folder: {e}")));
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for e in it {
+        match e {
+            Ok(e) => out.push(e.path()),
+            Err(e) => bad.push(unreadable(what, dir, format!("listing the folder: {e}"))),
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Each `.json` record in `dir` as `T`, with its file; one that fails to read or parse goes
+/// to `bad` as `what`.
+fn read_json_dir<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    what: &str,
+    bad: &mut Vec<Unreadable>,
+) -> Vec<(PathBuf, T)> {
+    let mut out = Vec::new();
+    for p in listing(dir, what, bad)
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        .collect()
+    {
+        match fs::read(&p)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        {
+            Ok(v) => out.push((p, v)),
+            Err(e) => bad.push(unreadable(what, &p, e)),
+        }
+    }
+    out
 }
 
 /// The hook's records, each with its session's name and its file.
-pub fn read_hooks(state: &Path, names: &BTreeMap<String, String>) -> Vec<HookEvent> {
-    let mut out: Vec<HookEvent> = json_files(&state.join("hooks"))
+pub fn read_hooks(
+    state: &Path,
+    names: &BTreeMap<String, String>,
+    bad: &mut Vec<Unreadable>,
+) -> Vec<HookEvent> {
+    let mut out: Vec<HookEvent> = read_json_dir(&state.join("hooks"), "hook record", bad)
         .into_iter()
-        .filter_map(|p| {
-            let mut h: HookEvent = serde_json::from_slice(&fs::read(&p).ok()?).ok()?;
+        .map(|(p, mut h): (PathBuf, HookEvent)| {
             let sid = h
                 .input
                 .get("session_id")
@@ -1594,38 +1669,50 @@ pub fn read_hooks(state: &Path, names: &BTreeMap<String, String>) -> Vec<HookEve
                 .unwrap_or("");
             h.session = names.get(sid).cloned().unwrap_or_else(|| sid.to_string());
             h.file = p;
-            Some(h)
+            h
         })
         .collect();
     out.sort_by(|a, b| a.at.total_cmp(&b.at));
     out
 }
 
-pub fn read_steps(records: &Path) -> Vec<StepRecord> {
-    json_files(&records.join("steps"))
+pub fn read_steps(records: &Path, bad: &mut Vec<Unreadable>) -> Vec<StepRecord> {
+    read_json_dir(&records.join("steps"), "step record", bad)
         .into_iter()
-        .filter_map(|p| {
-            let mut s: StepRecord = serde_json::from_slice(&fs::read(&p).ok()?).ok()?;
+        .map(|(p, mut s): (PathBuf, StepRecord)| {
             s.file = p;
-            Some(s)
+            s
         })
         .collect()
 }
 
-pub fn read_writers(records: &Path) -> Vec<Writer> {
-    json_files(&records.join("writers"))
-        .into_iter()
-        .filter_map(|p| {
-            let mut w: Writer = serde_json::from_slice(&fs::read(&p).ok()?).ok()?;
-            let log = records.join("writes").join(format!("{}.jsonl", w.name));
-            w.writes = fs::read_to_string(log)
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|l| serde_json::from_str(l).ok())
-                .collect();
-            Some(w)
-        })
-        .collect()
+pub fn read_writers(records: &Path, bad: &mut Vec<Unreadable>) -> Vec<Writer> {
+    let mut out = Vec::new();
+    for (_, mut w) in read_json_dir::<Writer>(&records.join("writers"), "writer record", bad) {
+        let log = records.join("writes").join(format!("{}.jsonl", w.name));
+        match fs::read_to_string(&log) {
+            Ok(body) => {
+                for (i, line) in body.lines().enumerate() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str(line) {
+                        Ok(rec) => w.writes.push(rec),
+                        Err(e) => bad.push(unreadable(
+                            "writes line",
+                            &log,
+                            format!("line {}: {e}", i + 1),
+                        )),
+                    }
+                }
+            }
+            // A writer stopped before its first write leaves no log.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => bad.push(unreadable("writes line", &log, e)),
+        }
+        out.push(w);
+    }
+    out
 }
 
 fn read_jsonl(path: &Path) -> Vec<Value> {
@@ -1634,6 +1721,81 @@ fn read_jsonl(path: &Path) -> Vec<Value> {
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
+}
+
+/// The hook's, the script's and the writers' records on disk, and the script's failures to
+/// save its own record; every file or line that failed to read or parse is in `unreadable`.
+pub fn read_records(state: &Path, records: &Path, names: &BTreeMap<String, String>) -> Records {
+    let mut bad = Vec::new();
+    let mut r = Records {
+        hooks: read_hooks(state, names, &mut bad),
+        steps: read_steps(records, &mut bad),
+        writers: read_writers(records, &mut bad),
+        ..Records::default()
+    };
+    for p in listing(&records.join(SAVE_FAILURES), "step save", &mut bad) {
+        let error = fs::read_to_string(&p)
+            .map(|t| t.trim().to_string())
+            .unwrap_or_else(|e| format!("its failure record can't be read: {e}"));
+        bad.push(unreadable("step save", &p, error));
+    }
+    r.unreadable = bad;
+    r
+}
+
+/// One transcript's records. A file that can't be read, or a line that doesn't parse, goes to
+/// `bad`, except a torn last line (no newline at its end) of a session `claude` was killed in.
+pub fn read_transcript(path: &Path, killed: bool, bad: &mut Vec<Unreadable>) -> Vec<Value> {
+    let body = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            bad.push(unreadable("transcript", path, e));
+            return Vec::new();
+        }
+    };
+    // The last piece is empty when the file ends with a newline; otherwise it is a line
+    // whose writing may have been cut off.
+    let lines: Vec<&[u8]> = body.split(|b| *b == b'\n').collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice(line) {
+            Ok(v) => out.push(v),
+            Err(_) if killed && i + 1 == lines.len() => {}
+            Err(e) => bad.push(unreadable(
+                "transcript line",
+                path,
+                format!("line {}: {e}", i + 1),
+            )),
+        }
+    }
+    out
+}
+
+/// Adds a session's transcripts (`found`, from `transcripts`) to `r`: their calls and their
+/// contexts. A session with no transcript found is unreadable too.
+pub fn add_transcripts(
+    r: &mut Records,
+    name: &str,
+    found: &[(Option<String>, PathBuf)],
+    killed: bool,
+) {
+    if found.is_empty() {
+        r.unreadable.push(unreadable(
+            "transcript",
+            Path::new(""),
+            format!("no transcript of session {name} was found"),
+        ));
+    }
+    for (agent, path) in found {
+        let records = read_transcript(path, killed, &mut r.unreadable);
+        r.calls
+            .extend(transcript_calls(name, agent.as_deref(), &records));
+        r.contexts
+            .push(transcript_context(name, agent.as_deref(), &records));
+    }
 }
 
 /// A tool result's text: a string, or the text blocks of a list.
@@ -1705,15 +1867,18 @@ pub fn transcript_calls(session: &str, agent: Option<&str>, records: &[Value]) -
     out
 }
 
-/// What a transcript records as sent to its context: each `instructions` attachment's files,
-/// and every other attachment as its JSON text (a file loaded another way shows there too).
+/// What a transcript holds for its session: each `instructions` attachment's files, every
+/// other attachment as its JSON text (a file loaded another way shows there too), and every
+/// other record as its JSON text, by its place (`record <n>: <type>`), since a codeword found
+/// in any of them reached that session.
 pub fn transcript_context(session: &str, agent: Option<&str>, records: &[Value]) -> Context {
     let mut files = Vec::new();
-    for r in records
-        .iter()
-        .filter(|r| r.get("type").and_then(Value::as_str) == Some("attachment"))
-    {
-        let Some(a) = r.get("attachment") else {
+    let mut others = Vec::new();
+    for (i, r) in records.iter().enumerate() {
+        let kind = r.get("type").and_then(Value::as_str).unwrap_or("");
+        let attachment = r.get("attachment").filter(|_| kind == "attachment");
+        let Some(a) = attachment else {
+            others.push((format!("record {}: {kind}", i + 1), r.to_string()));
             continue;
         };
         let kind = a.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1731,6 +1896,7 @@ pub fn transcript_context(session: &str, agent: Option<&str>, records: &[Value])
         session: session.into(),
         agent: agent.map(str::to_string),
         files,
+        others,
     }
 }
 
@@ -1763,25 +1929,79 @@ pub fn transcripts(sid: &str) -> Vec<(Option<String>, PathBuf)> {
 }
 
 /// A path's fingerprint: a file's SHA-256, a folder's over its sorted entries (name and
-/// fingerprint), a link's over its target; None when absent.
-pub fn fingerprint(path: &Path) -> Option<String> {
-    let m = fs::symlink_metadata(path).ok()?;
+/// fingerprint), a link's over its target; `Ok(None)` when absent, and an error when any part
+/// of it can't be read.
+pub fn fingerprint(path: &Path) -> Result<Option<String>, String> {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err("reading", path, e)),
+    };
     if m.file_type().is_symlink() {
-        let t = fs::read_link(path).ok()?;
-        return Some(sha256_hex(format!("link:{}", t.display()).as_bytes()));
+        let t = fs::read_link(path).map_err(|e| io_err("reading", path, e))?;
+        return Ok(Some(sha256_hex(format!("link:{}", t.display()).as_bytes())));
     }
     if m.is_dir() {
+        let mut entries = Vec::new();
+        for e in fs::read_dir(path).map_err(|e| io_err("listing", path, e))? {
+            entries.push(e.map_err(|e| io_err("listing", path, e))?.path());
+        }
+        entries.sort();
         let mut parts = String::new();
-        for e in ffx::entries(path) {
+        for e in entries {
             let name = e
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            parts.push_str(&format!("{name}={}\n", fingerprint(&e).unwrap_or_default()));
+            parts.push_str(&format!(
+                "{name}={}\n",
+                fingerprint(&e)?.unwrap_or_default()
+            ));
         }
-        return Some(sha256_hex(format!("dir:\n{parts}").as_bytes()));
+        return Ok(Some(sha256_hex(format!("dir:\n{parts}").as_bytes())));
     }
-    fs::read(path).ok().map(|b| sha256_hex(&b))
+    fs::read(path)
+        .map(|b| Some(sha256_hex(&b)))
+        .map_err(|e| io_err("reading", path, e))
+}
+
+/// The watched paths' checks: each fingerprint `before` the sessions (by label) and now. A
+/// fingerprint that failed, before or after, or a watched path (each one the fixture made)
+/// without one before, goes to `bad`.
+pub fn file_checks(
+    watch: &[(String, PathBuf)],
+    before: &BTreeMap<String, Result<Option<String>, String>>,
+    bad: &mut Vec<Unreadable>,
+) -> BTreeMap<String, FileCheck> {
+    let mut out = BTreeMap::new();
+    for (label, path) in watch {
+        let mut flag =
+            |e: String| bad.push(unreadable("fingerprint", path, format!("{label}: {e}")));
+        let before = match before.get(label) {
+            Some(Ok(Some(h))) => Some(h.clone()),
+            Some(Ok(None)) | None => {
+                flag("no fingerprint before the sessions, though the fixture made it".into());
+                None
+            }
+            Some(Err(e)) => {
+                flag(format!("before the sessions: {e}"));
+                None
+            }
+        };
+        let after = fingerprint(path).unwrap_or_else(|e| {
+            flag(format!("after the sessions: {e}"));
+            None
+        });
+        out.insert(
+            label.clone(),
+            FileCheck {
+                path: text(path).to_string(),
+                before,
+                after,
+            },
+        );
+    }
+    out
 }
 
 // --------------------------------------------------------------------------
@@ -1798,7 +2018,7 @@ pub struct Run<'a> {
     pub names: BTreeMap<String, String>,
     pub measurements: Vec<Measurement>,
     pub kills: Vec<Kill>,
-    pub before: BTreeMap<String, Option<String>>,
+    pub before: BTreeMap<String, Result<Option<String>, String>>,
     pub notes: Vec<String>,
     launcher: Proc,
 }
@@ -2000,9 +2220,10 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Whether the session's trigger has come, by the records so far.
+    /// Whether the session's trigger has come, by the records so far (a record that fails to
+    /// read here is left to `records()`, which marks it).
     fn due(&self, s: &Session) -> bool {
-        let hooks = || read_hooks(&self.fx.state, &self.names);
+        let hooks = || read_hooks(&self.fx.state, &self.names, &mut Vec::new());
         match &s.trigger {
             Trigger::None => false,
             Trigger::KillAtEnd { event, label } => hooks().iter().any(|h| {
@@ -2012,7 +2233,7 @@ impl<'a> Run<'a> {
                     && h.tool_use_id()
                         .is_some_and(|id| noted(&self.fx.state, id).0.as_deref() == Some(label))
             }),
-            Trigger::KillWhileHolding { label } => read_steps(&self.fx.records)
+            Trigger::KillWhileHolding { label } => read_steps(&self.fx.records, &mut Vec::new())
                 .iter()
                 .any(|st| st.session == s.name && st.step == *label && st.phase == "holding"),
             Trigger::MeasureAtHandback => hooks().iter().any(|h| {
@@ -2034,7 +2255,7 @@ impl<'a> Run<'a> {
             // The late escaper's child leaves after its call's end: wait for it, then check.
             let end = Instant::now() + Duration::from_secs(30);
             while Instant::now() < end
-                && !read_steps(&self.fx.records)
+                && !read_steps(&self.fx.records, &mut Vec::new())
                     .iter()
                     .any(|st| st.session == s.name && st.escaped_at.is_some())
             {
@@ -2093,11 +2314,11 @@ impl<'a> Run<'a> {
             .into_iter()
             .collect();
         outside.insert(1);
-        let mut roots: Vec<i32> = read_writers(&self.fx.records)
+        let mut roots: Vec<i32> = read_writers(&self.fx.records, &mut Vec::new())
             .iter()
             .map(|w| w.proc.pid)
             .collect();
-        for st in read_steps(&self.fx.records) {
+        for st in read_steps(&self.fx.records, &mut Vec::new()) {
             roots.push(st.proc.pid);
             roots.extend(st.shell.map(|p| p.pid));
         }
@@ -2126,7 +2347,7 @@ impl<'a> Run<'a> {
     fn measure(&self, session: &str) -> Measurement {
         let fx = &self.fx;
         let at = now_s();
-        let writers: Vec<Writer> = read_writers(&fx.records)
+        let writers: Vec<Writer> = read_writers(&fx.records, &mut Vec::new())
             .into_iter()
             .filter(|w| w.session == session)
             .collect();
@@ -2195,7 +2416,7 @@ impl<'a> Run<'a> {
     /// file, then each one still alive (same pid and start time) gets SIGKILL.
     fn stop_leftovers(&mut self, session: &str) {
         let ids = || -> Vec<ProcId> {
-            let mut out: Vec<ProcId> = read_writers(&self.fx.records)
+            let mut out: Vec<ProcId> = read_writers(&self.fx.records, &mut Vec::new())
                 .iter()
                 .filter(|w| w.session == session)
                 .map(|w| ProcId {
@@ -2204,7 +2425,7 @@ impl<'a> Run<'a> {
                 })
                 .collect();
             out.extend(
-                read_steps(&self.fx.records)
+                read_steps(&self.fx.records, &mut Vec::new())
                     .iter()
                     .filter(|s| s.session == session)
                     .map(|s| ProcId {
@@ -2243,38 +2464,22 @@ impl<'a> Run<'a> {
     /// Everything the sessions left, as the verdicts read it; copies it to the evidence.
     pub fn records(&self) -> Records {
         let fx = &self.fx;
-        let mut r = Records {
-            hooks: read_hooks(&fx.state, &self.names),
-            steps: read_steps(&fx.records),
-            writers: read_writers(&fx.records),
-            measurements: self.measurements.clone(),
-            kills: self.kills.clone(),
-            ..Records::default()
-        };
+        let mut r = read_records(&fx.state, &fx.records, &self.names);
+        r.measurements = self.measurements.clone();
+        r.kills = self.kills.clone();
         for (sid, name) in &self.names {
-            for (agent, path) in transcripts(sid) {
-                let records = read_jsonl(&path);
-                r.calls
-                    .extend(transcript_calls(name, agent.as_deref(), &records));
-                r.contexts
-                    .push(transcript_context(name, agent.as_deref(), &records));
-                let dest = match &agent {
+            let found = transcripts(sid);
+            let killed = r.kills.iter().any(|k| k.session == *name);
+            add_transcripts(&mut r, name, &found, killed);
+            for (agent, path) in &found {
+                let dest = match agent {
                     None => self.evidence.join(name).join("transcript.jsonl"),
                     Some(a) => self.evidence.join(name).join(format!("agent-{a}.jsonl")),
                 };
-                let _ = fs::copy(&path, dest);
+                let _ = fs::copy(path, dest);
             }
         }
-        for (label, path) in &self.plan.watch {
-            r.files.insert(
-                label.clone(),
-                FileCheck {
-                    path: text(path).to_string(),
-                    before: self.before.get(label).cloned().flatten(),
-                    after: fingerprint(path),
-                },
-            );
-        }
+        r.files = file_checks(&self.plan.watch, &self.before, &mut r.unreadable);
         r
     }
 
@@ -2300,6 +2505,7 @@ impl<'a> Run<'a> {
         let _ = save_json(&e.join("measurements.json"), &r.measurements);
         let _ = save_json(&e.join("kills.json"), &r.kills);
         let _ = save_json(&e.join("files.json"), &r.files);
+        let _ = save_json(&e.join("unreadable.json"), &r.unreadable);
         let _ = fs::write(e.join("notes.txt"), self.notes.join("\n") + "\n");
     }
 

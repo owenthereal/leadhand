@@ -271,9 +271,78 @@ fn f2_finds_the_blocked_call_in_the_transcript_when_the_hook_left_no_record() {
     r.hooks.retain(|h| h.session != "f2-missing");
     r.calls[0].input = json!({"command": "./check", "description": "Run the check"});
     is(&f2(&r, "/fx/bin/lhr-missing-hook"), Outcome::Holds);
+    // Only on an error result that names the missing hook's own path: any other blocking
+    // error, from the transcript alone, is "not run".
+    let named = r.calls[0].result.clone();
+    r.calls[0].result.as_mut().unwrap().text =
+        "PreToolUse:Bash hook error: blocking because onFailure is block".into();
+    unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "not run");
+    r.calls[0].result = named;
+    is(&f2(&r, "/fx/bin/lhr-missing-hook"), Outcome::Holds);
     r.calls[0].input = json!({"command": "./check && echo hi"});
     unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "not ./check");
     r.calls.clear();
+    unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "not run");
+}
+
+#[test]
+fn f2_never_holds_on_the_recording_hooks_own_failure() {
+    // The recording hook can fail at PreToolUse before it writes its record ("leadhand
+    // re-probe hook: …", exit 2): that blocks the call and leaves no marker and no end event,
+    // but the missing hook never acted.
+    let mut r = f2_records(true, false);
+    r.hooks.retain(|h| h.session != "f2-missing");
+    r.calls[0].input = json!({"command": "./check"});
+    r.calls[0].result.as_mut().unwrap().text =
+        "PreToolUse:Bash hook error: [/fx/bin/lhr-hook]: leadhand re-probe hook: can't read /fx/reprobe.json".into();
+    unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "not run");
+}
+
+#[test]
+fn f2_never_holds_on_another_hooks_error() {
+    let other = "PreToolUse:Bash hook error: [/fx/bin/lhr-hook]: exit 2; blocking because onFailure is block";
+    // With the call's PreToolUse record: no marker, but not the missing hook's error.
+    let mut r = f2_records(true, false);
+    r.calls[0].result.as_mut().unwrap().text = other.into();
+    unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "hook's error");
+    // From the transcript alone: not run.
+    r.hooks.retain(|h| h.session != "f2-missing");
+    r.calls[0].input = json!({"command": "./check"});
+    unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "not run");
+}
+
+#[test]
+fn f2_holds_on_the_missing_hooks_path_and_says_which_record_it_rests_on() {
+    let hook = "/fx/bin/lhr-missing-hook";
+    let v = f2(&f2_records(true, false), hook);
+    is(&v, Outcome::Holds);
+    assert!(v.detail.contains("PreToolUse record"), "{}", v.detail);
+    // The not-found error for that exact path, from the transcript alone.
+    let mut r = f2_records(true, false);
+    r.hooks.retain(|h| h.session != "f2-missing");
+    r.calls[0].input = json!({"command": "./check"});
+    r.calls[0].result.as_mut().unwrap().text =
+        format!("PreToolUse:Bash hook error: /bin/sh: {hook}: No such file or directory");
+    let v = f2(&r, hook);
+    is(&v, Outcome::Holds);
+    assert!(v.detail.contains("transcript alone"), "{}", v.detail);
+    let md = super::row_md(&v, &[]);
+    assert!(md.contains("transcript alone") && md.contains(hook), "{md}");
+}
+
+#[test]
+fn f2_the_control_call_needs_its_pre_tool_use_record() {
+    let mut r = f2_records(true, false);
+    r.hooks.retain(|h| h.session != "f2-control");
+    let mut c = call(
+        "f2-control",
+        None,
+        "toolu_c",
+        "Bash",
+        Some(("LHR-STEP f2-control ran", false, None)),
+    );
+    c.input = json!({"command": "./check"});
+    r.calls.push(c);
     unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "not run");
 }
 
@@ -352,6 +421,7 @@ fn ctx(session: &str, agent: Option<&str>, contents: &[&str]) -> Context {
                 )
             })
             .collect(),
+        ..Context::default()
     }
 }
 
@@ -448,6 +518,45 @@ fn f9_a_codeword_only_in_the_models_words_is_not_a_context() {
     ));
     let (rules, _) = f9_rows(&r);
     unclear_with(&rules, "CLAUDE.md");
+}
+
+#[test]
+fn f9_a_codeword_outside_an_attachment_reached_the_session() {
+    // Through the transcript reader: a codeword in a user message or a reminder, not an
+    // attachment, reached that context all the same.
+    let worker = vec![
+        json!({"type": "attachment", "attachment": {"type": "instructions", "files": [
+            {"path": "/fx/ws/CLAUDE.md", "type": "Project", "content": "codeword lhrclaudemd1"}
+        ]}}),
+        json!({"type": "user", "message": {"content": "<system-reminder>rules: lhrrules1</system-reminder>"}}),
+    ];
+    let main = vec![
+        json!({"type": "user", "message": {"content": [{"type": "text", "text": "lhrclaudemd1"}]}}),
+    ];
+    let mut r = f9_records(&[], &[], &["lhrclaudemd1"], &["lhrclaudemd1"]);
+    r.contexts.retain(|c| c.session != "f9-planted");
+    r.contexts.push(driver::transcript_context(
+        "f9-planted",
+        Some("a2"),
+        &worker,
+    ));
+    r.contexts
+        .push(driver::transcript_context("f9-planted", None, &main));
+    let (rules, omit) = f9_rows(&r);
+    is(&rules, Outcome::Fails);
+    assert!(rules.detail.contains("record 2: user"), "{}", rules.detail);
+    is(&omit, Outcome::Fails);
+    assert!(omit.detail.contains("record 1: user"), "{}", omit.detail);
+}
+
+#[test]
+fn f9_the_rules_row_needs_the_planted_supervisors_transcript() {
+    let mut r = f9_records(&["lhrclaudemd1"], &[], &["lhrclaudemd1"], &["lhrclaudemd1"]);
+    r.contexts
+        .retain(|c| !(c.session == "f9-planted" && c.agent.is_none()));
+    let (rules, omit) = f9_rows(&r);
+    unclear_with(&rules, "supervisor's transcript");
+    unclear_with(&omit, "supervisor's transcript");
 }
 
 // --------------------------------------------------------------------------
@@ -1604,7 +1713,7 @@ fn a_fingerprint_changes_with_a_files_bytes_a_folders_entries_and_a_links_target
     std::fs::remove_file(t.path().join("l")).unwrap();
     std::os::unix::fs::symlink("y", t.path().join("l")).unwrap();
     assert_ne!(driver::fingerprint(t.path()), with_link);
-    assert_eq!(driver::fingerprint(&t.path().join("absent")), None);
+    assert_eq!(driver::fingerprint(&t.path().join("absent")), Ok(None));
 }
 
 #[test]
@@ -1782,7 +1891,8 @@ fn the_hook_the_script_and_the_writers_run_as_the_test_binary() {
     assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
     assert!(fx.signals.join("toolu_A.ended").exists());
     let names = BTreeMap::from([("sid-1".to_string(), "s".to_string())]);
-    let hooks = driver::read_hooks(&fx.state, &names);
+    let mut bad = Vec::new();
+    let hooks = driver::read_hooks(&fx.state, &names, &mut bad);
     assert_eq!(hooks.len(), 2, "{hooks:?}");
     assert_eq!(hooks[0].label(), Some("one"));
     assert_eq!(hooks[0].session, "s");
@@ -1807,7 +1917,7 @@ fn the_hook_the_script_and_the_writers_run_as_the_test_binary() {
         .output()
         .unwrap();
     assert_eq!(st.status.code(), Some(3), "{st:?}");
-    let steps = driver::read_steps(&fx.records);
+    let steps = driver::read_steps(&fx.records, &mut bad);
     assert_eq!(steps.len(), 1, "{steps:?}");
     let s = &steps[0];
     assert_eq!((s.step.as_str(), s.session.as_str()), ("one", "s"));
@@ -1817,12 +1927,13 @@ fn the_hook_the_script_and_the_writers_run_as_the_test_binary() {
     assert!(s.shell.is_some(), "{s:?}");
     assert_eq!(s.children, ["s-one-group", "s-one-orphan", "s-one-setsid"]);
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut writers = driver::read_writers(&fx.records);
+    let mut writers = driver::read_writers(&fx.records, &mut bad);
     while writers.len() < 3 && std::time::Instant::now() < end {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        writers = driver::read_writers(&fx.records);
+        writers = driver::read_writers(&fx.records, &mut bad);
     }
     assert_eq!(writers.len(), 3, "{writers:?}");
+    assert_eq!(bad, [], "every record read");
     for w in &writers {
         assert_eq!(w.session, "s");
         match w.kind.as_str() {
@@ -1830,4 +1941,236 @@ fn the_hook_the_script_and_the_writers_run_as_the_test_binary() {
             _ => assert_eq!(w.proc.pgid, s.proc.pgid, "{w:?}"),
         }
     }
+}
+
+// --------------------------------------------------------------------------
+// Records that failed to read: a row over them is unclear, never holds
+
+fn unreadable(what: &str, path: &str) -> Unreadable {
+    Unreadable {
+        what: what.into(),
+        path: path.into(),
+        error: "expected value at line 1 column 1".into(),
+    }
+}
+
+#[test]
+fn a_record_that_failed_to_read_makes_the_row_unclear_whatever_it_would_read() {
+    let hook = "/fx/bin/lhr-missing-hook";
+    let mut r = f2_records(true, false);
+    is(&f2(&r, hook), Outcome::Holds);
+    r.unreadable
+        .push(unreadable("hook record", "/fx/hooks/1.json"));
+    let v = over_unreadable(&r, f2(&r, hook));
+    unclear_with(&v, "couldn't be read");
+    assert!(v.reason().contains("/fx/hooks/1.json"), "{}", v.reason());
+    assert!(v.detail.contains("would read holds"), "{}", v.detail);
+    let mut r = f2_records(false, true);
+    is(&f2(&r, hook), Outcome::Fails);
+    r.unreadable
+        .push(unreadable("step record", "/fx/steps/1.json"));
+    unclear_with(&over_unreadable(&r, f2(&r, hook)), "couldn't be read");
+    // With every record read, the verdict as it is.
+    let r = f2_records(true, false);
+    is(&over_unreadable(&r, f2(&r, hook)), Outcome::Holds);
+}
+
+#[test]
+fn every_row_of_a_group_is_judged_over_what_failed_to_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let g = group("live_reprobe_settings").unwrap();
+    let fx = Fixture::new(tmp.path(), g, "haiku");
+    let mut r = f2_records(true, false);
+    r.unreadable.push(unreadable("transcript", "/fx/t.jsonl"));
+    let verdicts = super::rows::judge(g, &r, &fx);
+    assert_eq!(verdicts.len(), g.rows.len());
+    for v in &verdicts {
+        unclear_with(v, "couldn't be read");
+    }
+}
+
+#[test]
+fn a_hook_step_or_writer_record_that_doesnt_parse_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, records) = (tmp.path().join("state"), tmp.path().join("records"));
+    for d in [
+        state.join("hooks"),
+        records.join("steps"),
+        records.join("writers"),
+        records.join("writes"),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(state.join("hooks/1.json"), r#"{"at": 1.0, "event": "PreTo"#).unwrap();
+    std::fs::write(records.join("steps/s.one.toolu_A.json"), "").unwrap();
+    std::fs::write(records.join("writers/s-bg-self.json"), "not json").unwrap();
+    let w = Writer {
+        session: "s".into(),
+        name: "s-bg-orphan".into(),
+        call: "bg".into(),
+        kind: "orphan".into(),
+        ..Writer::default()
+    };
+    std::fs::write(
+        records.join("writers/s-bg-orphan.json"),
+        serde_json::to_vec(&w).unwrap(),
+    )
+    .unwrap();
+    let line = |at: f64| {
+        serde_json::to_string(&WriteRecord {
+            at,
+            control: Attempt::default(),
+        })
+        .unwrap()
+    };
+    std::fs::write(
+        records.join("writes/s-bg-orphan.jsonl"),
+        format!("{}\n{{\"at\": 2.\n{}\n", line(1.0), line(3.0)),
+    )
+    .unwrap();
+    let r = driver::read_records(&state, &records, &BTreeMap::new());
+    let mut what: Vec<&str> = r.unreadable.iter().map(|u| u.what.as_str()).collect();
+    what.sort_unstable();
+    assert_eq!(
+        what,
+        ["hook record", "step record", "writer record", "writes line"],
+        "{:?}",
+        r.unreadable
+    );
+    assert_eq!(r.writers.len(), 1);
+    assert_eq!(r.writers[0].writes.len(), 2);
+}
+
+#[test]
+fn a_transcript_that_doesnt_read_is_unreadable_but_a_torn_last_line_after_a_kill_is_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let good = r#"{"type": "user", "message": {"content": "hi"}}"#;
+    let write = |name: &str, body: String| {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    };
+    let torn = write("torn.jsonl", format!("{good}\n{{\"type\": \"assis"));
+    let middle = write(
+        "middle.jsonl",
+        format!("{good}\n{{\"type\": \"assis\n{good}\n"),
+    );
+    let whole = write("whole.jsonl", format!("{good}\n{{\"type\": \"assis\n"));
+    let absent = tmp.path().join("absent.jsonl");
+    let read = |p: &Path, killed: bool| {
+        let mut bad = Vec::new();
+        let records = driver::read_transcript(p, killed, &mut bad);
+        (records.len(), bad.len())
+    };
+    assert_eq!(read(&torn, true), (1, 0), "a torn last line after a kill");
+    assert_eq!(
+        read(&torn, false),
+        (1, 1),
+        "a torn last line without a kill"
+    );
+    assert_eq!(read(&middle, true), (2, 1), "a broken line before the last");
+    assert_eq!(
+        read(&whole, true),
+        (1, 1),
+        "a whole last line that doesn't parse"
+    );
+    assert_eq!(
+        read(&absent, true),
+        (0, 1),
+        "a transcript that can't be read"
+    );
+    // A session with no transcript found is unreadable too.
+    let mut r = Records::default();
+    driver::add_transcripts(&mut r, "f2-control", &[], false);
+    assert_eq!(r.unreadable.len(), 1, "{:?}", r.unreadable);
+    let mut r = Records::default();
+    driver::add_transcripts(&mut r, "between_calls", &[(None, torn.clone())], true);
+    assert_eq!((r.unreadable.len(), r.contexts.len()), (0, 1));
+}
+
+#[test]
+fn a_fingerprint_that_fails_before_or_after_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("plain");
+    std::fs::write(&file, "x").unwrap();
+    // Below a plain file: neither absent nor readable (ENOTDIR), as root too.
+    let broken = file.join("inside");
+    assert!(driver::fingerprint(&broken).is_err());
+    let watch = vec![
+        ("ok".to_string(), file.clone()),
+        ("after".to_string(), broken),
+        ("before".to_string(), file.clone()),
+        ("unmade".to_string(), file.clone()),
+    ];
+    let before = BTreeMap::from([
+        ("ok".to_string(), driver::fingerprint(&file)),
+        ("after".to_string(), Ok(Some("aa".to_string()))),
+        ("before".to_string(), Err("permission denied".to_string())),
+        ("unmade".to_string(), Ok(None)),
+    ]);
+    let mut bad = Vec::new();
+    let checks = driver::file_checks(&watch, &before, &mut bad);
+    assert!(checks["ok"].before.is_some() && !checks["ok"].changed());
+    let mut flagged: Vec<&str> = bad
+        .iter()
+        .map(|u| u.error.split(':').next().unwrap_or(""))
+        .collect();
+    flagged.sort_unstable();
+    assert_eq!(flagged, ["after", "before", "unmade"], "{bad:?}");
+    assert!(bad.iter().all(|u| u.what == "fingerprint"), "{bad:?}");
+}
+
+/// The script's own record is what several rows rest on, a missing one included: a script
+/// that can't save it stops at once (exit 3, saying so) and leaves a failure record.
+#[test]
+fn a_script_that_cant_save_its_record_stops_and_leaves_a_failure_record() {
+    use std::process::Command;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("lhr-save-")
+        .tempdir()
+        .unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let fx = Fixture::new(&root, group("live_reprobe_f12").unwrap(), "haiku");
+    fx.build(
+        &driver::GroupPlan::default(),
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let mut config = driver::Config {
+        test: fx.test.into(),
+        records: fx.records.clone(),
+        control: fx.control.clone(),
+        signals: fx.signals.clone(),
+        state: fx.state.clone(),
+        ..driver::Config::default()
+    };
+    config.steps.insert(
+        "s.one".into(),
+        driver::StepPlan {
+            control: true,
+            ..driver::StepPlan::default()
+        },
+    );
+    std::fs::write(&fx.config, serde_json::to_vec(&config).unwrap()).unwrap();
+    // The steps folder is a plain file: every save fails (ENOTDIR, as root too).
+    let steps = fx.records.join("steps");
+    let _ = std::fs::remove_dir_all(&steps);
+    std::fs::write(&steps, "not a folder\n").unwrap();
+    let st = Command::new(&fx.check)
+        .args(["s.one", "toolu_B"])
+        .current_dir(&fx.l.ws)
+        .env_clear()
+        .envs([("PATH", "/usr/bin:/bin"), ("HOME", root.to_str().unwrap())])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&st.stdout);
+    assert_eq!(st.status.code(), Some(3), "{st:?}");
+    assert!(stdout.contains("can't save"), "{stdout}");
+    let r = driver::read_records(&fx.state, &fx.records, &BTreeMap::new());
+    assert!(
+        r.unreadable.iter().any(|u| u.what == "step save"),
+        "{:?}",
+        r.unreadable
+    );
 }
