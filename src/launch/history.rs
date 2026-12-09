@@ -140,13 +140,28 @@ pub fn run_mode(events: &[Event]) -> GuardMode {
     }
 }
 
+/// How `status`, the report and `runs.md` show the run's mode (D2, D20), so the three never
+/// disagree: a run without the mark, one a leadhand before 0.4.0 started, never ran guarded and
+/// is shown `Off`; a marked run never launched shows none; any other follows `run_mode`.
+pub fn shown_mode(events: &[Event]) -> Option<GuardMode> {
+    if !marked(events) {
+        Some(GuardMode::Off)
+    } else {
+        launches(events).next().map(|_| run_mode(events))
+    }
+}
+
+/// Whether the run has the mark `start` appends from 0.4.0 on (`requires_leadhand_0_4`).
+pub fn marked(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, Event::RequiresLeadhand04(_)))
+}
+
 /// Whether a guarded launch may take the run with `events`, when `holder.json` names the
 /// launch `holder_nonce` (`None` when there is no `holder.json`, or it names nothing).
 pub fn admit_guarded(events: &[Event], holder_nonce: Option<&str>) -> Result<(), HistoryRefusal> {
-    if !events
-        .iter()
-        .any(|e| matches!(e, Event::RequiresLeadhand04(_)))
-    {
+    if !marked(events) {
         return Err(HistoryRefusal::NoMark);
     }
     if let Some(l) = unguarded_launches(events).first() {
@@ -367,7 +382,34 @@ mod tests {
     }
 
     #[test]
+    fn the_shown_mode_is_off_without_the_mark_and_none_before_a_marked_runs_first_launch() {
+        let unmarked = log(&[("run_started", "")]);
+        assert_eq!(shown_mode(&unmarked), Some(GuardMode::Off));
+        let worked = log(&[("run_started", ""), ("card_cut", ""), ("resumed", "")]);
+        assert_eq!(shown_mode(&worked), Some(GuardMode::Off));
+        let start = [("run_started", ""), ("requires_leadhand_0_4", "")];
+        assert_eq!(shown_mode(&log(&start)), None);
+        let (a, b) = (on(NONCE), off(OTHER));
+        let mut lines = start.to_vec();
+        lines.push(("launched", a.as_str()));
+        assert_eq!(shown_mode(&log(&lines)), Some(GuardMode::On));
+        lines.push(("launched", b.as_str()));
+        assert_eq!(shown_mode(&log(&lines)), Some(GuardMode::Off));
+    }
+
+    #[test]
     fn every_history_refusal_is_the_guards_own_with_a_new_run_offered() {
+        let cli = crate::cli::human::command_line(&[crate::testing::self_path().into_os_string()]);
+        let cli = cli.to_string_lossy();
+        let run = crate::wire::PyStr::from("/runs/my run");
+        let start: Vec<std::ffi::OsString> = ["start", "/d/my deck.md", "--repo", "/r"]
+            .map(Into::into)
+            .to_vec();
+        // The two ways on, last and exactly: the run unguarded, then a new run of its deck.
+        let ways = format!(
+            "\n{cli} run '/runs/my run' --unguarded\nOr start a new run of its deck, which a \
+             guarded launch can take:\n{cli} start '/d/my deck.md' --repo /r --new\n"
+        );
         for refusal in [
             HistoryRefusal::NoMark,
             HistoryRefusal::UnguardedLaunch { seq: 4 },
@@ -377,13 +419,10 @@ mod tests {
             HistoryRefusal::WorkBeforeLaunch { seq: 3 },
             HistoryRefusal::ResumedWithoutLaunch { seq: 5 },
         ] {
-            match refusal.refusal() {
-                LaunchRefusal::GuardOnly { text, start_new } => {
-                    assert!(start_new, "{refusal:?}");
-                    assert!(!text.is_empty(), "{refusal:?}");
-                }
-                other => panic!("{refusal:?}: {other:?}"),
-            }
+            let shown = refusal.refusal().render(&run, &start);
+            let shown = String::from_utf8(shown).unwrap();
+            assert!(shown.starts_with("error: "), "{refusal:?}: {shown}");
+            assert!(shown.ends_with(&ways), "{refusal:?}: {shown}");
             assert!(!refusal.id().is_empty(), "{refusal:?}");
         }
     }

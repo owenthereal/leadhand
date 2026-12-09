@@ -14,7 +14,7 @@
 //! (`history::admit_guarded`, D20) and, until every layer of the guard exists, the guard itself.
 //! Only once it owns the run, and past every refusal, does a launch append `launched` (its
 //! nonce, its mode and the refusals it passed), then `resumed` when the supervisor has worked
-//! the run; one that can't append them starts nothing.
+//! the run, both under one hold of the state lock; one that can't append them starts nothing.
 //!
 //! The supervisor, `claude` (`argv`: contract item 11), runs in the run's workspace with
 //! `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and `LEADHAND_CLI` set. The launcher holds the lock
@@ -63,7 +63,7 @@ use crate::state::events::{Launched, Resumed};
 use crate::state::{Event, RunPaths, append_event, read_events, run_paths};
 use crate::sys::{self, Forwarding};
 use crate::wire::{self, PyMap, PyStr};
-use crate::{config, git, testing};
+use crate::{config, git, store, testing};
 
 pub use history::GuardMode;
 
@@ -448,13 +448,17 @@ fn launch_owned(
         };
         let run = PyStr::from_os(root.as_os_str());
         let text = refusal.render(&run, &workspace::start_args(&meta.map));
-        return refuse(text.as_bytes());
+        return refuse(&text);
     }
     // An unguarded launch records what a guarded one would have refused, which the operator
     // passed; a launch that can't record itself doesn't start.
     let mut passed: Vec<String> = admitted.err().map(|r| r.id().into()).into_iter().collect();
     passed.push(history::NOT_BUILT_ID.into());
     let run_id = meta.run_id.encode_utf8()?.to_string();
+    // One hold of the state lock for both appends, so no other writer's event (an operator's
+    // `unpark`, a lingering runner's) lands between `launched` and `resumed`, where a guarded
+    // launch would later refuse the run (`resumed_without_launch`).
+    let state = store::state_lock(&paths.root)?;
     append_event(
         paths,
         Event::Launched(Launched {
@@ -465,6 +469,7 @@ fn launch_owned(
             ..Launched::default()
         }),
     )?;
+    testing::run_point("between_launched_and_resumed");
     // Only a run the supervisor worked is resumed: not one whose events are `start`'s and the
     // launches' alone.
     if past.iter().any(|e| {
@@ -481,6 +486,7 @@ fn launch_owned(
             }),
         )?;
     }
+    drop(state);
 
     let plugin = match plugin_dir {
         Some(dir) => Some(abspath(dir).map_err(|e| Error::io(dir, e))?),
@@ -526,30 +532,30 @@ impl LaunchRefusal {
     /// The refusal as `run` prints it, `error: <text>` first: `run` is the run, as the line
     /// that launches it unguarded names it, and `start_args` are the words of the command that
     /// starts a new run of its deck after the CLI (`workspace::start_args`).
-    pub fn render(&self, run: &PyStr, start_args: &[OsString]) -> String {
+    pub fn render(&self, run: &PyStr, start_args: &[OsString]) -> Vec<u8> {
         match self {
-            LaunchRefusal::Both { text, fix } => format!("error: {text}\n{fix}\n"),
+            LaunchRefusal::Both { text, fix } => format!("error: {text}\n{fix}\n").into_bytes(),
             LaunchRefusal::GuardOnly { text, start_new } => {
+                // The lines are copied and pasted, so each path keeps its exact bytes.
                 let cli = testing::self_path().into_os_string();
-                let unguarded = [
-                    cli.clone(),
-                    "run".into(),
-                    run.to_os_lossy(),
-                    "--unguarded".into(),
-                ];
+                let run = run.to_os().unwrap_or_else(|_| run.to_os_lossy());
+                let unguarded = [cli.clone(), "run".into(), run, "--unguarded".into()];
                 let mut out = format!(
                     "error: {text}\nTo launch it without the run guard, as leadhand 0.3.0 \
-                     launched every run (attended use only):\n{}\n",
-                    human::command_line(&unguarded).to_string_lossy()
-                );
+                     launched every run (attended use only):\n"
+                )
+                .into_bytes();
+                out.extend_from_slice(human::command_line(&unguarded).as_bytes());
+                out.push(b'\n');
                 if *start_new {
                     let mut start = vec![cli];
                     start.extend_from_slice(start_args);
                     start.push("--new".into());
-                    out += &format!(
-                        "Or start a new run of its deck, which a guarded launch can take:\n{}\n",
-                        human::command_line(&start).to_string_lossy()
+                    out.extend_from_slice(
+                        b"Or start a new run of its deck, which a guarded launch can take:\n",
                     );
+                    out.extend_from_slice(human::command_line(&start).as_bytes());
+                    out.push(b'\n');
                 }
                 out
             }
@@ -821,6 +827,7 @@ mod tests {
             start_new: false,
         }
         .render(&run, &start);
+        let only = String::from_utf8(only).unwrap();
         let lines: Vec<&str> = only.lines().collect();
         assert_eq!(lines[0], "error: the run guard is not built yet", "{only}");
         assert_eq!(lines.last(), Some(&unguarded.as_str()), "{only}");
@@ -831,6 +838,7 @@ mod tests {
             start_new: true,
         }
         .render(&run, &start);
+        let both_ways = String::from_utf8(both_ways).unwrap();
         let lines: Vec<&str> = both_ways.lines().collect();
         assert_eq!(lines[0], "error: a launch no event records", "{both_ways}");
         assert!(lines.contains(&unguarded.as_str()), "{both_ways}");
@@ -840,11 +848,45 @@ mod tests {
             fix: "leadhand start d.md --new".into(),
         }
         .render(&run, &start);
+        let shared = String::from_utf8(shared).unwrap();
         assert_eq!(
             shared,
             "error: this run has ended\nleadhand start d.md --new\n"
         );
         assert!(!shared.contains("--unguarded"));
+    }
+
+    /// The copy-paste lines keep a path's exact bytes (paths are bytes): a run and a deck whose
+    /// paths are not UTF-8 are named by them, never by replacement characters. (APFS refuses
+    /// such a name, so this is the render alone, not a launch of a run at one.)
+    #[test]
+    fn a_guard_refusal_names_a_non_utf8_run_and_deck_by_their_exact_bytes() {
+        let cli = human::command_line(&[testing::self_path().into_os_string()]);
+        let run = PyStr::from_os(OsStr::from_bytes(b"/runs/my \xff run"));
+        let start = vec![
+            OsString::from("start"),
+            OsStr::from_bytes(b"/d/deck \xfe.md").to_os_string(),
+            OsString::from("--repo"),
+            OsString::from("/r"),
+        ];
+        let shown = LaunchRefusal::GuardOnly {
+            text: "a launch no event records".into(),
+            start_new: true,
+        }
+        .render(&run, &start);
+        let mut want = Vec::new();
+        want.extend_from_slice(cli.as_bytes());
+        want.extend_from_slice(b" run '/runs/my \xff run' --unguarded\n");
+        want.extend_from_slice(
+            b"Or start a new run of its deck, which a guarded launch can take:\n",
+        );
+        want.extend_from_slice(cli.as_bytes());
+        want.extend_from_slice(b" start '/d/deck \xfe.md' --repo /r --new\n");
+        assert!(
+            shown.ends_with(&want),
+            "{:?}",
+            String::from_utf8_lossy(&shown)
+        );
     }
 
     #[test]

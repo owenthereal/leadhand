@@ -419,8 +419,9 @@ pub struct Status {
     pub run_id: String,
     pub deck: PyStr,
     pub state: String,
-    /// The run's launch mode once it has been launched (D2): `off` once any launch was
-    /// unguarded (D17), else `on`. Left out while no launch is recorded.
+    /// The run's launch mode as `history::shown_mode` gives it (D2): `off` for a run a leadhand
+    /// before 0.4.0 started, and once any launch was unguarded (D17); else `on` once a launch is
+    /// recorded. Left out while a marked run has no launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<String>,
     pub headline: PyStr,
@@ -886,7 +887,7 @@ pub fn build_status(
         run_id: snap.meta.run_id.clone().unwrap_or_default(),
         deck: snap.title.clone(),
         state,
-        guard: launch_mode(&snap.events).map(|mode| mode.as_str().to_string()),
+        guard: history::shown_mode(&snap.events).map(|mode| mode.as_str().to_string()),
         headline,
         activity: activity_text,
         progress: Progress { accepted, total },
@@ -900,13 +901,6 @@ pub fn build_status(
         },
         updated_at: utc_now(),
     })
-}
-
-/// The run's launch mode, once a launch is recorded (`history::run_mode`); `None` before.
-fn launch_mode(events: &[Event]) -> Option<GuardMode> {
-    history::launches(events)
-        .next()
-        .map(|_| history::run_mode(events))
 }
 
 /// `Card <n> parked: <reason>`.

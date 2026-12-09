@@ -3628,6 +3628,7 @@ impl Driver {
             "--plugin-dir".into(),
         ];
         argv.push(self.root.clone().into());
+        argv.push("--unguarded".into());
         if self.opts.mode == Mode::Headless {
             argv.push("--print".into());
         }
@@ -3690,6 +3691,7 @@ impl Driver {
             "<run dir>/deck.md",
             "--plugin-dir",
             root.as_str(),
+            "--unguarded",
         ];
         if self.opts.mode == Mode::Headless {
             let mut a = first.clone();

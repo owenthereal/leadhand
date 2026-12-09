@@ -1143,4 +1143,14 @@ mod guard {
         // The headline itself stays the run's state.
         assert_eq!(status_json(&w)["headline"], running);
     }
+
+    #[test]
+    fn test_a_run_started_before_0_4_shows_guard_off_from_the_start() {
+        // No mark: no launch of it was ever guarded (D20), launched or not.
+        let w = RunDir::started_before_0_4(1);
+        let running = "Running · Waiting for the supervisor · 0 of 1 accepted";
+        assert_eq!(status(&w, None)[0], format!("{running} · guard: off"));
+        assert_eq!(status_json(&w)["guard"], "off");
+        assert_eq!(status_json(&w)["headline"], running);
+    }
 }

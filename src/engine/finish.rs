@@ -429,8 +429,8 @@ fn record_run_line(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
             format!(" ({qualifier})")
         }
     );
-    if !history::unguarded_launches(&log.events).is_empty() {
-        // D2: a run any launch ran unguarded says so on its line.
+    if history::shown_mode(&log.events) == Some(history::GuardMode::Off) {
+        // D2: an unguarded run says so on its line, as status and the report show it.
         outcome += ", unguarded";
     }
     // The file is UTF-8, as the Python writes it: a run directory whose name is not fails here.

@@ -640,4 +640,66 @@ mod guard {
             assert_eq!(outcome, want, "{line}");
         }
     }
+
+    /// The line a run a leadhand before 0.4.0 started gets in "Needs your attention".
+    const BEFORE_0_4: &str =
+        "- This run was started by a leadhand before 0.4.0, so it is unguarded";
+
+    #[test]
+    fn test_a_run_started_before_0_4_is_named_unguarded() {
+        let w = RunDir::started_before_0_4(1);
+        w.accept(1);
+        w.ev("outcome", outcome("complete", "", &[]));
+        let text = report(&w);
+        let attention = section(&text, "Needs your attention", Some("Result"));
+        // First, before `status`'s attention items.
+        assert_eq!(
+            attention.lines().find(|l| l.starts_with("- ")),
+            Some(BEFORE_0_4),
+            "{attention}"
+        );
+        let result = section(&text, "Result", Some("Evidence"));
+        assert!(
+            result.lines().any(|l| l == "- Guard: unguarded"),
+            "{result}"
+        );
+        // A marked run never launched says nothing of the guard.
+        let w = RunDir::with_cards(1);
+        w.accept(1);
+        w.ev("outcome", outcome("complete", "", &[]));
+        let text = report(&w);
+        assert!(!text.contains("nguarded"), "{text}");
+    }
+
+    #[test]
+    fn test_the_runs_md_line_of_a_run_started_before_0_4_says_unguarded() {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1), card(2)],
+            Options {
+                gates: true,
+                ..Options::default()
+            },
+        );
+        let run_dir = w.start();
+        // As a leadhand before 0.4.0 started it: `run_started` without the mark.
+        let events = run_dir.join("events.jsonl");
+        let log = fs::read_to_string(&events).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[1].contains("\"requires_leadhand_0_4\""), "{log}");
+        fs::write(&events, format!("{}\n", lines[0])).unwrap();
+        w.run();
+        w.next();
+        w.next();
+        let runs = fs::read_to_string(w.docs.join("runs.md")).unwrap();
+        let line = runs
+            .lines()
+            .find(|l| l.contains(run_dir.to_str().unwrap()))
+            .unwrap_or_else(|| panic!("no line for the run: {runs}"));
+        assert_eq!(
+            line.split(" | ").nth(2),
+            Some("complete, unguarded"),
+            "{line}"
+        );
+    }
 }

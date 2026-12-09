@@ -1501,6 +1501,55 @@ mod launch_history {
         assert!(!r.stderr_text().contains("--unguarded"), "{r}");
     }
 
+    /// A launch's `launched` and `resumed` are appended under one hold of the run's state lock,
+    /// so no other writer's event (an operator's `unpark`, a runner's) lands between them: at
+    /// the point between the two, a command that takes the state lock waits until both are
+    /// written.
+    #[test]
+    fn test_nothing_lands_between_a_launchs_launched_and_resumed() {
+        let w = World::new();
+        assert_eq!(w.run(&[]).code, 0);
+        w.progress();
+        let probe = w.tmp.join("probe.sh");
+        let done = w.tmp.join("probe-done");
+        let seen = w.tmp.join("probe-seen");
+        let q = |p: &Path| format!("'{}'", p.display());
+        common::write_executable(
+            &probe,
+            format!(
+                "#!/bin/sh\n\
+                 ( {bin} unpark {run} --card 1 --note probe >/dev/null 2>&1; : > {done} ) &\n\
+                 i=0\n\
+                 while [ $i -lt 40 ]; do\n\
+                 \x20 if [ -e {done} ]; then echo ran > {seen}; exit 0; fi\n\
+                 \x20 /bin/sleep 0.05; i=$((i+1))\n\
+                 done\n\
+                 echo waited > {seen}\n",
+                bin = q(&common::bin()),
+                run = q(&w.run_dir),
+                done = q(&done),
+                seen = q(&seen),
+            ),
+        );
+        let probe_text = path_str(&probe);
+        let r = w.run_with(
+            &[],
+            RunOpts {
+                env: &[
+                    ("LEADHAND_TEST_RUN_AT", "between_launched_and_resumed"),
+                    ("LEADHAND_TEST_RUN_PROGRAM", probe_text),
+                ],
+                ..RunOpts::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{r}");
+        // The command that takes the state lock was still waiting for it two seconds on.
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "waited\n", "{r}");
+        let kinds = w.kinds();
+        let last = kinds.iter().rposition(|k| k == "launched").unwrap();
+        assert_eq!(kinds[last..last + 2], ["launched", "resumed"], "{kinds:?}");
+    }
+
     #[test]
     fn test_every_launch_appends_launched_with_its_nonce_before_claude_starts() {
         let w = World::new();

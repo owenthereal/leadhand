@@ -70,8 +70,12 @@ fn section(title: &str, lines: Vec<PyStr>) -> Vec<PyStr> {
     out
 }
 
-/// Each unguarded launch first (D2), then `status`'s attention items.
+/// A run a leadhand before 0.4.0 started, then each unguarded launch, first (D2, D20); then
+/// `status`'s attention items.
 fn attention(snap: &Snapshot, status: &Status) -> Vec<PyStr> {
+    let before_0_4 = (!history::marked(&snap.events)).then(|| {
+        PyStr::from("- This run was started by a leadhand before 0.4.0, so it is unguarded")
+    });
     let launches = history::unguarded_launches(&snap.events)
         .into_iter()
         .map(|l| {
@@ -86,7 +90,9 @@ fn attention(snap: &Snapshot, status: &Status) -> Vec<PyStr> {
                 l.ts, l.seq
             ))
         });
-    launches
+    before_0_4
+        .into_iter()
+        .chain(launches)
         .chain(status.attention.iter().map(|a| cat("- ", a)))
         .collect()
 }
@@ -97,7 +103,7 @@ fn result(snap: &Snapshot) -> Vec<PyStr> {
     base.push_str(&format!(" @ {}", short(meta.base_sha.as_deref())));
     let base = base.strip_ascii(b" @", true);
     let mut out = Vec::new();
-    if !history::unguarded_launches(&snap.events).is_empty() {
+    if history::shown_mode(&snap.events) == Some(history::GuardMode::Off) {
         out.push("- Guard: unguarded".into());
     }
     out.extend([

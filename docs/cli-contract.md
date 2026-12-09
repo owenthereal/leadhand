@@ -210,7 +210,7 @@ there.
 | `unpark` | `card <n> unparked` |
 | `report` | Only the report's path. The branch release changes report.md's content, not this output, so it stays exact parity (S1-R15). |
 | `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json, the guarded launch's line. With `--unguarded`, the same line ending `--unguarded`. Every word is shell-quoted. With `--json`, one object: `command`, the line, and `run`, the run directory, when the run was not given as a path. |
-| `status` | The rendered status (headline, attention lines, card rows, usage). While the run is unguarded (any launch was, section 11), the headline ends ` · guard: off`. Without `RUN_DIR`, the run is the one the current directory belongs to (section 1; deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
+| `status` | The rendered status (headline, attention lines, card rows, usage). While the run is unguarded (a leadhand before 0.4.0 started it, or any launch was, section 11), the headline ends ` · guard: off`. Without `RUN_DIR`, the run is the one the current directory belongs to (section 1; deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
 | `run` | On stderr, for an unguarded launch, the attended-use warning naming the sandbox exclusion. When the CLI path contains whitespace, also `leadhand: warning: the leadhand CLI path contains whitespace (<cli>); the sandbox exclusion may not match; install leadhand under a path without spaces.` A refused launch prints its refusal instead (section 11). |
 
 Other lines:
@@ -266,14 +266,14 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `run.json` | `start`, worktree creation and supervisor session registration | JSON: `run_id` (12 hex digits), `repo`, `git_common` (absolute common Git directory), `git_dirs` (absolute worktree paths mapped to their Git admin directories), `git_identities` (filesystem identities and expected selectors recorded at registration), `replace_refs` (each ref under `refs/replace/` at `start`, mapped to the object it names, or to `ref:<target>` for a symbolic one; `{}` when there were none. A symbolic one recorded here is still removed at the first handback, and that attempt voided: see `violation` in section 8), `deck_source`, `deck_digest` (sha256 hex), `base_ref`, `base_sha`, `branch`, `branch_requested`, `workspace` (absolute), `slug`, `created_at`, `supervisor_sessions` (a list of Claude session IDs). |
 | `config.json` | `start` | JSON: the effective configuration, snapshotted, so the run never reads the live files again (S1-R8). See below. |
 | `events.jsonl` | every command that changes state | JSON lines, the source of truth. See "Run state". |
-| `status.json` | `next` and `record` (each checkpoint) | JSON: `run_id`, `deck`, `state`, `guard` (once a launch is recorded: `off` when any launch was unguarded, else `on`; left out before), `headline`, `activity`, `progress` (`{accepted, total}`), `attention` (a list of strings), `cards` (rows), `usage` (`{estimated_usd, unknown_attempts, by_role, codex_meter: {percent, observed_at}}`), `updated_at`. `status --json` prints the same object. |
+| `status.json` | `next` and `record` (each checkpoint) | JSON: `run_id`, `deck`, `state`, `guard` (`off` for a run a leadhand before 0.4.0 started, without the `requires_leadhand_0_4` mark, and once any launch was unguarded; else `on` once a launch is recorded; left out while a marked run has no launch; section 11), `headline`, `activity`, `progress` (`{accepted, total}`), `attention` (a list of strings), `cards` (rows), `usage` (`{estimated_usd, unknown_attempts, by_role, codex_meter: {percent, observed_at}}`), `updated_at`. `status --json` prints the same object. |
 | `meter-start.json` | the first `status.json` write | JSON: `{percent, observed_at}`, the Codex meter before the run. |
 | `attempts.jsonl` | `record result` (Claude workers and Codex proxies, `recorded_by: "engine"`); the runner (Codex workers) | JSON lines. Each line has `dispatch`, `run`, `card`, `attempt`, `role`, `vendor`, `model`, `effort`, `worker_id`, `started_at`, `ended_at`, `steps`, `charge_ids`, `usage`, `usage_known`, `cost_estimate`, `exit_reason`, `status` and `blocked_by`. Engine records add `agent` and `recorded_by`; runner records add `usage_source`, `generation` and `possibly_incomplete`. |
 | `charges.jsonl` | `next`, `record result` and the runner | JSON lines: `charge_id`, `source` (`claude`, `codex-stream`, …), `key`, `dispatch_id` (`supervisor` for the supervisor's own session), `role`, `usage` (`{input, cached, cache_write_5m, cache_write_1h, output, reasoning, known, model}`), `checkpoint`, `ts`. |
 | `state.lock` | every writer | An empty lock file (see "Locks"). |
 | `untracked-at-start.json` | `start` | JSON: `{paths}`, the run worktree's untracked files when the run started. They are never swept or committed (R48'). |
 | `refs-at-start.json` | `start` | JSON: `{refs}`, every ref outside the run's own when the run started, mapped to the object it named. The run's own are its branch, its card branches (`<branch>--card-*`) and `refs/leadhand/<run id>/`; replacement refs are outside it like any other. `status` and `report` compare it with one `for-each-ref` of the main tree now and list each ref that moved, appeared or went under "These refs outside the run changed during the run; check whether you intended them:". They name no one as its writer and change nothing. A run without the file (one started before leadhand wrote it) gets no such item. When Git can't read the refs, the item is `refs outside the run could not be read: <why>`, and `status` and `report` still print. |
-| `report.md` | the end of the run, and `report` | Markdown. Its "Needs your attention" names each unguarded launch first, `Unguarded launch at <ts> (event <seq>); the guard's refusals it passed: <ids>` (or `none`), and its "Result" section starts `- Guard: unguarded` when any launch was. Then it holds `status`'s attention items. Among them, under "These files, which agents or tools take instructions from, changed:", is each such file the run changed from its base to its last accepted commit (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.leadhand.toml`, `.gitattributes`, `.lfsconfig` and `.gitmodules` in any folder, and a `.claude` or `.codex` entry in any folder, itself (a symlink or gitlink there) or anything under it). Such a file also makes the security gate required. The list is read from leadhand's copy of the run's commits while it exists, then from the main tree. |
+| `report.md` | the end of the run, and `report` | Markdown. Its "Needs your attention" starts, for a run a leadhand before 0.4.0 started, with `This run was started by a leadhand before 0.4.0, so it is unguarded`, then names each unguarded launch, `Unguarded launch at <ts> (event <seq>); the guard's refusals it passed: <ids>` (or `none`), and its "Result" section starts `- Guard: unguarded` while the run is unguarded (section 11). Then it holds `status`'s attention items. Among them, under "These files, which agents or tools take instructions from, changed:", is each such file the run changed from its base to its last accepted commit (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.leadhand.toml`, `.gitattributes`, `.lfsconfig` and `.gitmodules` in any folder, and a `.claude` or `.codex` entry in any folder, itself (a symlink or gitlink there) or anything under it). Such a file also makes the security gate required. The list is read from leadhand's copy of the run's commits while it exists, then from the main tree. |
 | `handoff.md` | a blocked end (pause and others) | Markdown. |
 | `run.lock` | `run` | A lock file, held by the launcher for its own life (see "Locks"). |
 | `holder.json` | `run` | JSON: `run_id`, `launcher_pid`, `launcher_start`, `supervisor_pid`, `supervisor_start`, `started_at`, `launch` (the launch's nonce: 32 hex digits, new at each launch), and `plugin_dir` when given. The two `*_start` fields use the process start-time format; `supervisor_start` is never null. |
@@ -394,7 +394,7 @@ run ends again (a resumed blocked run):
 | <local date YYYY-MM-DD> | <deck title> | <outcome>[ (<qualifier>)][, unguarded] | <accepted>/<total> cards | $<usd, 2 places> or unknown | <run dir> |
 ```
 
-- **`, unguarded`** follows the outcome when any launch of the run was unguarded (section 11).
+- **`, unguarded`** follows the outcome when the run is unguarded: a leadhand before 0.4.0 started it, or any launch of it was unguarded (section 11).
 
 - **A new file** starts with `# Runs`, a blank line, the header
   `| Date | Deck | Outcome | Cards | Estimated cost | Run |` and its separator line.
@@ -588,7 +588,7 @@ only in some cases.
 | `base_worktree_added` | `path` |
 | `base_worktree_ready` | `path` |
 | `requires_leadhand_0_4` | `run_id`. `start` appends it right after `run_started` (section 11, "The launch history"). |
-| `launched` | `run_id`, `launch` (the nonce `holder.json` gets), `guard` (`on` or `off`), `passed` (for an unguarded launch, the IDs of the guard's refusals a guarded launch would have made: `no_mark`, `unguarded_launch`, `unrecorded_launch`, `work_before_launch`, `resumed_without_launch`, `guard_not_built`; empty for a guarded one) |
+| `launched` | `run_id`, `launch` (the nonce `holder.json` gets), `guard` (`on` or `off`), `passed` (for an unguarded launch, the guard's refusals it passed: the first refusal the launch history gave, one of `no_mark`, `unguarded_launch`, `unrecorded_launch`, `work_before_launch` and `resumed_without_launch`, when it gave one, then `guard_not_built`; empty for a guarded one) |
 
 Events come in intent and completion pairs around every side effect:
 
@@ -749,7 +749,7 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_CLI` | The path the binary names itself by, everywhere (see "Conventions"). |
 | `LEADHAND_TEST_FOREGROUND_WAIT` | Seconds, read as a float, that replace `FOREGROUND_WAIT` (540 s) as how long `dispatch` waits in the foreground before exit 75. It does not change the runner's limits, the heartbeat or `LEADHAND_MINUTE_SECONDS`. |
 | `LEADHAND_TEST_PROC_TABLE` | `unreadable`: the process table cannot be read. Every lookup of a process, and every read of the whole table, fails; whether a recorded process is still running is then unknown (docs/compatibility.md, "liveness has three answers"). |
-| `LEADHAND_TEST_RUN_AT` | The test point (`before_card_check_compare`, `before_run_check_compare`, `before_evidence_compare`) at which to run `LEADHAND_TEST_RUN_PROGRAM`. |
+| `LEADHAND_TEST_RUN_AT` | The test point (`before_card_check_compare`, `before_run_check_compare`, `before_evidence_compare`, `between_launched_and_resumed`) at which to run `LEADHAND_TEST_RUN_PROGRAM`. |
 | `LEADHAND_TEST_RUN_PROGRAM` | The program run at that point, with the point's name as its one argument and no stdin; the CLI waits for it, and a program that can't be run or fails ends the command with an error. |
 | `LEADHAND_TEST_SUBREAPER` | `fails`: the runner cannot become a child subreaper, on macOS too. It says so in `runner.err` and goes on (docs/compatibility.md, "processes that escape a stop"). |
 
@@ -836,9 +836,11 @@ claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor
   starts one, `<cli> start <deck source> --repo <repo> --new`, last.
 - **`launched`.** Every launch, the first included, appends it once it holds the run lock and
   before `claude` starts, with this launch's nonce (the one holder.json gets), its `guard` and,
-  unguarded, the refusals passed. A launch that can't append it fails and starts nothing.
-- **`resumed`.** `run` appends it right after `launched`, and only when the run has events
-  beyond `run_started`, `requires_leadhand_0_4` and `launched`.
+  unguarded, the refusals it passed (the launch history's first, then `guard_not_built`). A
+  launch that can't append it fails and starts nothing.
+- **`resumed`.** `run` appends it right after `launched`, under the same hold of the state lock
+  so no other event lands between them, and only when the run has events beyond `run_started`,
+  `requires_leadhand_0_4` and `launched`.
 - **holder.json** names the supervisor once it has started, with the launch's nonce. When it
   can't be written, or the supervisor's start time can't be read from the process table,
   the launcher stops the `claude` it started (through its own handle on it) and exits 1:
@@ -856,8 +858,11 @@ the workspace, which is when a launcher can first take the run. 0.3.0 decodes th
 log before it starts `claude` and refuses a kind it doesn't know, `corrupt record in
 events.jsonl: unknown event kind: 'requires_leadhand_0_4'`, so no 0.3.0 launcher opens a run
 this version started (nor do 0.3.0's `status` and `report`). A run is unguarded once any
-`launched` event says other than `guard: "on"`; one with no `launched` event at all (a run a
-0.3.0 launcher ran) is unguarded too.
+`launched` event says other than `guard: "on"`. A run without the mark, one a leadhand before
+0.4.0 started, never ran guarded: it is unguarded whether or not it has a `launched` event.
+`status`, the report and the `runs.md` line show the run's mode the same way: unguarded for
+both of those; nothing for a marked run not yet launched; guarded once a marked run has
+launches and every one was guarded.
 
 A guarded launch takes the run only when all of these hold, and otherwise refuses with the
 guard's own refusal, offering `--unguarded` and `start --new`:
