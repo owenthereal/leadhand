@@ -1,8 +1,8 @@
 //! The run guard's rules (Plan 2, spec 1.3 to 1.5): what a tool call of a guarded run is, who
 //! makes it, and whether it may go on.
 //!
-//! [`parse`] reads the JSON Claude Code gives a PreToolUse or PostToolUse hook, and [`who`]
-//! tells the supervisor from a worker. [`split`] reads a shell command's words without
+//! [`parse`] reads the JSON Claude Code gives a PreToolUse, PostToolUse, PostToolUseFailure
+//! or PermissionDenied hook, and [`who`] tells the supervisor from a worker. [`split`] reads a shell command's words without
 //! running a shell. [`decide`] gives the answer for one call: let it go on to Claude Code's
 //! own permission flow, refuse it under a rule's name, or approve a call of leadhand's CLI.
 //!
@@ -38,7 +38,7 @@ pub mod rule {
     /// can't be read at all.
     pub const SESSION_UNKNOWN: &str = "session.unknown";
     /// A worker's call of a tool its agent file doesn't list, or one the guard has no rule
-    /// for.
+    /// for, and a hand-back with input the guard doesn't know.
     pub const WORKER_TOOL: &str = "worker.tool";
     /// A worker's Bash call with an input key the guard doesn't know.
     pub const WORKER_BASH_KEY: &str = "worker.bash.key";

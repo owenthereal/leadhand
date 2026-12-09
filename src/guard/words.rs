@@ -15,6 +15,11 @@
 //!   hold is read as commands in the same way.
 //! - **Redirections.** `<`, `>`, `>>`, `>|`, `<>`, `<&`, `>&`, `&>` and `&>>`, each with the
 //!   word after it, and a number right before one.
+//! - **Here-documents.** `<<` and a delimiter whose value is certain. The body is the lines
+//!   after the line the `<<` stands on, up to one that is the delimiter, whole; two on one
+//!   line have their bodies in turn. With any part of the delimiter quoted the body is data;
+//!   otherwise it is read as double quotes are, without their `"`, so what its substitutions
+//!   hold is read as commands. A body with no such line, `<<-` and `<<<` are refused.
 //! - **Assignments.** `NAME=…`, `NAME+=…` and `NAME[…]=…` before the command word.
 //! - **Parameters.** `$` before a name, a digit or a sign, and `${NAME}`.
 //!
@@ -37,6 +42,17 @@ pub struct Words {
     pub plain: bool,
 }
 
+/// What [`read`] makes of a command's text: its words, and what a shell reads beside them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reading {
+    pub words: Words,
+    /// Every assignment before a command word, as `NAME=value`: its value as it is read,
+    /// with what only a shell can tell kept as it is written.
+    pub assignments: Vec<String>,
+    /// The body of every here-document, as it is written.
+    pub bodies: Vec<String>,
+}
+
 /// How deep subshells and substitutions may nest.
 const DEPTH: usize = 32;
 
@@ -50,6 +66,9 @@ const RESERVED: [&str; 25] = [
     "for", "foreach", "function", "if", "in", "repeat", "select", "then", "time", "until", "while",
 ];
 
+/// Why a here-document with no line that is its delimiter is refused.
+const UNENDED: &str = "a here-document has no line that ends it";
+
 fn refuse(why: &str) -> Refusal {
     Refusal {
         rule: rule::WORKER_BASH_SPLIT,
@@ -60,14 +79,23 @@ fn refuse(why: &str) -> Refusal {
 /// The words of `command`, or a refusal under `worker.bash.split` for text the reader
 /// doesn't know: it never guesses at a word.
 pub fn split(command: &str) -> Result<Words, Refusal> {
+    read(command).map(|reading| reading.words)
+}
+
+/// What [`split`] reads, with the assignments and here-document bodies beside the words.
+pub fn read(command: &str) -> Result<Reading, Refusal> {
     if command.contains('\0') {
         return Err(refuse("it holds a NUL byte"));
     }
     let mut reader = Reader::new(command, 0);
     reader.list(false)?;
-    Ok(Words {
-        plain: reader.plain && reader.commands.len() == 1,
-        commands: reader.commands,
+    Ok(Reading {
+        words: Words {
+            plain: reader.plain && reader.commands.len() == 1,
+            commands: reader.commands,
+        },
+        assignments: reader.assignments,
+        bodies: reader.bodies,
     })
 }
 
@@ -117,10 +145,23 @@ fn assigned(text: &str) -> bool {
     named && (rest.is_empty() || rest == "+" || rest.starts_with('['))
 }
 
+/// A here-document whose body is still to come.
+struct HereDocument {
+    delimiter: String,
+    /// A part of the delimiter is quoted, so the body is data.
+    quoted: bool,
+    /// The depth of the list whose line opened it: the body follows that line's end.
+    depth: usize,
+}
+
 struct Reader {
     chars: Vec<char>,
     at: usize,
     commands: Vec<Vec<String>>,
+    assignments: Vec<String>,
+    bodies: Vec<String>,
+    /// The here-documents opened on the line being read.
+    owed: Vec<HereDocument>,
     plain: bool,
     depth: usize,
 }
@@ -131,9 +172,19 @@ impl Reader {
             chars: text.chars().collect(),
             at: 0,
             commands: Vec::new(),
+            assignments: Vec::new(),
+            bodies: Vec::new(),
+            owed: Vec::new(),
             plain: true,
             depth,
         }
+    }
+
+    /// What `other`, a reader of a text inside this one's, has read, goes among this one's.
+    fn take(&mut self, mut other: Reader) {
+        self.commands.append(&mut other.commands);
+        self.assignments.append(&mut other.assignments);
+        self.bodies.append(&mut other.bodies);
     }
 
     fn peek(&self) -> Option<char> {
@@ -163,6 +214,9 @@ impl Reader {
                 if inner {
                     return Err(refuse("a `(` is never closed"));
                 }
+                if !self.owed.is_empty() {
+                    return Err(refuse(UNENDED));
+                }
                 break;
             };
             match c {
@@ -173,6 +227,7 @@ impl Reader {
                         self.end(&mut item);
                         owed = false;
                     }
+                    self.here_bodies()?;
                 }
                 ';' => {
                     if matches!(self.ahead(1), Some(';' | '&' | '|')) {
@@ -223,6 +278,11 @@ impl Reader {
                     if owed && item.is_empty() {
                         return Err(refuse(nothing_after));
                     }
+                    if self.owed.iter().any(|doc| doc.depth == self.depth) {
+                        return Err(refuse(
+                            "a here-document whose line ends inside a substitution or a subshell",
+                        ));
+                    }
                     self.at += 1;
                     self.end(&mut item);
                     self.depth -= 1;
@@ -269,7 +329,8 @@ impl Reader {
         self.at += 1;
         match (sign, self.peek()) {
             (Some('<'), Some('<')) => {
-                return Err(refuse("a here-document or a here-string (`<<`)"));
+                self.at += 1;
+                return self.here_document(item);
             }
             (Some('<'), Some('>' | '&')) | (Some('>'), Some('>' | '|' | '&')) => self.at += 1,
             (Some('<' | '>'), _) => {}
@@ -311,6 +372,7 @@ impl Reader {
             if word.assigns {
                 item.more = true;
                 self.plain = false;
+                self.assignments.push(word.text);
                 return Ok(());
             }
             if word.bare && RESERVED.contains(&word.text.as_str()) {
@@ -490,6 +552,99 @@ impl Reader {
         Ok(())
     }
 
+    /// A here-document, from after its `<<` to the end of its delimiter. Its body comes
+    /// after the line's end.
+    fn here_document(&mut self, item: &mut Item) -> Result<(), Refusal> {
+        match self.peek() {
+            Some('<') => return Err(refuse("a here-string (`<<<`)")),
+            Some('-') => return Err(refuse("a here-document that strips tabs (`<<-`)")),
+            Some(_) | None => {}
+        }
+        while matches!(self.peek(), Some(' ' | '\t')) {
+            self.at += 1;
+        }
+        match self.peek() {
+            None | Some('\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '#') => {
+                return Err(refuse("a here-document with no delimiter"));
+            }
+            Some(_) => {}
+        }
+        let word = self.word()?;
+        if !word.certain || word.text.is_empty() || word.text.contains('\n') {
+            return Err(refuse(
+                "a here-document whose delimiter is empty, or only a shell can tell",
+            ));
+        }
+        self.owed.push(HereDocument {
+            delimiter: word.text,
+            quoted: !word.bare,
+            depth: self.depth,
+        });
+        item.more = true;
+        self.plain = false;
+        Ok(())
+    }
+
+    /// The bodies of the here-documents opened on the line that just ended, in turn, each to
+    /// the line that is its delimiter.
+    fn here_bodies(&mut self) -> Result<(), Refusal> {
+        for doc in std::mem::take(&mut self.owed) {
+            if doc.depth != self.depth {
+                return Err(refuse(
+                    "a here-document whose line goes on inside a substitution or a subshell",
+                ));
+            }
+            let from = self.at;
+            let body = loop {
+                let rest = &self.chars[self.at..];
+                let len = rest.iter().position(|c| *c == '\n');
+                let line: String = rest[..len.unwrap_or(rest.len())].iter().collect();
+                if line == doc.delimiter {
+                    let body: String = self.chars[from..self.at].iter().collect();
+                    self.at += len.map_or(rest.len(), |len| len + 1);
+                    break body;
+                }
+                match len {
+                    Some(len) => self.at += len + 1,
+                    None => return Err(refuse(UNENDED)),
+                }
+            };
+            if !doc.quoted {
+                let mut reader = Reader::new(&body, self.depth);
+                reader.unquoted_body()?;
+                self.take(reader);
+            }
+            self.bodies.push(body);
+        }
+        Ok(())
+    }
+
+    /// The body of a here-document whose delimiter is unquoted, read as double quotes are,
+    /// without their `"`: a backslash quotes the character after it, and a substitution is
+    /// read with its commands.
+    fn unquoted_body(&mut self) -> Result<(), Refusal> {
+        let mut word = Word {
+            text: String::new(),
+            certain: true,
+            bare: false,
+            assigns: false,
+        };
+        while let Some(c) = self.peek() {
+            match c {
+                '\\' => match self.ahead(1) {
+                    None | Some('\n') => {
+                        return Err(refuse("a backslash before a line break"));
+                    }
+                    Some(_) => self.at += 2,
+                },
+                '$' => self.dollar(&mut word, true)?,
+                '`' => self.backquotes(&mut word)?,
+                _ => self.at += 1,
+            }
+        }
+        Ok(())
+    }
+
     /// A backquoted substitution, with its commands.
     fn backquotes(&mut self, word: &mut Word) -> Result<(), Refusal> {
         let from = self.at;
@@ -503,7 +658,7 @@ impl Reader {
         }
         let mut reader = Reader::new(&inner, self.depth);
         reader.list(false)?;
-        self.commands.append(&mut reader.commands);
+        self.take(reader);
         self.at += len + 2;
         self.uncertain(word, from);
         Ok(())
@@ -959,5 +1114,130 @@ mod tests {
         reads("test ! -f a", &[&["test", "!", "-f", "a"]], false);
         reads("[ -f a ] && b", &[&["[", "-f", "a", "]"], &["b"]], false);
         reads("ifconfig", &[&["ifconfig"]], true);
+    }
+
+    /// What `command` is read as, beside its words: its assignments and here-document bodies.
+    #[track_caller]
+    fn read_beside(command: &str, assignments: &[&str], bodies: &[&str]) {
+        let got = read(command).unwrap_or_else(|r| panic!("{command:?}: {r:?}"));
+        assert_eq!(got.assignments, assignments, "{command:?}");
+        assert_eq!(got.bodies, bodies, "{command:?}");
+        assert_eq!(Ok(got.words), split(command), "{command:?}");
+    }
+
+    /// Design F (D11): a here-document is read. A quoted delimiter's body is data, so a
+    /// `$(…)` in it is no command; an unquoted one is read like a double-quoted word, so a
+    /// substitution in it is split.
+    #[test]
+    fn a_here_documents_body_is_data_or_is_read_like_double_quotes() {
+        // Quoted, in each way a delimiter can be: data.
+        for command in [
+            "cat <<'EOF'\n$(a b) `c`\nEOF",
+            "cat <<\"EOF\"\n$(a b) `c`\nEOF",
+            "cat <<E\\OF\n$(a b) `c`\nEOF",
+            "cat << 'EOF'\n$(a b) `c`\nEOF",
+            "cat <<'EOF'\n$(a b) `c`\nEOF\n",
+        ] {
+            reads(command, &[&["cat"]], false);
+            read_beside(command, &[], &["$(a b) `c`\n"]);
+        }
+        // Quoted, a body only a shell could read otherwise is data too.
+        reads("cat <<'EOF'\n$(a\n'\n# b\nEOF", &[&["cat"]], false);
+        // Unquoted: its substitutions are commands.
+        for command in [
+            "cat <<EOF\n$(a b) `c`\nEOF",
+            "cat << EOF\n$(a b) `c`\nEOF",
+            "cat <<EOF\n$(a b) `c`\nEOF\n",
+        ] {
+            reads(command, &[&["cat"], &["a", "b"], &["c"]], false);
+            read_beside(command, &[], &["$(a b) `c`\n"]);
+        }
+        // What is quoted elsewhere in a body stands for itself, and `$x` names a variable.
+        reads("cat <<EOF\nit's \"$x\" (a)\nEOF", &[&["cat"]], false);
+        // A line ends the body only when it is the delimiter, whole.
+        reads("cat <<EOF\n EOF\nEOFX\nEOF ;\nEOF", &[&["cat"]], false);
+        read_beside(
+            "cat <<EOF\n EOF\nEOFX\nEOF ;\nEOF",
+            &[],
+            &[" EOF\nEOFX\nEOF ;\n"],
+        );
+        // An empty body.
+        read_beside("cat <<EOF\nEOF", &[], &[""]);
+        // What follows on the line, and on the lines after the body.
+        reads(
+            "cat <<EOF | wc -l > n\nx\nEOF\necho $(d)",
+            &[&["cat"], &["wc", "-l"], &["echo", "$(d)"], &["d"]],
+            false,
+        );
+        // Two on one line: their bodies follow in turn.
+        let two = "cat <<A; cat <<'B'\n$(a)\nA\n$(b)\nB";
+        reads(two, &[&["cat"], &["cat"], &["a"]], false);
+        read_beside(two, &[], &["$(a)\n", "$(b)\n"]);
+        // In a substitution, as a commit message is written.
+        let message = "$(cat <<'EOF'\nFix $(x)\nEOF\n)";
+        reads(
+            &format!("git commit -m \"{message}\""),
+            &[&["git", "commit", "-m", message], &["cat"]],
+            false,
+        );
+        let message = "$(cat <<EOF\nFix $(x)\nEOF\n)";
+        reads(
+            &format!("git commit -m \"{message}\""),
+            &[&["git", "commit", "-m", message], &["cat"], &["x"]],
+            false,
+        );
+        // A number before it.
+        reads("cat 0<<EOF\nx\nEOF", &[&["cat"]], false);
+    }
+
+    /// What a shell reads before a command word is kept beside the words.
+    #[test]
+    fn an_assignment_is_kept_beside_the_words() {
+        read_beside(
+            "A=1 B='x y' C+=$(d) E[1]=f g",
+            &["A=1", "B=x y", "C+=$(d)", "E[1]=f"],
+            &[],
+        );
+        reads("A=1 B='x y' C+=$(d) E[1]=f g", &[&["g"], &["d"]], false);
+        // After the command word it is a word, as before.
+        read_beside("env A=1 g", &[], &[]);
+        read_beside("echo $(A=1 b) && C=\"d e\"", &["A=1", "C=d e"], &[]);
+    }
+
+    /// A pin, not a test that failed first: every here-document was refused before, and
+    /// these still are. A body with no end, a form the reader doesn't read and a delimiter
+    /// only a shell can tell.
+    #[test]
+    fn a_here_document_the_reader_cannot_end_is_refused() {
+        // No line that is the delimiter.
+        refused("cat <<EOF");
+        refused("cat <<EOF\n");
+        refused("cat <<EOF\nx");
+        refused("cat <<EOF\nx\nEO");
+        refused("cat <<EOF\nx\n EOF");
+        refused("cat <<EOF\nx\nEOF ");
+        refused("cat <<'EOF'\nx");
+        refused("cat <<A; cat <<B\nx\nA\ny");
+        // Ended only inside a substitution, or begun in one and never ended there.
+        refused("cat <<EOF\n$(a\nEOF\n)\nEOF");
+        refused("echo $(cat <<EOF)\nx\nEOF");
+        refused("echo $(cat <<EOF\nx)");
+        refused("echo `cat <<EOF`");
+        // The line that opens it goes on inside a substitution.
+        refused("cat <<EOF $(a\nb)\nx\nEOF");
+        // A backslash before a line break in an unquoted body, and one at its end.
+        refused("cat <<EOF\na \\\nb\nEOF");
+        refused("cat <<EOF\na\\\nEOF");
+        // The forms it doesn't read: tabs stripped, and a here-string.
+        refused("cat <<-EOF\nx\nEOF");
+        refused("cat <<<x");
+        // No delimiter, or one only a shell can tell.
+        refused("cat <<");
+        refused("cat <<\nEOF");
+        refused("cat << ;");
+        refused("cat <<''\nx\n\n");
+        refused("cat <<$X\nx\n$X");
+        refused("cat <<E*\nx\nE*");
+        refused("cat <<\"$(a)\"\nx\n$(a)");
     }
 }

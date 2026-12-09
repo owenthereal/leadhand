@@ -82,6 +82,39 @@ Tested with Claude Code 2.1.322, print mode and interactive (`--permission-mode 
   `agent_type` is `leadhand:supervisor`. A call with `agent_id` is a worker. A call without
   `agent_type` is not a leadhand supervisor. The run is identified by `LEADHAND_RUN_ID`.
 
+## Guard rules adjusted to real workers (0.4.0)
+
+From hook inputs saved with Claude Code 2.1.334 (`tests/fixtures/guard/hook-input/`):
+
+- The guard reads four hook events: PreToolUse, PostToolUse, PostToolUseFailure (with
+  `error`, `duration_ms` and, where present, `is_interrupt`) and PermissionDenied. No input of
+  the last two is saved yet: their fields are the ones Claude Code's hooks reference names.
+  An input of any other event is refused. A PreToolUse input needs its `tool_use_id`; an end
+  event without one is read, and ends no call.
+- A worker hands its reply back with a `SubagentHandback` call whose input holds `message`
+  alone. Every worker may make it with that key; one with any other key is refused
+  (`worker.tool`).
+- `cwd` is the session's working folder. A worker's Grep or Glob with no `path` searches it,
+  and a relative `path` is read from it, only when it is in the workspace; otherwise the call
+  is refused (`worker.read.denied`), as is a relative `path` that starts with `~`.
+- A worker's command may hold a here-document. With a quoted delimiter its body is data; with
+  an unquoted one, a substitution in it is a command the rules check. Either body is checked
+  as a quoted word is, since `sh <<'EOF'` runs it. One with no line that ends it, `<<-` and
+  `<<<` are refused (`worker.bash.split`).
+- `/dev/null`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`, by those names, pass for every
+  file tool. The rest of `/dev` and `/proc` stays refused, and so does another spelling of the
+  four or a link to one.
+- A worker's Write or Edit goes in its workspace, not in a Git entry (`worker.write.path`).
+  Which role's output a file is makes no difference to the hook: the engine reads each
+  output at its own hand-back, and the run directory is outside the workspace.
+- The publish rule (`worker.bash.publish`) reads `git` past its global options (`-C`, `-c`,
+  `--git-dir`, `--work-tree`, `--namespace`, `--config-env`, `--attr-source`) and a quoted or
+  escaped command word, and refuses a `push` subcommand. It refuses an alias given on the
+  command line too: `-c alias.*`, `--config-env=alias.*`, or `GIT_CONFIG_PARAMETERS` or
+  `GIT_CONFIG_KEY_<n>` set to a value that names an alias or that only a shell can tell. `gh`
+  as a command word stays refused. It is a policy check: an alias in a configuration file, or
+  a value a command reads from a file, gets past it.
+
 ## Worker lifecycle
 
 Tested with Claude Code 2.1.322 and codex-cli 0.167.0 on macOS.
