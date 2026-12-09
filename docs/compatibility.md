@@ -116,6 +116,11 @@ From hook inputs saved with Claude Code 2.1.334 (`tests/fixtures/guard/hook-inpu
   that names an alias or that only a shell can tell. `gh` as a command word stays refused. It
   is a policy check: an alias in a configuration file, or a value a command reads from a
   file, gets past it.
+- Known refusal of honest work: quoting doesn't help a `-c` or `--config-env` value, which
+  is refused when it holds one of those characters even in quotes (`git -c
+  core.sshCommand='ssh -i ~/.ssh/k' fetch`). Set the value with `git config` in a command of
+  its own, or give it as `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`,
+  where only the key is judged.
 - Known refusal of honest work: a here-document's body is checked as a quoted word is, so a
   body in which `git push` or `gh` stands where a command could start (at a line's start,
   say) is refused, even when it is only data for a file or a commit message. Write the body

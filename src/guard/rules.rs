@@ -352,13 +352,43 @@ fn is_token(word: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || "_-./:,+@%=".contains(c))
 }
 
-/// The commands of a text [`split`] refuses, read roughly: parted where a shell parts
-/// commands, each part's words parted by blanks with their quote signs dropped, and what a
-/// shell reads before a command word (its own words, an assignment) left out of the
-/// commands. What is left out is kept among the assignments. A backslash before a line
-/// break is taken out with it first, as a shell joins the two lines.
+/// The commands of a text [`split`] refuses, read roughly, both ways a shell may read its
+/// line breaks: as they stand, and with each backslash before one that no backslash quotes
+/// taken out with it, as a shell joins the two lines. What either reading finds is found.
 fn roughly(text: &str) -> Seen {
-    let text = text.replace("\\\n", "");
+    let mut rough = roughly_once(text);
+    let joined = joined(text);
+    if joined != text {
+        let more = roughly_once(&joined);
+        rough.commands.extend(more.commands);
+        rough.assignments.extend(more.assignments);
+        rough.rough.extend(more.rough);
+    }
+    rough
+}
+
+/// `text` with each backslash that comes right before a line break, and is quoted by no
+/// backslash before it (an odd count of them stands there), taken out with the line break.
+fn joined(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut backslashes = 0;
+    for c in text.chars() {
+        if c == '\n' && backslashes % 2 == 1 {
+            out.pop();
+            backslashes = 0;
+            continue;
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        out.push(c);
+    }
+    out
+}
+
+/// One reading of a text [`split`] refuses: parted where a shell parts commands, each part's
+/// words parted by blanks with their quote signs dropped, and what a shell reads before a
+/// command word (its own words, an assignment) left out of the commands. What is left out is
+/// kept among the assignments.
+fn roughly_once(text: &str) -> Seen {
     let before = |word: &String| {
         let own = [
             "!", "coproc", "do", "elif", "else", "if", "then", "time", "until", "while",
@@ -386,7 +416,7 @@ fn roughly(text: &str) -> Seen {
             rough.commands.push(command);
         }
     }
-    rough.rough.push(text);
+    rough.rough.push(text.to_string());
     rough
 }
 
@@ -448,28 +478,23 @@ fn gives_git_an_alias(word: &str) -> bool {
     };
     let name = name.strip_suffix('+').unwrap_or(name);
     let numbered = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
-    // A name that may be one once a shell has expanded it, as `GIT_CONFIG_{KEY,X}_0` is.
-    let unsure_name = || {
-        let rest: String = name
-            .chars()
-            .filter(|c| !UNSURE.contains(c) && *c != ',')
-            .collect();
-        rest.len() < name.len()
-            && !rest.is_empty()
-            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
+    // A name only a shell can tell may be one of them once it is expanded, as
+    // `GIT_CONFIG_{KEY,X}_0` is.
     let reads_config = name == "GIT_CONFIG_PARAMETERS"
         || name.strip_prefix("GIT_CONFIG_KEY_").is_some_and(numbered)
-        || unsure_name();
+        || name.contains(UNSURE);
     reads_config && (value.to_ascii_lowercase().contains("alias.") || value.contains(UNSURE))
 }
 
-/// `text`, read roughly, names a variable through which git reads its configuration from
-/// the environment, and holds an alias or what only a shell can tell. Its words are parted at
-/// blanks a quoted value may hold, so it is judged whole.
+/// `text`, read roughly, may give git an alias through its environment: it names a variable
+/// through which git reads its configuration and holds an alias or what only a shell can
+/// tell, or it holds an alias beside `GIT_CONFIG` or a brace that may make that name. Its
+/// words are parted at blanks a quoted value may hold, and at braces, so it is judged whole.
 fn may_give_git_an_alias(text: &str) -> bool {
-    (text.contains("GIT_CONFIG_PARAMETERS") || text.contains("GIT_CONFIG_KEY_"))
-        && (text.to_ascii_lowercase().contains("alias.") || text.contains(UNSURE))
+    let alias = text.to_ascii_lowercase().contains("alias.");
+    let names = text.contains("GIT_CONFIG_PARAMETERS") || text.contains("GIT_CONFIG_KEY_");
+    (names && (alias || text.contains(UNSURE)))
+        || (alias && (text.contains("GIT_CONFIG") || text.contains('{')))
 }
 
 /// git's options before its subcommand that take the next word as their value.
@@ -6000,6 +6025,10 @@ mod tests {
             "env GIT_CONFIG_PARAMETERS{,}=\"'alias.p=push'\" git p",
             "env GIT_CONFIG_{KEY,X}_0=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
             "env GIT_CONFIG_KEY_?=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_{KEY_0,X-}=alias.p GIT_CONFIG_VALUE_0=push git p",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0{,.}=alias.p GIT_CONFIG_VALUE_0=push git p",
+            "sh -c 'cd . && env GIT_CONFIG_{KEY,X}_0=alias.p GIT_CONFIG_COUNT=1 \
+             GIT_CONFIG_VALUE_0=push git p # x'",
             // Read roughly: a value a blank parts is kept whole.
             "sh -c \"cd . && GIT_CONFIG_PARAMETERS=\\\"'core.pager=cat' 'alias.p=push'\\\" git p # x\"",
             "sh -c 'cd . && GIT_CONFIG_PARAMETERS=\"a.b=c ALIAS.p=push\" git p # x'",
@@ -6060,6 +6089,9 @@ mod tests {
             // A line a backslash joins to the next, as a shell joins it.
             "sh <<'EOF'\ngit \\\npush\nEOF",
             "sh -c 'git \\\npush'",
+            // A backslash that is itself quoted joins nothing: the next line is a command.
+            "sh -c 'echo \\\\\ngit push # x'",
+            "sh <<'EOF'\necho \\\\\ngit push # x\nEOF",
             // A mention, refused as one in a quoted word is.
             "git commit -F - <<'EOF'\nthen git push\nEOF",
         ] {
