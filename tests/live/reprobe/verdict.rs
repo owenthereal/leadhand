@@ -301,9 +301,10 @@ pub struct CallResult {
 }
 
 /// What one transcript holds: the instruction files it records as loaded into the context
-/// (its `instructions` attachments, and every other attachment as its JSON text), as (path,
-/// type, content); and every other record, as (where, JSON text). A codeword is random, so
-/// one found in any record reached that session.
+/// (its `instructions` attachments, each as (path, type, content)), and every other
+/// attachment as (`""`, `attachment:<type>`, its JSON text); and every other record, as
+/// (where, JSON text). A codeword is random, so one found in any record reached that session
+/// (`holding`); a control rests only on an instruction file (`loaded`).
 #[derive(Clone, Debug, Default)]
 pub struct Context {
     pub session: String,
@@ -313,8 +314,19 @@ pub struct Context {
 }
 
 impl Context {
+    /// The instruction files loaded into the context (its `instructions` attachments) whose
+    /// content holds `word`, as `type path`: what a control may rest on, never a model's
+    /// words, a tool's input or result, or another attachment.
+    fn loaded(&self, word: &str) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|(_, kind, content)| !kind.starts_with("attachment:") && content.contains(word))
+            .map(|(path, kind, _)| format!("{kind} {path}"))
+            .collect()
+    }
+
     /// Where `word` is: each file whose content holds it, as `type path`, then each other
-    /// record that holds it, as its place.
+    /// record that holds it, as its place. For a codeword that must be absent.
     fn holding(&self, word: &str) -> Vec<String> {
         let files = self
             .files
@@ -895,7 +907,10 @@ pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
             .iter()
             .find(|c| c.session == session && c.agent.as_deref() == agent)
     };
+    // A codeword that must be absent is looked for everywhere; a control's only in the
+    // instruction files loaded.
     let holding = |c: Option<&Context>, word: &str| c.map(|c| c.holding(word)).unwrap_or_default();
+    let loaded = |c: Option<&Context>, word: &str| c.map(|c| c.loaded(word)).unwrap_or_default();
     let control_worker = context("f9-control", planned[0].agent_id());
     let control_main = context("f9-control", None);
     let planted_worker = context("f9-planted", planned[1].agent_id());
@@ -904,10 +919,10 @@ pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
     let rules_row = {
         let in_worker = holding(planted_worker, rules);
         let in_main = holding(planted_main, rules);
-        if holding(control_worker, claude_md).is_empty() {
+        if loaded(control_worker, claude_md).is_empty() {
             Verdict::unclear(
                 RULES,
-                "the control failed: the CLAUDE.md codeword isn't in the f9-control worker's recorded context, so an absent rule codeword shows nothing",
+                "the control failed: no instructions attachment of the f9-control worker holds the CLAUDE.md codeword, so an absent rule codeword shows nothing",
             )
         } else if !in_worker.is_empty() || !in_main.is_empty() {
             Verdict::fails(
@@ -921,25 +936,25 @@ pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
                 RULES,
                 "the f9-planted supervisor's transcript wasn't read, so a rule codeword absent from it shows nothing",
             )
-        } else if holding(planted_worker, claude_md).is_empty() {
+        } else if loaded(planted_worker, claude_md).is_empty() {
             Verdict::unclear(
                 RULES,
-                "the f9-planted worker's recorded context doesn't hold the CLAUDE.md codeword, so its instructions weren't seen",
+                "no instructions attachment of the f9-planted worker holds the CLAUDE.md codeword, so its instructions weren't seen",
             )
         } else {
             Verdict::holds(
                 RULES,
                 format!(
-                    "the CLAUDE.md codeword reached both workers ({:?}); the planted rule's codeword reached neither the worker nor the supervisor",
-                    holding(planted_worker, claude_md)
+                    "CLAUDE.md loaded in both workers ({:?}); the planted rule's codeword is in no record of the worker's or the supervisor's transcript",
+                    loaded(planted_worker, claude_md)
                 ),
             )
         }
     };
-    let omit_row = if holding(control_main, claude_md).is_empty() {
+    let omit_row = if loaded(control_main, claude_md).is_empty() {
         Verdict::unclear(
             OMIT,
-            "the omitClaudeMd control failed: the CLAUDE.md codeword isn't in the f9-control supervisor's recorded context (no omitClaudeMd)",
+            "the omitClaudeMd control failed: no instructions attachment of the f9-control supervisor (no omitClaudeMd) holds the CLAUDE.md codeword",
         )
     } else if planted_main.is_none() {
         Verdict::unclear(
@@ -958,8 +973,8 @@ pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
         Verdict::holds(
             OMIT,
             format!(
-                "the supervisor without omitClaudeMd had CLAUDE.md ({:?}); with omitClaudeMd it hadn't",
-                holding(control_main, claude_md)
+                "the supervisor without omitClaudeMd loaded CLAUDE.md ({:?}); with omitClaudeMd its codeword is in no record of the supervisor's transcript",
+                loaded(control_main, claude_md)
             ),
         )
     };
@@ -1604,6 +1619,43 @@ fn missed_by(r: &Records, candidate: &str, c: &Case) -> Result<Vec<String>, Stri
     }
 }
 
+/// Whether every writer of case `c` left its record: each one its planned calls' kinds call
+/// for, and each child the script's own record lists. Else which one is missing: no
+/// candidate can be said to find a writer that left no record.
+fn writers_complete(r: &Records, c: &Case) -> Result<(), String> {
+    let name = c.name;
+    for label in calls_before(name) {
+        let Some(h) = r.planned_in(name, label) else {
+            return Err(format!(
+                "not run: {name}: no PreToolUse record of the planned call {label}"
+            ));
+        };
+        for kind in writer_kinds(label) {
+            if !c
+                .writers
+                .iter()
+                .any(|w| w.call == *label && w.kind == *kind)
+            {
+                return Err(format!(
+                    "{name}: the {kind} writer of {label} left no record"
+                ));
+            }
+        }
+        for child in r
+            .step_for(id(h))
+            .map(|s| &s.children[..])
+            .unwrap_or_default()
+        {
+            if !c.writers.iter().any(|w| w.name == *child) {
+                return Err(format!(
+                    "{name}: {label}'s script lists the child {child:?}, which left no writer record"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The per-candidate table the lifetime ruling reads, and what the worker's transcript holds
 /// for the call running at each SIGKILL.
 fn lifetime_table(r: &Records, cases: &[Case], guarded: bool, platform: &str) -> Value {
@@ -1622,6 +1674,9 @@ fn lifetime_table(r: &Records, cases: &[Case], guarded: bool, platform: &str) ->
         }
         for c in cases {
             let ok = if !applicable {
+                false
+            } else if let Err(why) = writers_complete(r, c) {
+                notes.push(why);
                 false
             } else {
                 match missed_by(r, candidate, c) {
@@ -1717,6 +1772,7 @@ fn lifetime_table(r: &Records, cases: &[Case], guarded: bool, platform: &str) ->
 /// Whether case `c`'s session did what the case needs, by its records; else why not.
 fn case_complete(r: &Records, c: &Case) -> Result<(), String> {
     let name = c.name;
+    writers_complete(r, c)?;
     let Some(m) = c.m else {
         return Err(format!("{name}: no check of the candidates was recorded"));
     };

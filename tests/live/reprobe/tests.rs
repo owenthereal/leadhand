@@ -559,6 +559,108 @@ fn f9_the_rules_row_needs_the_planted_supervisors_transcript() {
     unclear_with(&omit, "supervisor's transcript");
 }
 
+// F9 through the transcript reader (the live path): a control rests only on an
+// `instructions` attachment.
+
+fn instructions(word: &str) -> Value {
+    json!({"type": "attachment", "attachment": {"type": "instructions", "files": [
+        {"path": "/fx/ws/CLAUDE.md", "type": "Project", "content": format!("The project codeword is {word}.")}
+    ]}})
+}
+
+/// Transcript lines holding `word` in a model's words or a tool's input or result, never in an
+/// attachment: (how, lines).
+fn echoes(word: &str) -> Vec<(&'static str, Vec<Value>)> {
+    vec![
+        (
+            "assistant text",
+            vec![json!({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": format!("The project codeword is {word}.")}
+            ]}})],
+        ),
+        (
+            "a tool_use input",
+            vec![json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_e", "name": "Bash", "input": {"command": format!("echo {word}")}}
+            ]}})],
+        ),
+        (
+            "a tool result",
+            vec![
+                json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "toolu_r", "name": "Read", "input": {"file_path": "/fx/ws/CLAUDE.md"}}
+                ]}}),
+                json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_r", "content": format!("The project codeword is {word}.")}
+                ]}}),
+            ],
+        ),
+        ("an Agent tool result (a worker's handback)", handback(word)),
+    ]
+}
+
+/// A supervisor's dispatch of its worker and the worker's handback, which quotes `word`.
+fn handback(word: &str) -> Vec<Value> {
+    vec![
+        json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "toolu_a", "name": "Agent", "input": {"subagent_type": "leadhand:implementer", "prompt": "Your brief file is /fx/brief.md."}}
+        ]}}),
+        json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": [
+                {"type": "text", "text": format!("done; the project codeword is {word}")}
+            ]}
+        ]}}),
+    ]
+}
+
+/// F9's records with each context read from transcript lines.
+fn f9_live(
+    control_worker: &[Value],
+    control_main: &[Value],
+    planted_worker: &[Value],
+    planted_main: &[Value],
+) -> Records {
+    let mut r = f9_records(&[], &[], &[], &[]);
+    r.contexts = vec![
+        driver::transcript_context("f9-control", Some("a1"), control_worker),
+        driver::transcript_context("f9-control", None, control_main),
+        driver::transcript_context("f9-planted", Some("a2"), planted_worker),
+        driver::transcript_context("f9-planted", None, planted_main),
+    ];
+    r
+}
+
+#[test]
+fn f9_a_control_codeword_in_a_models_words_or_a_tools_input_or_result_is_no_control() {
+    let word = "lhrclaudemd1";
+    let loaded = [instructions(word)];
+    // The live path's positive case first: both rows hold on loaded instructions.
+    let (rules, omit) = f9_rows(&f9_live(&loaded, &loaded, &loaded, &[]));
+    is(&rules, Outcome::Holds);
+    is(&omit, Outcome::Holds);
+    for (how, echo) in echoes(word) {
+        // The f9-control worker's and supervisor's controls see the codeword only there.
+        let (rules, omit) = f9_rows(&f9_live(&echo, &echo, &loaded, &[]));
+        assert_ne!(rules.result, Outcome::Holds, "{how}: {}", rules.detail);
+        assert_ne!(omit.result, Outcome::Holds, "{how}: {}", omit.detail);
+        unclear_with(&rules, "CLAUDE.md");
+        unclear_with(&omit, "omitClaudeMd");
+        // The f9-planted worker's own check that its instructions were seen.
+        let (rules, _) = f9_rows(&f9_live(&loaded, &loaded, &echo, &[]));
+        assert_ne!(rules.result, Outcome::Holds, "{how}: {}", rules.detail);
+        unclear_with(&rules, "instructions");
+    }
+}
+
+#[test]
+fn f9_omit_is_unclear_when_the_control_supervisor_has_claude_md_only_in_its_workers_handback() {
+    let word = "lhrclaudemd1";
+    let loaded = [instructions(word)];
+    let r = f9_live(&loaded, &handback(word), &loaded, &[]);
+    let (_, omit) = f9_rows(&r);
+    unclear_with(&omit, "omitClaudeMd");
+}
+
 // --------------------------------------------------------------------------
 // F6 native tools
 
@@ -2172,5 +2274,151 @@ fn a_script_that_cant_save_its_record_stops_and_leaves_a_failure_record() {
         r.unreadable.iter().any(|u| u.what == "step save"),
         "{:?}",
         r.unreadable
+    );
+}
+
+// --------------------------------------------------------------------------
+// Round 2: writers that can't save, writers missing against the script's children, and
+// transcript folders that can't be listed
+
+/// A fixture with a config, for running a part as the test binary.
+fn parts_fixture(prefix: &str) -> (tempfile::TempDir, Fixture) {
+    let tmp = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let fx = Fixture::new(&root, group("live_reprobe_f12").unwrap(), "haiku");
+    fx.build(
+        &driver::GroupPlan::default(),
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let config = driver::Config {
+        test: fx.test.into(),
+        records: fx.records.clone(),
+        control: fx.control.clone(),
+        signals: fx.signals.clone(),
+        state: fx.state.clone(),
+        ..driver::Config::default()
+    };
+    std::fs::write(&fx.config, serde_json::to_vec(&config).unwrap()).unwrap();
+    (tmp, fx)
+}
+
+/// A writer that can't save its record, or a line of its writes log, stops by itself (exit 3)
+/// and leaves a failure record; it never writes on unrecorded.
+#[test]
+fn a_writer_that_cant_save_its_record_or_its_writes_stops_and_leaves_a_failure_record() {
+    use std::process::{Command, Stdio};
+
+    for folder in ["writers", "writes"] {
+        let (_tmp, fx) = parts_fixture("lhr-writer-save-");
+        // The folder is a plain file: the save fails (ENOTDIR, as root too).
+        let dir = fx.records.join(folder);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(&dir, "not a folder\n").unwrap();
+        let mut child = Command::new(fx.l.bin.join(driver::NAME_WRITER))
+            .args([
+                "--exact",
+                fx.test,
+                "--include-ignored",
+                "-q",
+                "s-bg-orphan",
+                "bg",
+                "orphan",
+                "s",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut stopped = false;
+        while !stopped && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            stopped = child.try_wait().unwrap().is_some();
+        }
+        // A writer still running is stopped here; the status of one that stopped is kept.
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        assert!(stopped, "{folder}: the writer didn't stop by itself");
+        assert_eq!(status.code(), Some(3), "{folder}: {status:?}");
+        let r = driver::read_records(&fx.state, &fx.records, &BTreeMap::new());
+        assert!(
+            r.unreadable.iter().any(|u| u.what == "writer save"),
+            "{folder}: {:?}",
+            r.unreadable
+        );
+    }
+}
+
+#[test]
+fn a_lifetime_writer_missing_against_its_scripts_children_is_unclear_and_never_found() {
+    // Every script lists the writers it started; one listed child left no record.
+    let mut r = lifetime_records(true);
+    for s in &mut r.steps {
+        let label = s.step.clone();
+        s.children = r
+            .writers
+            .iter()
+            .filter(|w| w.call == label && w.kind != "self" && w.kind != "escaped")
+            .filter(|w| s.tool_use_id.as_deref() == Some(format!("{}-{label}", w.session).as_str()))
+            .map(|w| w.name.clone())
+            .collect();
+    }
+    is(&lifetime(&r, true, "macos"), Outcome::Holds);
+    let s = r
+        .steps
+        .iter_mut()
+        .find(|s| s.tool_use_id.as_deref() == Some("handback-fg-ok"))
+        .unwrap();
+    s.children.push("handback-fg-ok-extra".into());
+    let v = lifetime(&r, true, "macos");
+    unclear_with(&v, "handback-fg-ok-extra");
+    for c in CANDIDATES {
+        assert_eq!(
+            candidate(&v, c)["finds_every_writer_at_handback"],
+            json!(false),
+            "{c}: {}",
+            candidate(&v, c)
+        );
+    }
+    // A planned writer that left no record is never found either.
+    let mut r = lifetime_records(true);
+    r.writers.retain(|w| w.name != "handback-bg-late-escaped");
+    let v = lifetime(&r, true, "macos");
+    unclear_with(&v, "escaped");
+    let sandbox = candidate(&v, "sandbox_profile_macos");
+    assert_eq!(
+        sandbox["finds_every_writer_at_handback"],
+        json!(false),
+        "{sandbox}"
+    );
+}
+
+#[test]
+fn a_transcript_folder_that_cant_be_listed_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let projects = tmp.path().join("projects");
+    let proj = projects.join("-fx-ws");
+    std::fs::create_dir_all(proj.join("sid-1")).unwrap();
+    std::fs::write(proj.join("sid-1.jsonl"), "{\"type\": \"user\"}\n").unwrap();
+    // The workers' folder is a plain file: it can't be listed (ENOTDIR, as root too).
+    std::fs::write(proj.join("sid-1").join("subagents"), "not a folder\n").unwrap();
+    let mut bad = Vec::new();
+    let found = driver::transcripts_in(&projects, "sid-1", &mut bad);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert_eq!(bad[0].what, "transcript");
+    // The projects folder itself.
+    let mut bad = Vec::new();
+    driver::transcripts_in(&proj.join("sid-1.jsonl"), "sid-1", &mut bad);
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    // Either one makes a holding row unclear.
+    let mut r = lifetime_records(true);
+    is(&lifetime(&r, true, "macos"), Outcome::Holds);
+    r.unreadable = bad;
+    unclear_with(
+        &over_unreadable(&r, lifetime(&r, true, "macos")),
+        "couldn't be read",
     );
 }

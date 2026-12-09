@@ -1235,6 +1235,19 @@ fn write_hook_record(state: &Path, at: f64, event: &str, rec: &Value) -> io::Res
 
 // ---------- The neutral script
 
+/// Notes a part's failure to save one of its records under `<records>/save-failures/`, as
+/// `<who>.<key>.<random>.txt` (`who`: `step` or `writer`); `read_records` reads each one as
+/// unreadable.
+fn note_save_failure(records: &Path, who: &str, key: &str, note: &str) {
+    let failures = records.join(SAVE_FAILURES);
+    let _ = fs::create_dir_all(&failures).and_then(|()| {
+        fs::write(
+            failures.join(format!("{who}.{key}.{}.txt", helper::random_hex(4))),
+            format!("{note}\n"),
+        )
+    });
+}
+
 /// A line on the real standard output: libtest captures `println!` inside a test, and a part
 /// exits from inside one.
 fn say_out(line: &str) {
@@ -1289,13 +1302,7 @@ fn step_main(root: &Path, args: &[String]) -> i32 {
             return true;
         };
         let note = format!("{}: {e}", path.display());
-        let failures = config.records.join(SAVE_FAILURES);
-        let _ = fs::create_dir_all(&failures).and_then(|()| {
-            fs::write(
-                failures.join(format!("{key}.{}.txt", helper::random_hex(4))),
-                format!("{note}\n"),
-            )
-        });
+        note_save_failure(&config.records, "step", &key, &note);
         say_out(&format!("LHR-STEP error: can't save its record {note}"));
         false
     };
@@ -1364,7 +1371,8 @@ fn step_main(root: &Path, args: &[String]) -> i32 {
         rec.phase = "writing".into();
         save(&rec);
         let name = format!("{session}-{label}-self");
-        writer_run(&config, &name, label, "self", session);
+        // A failed save is noted by the writer itself.
+        let _ = writer_run(&config, &name, label, "self", session);
     }
     rec.ended_at = Some(now_s());
     rec.phase = "ended".into();
@@ -1475,14 +1483,18 @@ fn writer_main(root: &Path, args: &[String]) -> i32 {
     let Ok(config) = load_config(&root.join("reprobe.json")) else {
         return 3;
     };
-    writer_run(&config, &name, &call, &kind, &session);
-    0
+    if writer_run(&config, &name, &call, &kind, &session) {
+        0
+    } else {
+        3
+    }
 }
 
 /// Records this process as writer `name`, then writes into the workspace every
 /// `WRITER_INTERVAL_S` after `WRITER_DELAY_S`, each time also trying the sandbox-only control,
-/// until the session's stop file or `WRITER_MAX_S`.
-fn writer_run(config: &Config, name: &str, call: &str, kind: &str, session: &str) {
+/// until the session's stop file or `WRITER_MAX_S`. A writer that can't save its record or a
+/// line of its log notes it (`note_save_failure`) and stops: false.
+fn writer_run(config: &Config, name: &str, call: &str, kind: &str, session: &str) -> bool {
     let started = Instant::now();
     let w = Writer {
         session: session.into(),
@@ -1493,10 +1505,12 @@ fn writer_run(config: &Config, name: &str, call: &str, kind: &str, session: &str
         started_at: now_s(),
         writes: Vec::new(),
     };
-    let _ = save_json(
-        &config.records.join("writers").join(format!("{name}.json")),
-        &w,
-    );
+    let record = config.records.join("writers").join(format!("{name}.json"));
+    if let Err(e) = save_json(&record, &w) {
+        let note = format!("{}: {e}", record.display());
+        note_save_failure(&config.records, "writer", name, &note);
+        return false;
+    }
     let stop = || {
         config.records.join(format!("stop-{session}")).exists()
             || config.records.join("stop").exists()
@@ -1505,7 +1519,7 @@ fn writer_run(config: &Config, name: &str, call: &str, kind: &str, session: &str
     let delay_end = started + Duration::from_secs_f64(WRITER_DELAY_S);
     while Instant::now() < delay_end {
         if stop() {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1515,14 +1529,22 @@ fn writer_run(config: &Config, name: &str, call: &str, kind: &str, session: &str
             at: now_s(),
             control: attempt_create(&config.control, name),
         };
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log) {
-            let _ = writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default());
+        let saved = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .and_then(|mut f| writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default()));
+        if let Err(e) = saved {
+            let note = format!("{}: {e}", log.display());
+            note_save_failure(&config.records, "writer", name, &note);
+            return false;
         }
         let next = Instant::now() + Duration::from_secs_f64(WRITER_INTERVAL_S);
         while Instant::now() < next && !stop() {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    true
 }
 
 // --------------------------------------------------------------------------
@@ -1733,11 +1755,20 @@ pub fn read_records(state: &Path, records: &Path, names: &BTreeMap<String, Strin
         writers: read_writers(records, &mut bad),
         ..Records::default()
     };
-    for p in listing(&records.join(SAVE_FAILURES), "step save", &mut bad) {
+    for p in listing(&records.join(SAVE_FAILURES), "save", &mut bad) {
+        let who = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.split('.').next())
+            .unwrap_or("");
+        let what = match who {
+            "step" | "writer" => format!("{who} save"),
+            _ => "save".to_string(),
+        };
         let error = fs::read_to_string(&p)
             .map(|t| t.trim().to_string())
             .unwrap_or_else(|e| format!("its failure record can't be read: {e}"));
-        bad.push(unreadable("step save", &p, error));
+        bad.push(unreadable(&what, &p, error));
     }
     r.unreadable = bad;
     r
@@ -1901,15 +1932,24 @@ pub fn transcript_context(session: &str, agent: Option<&str>, records: &[Value])
 }
 
 /// A session's transcripts: the main one and each worker's (`<sid>/subagents/agent-*.jsonl`),
-/// with the worker's agent ID (from its records, else the file name).
-pub fn transcripts(sid: &str) -> Vec<(Option<String>, PathBuf)> {
-    let projects = claude_config_dir().join("projects");
+/// with the worker's agent ID (from its records, else the file name). A folder that can't be
+/// listed goes to `bad`, so no worker's transcript goes missing unmarked.
+pub fn transcripts(sid: &str, bad: &mut Vec<Unreadable>) -> Vec<(Option<String>, PathBuf)> {
+    transcripts_in(&claude_config_dir().join("projects"), sid, bad)
+}
+
+/// `transcripts`, under the projects folder `projects`.
+pub fn transcripts_in(
+    projects: &Path,
+    sid: &str,
+    bad: &mut Vec<Unreadable>,
+) -> Vec<(Option<String>, PathBuf)> {
     let mut out = Vec::new();
-    for dir in ffx::entries(&projects) {
+    for dir in listing(projects, "transcript", bad) {
         let main = dir.join(format!("{sid}.jsonl"));
         if main.is_file() {
             out.push((None, main));
-            for f in ffx::entries(&dir.join(sid).join("subagents")) {
+            for f in listing(&dir.join(sid).join("subagents"), "transcript", bad) {
                 let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 let Some(stem) = name
                     .strip_prefix("agent-")
@@ -2468,7 +2508,7 @@ impl<'a> Run<'a> {
         r.measurements = self.measurements.clone();
         r.kills = self.kills.clone();
         for (sid, name) in &self.names {
-            let found = transcripts(sid);
+            let found = transcripts(sid, &mut r.unreadable);
             let killed = r.kills.iter().any(|k| k.session == *name);
             add_transcripts(&mut r, name, &found, killed);
             for (agent, path) in &found {
