@@ -3389,6 +3389,91 @@ mod h4_copy_differences {
         assert_eq!(records(&w, "unattributed").0, Vec::<Json>::new());
     }
 
+    /// Arms the test hook at the evidence reset's comparison (`before_evidence_compare`): from
+    /// its `from`th pass on, the base worktree's HEAD is detached at the run branch's tip there,
+    /// as by a writer leadhand doesn't account for, so it no longer names the base.
+    fn moving_base_head_from(w: &mut FakeSupervisor, from: u32) {
+        let script = w.tmp.join("move-base-head.sh");
+        let count = w.tmp.join("move-base-head.count");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nn=$(cat '{count}' 2>/dev/null || echo 0)\nn=$((n + 1))\n\
+                 echo \"$n\" > '{count}'\n[ \"$n\" -ge {from} ] || exit 0\n\
+                 exec git -C '{wt}' checkout --quiet --detach refs/heads/leadhand/demo\n",
+                count = count.display(),
+                wt = base_wt(w).display(),
+            ),
+        );
+        w.env
+            .set("LEADHAND_TEST_RUN_AT", "before_evidence_compare")
+            .set("LEADHAND_TEST_RUN_PROGRAM", &script);
+    }
+
+    /// The evidence gate's dispatches and their `gate_started`.
+    fn evidence(w: &FakeSupervisor) -> (Vec<String>, Vec<Json>) {
+        let ids = w
+            .run_dispatch_ids()
+            .into_iter()
+            .filter(|id| id.contains("evidence"))
+            .collect();
+        let started = w
+            .events("gate_started")
+            .into_iter()
+            .filter(|g| g["gate"] == "evidence")
+            .collect();
+        (ids, started)
+    }
+
+    /// After the evidence reset, before the evidence worker is given the base worktree, a HEAD
+    /// that isn't the base (which the reset has just put there) is an error, never a tree
+    /// passed over uncompared: no evidence gate starts, and nothing is recorded as found.
+    #[test]
+    fn test_a_base_head_off_the_base_after_the_evidence_reset_is_an_error() {
+        let mut w = lf_world(
+            &[card(1)],
+            Options {
+                gates: true,
+                ..Options::default()
+            },
+        );
+        w.start();
+        moving_base_head_from(&mut w, 1);
+        let failed = until_next_fails(&mut w);
+        assert!(failed.stderr_text().contains("HEAD"), "{failed}");
+        assert_eq!(evidence(&w), (Vec::new(), Vec::new()));
+        assert_eq!(records(&w, "unattributed").0, Vec::<Json>::new());
+    }
+
+    /// As after the first reset, after the reset that puts back a base worktree an evidence
+    /// worker changed: the violation stays found and is never recorded restored.
+    #[test]
+    fn test_a_base_head_off_the_base_after_the_restore_reset_is_an_error() {
+        let mut w = lf_world(
+            &[card(1)],
+            Options {
+                gates: true,
+                ..Options::default()
+            },
+        );
+        w.start();
+        w.script(
+            None,
+            "evidence",
+            [tampering(|w, _, _| {
+                fs::write(base_wt(w).join("README.md"), "changed\n").unwrap();
+            })],
+        );
+        moving_base_head_from(&mut w, 2);
+        let failed = until_next_fails(&mut w);
+        assert!(failed.stderr_text().contains("HEAD"), "{failed}");
+        let (found, restored) = records(&w, "check");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["dispatch_id"], "run-evidence-1", "{found:?}");
+        assert_eq!(restored, Vec::<Json>::new());
+        assert_eq!(records(&w, "unattributed").0, Vec::<Json>::new());
+    }
+
     /// The restore's checkout reads none of the copy's own settings: a smudge filter its
     /// `config` names, routed to every file by its `info/attributes` (both of which a worker who
     /// can write the common Git directory can write), never runs, so its marker is never

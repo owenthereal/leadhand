@@ -517,8 +517,9 @@ gives the exact files, errors and events.
     voids nothing.
 
   A path Git shows as changed is left to the rules above, and a tree whose HEAD names another
-  commit isn't compared at those points, except before a check: there a HEAD off the tip the
-  check examines stops `next` with an error, and no check is given the workspace. A path that still differs after it is put back stops
+  commit isn't compared at those points, except before a check and after each evidence reset:
+  there a HEAD off the commit the check examines (the tip, or the base) stops `next` with an
+  error, and no check is given the tree. A path that still differs after it is put back stops
   `next` with an error naming it. The check is the same in every run mode.
 - **A command typed in a worktree.** A command that takes its repository or run from the
   current directory doesn't trust the worktree it is typed in. Under a `.worktrees` folder it

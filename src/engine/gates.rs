@@ -73,7 +73,7 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
         holding(run, &[&expected_head])?;
         // H4: the workspace the check is given is that head's checkout.
         crate::testing::run_point("before_run_check_compare");
-        copy_check_before_check(run, &expected_head, &why)?;
+        copy_check_before_check(run, &run.ws, &expected_head, false, &why)?;
         let snap = ref_snapshot(&git, &run.branch, run_id(run)?)?;
         guard.expected_branch = Some(Some(branch.clone()));
         guard.expected_head = Some(Some(expected_head));
@@ -414,8 +414,11 @@ pub(super) fn base_worktree(run: &Run) -> Result<PathBuf> {
         };
         append_event(&run.paths, event).map(drop)
     })?;
-    // H4: the reset left the base's checkout, compared whole, ignored files included.
-    copy_check(
+    // H4: the reset left the base's checkout, compared whole, ignored files included; a HEAD
+    // the reset didn't leave at the base is an error (this is before an evidence worker is
+    // given the tree, and before `restore_base` records `restored`).
+    crate::testing::run_point("before_evidence_compare");
+    copy_check_before_check(
         run,
         &path,
         &run.base_sha,

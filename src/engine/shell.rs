@@ -608,7 +608,7 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
             let expected_head = head(&git, &card_ref)?;
             // H4: the workspace the check is given is that head's checkout.
             crate::testing::run_point("before_card_check_compare");
-            copy_check_before_check(run, &expected_head, &why)?;
+            copy_check_before_check(run, &run.ws, &expected_head, false, &why)?;
             if r.kind == "verify" {
                 let tip = r.extra.get(&PyStr::from("tip")).cloned().flatten();
                 if tip.as_ref() != Some(&PyStr::from(expected_head.as_str())) {

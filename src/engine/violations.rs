@@ -785,23 +785,32 @@ pub(super) fn copy_check(
     Ok(true)
 }
 
-/// H4 before a check is given the workspace (a card's check or a run-level one): `copy_check`
-/// on the run's worktree against `sha`, the tip the check examines. The leftovers clearing has
-/// just put HEAD there, so a HEAD that names anything else is an error, never a skip: the check
-/// would be handed a tree nobody compared. Nothing is recorded then.
-pub(super) fn copy_check_before_check(run: &Run, sha: &str, why: &PyStr) -> Result<bool> {
-    let at = ref_sha(&run.git()?, os("HEAD"))?;
+/// H4 before a check is given a tree: the run's worktree before a card's or a run-level check
+/// (`base` false), or the evidence base worktree after its reset (`base` true, `path` that
+/// worktree, compared whole), each against `sha`, the commit the check examines. The leftovers
+/// clearing, or the reset, has just put HEAD there, so a HEAD that names anything else is an
+/// error, never a skip: the check would be handed a tree nobody compared. Nothing is recorded
+/// then. Otherwise `copy_check`.
+pub(super) fn copy_check_before_check(
+    run: &Run,
+    path: &Path,
+    sha: &str,
+    base: bool,
+    why: &PyStr,
+) -> Result<bool> {
+    let at = ref_sha(&Git::in_tree(&run.tree(path)?)?, os("HEAD"))?;
     if at.as_deref() != Some(sha) {
         return Err(Error::msg(format!(
-            "{}: HEAD is at {}, not {sha}, the tip the check examines ({}); it moved after the \
-             workspace was cleared, so the workspace can't be compared with that commit's \
-             checkout. Put HEAD back on the check's branch, then run next again",
-            run.ws.display(),
+            "{}: HEAD is at {}, not {sha}, the commit the check examines ({}); it moved after \
+             the tree was {}, so the tree can't be compared with that commit's checkout. Put \
+             HEAD back, then run next again",
+            path.display(),
             at.as_deref().unwrap_or("no commit"),
-            why.shown()
+            why.shown(),
+            if base { "reset" } else { "cleared" },
         )));
     }
-    copy_check(run, &run.ws, sha, false, why)
+    copy_check(run, path, sha, base, why)
 }
 
 /// Puts back and records `restored` for every `unattributed` violation recorded `found` and not
