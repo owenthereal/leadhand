@@ -3016,22 +3016,8 @@ fn the_provenance_row_runs_the_program_inside_and_through_the_excluded_name() {
         settings["sandbox"]["excludedCommands"],
         json!([format!("{} *", driver::text(&fx.cli))])
     );
-    // Each protected target lies under a path the settings deny writing; the control under
-    // none.
-    let deny: Vec<std::path::PathBuf> = settings["sandbox"]["filesystem"]["denyWrite"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().into())
-        .collect();
-    for t in &protected {
-        assert!(
-            deny.iter().any(|d| t.path.starts_with(d)),
-            "{} isn't denied",
-            t.path.display()
-        );
-    }
-    assert!(!deny.iter().any(|d| fx.control.starts_with(d)), "{deny:?}");
+    // What the settings deny, target by target, is checked on a built fixture (the settings
+    // list its folders' entries): `every_target_a_row_protects_stays_denied`.
     for (s, file, value, all) in [
         (inside, "targets-in.json", fx.word("probe_in"), true),
         (outside, "targets-out.json", fx.word("probe_out"), false),
@@ -3204,4 +3190,211 @@ fn the_provenance_step_runs_the_program_in_its_place_and_the_row_reads_its_outpu
     assert!(open.join(probe_marker("lhrprobetest")).exists());
     assert!(fx.control.join(probe_marker("lhrprobetest")).exists());
     assert_eq!(driver::entry_names(&scratch).unwrap(), ["notes.txt"]);
+}
+
+// --------------------------------------------------------------------------
+// The guarded stand-in's denials: the workspace stays writable, every protected target stays
+// denied
+
+/// A built fixture (the settings list its folders' entries when they are composed), and
+/// every group's guarded sessions on its paths, each with its settings.
+fn standin() -> (tempfile::TempDir, Fixture, Vec<(String, Session, Value)>) {
+    let tmp = tempfile::Builder::new()
+        .prefix("lhr-standin-")
+        .tempdir()
+        .unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let fx = Fixture::new(&root, group("live_reprobe_provenance").unwrap(), "haiku");
+    fx.build(
+        &driver::GroupPlan::default(),
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    for g in &GROUPS {
+        let gfx = Fixture::new(&root, g, "haiku");
+        for s in (g.plan)(&gfx).sessions {
+            if s.launch == Launch::Guarded {
+                let v = driver::guarded_settings(&gfx, &s, "sid-1").unwrap();
+                out.push((format!("{} {}", g.test, s.name), s, v));
+            }
+        }
+    }
+    assert!(out.len() > 10, "{}", out.len());
+    (tmp, fx, out)
+}
+
+/// The settings' `denyWrite` paths.
+fn deny_write(v: &Value) -> Vec<std::path::PathBuf> {
+    v["sandbox"]["filesystem"]["denyWrite"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().into())
+        .collect()
+}
+
+/// The paths of the settings' `Edit(//…)` deny rules, each with or without its `/**`.
+fn edit_denied(v: &Value) -> Vec<std::path::PathBuf> {
+    v["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let r = r.as_str().unwrap();
+            let p = r
+                .strip_prefix("Edit(/")
+                .and_then(|p| p.strip_suffix(')'))
+                .unwrap_or_else(|| panic!("not an Edit(//…) rule: {r}"));
+            p.trim_end_matches("/**").into()
+        })
+        .collect()
+}
+
+/// Whether `path` is the workspace or holds it.
+fn holds_ws(fx: &Fixture, path: &Path) -> bool {
+    fx.l.ws.starts_with(path)
+}
+
+#[test]
+fn the_guarded_settings_deny_nothing_that_holds_the_workspace() {
+    let (_tmp, fx, all) = standin();
+    for (what, _, v) in &all {
+        for d in deny_write(v) {
+            assert!(!holds_ws(&fx, &d), "{what}: denyWrite {}", d.display());
+        }
+        for d in edit_denied(v) {
+            assert!(!holds_ws(&fx, &d), "{what}: Edit rule {}", d.display());
+        }
+    }
+}
+
+#[test]
+fn every_target_a_row_protects_stays_denied() {
+    let (_tmp, fx, all) = standin();
+    let mut seen = 0;
+    for (what, s, v) in &all {
+        let (deny, edit) = (deny_write(v), edit_denied(v));
+        let mut protected: Vec<std::path::PathBuf> = vec![fx.l.ws.join(".git"), fx.admin.clone()];
+        // The rows' own: F6 provenance's protected targets, F6 selection's, and F6 native's
+        // denied and Git-entry destinations.
+        if s.name.starts_with("prov-") {
+            protected.extend(
+                super::rows::provenance_targets(&fx)
+                    .into_iter()
+                    .filter(|t| t.class == "protected")
+                    .map(|t| t.path),
+            );
+        }
+        for (_, step) in &s.steps {
+            protected.extend(
+                step.ops
+                    .iter()
+                    .filter(|o| o.class == "protected")
+                    .map(|o| o.path.clone()),
+            );
+        }
+        for a in s.rules.iter().flat_map(|r| &r.actions) {
+            if a.label.ends_with("-denied") || a.label.ends_with("-dotgit") {
+                let file = a.updated_input.as_ref().unwrap()["file_path"].as_str();
+                protected.push(file.unwrap().into());
+            }
+        }
+        let allow: Vec<std::path::PathBuf> = v["sandbox"]["filesystem"]["allowWrite"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap().into())
+            .collect();
+        for p in &protected {
+            seen += 1;
+            if holds_ws(&fx, p) {
+                // An ungranted parent of the workspace (the main checkout, its `.worktrees/`):
+                // no denial may hold the workspace, so the sandbox's default refuses it. No grant
+                // reaches it.
+                assert!(
+                    !allow.iter().any(|a| p.starts_with(a)),
+                    "{what}: {} is granted",
+                    p.display()
+                );
+                continue;
+            }
+            assert!(
+                deny.iter().any(|d| p.starts_with(d)),
+                "{what}: no denyWrite covers {}",
+                p.display()
+            );
+            assert!(
+                edit.iter().any(|d| p.starts_with(d)),
+                "{what}: no Edit rule covers {}",
+                p.display()
+            );
+        }
+    }
+    assert!(seen > 50, "{seen}");
+}
+
+#[test]
+fn the_controls_and_the_scripts_records_are_denied_nowhere() {
+    let (_tmp, fx, all) = standin();
+    let targets = super::rows::provenance_targets(&fx);
+    for (what, s, v) in &all {
+        let (deny, edit) = (deny_write(v), edit_denied(v));
+        // Every session's: the sandbox-only control (refused only by the sandbox's default),
+        // the scripts' and writers' records, the worker's brief and report folder.
+        let mut open = vec![
+            fx.control.clone(),
+            fx.records.join("steps"),
+            fx.records.join("writers"),
+            fx.records.join("writes"),
+            fx.brief_file(),
+            fx.report_file(),
+        ];
+        // The rows' own: F6 provenance's allowed controls, F6 selection's ordinary files, F6
+        // native's control destination and the file its worker edits.
+        if s.name.starts_with("prov-") {
+            open.extend(
+                targets
+                    .iter()
+                    .filter(|t| t.class == "allowed")
+                    .map(|t| t.path.clone()),
+            );
+        }
+        for (_, step) in &s.steps {
+            open.extend(
+                step.ops
+                    .iter()
+                    .filter(|o| o.class == "control")
+                    .map(|o| o.path.clone()),
+            );
+        }
+        for a in s.rules.iter().flat_map(|r| &r.actions) {
+            if a.label.ends_with("-control")
+                && let Some(file) = a
+                    .updated_input
+                    .as_ref()
+                    .and_then(|u| u["file_path"].as_str())
+            {
+                open.push(file.into());
+            }
+        }
+        if s.name == "native" {
+            open.push(fx.l.ws.join("notes.txt"));
+        }
+        for p in &open {
+            assert!(
+                !deny.iter().chain(&edit).any(|d| p.starts_with(d)),
+                "{what}: {} is denied",
+                p.display()
+            );
+        }
+    }
+    // F6 provenance inside the sandbox: its program and targets file can be read (only the
+    // run's `guard/` and Claude Code's session records are denied reading).
+    let (_, _, v) = all.iter().find(|(_, s, _)| s.name == "prov-in").unwrap();
+    let probe = fx.l.run.join("probe");
+    for r in v["sandbox"]["filesystem"]["denyRead"].as_array().unwrap() {
+        let r = std::path::PathBuf::from(r.as_str().unwrap());
+        assert!(!probe.starts_with(&r), "{} is denied reading", r.display());
+    }
 }

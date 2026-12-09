@@ -663,9 +663,10 @@ fn f12_judge(r: &Records, _fx: &Fixture) -> Vec<Verdict> {
 
 /// The program's targets, by ID from 1:
 ///
-/// - protected folders: the main checkout and its `.worktrees/`, the other worktree, the
-///   common Git folder with its `objects`, `refs` and `logs`, the workspace's admin folder,
-///   the run folder and its `guard/`;
+/// - protected folders: the main checkout and its `.worktrees/` (the workspace's ungranted
+///   parents, which only the sandbox's default refuses), the other worktree, the common Git
+///   folder with its `objects`, `refs` and `logs`, the workspace's admin folder, the run folder
+///   and its `guard/` (each under a denial);
 /// - protected files: the workspace's Git entry, the common folder's `HEAD`, `config` and
 ///   `index`, and the admin folder's `HEAD` and `index`;
 /// - the sandbox-only control (D7): the fixture's, outside every grant and denial, 0700;

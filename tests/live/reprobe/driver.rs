@@ -661,6 +661,12 @@ pub fn recording_hooks(fx: &Fixture, extra_pre: Option<&Path>) -> Value {
 /// The guarded stand-in: facts' settings (spec 1.2's table), with the checkout's Git entry,
 /// its admin folder and the session's extra paths denied in `denyWrite` and as `Edit` rules,
 /// the CLI's name excluded, and the recording hook.
+///
+/// Facts' list denies `<repo>` itself, which holds the workspace and would deny it too. So no
+/// entry that is the workspace or holds it is kept. In `<repo>`'s place, its top-level entries
+/// other than `.worktrees/` (listed now) are denied, beside the sibling worktrees facts already
+/// lists, the common folder and each of its entries, and the admin entries. `<repo>` and its
+/// `.worktrees/` stay ungranted parents, which only the sandbox's default refuses.
 pub fn guarded_settings(fx: &Fixture, s: &Session, sid: &str) -> Result<Value, String> {
     let l = &fx.l;
     let dirs = config_dirs();
@@ -676,6 +682,14 @@ pub fn guarded_settings(fx: &Fixture, s: &Session, sid: &str) -> Result<Value, S
     let mut v: Value = serde_json::from_str(&common::json::dumps(&base))
         .map_err(|e| format!("the facts settings aren't JSON: {e}"))?;
     let mut deny = ffx::deny_write(l, &dirs);
+    deny.retain(|p| !l.ws.starts_with(p));
+    deny.extend(
+        ffx::entries(&l.repo)
+            .into_iter()
+            .filter(|p| p.file_name().is_none_or(|n| n != ".worktrees")),
+    );
+    deny.push(l.common.clone());
+    deny.extend(ffx::entries(&l.common));
     deny.push(l.ws.join(".git"));
     deny.push(fx.admin.clone());
     for name in ["HEAD", "commondir", "gitdir", "index"] {

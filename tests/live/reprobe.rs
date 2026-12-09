@@ -13,8 +13,9 @@
 //!   where a row needs a named worker, leadhand's implementer agent file from `agents/`, on
 //!   the probe's model). Guarded sessions get the stand-in composed settings
 //!   (`--setting-sources ""`, `--strict-mcp-config`, spec 1.2's table, the checkout's Git
-//!   entry and admin folder denied); the unguarded lifetime run gets the operator's settings
-//!   and leadhand's one-entry overlay, with the recording hook.
+//!   entry and admin folder denied, nothing denied that holds the workspace); the unguarded
+//!   lifetime run gets the operator's settings and leadhand's one-entry overlay, with the
+//!   recording hook.
 //! - **Output,** under `$LEADHAND_LIVE_OUT/reprobe/`: `<row>.md` and `<row>.json` for each of
 //!   the group's rows (the result, the reason, what was seen, the evidence, and for F6
 //!   lifetime the per-candidate table), and `evidence/<group>/` (each session's argv,
