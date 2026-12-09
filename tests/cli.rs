@@ -28,6 +28,38 @@ mod usage {
     }
 }
 
+mod launch_modes {
+    use crate::common::{Env, TempRoot, cli};
+
+    #[test]
+    fn test_run_and_launch_line_accept_unguarded() {
+        // D2: `--unguarded` is a flag of both, named in their help; a guarded launch is the
+        // default, so `run`'s help says what the flag gives up.
+        let tmp = TempRoot::new("lh cli ");
+        let env = Env::new(&tmp);
+        for command in ["run", "launch-line"] {
+            let help = cli(&os_args![command, "--help"], &env, &tmp).ok();
+            assert!(help.stdout_text().contains("--unguarded"), "{help}");
+        }
+        let help = cli(&os_args!["run", "--help"], &env, &tmp).ok();
+        assert!(
+            help.stdout_text().contains("without the run guard"),
+            "{help}"
+        );
+        // Accepted, not a usage error: the run that isn't one is the usual error.
+        let missing = tmp.join("no run here");
+        for command in ["run", "launch-line"] {
+            let r = cli(&os_args![command, missing, "--unguarded"], &env, &tmp);
+            assert_eq!(r.code, 1, "{r}");
+            assert!(
+                r.stderr_text()
+                    .starts_with("error: not a run directory or a run's deck.md: "),
+                "{r}"
+            );
+        }
+    }
+}
+
 mod plugin_commands {
     use std::collections::BTreeMap;
 

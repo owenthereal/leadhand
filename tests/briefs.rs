@@ -504,7 +504,7 @@ mod briefs {
         assert_ne!(tip, w.base);
         w.session("supervisor-2");
         w.cli_with(
-            &os_args!["run", run_dir(&w)],
+            &os_args!["run", run_dir(&w), "--unguarded"],
             CliOpts {
                 env: relaunch_env(&w),
                 ..CliOpts::default()

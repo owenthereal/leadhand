@@ -542,3 +542,102 @@ mod outside_changes {
         assert!(!attention.contains("leadhand/demo"), "{attention}");
     }
 }
+
+mod guard {
+    use super::*;
+    use crate::common::rundir::append_event;
+    use crate::common::supervisor::{FakeSupervisor, Options, card};
+
+    /// A `launched` event's fields, guarded or not (D2).
+    fn launch(nonce: char, guard: &str, passed: &[&str]) -> [(&'static str, Json); 3] {
+        [
+            ("launch", Json::from(nonce.to_string().repeat(32))),
+            ("guard", Json::from(guard)),
+            ("passed", Json::from(passed)),
+        ]
+    }
+
+    #[test]
+    fn test_the_report_names_each_unguarded_launch_and_its_result_says_unguarded() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on", &[]));
+        let first = w.ev("launched", launch('b', "off", &["guard_not_built"]));
+        let second = w.ev(
+            "launched",
+            launch('c', "off", &["unguarded_launch", "guard_not_built"]),
+        );
+        w.accept(1);
+        w.ev("outcome", outcome("complete", "", &[]));
+        let text = report(&w);
+        let attention = section(&text, "Needs your attention", Some("Result"));
+        let named: Vec<&str> = attention
+            .lines()
+            .filter(|l| l.starts_with("- Unguarded launch at "))
+            .collect();
+        assert_eq!(named.len(), 2, "{attention}");
+        for (line, e) in named.iter().zip([&first, &second]) {
+            let seq = e["seq"].as_i64().unwrap();
+            assert!(line.contains(&format!("(event {seq})")), "{line}");
+            assert!(line.contains(e["ts"].as_str().unwrap()), "{line}");
+        }
+        assert!(
+            named[1].ends_with("unguarded_launch, guard_not_built"),
+            "{}",
+            named[1]
+        );
+        let result = section(&text, "Result", Some("Evidence"));
+        assert!(
+            result.lines().any(|l| l == "- Guard: unguarded"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn test_a_guarded_runs_report_says_nothing_of_the_guard() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on", &[]));
+        w.accept(1);
+        w.ev("outcome", outcome("complete", "", &[]));
+        let text = report(&w);
+        assert!(!text.contains("nguarded"), "{text}");
+        assert!(!text.contains("Guard"), "{text}");
+    }
+
+    #[test]
+    fn test_an_unguarded_runs_line_in_runs_md_says_so() {
+        for unguarded in [false, true] {
+            let mut w = FakeSupervisor::with_options(
+                &[card(1), card(2)],
+                Options {
+                    gates: true,
+                    ..Options::default()
+                },
+            );
+            let run_dir = w.start();
+            if unguarded {
+                append_event(
+                    &run_dir,
+                    "launched",
+                    launch('b', "off", &["guard_not_built"]),
+                );
+            } else {
+                w.guarded();
+            }
+            w.run();
+            w.next();
+            w.next();
+            let runs = fs::read_to_string(w.docs.join("runs.md")).unwrap();
+            let line = runs
+                .lines()
+                .find(|l| l.contains(run_dir.to_str().unwrap()))
+                .unwrap_or_else(|| panic!("no line for the run: {runs}"));
+            let outcome = line.split(" | ").nth(2).unwrap();
+            let want = if unguarded {
+                "complete, unguarded"
+            } else {
+                "complete"
+            };
+            assert_eq!(outcome, want, "{line}");
+        }
+    }
+}

@@ -14,6 +14,9 @@
 //! inherits every open descriptor (as Claude Code's Bash commands do), does not wait for
 //! it, and appends {"pid": ..., "spawned": <child pid>}.
 //!
+//! With $FAKE_CLAUDE_EVENTS set (not empty), its first line also has "events": the lines of
+//! $LEADHAND_RUN_DIR/events.jsonl as they were when it started.
+//!
 //! On SIGINT or SIGTERM it appends {"pid": ..., "signal": N} and exits 128 + N.
 
 #[allow(dead_code)]
@@ -157,6 +160,21 @@ fn spawn(text: &OsStr) {
     // Never waited for; the Child is dropped without killing it.
 }
 
+/// The lines of $LEADHAND_RUN_DIR/events.jsonl, each as JSON.
+fn run_events() -> Vec<Json> {
+    let dir = env::var_os("LEADHAND_RUN_DIR").unwrap_or_else(|| die("no LEADHAND_RUN_DIR"));
+    let path = Path::new(&dir).join("events.jsonl");
+    let bytes = fs::read(&path)
+        .unwrap_or_else(|e| die(format_args!("reading {}: {e}", path.to_string_lossy())));
+    bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            json::try_parse(line).unwrap_or_else(|e| die(format_args!("an event line: {e}")))
+        })
+        .collect()
+}
+
 fn main() {
     let mut signals = Signals::new([SIGINT, SIGTERM])
         .unwrap_or_else(|e| die(format_args!("signal handler: {e}")));
@@ -177,13 +195,17 @@ fn main() {
     let cwd = env::current_dir().unwrap_or_else(|e| die(format_args!("getcwd: {e}")));
     let leadhand_env =
         ENV_NAMES.map(|name| (name, env::var_os(name).map_or(Json::Null, |v| os_json(&v))));
-    log(vec![
+    let mut first = vec![
         ("pid", pid()),
         ("ppid", Json::from(ppid)),
         ("argv", Json::Arr(argv)),
         ("cwd", os_json(cwd.as_os_str())),
         ("env", Json::object(leadhand_env)),
-    ]);
+    ];
+    if env::var_os("FAKE_CLAUDE_EVENTS").is_some_and(|v| !v.is_empty()) {
+        first.push(("events", Json::Arr(run_events())));
+    }
+    log(first);
     if let Some(text) = env::var_os("FAKE_CLAUDE_SPAWN").filter(|t| !t.is_empty()) {
         spawn(&text);
     }

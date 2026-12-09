@@ -6,8 +6,15 @@
 //! Only a run started before 0.3.0, which neither `run` nor `launch-line` ever continues
 //! (`runsel::older_run`, spec 1.9), is refused before the lock is taken.
 //! A run whose latest outcome is complete, incomplete (cancelled included) or failed is
-//! refused: only a blocked or unfinished run continues. Only once it owns the run does it
-//! append `resumed`, and only when the run has events beyond `run_started`.
+//! refused: only a blocked or unfinished run continues.
+//!
+//! A launch is guarded unless `--unguarded` asks for 0.3.0's launch (D1). The refusals 0.3.0
+//! already makes come first, in both modes, each with its own fix (`LaunchRefusal::Both`'s
+//! class); then a guarded launch's own (`LaunchRefusal::GuardOnly`): the launch history
+//! (`history::admit_guarded`, D20) and, until every layer of the guard exists, the guard itself.
+//! Only once it owns the run, and past every refusal, does a launch append `launched` (its
+//! nonce, its mode and the refusals it passed), then `resumed` when the supervisor has worked
+//! the run; one that can't append them starts nothing.
 //!
 //! The supervisor, `claude` (`argv`: contract item 11), runs in the run's workspace with
 //! `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and `LEADHAND_CLI` set. The launcher holds the lock
@@ -30,6 +37,7 @@
 
 pub mod argv;
 pub mod awake;
+pub mod history;
 pub mod lock;
 
 use std::ffi::{OsStr, OsString};
@@ -51,11 +59,13 @@ use crate::error::{EXIT_REFUSED, Error, Failure, Result};
 use crate::git::workspace;
 use crate::pytext::{abspath, pure_path, py_isspace, real_path, which};
 use crate::runsel::{self, RunArg};
-use crate::state::events::Resumed;
+use crate::state::events::{Launched, Resumed};
 use crate::state::{Event, RunPaths, append_event, read_events, run_paths};
 use crate::sys::{self, Forwarding};
 use crate::wire::{self, PyMap, PyStr};
 use crate::{config, git, testing};
+
+pub use history::GuardMode;
 
 pub use argv::{
     LaunchArgs, PRINT_ARGS, SUPERVISOR_AGENT, cli_settings, first_message, launch_argv,
@@ -90,11 +100,12 @@ const SPACES_WARNING: [&str; 2] = [
 pub fn run_command(
     arg: Option<&OsStr>,
     plugin_dir: Option<&OsStr>,
+    mode: GuardMode,
     print_mode: bool,
 ) -> Result<ExitCode> {
     let (target, _) = run_target("run", arg)?;
     let plugin = plugin_dir.filter(|p| !p.is_empty()).map(Path::new);
-    Ok(ExitCode::from(run(&target, plugin, print_mode)?))
+    Ok(ExitCode::from(run(&target, plugin, mode, print_mode)?))
 }
 
 /// `launch-line`'s `--json` object: the same line, and the run directory when the run was not
@@ -111,11 +122,12 @@ struct LaunchLineJson {
 pub fn launch_line_command(
     arg: Option<&OsStr>,
     plugin_dir: Option<&OsStr>,
+    mode: GuardMode,
     json: bool,
 ) -> Result<ExitCode> {
     let (target, picked) = run_target("launch-line", arg)?;
     let plugin = plugin_dir.filter(|p| !p.is_empty()).map(Path::new);
-    let line = launch_line(&target, plugin)?;
+    let line = launch_line(&target, plugin, mode)?;
     let mut out = std::io::stdout().lock();
     if json {
         let value = LaunchLineJson {
@@ -179,7 +191,7 @@ pub fn resolve_run_dir(path: &Path) -> Result<PathBuf> {
 /// The exact command that launches (or resumes) the run, every word quoted (`launch_line`).
 /// Without `plugin_dir`, the plugin directory the last launch recorded in `holder.json` is
 /// kept, so a relaunch loads the plugin the same way.
-pub fn launch_line(run_dir: &Path, plugin_dir: Option<&Path>) -> Result<OsString> {
+pub fn launch_line(run_dir: &Path, plugin_dir: Option<&Path>, mode: GuardMode) -> Result<OsString> {
     let root = resolve_run_dir(run_dir)?;
     let paths = run_paths(&root);
     // A run started before 0.3.0 can't be continued, so there is no line that launches it.
@@ -194,6 +206,9 @@ pub fn launch_line(run_dir: &Path, plugin_dir: Option<&Path>) -> Result<OsString
     if let Some(dir) = plugin {
         argv.push("--plugin-dir".into());
         argv.push(abspath(&dir).map_err(|e| Error::io(&dir, e))?.into());
+    }
+    if mode == GuardMode::Off {
+        argv.push("--unguarded".into());
     }
     Ok(human::command_line(&argv))
 }
@@ -347,7 +362,12 @@ fn supervisor_route(root: &Path, repo: &Path) -> Result<(Option<String>, Option<
 /// (128 + the signal for one killed by a signal), 1 when the run cannot be launched, 3 when
 /// someone else owns it. The ownership refusal and an ended run's refusal are printed here;
 /// any other failure is the error returned.
-pub fn run(run_dir: &Path, plugin_dir: Option<&Path>, print_mode: bool) -> Result<u8> {
+pub fn run(
+    run_dir: &Path,
+    plugin_dir: Option<&Path>,
+    mode: GuardMode,
+    print_mode: bool,
+) -> Result<u8> {
     let root = resolve_run_dir(run_dir)?;
     let paths = run_paths(&root);
     let meta = Meta::read(&paths)?;
@@ -365,7 +385,7 @@ pub fn run(run_dir: &Path, plugin_dir: Option<&Path>, print_mode: bool) -> Resul
         }
         Err(e) => return Err(e),
     };
-    let launched = launch_owned(&root, &paths, &meta, &lock, plugin_dir, print_mode);
+    let launched = launch_owned(&root, &paths, &meta, &lock, plugin_dir, mode, print_mode);
     // The flock is the launcher's alone, so it goes whatever became of the supervisor: while
     // one still runs, holder.json, which names it, is what keeps the run its (spec 1.10).
     lock.release();
@@ -373,16 +393,19 @@ pub fn run(run_dir: &Path, plugin_dir: Option<&Path>, print_mode: bool) -> Resul
 }
 
 /// `run`, from the checks on: the caller holds the run lock, and releases it afterwards.
+/// Refusals 0.3.0 already makes come first, in both modes; then a guarded launch's own.
 fn launch_owned(
     root: &Path,
     paths: &RunPaths,
     meta: &Meta,
     lock: &RunLock,
     plugin_dir: Option<&Path>,
+    mode: GuardMode,
     print_mode: bool,
 ) -> Result<u8> {
     let cli = testing::self_path();
-    if let Some(o) = ended(&read_events(paths)?)
+    let events = read_events(paths)?;
+    if let Some(o) = ended(&events)
         && o.outcome.as_deref() != Some("blocked")
     {
         // Only a blocked or unfinished run continues: a relaunch must never reopen a run that
@@ -413,11 +436,43 @@ fn launch_owned(
         return Err(Error::msg(format!("{CLAUDE_BIN} not found on PATH")));
     }
 
-    if read_events(paths)?
-        .iter()
-        .any(|(e, _)| e.kind() != "run_started")
-    {
-        let run_id = meta.run_id.encode_utf8()?.to_string();
+    let past: Vec<Event> = events.into_iter().map(|(e, _)| e).collect();
+    let admitted = history::admit_guarded(&past, lock::holder_launch(paths)?.as_deref());
+    if mode == GuardMode::On {
+        let refusal = match admitted {
+            Err(refused) => refused.refusal(),
+            Ok(()) => LaunchRefusal::GuardOnly {
+                text: history::NOT_BUILT.into(),
+                start_new: false,
+            },
+        };
+        let run = PyStr::from_os(root.as_os_str());
+        let text = refusal.render(&run, &workspace::start_args(&meta.map));
+        return refuse(text.as_bytes());
+    }
+    // An unguarded launch records what a guarded one would have refused, which the operator
+    // passed; a launch that can't record itself doesn't start.
+    let mut passed: Vec<String> = admitted.err().map(|r| r.id().into()).into_iter().collect();
+    passed.push(history::NOT_BUILT_ID.into());
+    let run_id = meta.run_id.encode_utf8()?.to_string();
+    append_event(
+        paths,
+        Event::Launched(Launched {
+            run_id: Some(run_id.clone()),
+            launch: Some(lock.launch().to_string()),
+            guard: Some(mode.as_str().to_string()),
+            passed: Some(passed),
+            ..Launched::default()
+        }),
+    )?;
+    // Only a run the supervisor worked is resumed: not one whose events are `start`'s and the
+    // launches' alone.
+    if past.iter().any(|e| {
+        !matches!(
+            e.kind(),
+            "run_started" | "requires_leadhand_0_4" | "launched"
+        )
+    }) {
         append_event(
             paths,
             Event::Resumed(Resumed {
@@ -456,7 +511,54 @@ fn launch_owned(
     supervise(lock, cmd, plugin.as_deref())
 }
 
-/// Prints a refusal `workspace::fix_refusal` made, and gives exit 1.
+/// A launch refused, in one of D20's two classes, each with its own way on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchRefusal {
+    /// A refusal 0.3.0 already makes: it applies to both modes, so it ends with its own `fix`
+    /// and never offers `--unguarded`, which would refuse it too.
+    Both { text: String, fix: String },
+    /// The guard's own: it ends with the line that launches the run unguarded and, when
+    /// `start_new`, the one that starts a new run of its deck, which a guarded launch can take.
+    GuardOnly { text: String, start_new: bool },
+}
+
+impl LaunchRefusal {
+    /// The refusal as `run` prints it, `error: <text>` first: `run` is the run, as the line
+    /// that launches it unguarded names it, and `start_args` are the words of the command that
+    /// starts a new run of its deck after the CLI (`workspace::start_args`).
+    pub fn render(&self, run: &PyStr, start_args: &[OsString]) -> String {
+        match self {
+            LaunchRefusal::Both { text, fix } => format!("error: {text}\n{fix}\n"),
+            LaunchRefusal::GuardOnly { text, start_new } => {
+                let cli = testing::self_path().into_os_string();
+                let unguarded = [
+                    cli.clone(),
+                    "run".into(),
+                    run.to_os_lossy(),
+                    "--unguarded".into(),
+                ];
+                let mut out = format!(
+                    "error: {text}\nTo launch it without the run guard, as leadhand 0.3.0 \
+                     launched every run (attended use only):\n{}\n",
+                    human::command_line(&unguarded).to_string_lossy()
+                );
+                if *start_new {
+                    let mut start = vec![cli];
+                    start.extend_from_slice(start_args);
+                    start.push("--new".into());
+                    out += &format!(
+                        "Or start a new run of its deck, which a guarded launch can take:\n{}\n",
+                        human::command_line(&start).to_string_lossy()
+                    );
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Prints a refusal (`workspace::fix_refusal`'s, or `LaunchRefusal::render`'s), and gives
+/// exit 1.
 fn refuse(text: &[u8]) -> Result<u8> {
     let mut err = std::io::stderr().lock();
     err.write_all(&crate::display::shown_bytes(text))?;
@@ -702,6 +804,47 @@ mod tests {
              continues. Start a new run from the deck with:\n\
              /bin/leadhand start '/d/my deck.md' --repo /r\n"
         );
+    }
+
+    #[test]
+    fn a_guard_refusal_ends_with_its_ways_on_and_a_shared_one_never_offers_unguarded() {
+        let cli = human::command_line(&[testing::self_path().into_os_string()]);
+        let cli = cli.to_string_lossy();
+        let run = PyStr::from("/runs/my run");
+        let start: Vec<OsString> = ["start", "/d/my deck.md", "--repo", "/r"]
+            .map(OsString::from)
+            .to_vec();
+        let unguarded = format!("{cli} run '/runs/my run' --unguarded");
+        let new_run = format!("{cli} start '/d/my deck.md' --repo /r --new");
+        let only = LaunchRefusal::GuardOnly {
+            text: history::NOT_BUILT.into(),
+            start_new: false,
+        }
+        .render(&run, &start);
+        let lines: Vec<&str> = only.lines().collect();
+        assert_eq!(lines[0], "error: the run guard is not built yet", "{only}");
+        assert_eq!(lines.last(), Some(&unguarded.as_str()), "{only}");
+        assert!(!only.contains("--new"), "{only}");
+        assert!(only.ends_with('\n'), "{only:?}");
+        let both_ways = LaunchRefusal::GuardOnly {
+            text: "a launch no event records".into(),
+            start_new: true,
+        }
+        .render(&run, &start);
+        let lines: Vec<&str> = both_ways.lines().collect();
+        assert_eq!(lines[0], "error: a launch no event records", "{both_ways}");
+        assert!(lines.contains(&unguarded.as_str()), "{both_ways}");
+        assert_eq!(lines.last(), Some(&new_run.as_str()), "{both_ways}");
+        let shared = LaunchRefusal::Both {
+            text: "this run has ended".into(),
+            fix: "leadhand start d.md --new".into(),
+        }
+        .render(&run, &start);
+        assert_eq!(
+            shared,
+            "error: this run has ended\nleadhand start d.md --new\n"
+        );
+        assert!(!shared.contains("--unguarded"));
     }
 
     #[test]

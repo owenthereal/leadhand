@@ -8,8 +8,9 @@
 //!
 //! New runs persist their repository registration before creating a worktree. Under the run
 //! state lock, setup makes leadhand's own copy of the run's commits with the base, registers
-//! the worktree, records its untracked files, appends the start event and publishes the
-//! workspace. A repeated start can finish an interrupted setup.
+//! the worktree, records its untracked files, appends the start event and the launch history's
+//! mark (`requires_leadhand_0_4`, D20) and publishes the workspace. A repeated start can finish
+//! an interrupted setup.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -34,7 +35,7 @@ use crate::git::{
     Copy, Git, RepoIdentity, Tree, default_base, objects_changed, prepare_worktree, untracked_files,
 };
 use crate::pytext::{py_splitlines_bytes, real_path};
-use crate::state::events::RunStarted;
+use crate::state::events::{RequiresLeadhand04, RunStarted};
 use crate::state::{Event, RunMeta, append_event, new_run_dir, read_events, run_paths, utc_now};
 use crate::store::{write_file_atomic, write_json_atomic};
 use crate::usage::meter::VendorStr;
@@ -431,14 +432,18 @@ fn complete_setup(root: &Path, id: &RepoIdentity, meta: &RunMeta) -> Result<()> 
     let paths = run_paths(root);
     let baseline = root.join(UNTRACKED_AT_START);
     let events = read_events(&paths)?;
-    let started = match events.as_slice() {
-        [] => false,
-        [(Event::RunStarted(e), _)]
-            if e.run_id.as_ref() == Some(run_id)
-                && e.base_sha.as_deref() == Some(base)
-                && e.branch.as_ref() == Some(branch) =>
+    let this_run = |e: &RunStarted| {
+        e.run_id.as_ref() == Some(run_id)
+            && e.base_sha.as_deref() == Some(base)
+            && e.branch.as_ref() == Some(branch)
+    };
+    let (started, marked) = match events.as_slice() {
+        [] => (false, false),
+        [(Event::RunStarted(e), _)] if this_run(e) => (true, false),
+        [(Event::RunStarted(e), _), (Event::RequiresLeadhand04(m), _)]
+            if this_run(e) && m.run_id.as_ref() == Some(run_id) =>
         {
-            true
+            (true, true)
         }
         _ => return Err(invalid()),
     };
@@ -507,6 +512,18 @@ fn complete_setup(root: &Path, id: &RepoIdentity, meta: &RunMeta) -> Result<()> 
             }),
         )?;
     }
+    if !marked {
+        // D20: before the run is launchable, the kind 0.3.0's decoder refuses, so no 0.3.0
+        // launcher, `status` or `report` opens a run this version started.
+        append_event(
+            &paths,
+            Event::RequiresLeadhand04(RequiresLeadhand04 {
+                run_id: Some(run_id.clone()),
+                ..RequiresLeadhand04::default()
+            }),
+        )?;
+    }
+    crate::testing::crash_point("after_requires_leadhand_0_4");
     let mut registered = crate::state::read_run_meta(&paths)?;
     registered.workspace = Some(Some(PyStr::from_os(ws.as_os_str())));
     registered.initializing = false;

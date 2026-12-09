@@ -778,7 +778,7 @@ mod r4_run_record {
             assert_eq!(r.stderr_text(), format!("{picked}\n"), "{args:?}: {r}");
         }
         let r = cli_with(
-            &os_args!["run"],
+            &os_args!["run", "--unguarded"],
             &w.env,
             &w.repo,
             None,

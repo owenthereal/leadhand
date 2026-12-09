@@ -161,6 +161,8 @@ pub enum Command {
         run_dir: Option<OsString>,
         #[arg(long, help = "load the leadhand plugin from this directory")]
         plugin_dir: Option<OsString>,
+        #[arg(long, help = UNGUARDED_HELP)]
+        unguarded: bool,
         #[arg(long = "print", hide = true)]
         print_mode: bool,
     },
@@ -174,6 +176,8 @@ pub enum Command {
         run_dir: Option<OsString>,
         #[arg(long, help = "load the leadhand plugin from this directory")]
         plugin_dir: Option<OsString>,
+        #[arg(long, help = "print the line that launches the run unguarded")]
+        unguarded: bool,
         #[arg(long, help = "print the line as one JSON object")]
         json: bool,
     },
@@ -205,6 +209,19 @@ pub enum Command {
 const RUN_HELP: &str = "the run: its directory, its deck.md, its run ID, its directory's name or \
                         its slug; default: the run whose worktree holds the current directory, \
                         else the only unfinished run of this repository";
+
+/// `run --unguarded` (D1).
+const UNGUARDED_HELP: &str = "launch without the run guard, as 0.3.0 launched every run \
+                              (attended use only)";
+
+/// The launch mode `--unguarded` asks for.
+fn guard_mode(unguarded: bool) -> crate::launch::history::GuardMode {
+    if unguarded {
+        crate::launch::history::GuardMode::Off
+    } else {
+        crate::launch::history::GuardMode::On
+    }
+}
 
 #[derive(Debug, Args)]
 pub struct DispatchArgs {
@@ -438,13 +455,25 @@ fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
         Command::Run {
             run_dir,
             plugin_dir,
+            unguarded,
             print_mode,
-        } => crate::launch::run_command(run_dir.as_deref(), plugin_dir.as_deref(), print_mode),
+        } => crate::launch::run_command(
+            run_dir.as_deref(),
+            plugin_dir.as_deref(),
+            guard_mode(unguarded),
+            print_mode,
+        ),
         Command::LaunchLine {
             run_dir,
             plugin_dir,
+            unguarded,
             json,
-        } => crate::launch::launch_line_command(run_dir.as_deref(), plugin_dir.as_deref(), json),
+        } => crate::launch::launch_line_command(
+            run_dir.as_deref(),
+            plugin_dir.as_deref(),
+            guard_mode(unguarded),
+            json,
+        ),
         Command::Pause { run_dir, json } => {
             crate::engine::control::pause_command(run_dir.as_deref(), json)
         }
@@ -797,9 +826,22 @@ mod tests {
         match parse_ok(&["run", "/r"]).0 {
             Command::Run {
                 plugin_dir,
+                unguarded,
                 print_mode,
                 ..
-            } => assert_eq!((plugin_dir, print_mode), (None, false)),
+            } => assert_eq!((plugin_dir, unguarded, print_mode), (None, false, false)),
+            other => panic!("{other:?}"),
+        }
+        match parse_ok(&["run", "/r", "--unguarded"]).0 {
+            Command::Run { unguarded, .. } => assert!(unguarded),
+            other => panic!("{other:?}"),
+        }
+        match parse_ok(&["launch-line", "/r"]).0 {
+            Command::LaunchLine { unguarded, .. } => assert!(!unguarded),
+            other => panic!("{other:?}"),
+        }
+        match parse_ok(&["launch-line", "--unguarded", "/r"]).0 {
+            Command::LaunchLine { unguarded, .. } => assert!(unguarded),
             other => panic!("{other:?}"),
         }
     }

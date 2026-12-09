@@ -122,7 +122,7 @@ pub struct RefMove {
 macro_rules! event_kinds {
     ($($variant:ident = $kind:literal,)*) => {
         /// The event kinds, in the Python's order (`state.EVENT_KINDS`), then the branch
-        /// release's two (spec, "The branch release").
+        /// release's two (spec, "The branch release"), then the launch history's two (D20).
         pub const EVENT_KINDS: &[&str] = &[$($kind),*];
 
         /// Each event kind's `kind` field: written as the kind's name, and read only when it
@@ -242,6 +242,8 @@ event_kinds! {
     BaseWorktreeReady = "base_worktree_ready",
     BranchReleaseStarted = "branch_release_started",
     BranchReleased = "branch_released",
+    RequiresLeadhand04 = "requires_leadhand_0_4",
+    Launched = "launched",
 }
 
 /// An event struct: `seq`, `ts` and its `kind` marker, then its own fields.
@@ -640,6 +642,25 @@ event!(
     }
 );
 
+event!(
+    /// `start`'s mark, right after `run_started` and before `run.json` records the workspace
+    /// (D20): 0.3.0's decoder refuses the kind, `unknown event kind: 'requires_leadhand_0_4'`,
+    /// so no 0.3.0 launcher, `status` or `report` opens a run this version started.
+    RequiresLeadhand04 { run_id: Option<String>, }
+);
+
+event!(
+    /// A launch, appended by `run` once it holds the run lock and before `claude` starts
+    /// (D2, D20): its nonce, the one `holder.json` gets, whether it was guarded (`on` or
+    /// `off`), and for an unguarded one the guard's refusals the operator passed.
+    Launched {
+        run_id: Option<String>,
+        launch: Option<String>,
+        guard: Option<String>,
+        passed: Option<Vec<String>>,
+    }
+);
+
 impl Event {
     /// The event's `card`, for the kinds that name one.
     pub fn card(&self) -> Option<&CardRef> {
@@ -758,12 +779,14 @@ mod tests {
             "base_worktree_added",
             "base_worktree_ready",
         ];
-        // The Python's kinds, in its order, then the branch release's two.
+        // The Python's kinds, in its order, then the branch release's two, then the launch
+        // history's two (D20).
         assert_eq!(&EVENT_KINDS[..28], python_kinds);
         assert_eq!(
-            &EVENT_KINDS[28..],
+            &EVENT_KINDS[28..30],
             ["branch_release_started", "branch_released"]
         );
+        assert_eq!(&EVENT_KINDS[30..], ["requires_leadhand_0_4", "launched"]);
         let mut unique = EVENT_KINDS.to_vec();
         unique.sort_unstable();
         unique.dedup();
@@ -780,6 +803,52 @@ mod tests {
                 (*kind, 1, line.as_str())
             );
         }
+    }
+
+    /// The kind names of `src/state/events.rs` at `95cf427`, the 0.3.0 release: what 0.3.0's
+    /// decoder knows, and so all that it reads without `unknown event kind`.
+    const KINDS_0_3_0: [&str; 30] = [
+        "run_started",
+        "card_cut",
+        "brief_written",
+        "dispatch_requested",
+        "worker_started",
+        "result_recorded",
+        "verdict_recorded",
+        "fix_round",
+        "diff_checked",
+        "integration_started",
+        "rebased",
+        "conflict",
+        "accept_started",
+        "accepted",
+        "parked",
+        "unparked",
+        "ruling",
+        "violation",
+        "gate_started",
+        "gate_result",
+        "outcome",
+        "report_written",
+        "paused",
+        "cancelled",
+        "resumed",
+        "reconciled",
+        "base_worktree_added",
+        "base_worktree_ready",
+        "branch_release_started",
+        "branch_released",
+    ];
+
+    #[test]
+    fn the_launch_history_kinds_are_unknown_to_0_3_0() {
+        // D20: 0.3.0's launcher decodes the whole log before it spawns `claude` and refuses a
+        // kind it doesn't know, so a run 0.4.0 started is one no 0.3.0 launcher opens.
+        for kind in ["requires_leadhand_0_4", "launched"] {
+            assert!(EVENT_KINDS.contains(&kind), "{kind}");
+            assert!(!KINDS_0_3_0.contains(&kind), "{kind}");
+        }
+        assert_eq!(&EVENT_KINDS[..30], KINDS_0_3_0);
     }
 
     #[test]

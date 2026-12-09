@@ -870,7 +870,7 @@ mod release_build_commands {
         let env = w.env.with("LEADHAND_TEST_CLI", ROUTER);
         assert_eq!(env.get("LEADHAND_TESTING"), Some(OsStr::new("1")));
         let r = run_release(
-            &os_args!["run", w.run_dir],
+            &os_args!["run", w.run_dir, "--unguarded"],
             &env,
             &w.elsewhere,
             Duration::from_secs(60),
@@ -972,7 +972,7 @@ mod release_build_commands {
         let env = w.env.with(hook.0, hook.1);
         assert_eq!(env.get("LEADHAND_TESTING"), Some(OsStr::new("1")));
         let r = run_release(
-            &os_args!["run", w.run_dir],
+            &os_args!["run", w.run_dir, "--unguarded"],
             &env,
             &w.elsewhere,
             Duration::from_secs(60),

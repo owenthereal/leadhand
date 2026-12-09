@@ -670,8 +670,15 @@ pub fn start_new_command(meta: &PyMap<Box<RawValue>>, cli: &Path) -> OsString {
 }
 
 fn start_words(meta: &PyMap<Box<RawValue>>, cli: &Path) -> Vec<OsString> {
+    let mut argv = vec![cli.as_os_str().to_os_string()];
+    argv.extend(start_args(meta));
+    argv
+}
+
+/// `start_command`'s words after the CLI: `start`, the deck's source, and `--repo <repo>` when
+/// run.json names one.
+pub fn start_args(meta: &PyMap<Box<RawValue>>) -> Vec<OsString> {
     let mut argv = vec![
-        cli.as_os_str().to_os_string(),
         "start".into(),
         meta_word(meta, "deck_source").unwrap_or_else(|| "<deck>".into()),
     ];

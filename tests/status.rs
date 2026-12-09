@@ -1095,3 +1095,52 @@ mod outside_changes {
         fs::rename(&aside, &copy).unwrap();
     }
 }
+
+mod guard {
+    use super::*;
+
+    /// A `launched` event's fields, guarded or not (D2).
+    fn launch(nonce: char, guard: &str) -> [(&'static str, Json); 3] {
+        let passed: &[&str] = if guard == "on" {
+            &[]
+        } else {
+            &["guard_not_built"]
+        };
+        [
+            ("launch", Json::from(nonce.to_string().repeat(32))),
+            ("guard", Json::from(guard)),
+            ("passed", Json::from(passed)),
+        ]
+    }
+
+    /// `status --json`'s object.
+    #[track_caller]
+    fn status_json(d: &RunDir) -> Json {
+        let parent = d.root.parent().unwrap();
+        common::cli(&os_args!["status", d.root, "--json"], &d.env, parent)
+            .ok()
+            .json()
+    }
+
+    #[test]
+    fn test_status_shows_guard_off_beside_the_state_while_the_run_is_unguarded() {
+        let w = RunDir::with_cards(1);
+        let running = "Running · Waiting for the supervisor · 0 of 1 accepted";
+        // No launch yet: nothing to say, and no `guard` in the object.
+        assert_eq!(status(&w, None)[0], running);
+        assert_eq!(status_json(&w).get("guard"), None);
+        // Guarded launches.
+        w.ev("launched", launch('a', "on"));
+        assert_eq!(status(&w, None)[0], running);
+        assert_eq!(status_json(&w)["guard"], "on");
+        // An unguarded launch, and from then on (D17), a guarded one after it included.
+        w.ev("launched", launch('b', "off"));
+        assert_eq!(status(&w, None)[0], format!("{running} · guard: off"));
+        assert_eq!(status_json(&w)["guard"], "off");
+        w.ev("launched", launch('c', "on"));
+        assert_eq!(status(&w, None)[0], format!("{running} · guard: off"));
+        assert_eq!(status_json(&w)["guard"], "off");
+        // The headline itself stays the run's state.
+        assert_eq!(status_json(&w)["headline"], running);
+    }
+}

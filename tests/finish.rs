@@ -170,11 +170,11 @@ fn sorted_cards(events: &[Json]) -> Vec<i64> {
     cards
 }
 
-/// `run RUN_DIR` with the fake `claude` on PATH, which must succeed.
+/// `run RUN_DIR --unguarded` with the fake `claude` on PATH, which must succeed.
 #[track_caller]
 fn relaunch(w: &FakeSupervisor) {
     w.cli_with(
-        &os_args!["run", run_dir(w)],
+        &os_args!["run", run_dir(w), "--unguarded"],
         CliOpts {
             env: relaunch_env(w),
             ..CliOpts::default()

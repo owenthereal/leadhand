@@ -1990,7 +1990,7 @@ mod decision_needed {
         .ok();
         w.parks.remove(&1).expect("card 1's park"); // Python's `del`: a KeyError when missing
         w.cli_with(
-            &os_args!["run", rd],
+            &os_args!["run", rd, "--unguarded"],
             CliOpts {
                 env: relaunch_env(&w),
                 ..CliOpts::default()

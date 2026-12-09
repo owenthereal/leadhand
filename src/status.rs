@@ -25,6 +25,7 @@ use crate::engine::start::RefsAtStart;
 use crate::error::{Error, Failure, Result};
 use crate::git::cards::{changed_paths, outside_refs};
 use crate::git::{Copy as RunCopy, Git, Tree};
+use crate::launch::history::{self, GuardMode};
 use crate::pytext::{pure_path, py_fixed};
 use crate::runsel;
 use crate::state::events::{self, given};
@@ -418,6 +419,10 @@ pub struct Status {
     pub run_id: String,
     pub deck: PyStr,
     pub state: String,
+    /// The run's launch mode once it has been launched (D2): `off` once any launch was
+    /// unguarded (D17), else `on`. Left out while no launch is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<String>,
     pub headline: PyStr,
     pub activity: String,
     pub progress: Progress,
@@ -881,6 +886,7 @@ pub fn build_status(
         run_id: snap.meta.run_id.clone().unwrap_or_default(),
         deck: snap.title.clone(),
         state,
+        guard: launch_mode(&snap.events).map(|mode| mode.as_str().to_string()),
         headline,
         activity: activity_text,
         progress: Progress { accepted, total },
@@ -894,6 +900,13 @@ pub fn build_status(
         },
         updated_at: utc_now(),
     })
+}
+
+/// The run's launch mode, once a launch is recorded (`history::run_mode`); `None` before.
+fn launch_mode(events: &[Event]) -> Option<GuardMode> {
+    history::launches(events)
+        .next()
+        .map(|_| history::run_mode(events))
 }
 
 /// `Card <n> parked: <reason>`.
@@ -920,7 +933,12 @@ fn capitalize(s: &str) -> String {
 
 /// The text `status` prints (`status.render_status`), without its final newline.
 pub fn render_status(s: &Status) -> PyStr {
-    let mut lines: Vec<PyStr> = vec![s.headline.clone()];
+    let mut headline = s.headline.clone();
+    if s.guard.as_deref() == Some(GuardMode::Off.as_str()) {
+        // Beside the run's state while the run is unguarded (D2).
+        headline.push_str(" · guard: off");
+    }
+    let mut lines: Vec<PyStr> = vec![headline];
     lines.extend(s.attention.iter().cloned());
     for c in &s.cards {
         let mut line = PyStr::from(format!("Card {}: {} · {}", c.number, c.title, c.state));

@@ -67,6 +67,18 @@ fn read_holder_for_acquire(paths: &RunPaths) -> Result<Holder> {
     })
 }
 
+/// The launch nonce `holder.json` names, for the launch history's check (D20): `None` when
+/// there is no `holder.json` or it names nothing, and the empty nonce, which no launch carries,
+/// when it has entries but no string `launch`. One that isn't a JSON object is refused, as at
+/// acquisition, never read as absent.
+pub fn holder_launch(paths: &RunPaths) -> Result<Option<String>> {
+    let holder = read_holder_for_acquire(paths)?;
+    if holder.0.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(field::<String>(&holder, "launch").unwrap_or_default()))
+}
+
 /// `holder`'s `supervisor_pid`, an integer (not a boolean) that is a pid.
 fn supervisor_pid(holder: &Holder) -> Option<i32> {
     field::<i64>(holder, "supervisor_pid").and_then(|p| i32::try_from(p).ok())
@@ -266,6 +278,12 @@ impl RunLock {
         write_json_atomic(&self.paths.holder, &holder)
     }
 
+    /// This launch's nonce: the one `record_supervisor` writes to `holder.json`, and its
+    /// `launched` event carries (D20).
+    pub fn launch(&self) -> &str {
+        &self.launch
+    }
+
     /// `holder.json`'s path.
     pub fn holder_path(&self) -> &Path {
         &self.paths.holder
@@ -412,6 +430,25 @@ mod tests {
             launches.push(launch);
         }
         assert_ne!(launches[0], launches[1]);
+    }
+
+    #[test]
+    fn the_holders_launch_is_none_absent_and_never_none_when_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = run_paths(dir.path());
+        assert_eq!(holder_launch(&paths), Ok(None));
+        let launch = "0123456789abcdef0123456789abcdef";
+        std::fs::write(&paths.holder, format!(r#"{{"launch": "{launch}"}}"#)).unwrap();
+        assert_eq!(holder_launch(&paths), Ok(Some(launch.to_string())));
+        // Entries, but no string nonce: one no launch carries.
+        for json in [r#"{"supervisor_pid": 42}"#, r#"{"launch": 7}"#] {
+            std::fs::write(&paths.holder, json).unwrap();
+            assert_eq!(holder_launch(&paths), Ok(Some(String::new())), "{json}");
+        }
+        for bytes in [b"{\"launch\":".as_slice(), b"[]", b"\xff"] {
+            std::fs::write(&paths.holder, bytes).unwrap();
+            assert!(holder_launch(&paths).is_err(), "{bytes:?}");
+        }
     }
 
     #[test]

@@ -32,6 +32,7 @@ use crate::error::{Error, Kind, Result};
 use crate::git::cards::{is_ancestor, ref_sha};
 use crate::git::workspace::head;
 use crate::git::{Copy, OBJECTS_CHANGED};
+use crate::launch::history;
 use crate::pytext::{path_text, pure_path, py_fixed, py_isspace, py_split, py_splitlines};
 use crate::state::events::{self, Outcome};
 use crate::state::outcome::decide_failed;
@@ -419,7 +420,7 @@ fn record_run_line(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
     let usd = crate::status::usage_summary(&snap, &default_sessions_dir(), Some(Meter::default()))
         .estimated_usd;
     let qualifier = ended.qualifier.clone().unwrap_or_default();
-    let outcome = format!(
+    let mut outcome = format!(
         "{}{}",
         ended.outcome.as_deref().unwrap_or("None"),
         if qualifier.is_empty() {
@@ -428,6 +429,10 @@ fn record_run_line(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
             format!(" ({qualifier})")
         }
     );
+    if !history::unguarded_launches(&log.events).is_empty() {
+        // D2: a run any launch ran unguarded says so on its line.
+        outcome += ", unguarded";
+    }
     // The file is UTF-8, as the Python writes it: a run directory whose name is not fails here.
     let root = path_text(&run.root);
     let run_cell = format!(

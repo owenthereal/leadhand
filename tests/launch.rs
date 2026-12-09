@@ -1404,3 +1404,303 @@ mod keep_awake {
         assert!(!w.keep_awake_log.exists());
     }
 }
+
+// --------------------------------------------------------------------------
+// Guarded and unguarded launches, and the launch history (D1, D2, D17, D20)
+
+mod launch_history {
+    use std::ffi::OsStr;
+
+    use super::*;
+    use common::json;
+    use common::supervisor::GUARDED_LAUNCH;
+    use common::{Out, lines, read_json, shlex_split, write_text};
+
+    const NOT_BUILT: &str = "error: the run guard is not built yet";
+
+    /// `run TARGET`, guarded: no `--unguarded`.
+    #[track_caller]
+    fn guarded(w: &World) -> Out {
+        w.run_with(
+            &[],
+            RunOpts {
+                guarded: true,
+                ..RunOpts::default()
+            },
+        )
+    }
+
+    /// A refusal's shell line, as its words.
+    #[track_caller]
+    fn words(line: &str) -> Vec<String> {
+        shlex_split(line).unwrap_or_else(|| panic!("not a shell line: {line}"))
+    }
+
+    /// The words, after the binary, of the line that launches the world's run unguarded.
+    fn unguarded_line(w: &World) -> Vec<String> {
+        str_vec(&["run", path_str(&w.run_dir), "--unguarded"])
+    }
+
+    /// The words, after the binary, of the line that starts a new run of the world's deck.
+    fn new_run_line(w: &World) -> Vec<String> {
+        let meta = w.sup.meta();
+        str_vec(&[
+            "start",
+            meta["deck_source"].as_str().unwrap(),
+            "--repo",
+            meta["repo"].as_str().unwrap(),
+            "--new",
+        ])
+    }
+
+    /// What a refused launch must leave as it was: the run's event kinds and the supervisors
+    /// started.
+    fn before(w: &World) -> (Vec<String>, usize) {
+        (w.kinds(), w.starts().len())
+    }
+
+    /// The guard's own refusal (D20): exit 1, no supervisor started and no event appended
+    /// since `before`, `error: …` first, then the line that launches the run unguarded and,
+    /// when `start_new`, the one that starts a new run of its deck, last. Returns the stderr
+    /// lines.
+    #[track_caller]
+    fn assert_guard_refusal(
+        w: &World,
+        r: &Out,
+        before: &(Vec<String>, usize),
+        start_new: bool,
+    ) -> Vec<String> {
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(w.starts().len(), before.1, "{r}");
+        assert_eq!(w.kinds(), before.0, "{r}");
+        let stderr = lines(&r.stderr_text());
+        assert!(stderr[0].starts_with("error: "), "{r}");
+        let commands: Vec<Vec<String>> = stderr
+            .iter()
+            .filter(|l| shlex_split(l).is_some_and(|w| w.first().is_some_and(names_bin)))
+            .map(|l| words(l))
+            .collect();
+        let mut want = vec![unguarded_line(w)];
+        if start_new {
+            want.push(new_run_line(w));
+        }
+        let got: Vec<Vec<String>> = commands.iter().map(|c| c[1..].to_vec()).collect();
+        assert_eq!(got, want, "{r}");
+        assert_eq!(
+            words(stderr.last().unwrap())[1..],
+            *want.last().unwrap(),
+            "{r}"
+        );
+        stderr
+    }
+
+    /// A refusal 0.3.0 already makes: it never offers `--unguarded`.
+    #[track_caller]
+    fn assert_never_unguarded(r: &Out) {
+        assert_eq!(r.code, 1, "{r}");
+        assert!(!r.stderr_text().contains("--unguarded"), "{r}");
+    }
+
+    #[test]
+    fn test_every_launch_appends_launched_with_its_nonce_before_claude_starts() {
+        let w = World::new();
+        let seeing = RunOpts {
+            env: &[("FAKE_CLAUDE_EVENTS", "1")],
+            ..RunOpts::default()
+        };
+        assert_eq!(w.run_with(&[], seeing).code, 0);
+        let first_holder = w.holder();
+        w.progress();
+        let seeing = RunOpts {
+            env: &[("FAKE_CLAUDE_EVENTS", "1")],
+            ..RunOpts::default()
+        };
+        assert_eq!(w.run_with(&[], seeing).code, 0);
+        let launched = w.events("launched");
+        assert_eq!(launched.len(), 2, "{launched:?}");
+        let starts = w.starts();
+        assert_eq!(starts.len(), 2);
+        // Each `claude` found its launch's event already written: the first launch's last,
+        // a relaunch's followed only by `resumed`.
+        let seen = |n: usize| -> Vec<Json> { starts[n].rec["events"].as_array().unwrap().to_vec() };
+        let kinds = |events: &[Json]| -> Vec<String> {
+            events
+                .iter()
+                .map(|e| e["kind"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let first = seen(0);
+        assert_eq!(
+            kinds(&first),
+            ["run_started", "requires_leadhand_0_4", "launched"]
+        );
+        assert_eq!(first.last().unwrap(), &launched[0]);
+        let second = seen(1);
+        assert_eq!(kinds(&second[second.len() - 2..]), ["launched", "resumed"]);
+        assert_eq!(&second[second.len() - 2], &launched[1]);
+        // The nonce each records is the one holder.json got, new at each launch.
+        assert_eq!(launched[0]["launch"], first_holder["launch"]);
+        assert_eq!(launched[1]["launch"], w.holder()["launch"]);
+        assert_ne!(launched[0]["launch"], launched[1]["launch"]);
+        for e in &launched {
+            assert_eq!(e["run_id"], w.run_id.as_str(), "{e}");
+            assert_eq!(e["guard"], "off", "{e}");
+        }
+        // What a guarded launch would have refused, and the operator passed.
+        assert_eq!(launched[0]["passed"], Json::from(&["guard_not_built"][..]));
+        assert_eq!(
+            launched[1]["passed"],
+            Json::from(&["unguarded_launch", "guard_not_built"][..])
+        );
+    }
+
+    #[test]
+    fn test_a_launch_that_cannot_append_its_event_never_starts_claude() {
+        let w = World::new();
+        // A last line with no integer seq: no event can follow it.
+        let mut log = fs::read(&w.paths.events).unwrap();
+        log.extend_from_slice(b"{\"ts\":\"t\",\"kind\":\"paused\"}\n");
+        fs::write(&w.paths.events, &log).unwrap();
+        let r = w.run(&[]);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().contains("no integer seq"), "{r}");
+        assert!(w.starts().is_empty(), "{r}");
+        assert!(!w.paths.holder.exists());
+        assert_eq!(fs::read(&w.paths.events).unwrap(), log);
+    }
+
+    #[test]
+    fn test_a_guarded_launch_of_a_fresh_run_is_refused_until_the_guard_is_built() {
+        let w = World::new();
+        let was = before(&w);
+        assert_eq!(was.0, ["run_started", "requires_leadhand_0_4"]);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(stderr[0], NOT_BUILT, "{r}");
+        assert!(!w.paths.holder.exists());
+    }
+
+    #[test]
+    fn test_a_guarded_launch_refuses_a_run_0_3_0_started() {
+        // No mark: nothing shows how it ran. Then `--unguarded` finishes it as 0.3.0 ran it.
+        let w = World::new();
+        let log = fs::read_to_string(&w.paths.events).unwrap();
+        let first = log.lines().next().unwrap();
+        fs::write(&w.paths.events, format!("{first}\n")).unwrap();
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, true);
+        assert!(stderr[0].contains("before 0.4.0"), "{r}");
+        assert_eq!(w.run(&[]).code, 0);
+        let launched = w.events("launched");
+        assert_eq!(launched.len(), 1);
+        assert_eq!(
+            launched[0]["passed"],
+            Json::from(&["no_mark", "guard_not_built"][..])
+        );
+    }
+
+    #[test]
+    fn test_a_guarded_launch_refuses_work_before_the_first_launch() {
+        // A supervisor's session wrote work, and no event records the launch that started it.
+        let w = World::new();
+        w.progress();
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, true);
+        assert!(stderr[0].contains("before the run's first launch"), "{r}");
+    }
+
+    #[test]
+    fn test_a_guarded_launch_refuses_a_holder_naming_a_launch_no_event_records() {
+        let w = World::new();
+        w.sup.guarded();
+        let nonce = "f".repeat(32);
+        w.write_holder(&Json::object([
+            ("run_id", Json::from(w.run_id.as_str())),
+            ("launch", Json::from(nonce.as_str())),
+        ]));
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, true);
+        assert!(stderr[0].contains(&nonce), "{r}");
+        // The nonce of the guarded launch the world recorded is one a launch carries.
+        w.write_holder(&w.holder_with("launch", Json::from(GUARDED_LAUNCH)));
+        let r = guarded(&w);
+        assert_eq!(assert_guard_refusal(&w, &r, &was, false)[0], NOT_BUILT);
+    }
+
+    #[test]
+    fn test_a_guarded_run_relaunched_unguarded_is_unguarded_from_then_on() {
+        let w = World::new();
+        w.sup.guarded();
+        // Admitted: its whole history is guarded.
+        let was = before(&w);
+        let r = guarded(&w);
+        assert_eq!(assert_guard_refusal(&w, &r, &was, false)[0], NOT_BUILT);
+        // `--unguarded` is accepted while attended, guarded run or not.
+        assert_eq!(w.run(&[]).code, 0);
+        let launched = w.events("launched");
+        let guards: Vec<&Json> = launched.iter().map(|e| &e["guard"]).collect();
+        assert_eq!(guards, [&Json::from("on"), &Json::from("off")]);
+        assert_eq!(launched[1]["passed"], Json::from(&["guard_not_built"][..]));
+        let status = |args: &[&OsStr]| {
+            let mut argv = vec![OsStr::new("status"), w.run_dir.as_os_str()];
+            argv.extend_from_slice(args);
+            common::cli(&argv, &w.env, &w.elsewhere).ok()
+        };
+        let text = status(&[]).stdout_text();
+        let headline = text.lines().next().unwrap();
+        assert!(headline.ends_with(" · guard: off"), "{text}");
+        assert_eq!(status(&[OsStr::new("--json")]).json()["guard"], "off");
+        // A guarded launch then refuses it, with both ways on.
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, true);
+        let seq = launched[1]["seq"].as_i64().unwrap();
+        assert!(
+            stderr[0].contains(&format!("an unguarded launch (event {seq})")),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn test_a_run_started_before_0_3_0_gets_a_new_run_alone_in_both_modes() {
+        let w = World::new();
+        let path = &w.paths.run_json;
+        let Json::Obj(entries) = read_json(path) else {
+            panic!("run.json is not an object")
+        };
+        let kept: Vec<(Vec<u8>, Json)> = entries
+            .into_iter()
+            .filter(|(key, _)| key != b"git_common")
+            .collect();
+        write_text(path, json::dumps(&Json::Obj(kept)));
+        for r in [guarded(&w), w.run(&[])] {
+            assert_never_unguarded(&r);
+            let stderr = lines(&r.stderr_text());
+            assert!(stderr[0].contains("before 0.3.0"), "{r}");
+            assert_eq!(words(stderr.last().unwrap())[1..], new_run_line(&w), "{r}");
+            assert!(w.starts().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_a_sparse_repositorys_refusal_never_offers_unguarded() {
+        let w = World::new();
+        common::git::commit(&w.repo, &[("far/away.txt", "far\n")], "far");
+        common::git::run_git(
+            &w.repo,
+            &["sparse-checkout", "set", "--no-cone", "/README.md"],
+        );
+        for r in [guarded(&w), w.run(&[])] {
+            assert_never_unguarded(&r);
+            assert!(
+                r.stderr_text()
+                    .contains("sparse checkouts are not supported"),
+                "{r}"
+            );
+        }
+        assert!(w.starts().is_empty());
+    }
+}

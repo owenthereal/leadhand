@@ -45,13 +45,13 @@ pub const STABLE_CARDS: [i64; 3] = [1, 2, 3];
 // --------------------------------------------------------------------------
 // contract_recovery's module helpers
 
-/// `run` on the run directory, with the fake `claude` as Claude (`relaunch`): its result,
-/// unchecked.
+/// `run --unguarded` (0.3.0's launch, D1) on the run directory, with the fake `claude` as
+/// Claude (`relaunch`): its result, unchecked.
 #[track_caller]
 pub fn relaunch(w: &FakeSupervisor) -> Out {
     let rd = run_dir(w);
     w.cli_with(
-        &[OsStr::new("run"), rd.as_os_str()],
+        &[OsStr::new("run"), rd.as_os_str(), OsStr::new("--unguarded")],
         CliOpts {
             env: relaunch_env(w),
             ..CliOpts::default()

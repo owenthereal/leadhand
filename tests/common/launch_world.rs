@@ -358,12 +358,14 @@ pub fn other_keep_awake_tool() -> &'static str {
 pub struct Held(usize);
 
 /// `run`'s keyword arguments: the target (default the world's run), the working directory
-/// (default `elsewhere`), and variables over the world's environment.
+/// (default `elsewhere`), variables over the world's environment, and whether the launch is
+/// guarded (default not: the world's launches are 0.3.0's launch, `--unguarded`, D1).
 #[derive(Default)]
 pub struct RunOpts<'a> {
     pub target: Option<&'a Path>,
     pub cwd: Option<&'a Path>,
     pub env: &'a [(&'a str, &'a str)],
+    pub guarded: bool,
 }
 
 /// A run `start` made, a PATH with the fake `claude` and no-op keep-awake tools, and the
@@ -465,18 +467,22 @@ impl World {
         a["dispatch_id"].as_str().unwrap().to_string()
     }
 
-    /// `run TARGET ARGS` in the foreground, from elsewhere.
+    /// `run TARGET ARGS --unguarded` in the foreground, from elsewhere.
     #[track_caller]
     pub fn run(&self, args: &[&OsStr]) -> Out {
         self.run_with(args, RunOpts::default())
     }
 
-    /// `run TARGET ARGS` with `o`'s target, working directory and environment; 60 s at most.
+    /// `run TARGET ARGS` with `o`'s target, working directory and environment, and
+    /// `--unguarded` unless `o.guarded`; 60 s at most.
     #[track_caller]
     pub fn run_with(&self, args: &[&OsStr], o: RunOpts) -> Out {
         let target = o.target.unwrap_or(&self.run_dir);
         let mut argv = vec![OsStr::new("run"), target.as_os_str()];
         argv.extend_from_slice(args);
+        if !o.guarded {
+            argv.push(OsStr::new("--unguarded"));
+        }
         let mut env = self.env.clone();
         for (k, v) in o.env {
             env.set(k, v);
@@ -559,7 +565,8 @@ impl World {
         }
     }
 
-    /// `run TARGET` in the background with a fake supervisor that sleeps `sleep` seconds.
+    /// `run TARGET --unguarded` in the background with a fake supervisor that sleeps `sleep`
+    /// seconds.
     #[track_caller]
     pub fn launcher(&mut self) -> Bg {
         self.launcher_with(None, "30", &[])
@@ -581,6 +588,7 @@ impl World {
             super::bin().into_os_string(),
             "run".into(),
             target.into_os_string(),
+            "--unguarded".into(),
         ];
         self.popen(&argv, &e)
     }

@@ -91,6 +91,8 @@ pub const PROJECT: &str = "-fake-project";
 pub const MAIN_SESSION: &str = "fake-main-session";
 /// gitfixture's identity already turns signing off.
 pub const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+/// The launch nonce of the guarded launch `FakeSupervisor::guarded` records.
+pub const GUARDED_LAUNCH: &str = "0123456789abcdef0123456789abcdef";
 
 // --------------------------------------------------------------------------
 // Cards
@@ -679,6 +681,23 @@ impl FakeSupervisor {
             }
         }
         panic!("leadhand start printed no `run: <dir>` line\n{r}");
+    }
+
+    /// Makes the run a guarded one: appends a `launched` event with `guard: "on"`, as a
+    /// guarded launch would (D2). A world without it is unguarded, as 0.3.0's are.
+    #[track_caller]
+    pub fn guarded(&self) -> Json {
+        let run_id = self.meta()["run_id"].clone();
+        super::rundir::append_event(
+            &self.paths().root,
+            "launched",
+            [
+                ("run_id", run_id),
+                ("launch", Json::from(GUARDED_LAUNCH)),
+                ("guard", Json::from("on")),
+                ("passed", Json::Arr(Vec::new())),
+            ],
+        )
     }
 
     /// Appends `steps` to the queue for (`card_number`, `kind`); `None` for run level.

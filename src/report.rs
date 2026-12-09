@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use crate::engine::release;
 use crate::error::{Error, Result};
+use crate::launch::history;
 use crate::pytext::{pure_path, py_fixed};
 use crate::runsel;
 use crate::state::events;
@@ -69,8 +70,25 @@ fn section(title: &str, lines: Vec<PyStr>) -> Vec<PyStr> {
     out
 }
 
-fn attention(status: &Status) -> Vec<PyStr> {
-    status.attention.iter().map(|a| cat("- ", a)).collect()
+/// Each unguarded launch first (D2), then `status`'s attention items.
+fn attention(snap: &Snapshot, status: &Status) -> Vec<PyStr> {
+    let launches = history::unguarded_launches(&snap.events)
+        .into_iter()
+        .map(|l| {
+            let passed = l.passed.as_deref().unwrap_or_default();
+            let passed = if passed.is_empty() {
+                "none".to_string()
+            } else {
+                passed.join(", ")
+            };
+            PyStr::from(format!(
+                "- Unguarded launch at {} (event {}); the guard's refusals it passed: {passed}",
+                l.ts, l.seq
+            ))
+        });
+    launches
+        .chain(status.attention.iter().map(|a| cat("- ", a)))
+        .collect()
 }
 
 fn result(snap: &Snapshot) -> Vec<PyStr> {
@@ -78,7 +96,11 @@ fn result(snap: &Snapshot) -> Vec<PyStr> {
     let mut base = or_missing(&meta.base_ref, "");
     base.push_str(&format!(" @ {}", short(meta.base_sha.as_deref())));
     let base = base.strip_ascii(b" @", true);
-    let mut out = vec![
+    let mut out = Vec::new();
+    if !history::unguarded_launches(&snap.events).is_empty() {
+        out.push("- Guard: unguarded".into());
+    }
+    out.extend([
         cat("- Run branch: ", &or_missing(&meta.branch, "unknown")),
         cat("- Workspace: ", &or_missing(&meta.workspace, "unknown")),
         cat(
@@ -89,7 +111,7 @@ fn result(snap: &Snapshot) -> Vec<PyStr> {
                 base
             },
         ),
-    ];
+    ]);
     let accepted: Vec<&events::Accepted> = snap
         .events
         .iter()
@@ -426,7 +448,7 @@ pub fn render_report(run_dir: &Path, sessions_dir: &Path) -> Result<PyStr> {
         line.into(),
         PyStr::default(),
     ];
-    parts.extend(section("Needs your attention", attention(&status)));
+    parts.extend(section("Needs your attention", attention(&snap, &status)));
     parts.extend(section("Result", result(&snap)));
     parts.extend(section("Evidence", evidence(&snap)));
     parts.extend(section("Unresolved", unresolved(&snap)));
