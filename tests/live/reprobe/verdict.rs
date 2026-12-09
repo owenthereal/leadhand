@@ -638,18 +638,7 @@ pub fn over_unreadable(r: &Records, v: Verdict) -> Verdict {
     if r.unreadable.is_empty() {
         return v;
     }
-    let list: Vec<String> = r
-        .unreadable
-        .iter()
-        .map(|u| {
-            let path = u.path.display().to_string();
-            if path.is_empty() {
-                format!("{}: {}", u.what, u.error)
-            } else {
-                format!("{} {path}: {}", u.what, u.error)
-            }
-        })
-        .collect();
+    let list = unreadable_list(r);
     let why = format!(
         "{} of the group's records couldn't be read, so no row can rest on what was read: {}",
         list.len(),
@@ -667,6 +656,21 @@ pub fn over_unreadable(r: &Records, v: Verdict) -> Verdict {
         ),
         ..v
     }
+}
+
+/// What failed to read, one entry each: `what path: error`.
+fn unreadable_list(r: &Records) -> Vec<String> {
+    r.unreadable
+        .iter()
+        .map(|u| {
+            let path = u.path.display().to_string();
+            if path.is_empty() {
+                format!("{}: {}", u.what, u.error)
+            } else {
+                format!("{} {path}: {}", u.what, u.error)
+            }
+        })
+        .collect()
 }
 
 /// The command the model is asked to run, by its plain name.
@@ -1657,8 +1661,11 @@ fn writers_complete(r: &Records, c: &Case) -> Result<(), String> {
 }
 
 /// The per-candidate table the lifetime ruling reads, and what the worker's transcript holds
-/// for the call running at each SIGKILL.
+/// for the call running at each SIGKILL. While any of the group's inputs failed to read, every
+/// candidate's every value is `false`, with a note naming them: a writer that stopped on a
+/// failed save, say, is in no check, so a candidate would seem to find every writer.
 fn lifetime_table(r: &Records, cases: &[Case], guarded: bool, platform: &str) -> Value {
+    let unread = unreadable_list(r);
     let mut candidates = serde_json::Map::new();
     for candidate in CANDIDATES {
         let applicable = match candidate {
@@ -1672,8 +1679,15 @@ fn lifetime_table(r: &Records, cases: &[Case], guarded: bool, platform: &str) ->
         if !applicable {
             notes.push(format!("not applicable on {platform}"));
         }
+        if !unread.is_empty() {
+            notes.push(format!(
+                "{} of the group's inputs couldn't be read, so no value here is true: {}",
+                unread.len(),
+                unread.join("; ")
+            ));
+        }
         for c in cases {
-            let ok = if !applicable {
+            let ok = if !applicable || !unread.is_empty() {
                 false
             } else if let Err(why) = writers_complete(r, c) {
                 notes.push(why);

@@ -2422,3 +2422,72 @@ fn a_transcript_folder_that_cant_be_listed_is_unreadable() {
         "couldn't be read",
     );
 }
+
+// --------------------------------------------------------------------------
+// Round 3: an unreadable input leaves no `true` in the lifetime table
+
+/// Every candidate's values are `false`, and its notes name `what`.
+fn no_true_in_the_table(v: &Verdict, what: &str) {
+    for c in CANDIDATES {
+        let e = candidate(v, c);
+        assert_eq!(
+            e["finds_every_writer_at_handback"],
+            json!(false),
+            "{c}: {e}"
+        );
+        for case in &LIFETIME_CASES[1..] {
+            assert_eq!(e["after_sigkill"][case], json!(false), "{c} {case}: {e}");
+        }
+    }
+    for c in CANDIDATES {
+        let e = candidate(v, c);
+        let notes = e["notes"].as_array().cloned().unwrap_or_default();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.as_str().is_some_and(|n| n.contains(what))),
+            "{c}: {e}"
+        );
+    }
+}
+
+#[test]
+fn a_writer_that_stopped_on_a_failed_log_append_leaves_no_true_in_the_table() {
+    let mut r = lifetime_records(true);
+    // The writer saved its record, then an append to its writes log failed: it noted that and
+    // stopped, so it isn't alive at the handback's check, and every other writer is found.
+    let gone = "handback-fg-ok-group";
+    for m in r.measurements.iter_mut().filter(|m| m.case == "handback") {
+        m.alive.retain(|n| n != gone);
+        m.sandbox.as_mut().unwrap().writers.remove(gone);
+    }
+    r.unreadable.push(Unreadable {
+        what: "writer save".into(),
+        path: "/fx/ws/.lhr/save-failures/writer.handback-fg-ok-group.ab12.txt".into(),
+        error: "/fx/ws/.lhr/writes/handback-fg-ok-group.jsonl: Not a directory (os error 20)"
+            .into(),
+    });
+    let v = over_unreadable(&r, lifetime(&r, true, "macos"));
+    unclear_with(&v, "writer save");
+    no_true_in_the_table(&v, "writer save");
+}
+
+#[test]
+fn any_unreadable_input_of_the_lifetime_group_leaves_no_true_in_the_table() {
+    // A broken transcript line that isn't the last, read as the live run reads it.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("agent-a1.jsonl");
+    let good = r#"{"type": "user", "message": {"content": "hi"}}"#;
+    std::fs::write(&path, format!("{good}\n{{\"type\": \"assis\n{good}\n")).unwrap();
+    let mut r = lifetime_records(true);
+    let v = lifetime(&r, true, "macos");
+    assert_eq!(
+        candidate(&v, "sandbox_profile_macos")["finds_every_writer_at_handback"],
+        json!(true)
+    );
+    driver::read_transcript(&path, true, &mut r.unreadable);
+    assert_eq!(r.unreadable.len(), 1, "{:?}", r.unreadable);
+    let v = over_unreadable(&r, lifetime(&r, true, "macos"));
+    unclear_with(&v, "couldn't be read");
+    no_true_in_the_table(&v, "transcript line");
+}
