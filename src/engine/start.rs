@@ -284,7 +284,7 @@ fn free_branch(docs: &Path, git: &Git, top: &Path, requested: &str) -> Result<St
 }
 
 /// Each ref under `refs/replace/` and the object it names, as `run.json` records them at
-/// `start` (spec 1.8, C32), and as each step's violation check compares them with that record:
+/// `start` (spec 1.8, C32), a record no handback compares with from 0.4.0 (D21):
 /// `for-each-ref`'s listing and `git replace -l`'s together (S1-R92), so a symbolic one,
 /// recorded as `ref:<target>` (S1-R91), is seen even when its target does not exist. A ref Git
 /// lists but cannot read is an error.

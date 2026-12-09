@@ -2740,3 +2740,112 @@ mod crash_protocol {
         }
     }
 }
+
+// --------------------------------------------------------------------------
+// D21: the refs outside the run a dispatch's handback compares
+
+mod shared_refs {
+    use super::*;
+
+    /// A review step whose worker edits README.md, which voids it, and tags its card's tip,
+    /// a ref outside the run.
+    fn editing_and_tagging() -> Step {
+        Step {
+            verdict: Some("defects".into()),
+            ..common::engine::tampering(|_w, ws, _a| {
+                write(ws, &[("README.md", "changed by the reviewer\n")]);
+                run_git(ws, &["tag", "reviewed"]);
+            })
+        }
+    }
+
+    /// The `found` violations of checks.
+    fn found(w: &FakeSupervisor) -> Vec<Json> {
+        w.events("violation")
+            .into_iter()
+            .filter(|e| e["stage"] == "found")
+            .collect()
+    }
+
+    /// A review's handback whose snapshot of the refs outside the run, taken when the review
+    /// was issued, is gone stops `next`, naming the file: nothing then shows which of those refs
+    /// its worker moved. Nothing is recorded, and the tag is left as the reviewer left it.
+    #[test]
+    fn test_a_handback_without_its_refs_snapshot_stops_next() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(1, "review", [editing_and_tagging()]);
+        for _ in 0..2 {
+            let a = w.next();
+            w.act(&a); // implement, review
+        }
+        let snapshot = run_dir(&w)
+            .join("dispatches")
+            .join("c1-a1-review-1")
+            .join("refs.json");
+        assert!(snapshot.is_file(), "{}", snapshot.display());
+        fs::remove_file(&snapshot).unwrap();
+        let tagged = run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]);
+        assert_fails!(
+            w.cli(&os_args!["next", run_dir(&w)]),
+            snapshot.to_str().unwrap()
+        );
+        assert_empty!(w.events("violation"));
+        assert_empty!(w.events("verdict_recorded"));
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]),
+            tagged
+        );
+    }
+
+    /// A void that fails after its `found` is recorded (a ref under the violation ref's name,
+    /// made before anything is dispatched, blocks Git from making that ref) finishes on the
+    /// next `next` once the blocker is gone: the review's edit is kept and put back, and the
+    /// tag it made, a ref outside the run, is still as the reviewer left it at either point,
+    /// named in `shared_refs`.
+    #[test]
+    fn test_an_interrupted_void_puts_back_no_ref_outside_the_run() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let id = text(&w.meta()["run_id"]).to_string();
+        let blocker = format!("refs/leadhand/{id}/violations/1/blocker");
+        run_git(&w.repo, &["update-ref", &blocker, &w.base]);
+        w.script(1, "review", [editing_and_tagging(), Step::default()]);
+        for _ in 0..2 {
+            let a = w.next();
+            w.act(&a); // implement, review
+        }
+        let tagged = run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]);
+        let r = w.cli(&os_args!["next", run_dir(&w)]);
+        assert_eq!(r.code, 1, "{r}");
+        let v = one(found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        assert_json_eq!(
+            v["shared_refs"],
+            Json::object([(
+                "refs/tags/reviewed",
+                Json::object([("old", Json::Null), ("new", tagged.as_str().into())]),
+            )]),
+            "{v}"
+        );
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]),
+            tagged
+        );
+        run_git(&w.repo, &["update-ref", "-d", &blocker]);
+        w.run();
+        assert_json_eq!(
+            field(&w.events("violation"), "stage"),
+            jv(r#"["found", "restored"]"#)
+        );
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]),
+            tagged
+        );
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-2"]"#)
+        );
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+    }
+}

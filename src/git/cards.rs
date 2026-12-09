@@ -445,9 +445,25 @@ pub fn outside_refs(git: &Git, run_branch: &PyStr, run_id: &str) -> Result<PyMap
     Ok(ref_listing(&out, |name| !own(name)))
 }
 
+/// ref → value for every ref outside the run's own (D21), as `ref_snapshot` reads the run's: a
+/// ref's object, or a symbolic one's `ref:<target>`, never followed. A dangling symbolic ref
+/// under `refs/replace/` is listed too (`git replace -l`, S1-R92), and one there that Git can't
+/// read is an error, as `start` refuses it.
+pub fn shared_refs(git: &Git, run_branch: &PyStr, run_id: &str) -> Result<PyMap<String>> {
+    let own = run_own(run_branch, run_id)?;
+    let all = refs_with_symbolic(git, &[], &["refs/replace/"], |_| true)?;
+    let mut out = PyMap::default();
+    for (name, value) in all.0 {
+        if !own(name.to_os()?.as_bytes()) {
+            out.0.push((name, value));
+        }
+    }
+    Ok(out)
+}
+
 /// Whether a ref is one of the run's own, as `ref_snapshot`'s `for-each-ref` patterns match
 /// it: a name is the pattern or under it as a folder, and the card glob's `*` takes no `/`.
-fn run_own(run_branch: &PyStr, run_id: &str) -> Result<impl Fn(&[u8]) -> bool> {
+pub fn run_own(run_branch: &PyStr, run_id: &str) -> Result<impl Fn(&[u8]) -> bool> {
     let branch = branch_ref(run_branch)?.into_vec();
     let cards = [branch.as_slice(), CARD_INFIX.as_bytes()].concat();
     let own_store = format!("refs/leadhand/{run_id}/");

@@ -45,7 +45,7 @@ use super::protocol::{
     format_time, parse_time, tag, voided_notes,
 };
 use super::report_text::question;
-use super::violations::replace_ref_names;
+use super::violations::outside_ref_names;
 use crate::briefs::{CODEX_AGENT, agent_for, scratch_dir};
 use crate::briefs_write::dispatch_message;
 use crate::config::Route;
@@ -1423,12 +1423,12 @@ fn after_void(st: &RunState, obs: &Observations, c: &CardState, d: &Dispatch) ->
             .collect();
         paths.sort();
         paths.dedup();
-        // The replacement refs a worker added or changed are named with the refs it moved.
+        // The refs outside the run a worker moved are named with the run's own it moved.
         let mut refs: Vec<PyStr> = count
             .iter()
             .flat_map(|v| given(&v.refs).into_iter().flat_map(|r| r.0.iter()))
             .map(|(name, _)| name.clone())
-            .chain(count.iter().flat_map(|v| replace_ref_names(v)))
+            .chain(count.iter().flat_map(|v| outside_ref_names(v)))
             .collect();
         refs.sort();
         refs.dedup();

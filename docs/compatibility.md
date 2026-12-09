@@ -470,13 +470,11 @@ gives the exact files, errors and events.
 - **Replacement refs.** Leadhand's own Git calls ignore replacement refs (`refs/replace/`).
   Codex and its tool shells get `GIT_NO_REPLACE_OBJECTS=1` too, so a Codex worker's Git
   commands ignore them unless the worker unsets it. `start` records the replacement refs
-  present at that time in `run.json` (`replace_refs`). A replacement ref a worker adds, or
-  points at another object, is found when its dispatch hands back: it is removed or put back
-  to what `start` recorded, the object it named is kept on a ref of the run's, the violation
-  event lists it, and the attempt is void and counts toward the cap like any other violation.
-  A symbolic ref under `refs/replace/` is removed at the first handback even when `start`
-  recorded it, voiding that attempt. A replacement ref the operator makes by hand while a run
-  is under way is charged to the next handback the same way.
+  present at that time in `run.json` (`replace_refs`), a record only. From 0.4.0 a replacement
+  ref is a ref outside the run like any other (below): one a step adds, points elsewhere,
+  removes or makes symbolic is kept as found and named, never put back or removed. As
+  leadhand's own reads ignore it, one kept changes nothing leadhand reads. 0.3.0 removed or put
+  back such a ref, and removed a symbolic one at the first handback; that is retired.
 - **Symbolic refs.** Leadhand never creates, moves or deletes a ref through a symbolic ref. A
   symbolic ref where leadhand is about to write one (the refs `docs/cli-contract.md`'s
   section 7 lists, among them a check's own branch at its handback) stops the step with an
@@ -496,7 +494,19 @@ gives the exact files, errors and events.
   entry or anything under it) requires the security gate, and the report names the file.
 - **Refs outside the run.** `start` records every ref outside the run's own
   (`refs-at-start.json`). `status` and `report` list each one that moved, appeared or went
-  during the run. They name no writer and revert nothing.
+  during the run. They name no writer and revert nothing. From 0.4.0 each dispatch also
+  records them when it is issued (`dispatches/<dispatch id>/refs.json`), and its handback
+  compares them with that record. These refs (a replacement ref, the stash, a branch or tag
+  that isn't the run's, another run's) are shared by every worktree of the repository, so
+  any may be the operator's: leadhand never moves one back. In an unguarded run one that
+  changed during the attempt is kept exactly as found, named in the `violation` event
+  (`shared_refs`), and voids the attempt, which counts toward the cap like any other
+  violation, since the worker may have put part of its work there. So the operator's own
+  stash, branch or tag, or another run's step, made while a worker runs costs that attempt,
+  never the ref. In a guarded run a worker can't write them, so a change is only listed by
+  `status` and `report`, and voids nothing. What leadhand puts back is only what the run
+  owns: its branch, its card branches and `refs/leadhand/<run id>/`, each first kept on a ref
+  of the run's. A handback whose record is missing or unreadable stops `next`, naming it.
 - **The evidence reset.** Each reset of the evidence base worktree cleans it with
   `git clean -f -f -d -x`, so untracked files, ignored files and nested repositories in it are
   removed, not only tracked changes.
@@ -676,8 +686,9 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   `unpark`, `pause`, `cancel`) and so pass its own gates, and `start --repo` reaches any
   repository the operator owns.
 - External ref movements (C5): other processes may move refs outside the run during a run.
-  Leadhand reports the observed changes (`status` and `report`, from `refs-at-start.json`) and
-  reads the run's commits for its own work from its copy, by the IDs the run recorded, not
+  Leadhand reports the observed changes (`status` and `report`, from `refs-at-start.json`),
+  and in an unguarded run voids the attempt during which one moved, keeping the ref as found
+  (above), and reads the run's commits for its own work from its copy, by the IDs the run recorded, not
   through refs outside the run (the copy has a limit of its own, above).
 - A worker can change the instructions a later worker reads (C27): workers are meant to read
   the project's instructions. The change gets the security gate and is named in the report.

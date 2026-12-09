@@ -1480,12 +1480,27 @@ mod r5_replacement_refs {
         assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
     }
 
-    /// A reviewer adds `refs/replace/<base>`, naming another commit. After the step the ref is
-    /// gone; the `violation` names it with the commit it named (`<old> <new> <ref>`, the old
-    /// side zeros: it had none at `start`) and keeps that commit on a ref of the run's; the
-    /// review is void; and the replacement ref made before `start` is untouched.
+    /// A ref's move in a `violation`'s `shared_refs`: from `old` (`None`: no ref when the
+    /// dispatch was issued) to `new`.
+    fn ref_move(old: Option<&str>, new: &str) -> Json {
+        Json::object([
+            ("old", old.map_or(Json::Null, Json::from)),
+            ("new", new.into()),
+        ])
+    }
+
+    /// A `violation`'s `shared_refs` for one ref outside the run, moved from `old` to `new`.
+    fn shared_moved(name: &str, old: Option<&str>, new: &str) -> Json {
+        Json::object([(name, ref_move(old, new))])
+    }
+
+    /// D21: a reviewer adds `refs/replace/<base>`, naming another commit. After the step the
+    /// ref still names the reviewer's commit, as a shared ref leadhand never moves back; the
+    /// `violation` names it in `shared_refs` (no ref when the review was issued, the reviewer's
+    /// commit after) and keeps nothing for it; the review is void; and the replacement ref made
+    /// before `start` is untouched.
     #[test]
-    fn test_a_new_replacement_ref_is_removed_and_voids_the_attempt() {
+    fn test_a_new_replacement_ref_is_kept_named_and_voids_the_attempt() {
         let (mut w, at_start, _, _) = started_with_a_replacement();
         let tree = format!("{}^{{tree}}", w.base);
         let planted = loose(&w.repo, &tree, "the reviewer's replacement");
@@ -1495,27 +1510,24 @@ mod r5_replacement_refs {
             [replacing_review(&[&w.base, &planted]), Step::default()],
         );
         w.run();
-        assert_eq!(replacements(&w.repo), at_start);
         let name = format!("refs/replace/{}", w.base);
+        let mut kept = at_start.clone();
+        kept.push(format!("{name} {planted}"));
+        kept.sort();
+        assert_eq!(replacements(&w.repo), kept);
         let v = one(common::engine::found(&w));
         assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
-        let zeros = "0".repeat(planted.len());
-        assert_json_eq!(
-            v["replace_refs"],
-            Json::Arr(vec![format!("{zeros} {planted} {name}").as_str().into()]),
-            "{v}"
-        );
-        let keep = text(&v["preserved"][name.as_str()]);
-        assert_eq!(run_git(&w.repo, &["rev-parse", keep]), planted, "{v}");
+        assert_json_eq!(v["shared_refs"], shared_moved(&name, None, &planted), "{v}");
+        assert_json_eq!(v["preserved"], jv("{}"), "{v}");
         assert_first_review_voided(&w);
     }
 
-    /// A reviewer points the replacement ref made before `start` at another commit. After the
-    /// step it names what it named at `start` again; the `violation` records both commits
-    /// (`<old> <new> <ref>`) and keeps the reviewer's on a ref of the run's; the review is void.
+    /// D21: a reviewer points the replacement ref made before `start` at another commit. After
+    /// the step it still names the reviewer's commit; the `violation` names it in
+    /// `shared_refs` with both commits and keeps nothing for it; the review is void.
     #[test]
-    fn test_a_changed_replacement_ref_is_put_back_and_voids_the_attempt() {
-        let (mut w, at_start, unrelated, kept) = started_with_a_replacement();
+    fn test_a_changed_replacement_ref_is_kept_named_and_voids_the_attempt() {
+        let (mut w, _, unrelated, kept) = started_with_a_replacement();
         let tree = format!("{}^{{tree}}", w.base);
         let planted = loose(&w.repo, &tree, "the reviewer's replacement");
         w.script(
@@ -1527,17 +1539,16 @@ mod r5_replacement_refs {
             ],
         );
         w.run();
-        assert_eq!(replacements(&w.repo), at_start);
         let name = format!("refs/replace/{unrelated}");
+        assert_eq!(replacements(&w.repo), [format!("{name} {planted}")]);
         let v = one(common::engine::found(&w));
         assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
         assert_json_eq!(
-            v["replace_refs"],
-            Json::Arr(vec![format!("{kept} {planted} {name}").as_str().into()]),
+            v["shared_refs"],
+            shared_moved(&name, Some(&kept), &planted),
             "{v}"
         );
-        let keep = text(&v["preserved"][name.as_str()]);
-        assert_eq!(run_git(&w.repo, &["rev-parse", keep]), planted, "{v}");
+        assert_json_eq!(v["preserved"], jv("{}"), "{v}");
         assert_first_review_voided(&w);
     }
 
@@ -1560,31 +1571,39 @@ mod r5_replacement_refs {
         assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
     }
 
-    /// Pin: a review that adds a replacement ref each time counts toward `VIOLATION_CAP` as any
-    /// violation does. After the cap's two voided re-runs, the third violation parks the card,
-    /// and nothing is left under `refs/replace/`.
+    /// `n` commits of the base's tree, each a replacement a worker points `refs/replace/<base>`
+    /// at, `message` and its number telling them apart: kept as found, each attempt's move is a
+    /// new one (D21).
+    #[track_caller]
+    fn fresh_replacements(w: &FakeSupervisor, n: usize, message: &str) -> Vec<String> {
+        let tree = format!("{}^{{tree}}", w.base);
+        (1..=n)
+            .map(|i| loose(&w.repo, &tree, &format!("{message} {i}")))
+            .collect()
+    }
+
+    /// Pin: a review that points `refs/replace/<base>` at a fresh commit each time counts
+    /// toward `VIOLATION_CAP` as any violation does. After the cap's two voided re-runs, the
+    /// third violation parks the card, and the ref names what the third review left it naming.
     #[test]
     fn test_replacement_ref_violations_count_toward_the_cap() {
         let mut w = FakeSupervisor::new(&[card(1)]);
         w.start();
-        let tree = format!("{}^{{tree}}", w.base);
-        let planted = loose(&w.repo, &tree, "the reviewer's replacement");
-        let steps: Vec<Step> = (0..5)
-            .map(|_| replacing_review(&[&w.base, &planted]))
+        let planted = fresh_replacements(&w, 5, "the reviewer's replacement");
+        let steps: Vec<Step> = planted
+            .iter()
+            .map(|p| replacing_review(&["-f", &w.base, p]))
             .collect();
         w.script(1, "review", steps);
         w.run();
         let found = common::engine::found(&w);
         assert_eq!(found.len(), 3, "{found:?}");
-        let line = format!(
-            "{} {planted} refs/replace/{}",
-            "0".repeat(planted.len()),
-            w.base
-        );
-        for v in &found {
+        let name = format!("refs/replace/{}", w.base);
+        for (i, v) in found.iter().enumerate() {
+            let old = i.checked_sub(1).map(|j| planted[j].as_str());
             assert_json_eq!(
-                v["replace_refs"],
-                Json::Arr(vec![line.as_str().into()]),
+                v["shared_refs"],
+                shared_moved(&name, old, &planted[i]),
                 "{v}"
             );
         }
@@ -1601,7 +1620,7 @@ mod r5_replacement_refs {
         assert_eq!(parked["cap_kind"], "review", "{parked}");
         assert_eq!(parked["cap_dispatch"], "c1-a1-review-3", "{parked}");
         assert_empty!(w.events("accepted"));
-        assert_empty!(replacements(&w.repo));
+        assert_eq!(replacements(&w.repo), [format!("{name} {}", planted[2])]);
     }
 
     /// A step whose worker runs `git replace <args>` in the workspace, and reports as a plain
@@ -1621,9 +1640,11 @@ mod r5_replacement_refs {
     fn test_a_card_parked_for_replacement_refs_names_them() {
         let mut w = FakeSupervisor::new(&[card(1)]);
         w.start();
-        let tree = format!("{}^{{tree}}", w.base);
-        let planted = loose(&w.repo, &tree, "the reviewer's replacement");
-        let steps: Vec<Step> = (0..3).map(|_| planting(&[&w.base, &planted])).collect();
+        let planted = fresh_replacements(&w, 3, "the reviewer's replacement");
+        let steps: Vec<Step> = planted
+            .iter()
+            .map(|p| planting(&["-f", &w.base, p]))
+            .collect();
         w.script(1, "review", steps);
         w.run();
         let parked = one(w.events("parked"));
@@ -1640,9 +1661,11 @@ mod r5_replacement_refs {
     fn test_a_run_ended_at_the_cap_for_replacement_refs_names_them() {
         let mut w = gated(&[card(1)]);
         w.start();
-        let tree = format!("{}^{{tree}}", w.base);
-        let planted = loose(&w.repo, &tree, "the verifier's replacement");
-        let steps: Vec<Step> = (0..3).map(|_| planting(&[&w.base, &planted])).collect();
+        let planted = fresh_replacements(&w, 3, "the verifier's replacement");
+        let steps: Vec<Step> = planted
+            .iter()
+            .map(|p| planting(&["-f", &w.base, p]))
+            .collect();
         w.script(None, "verify", steps);
         let done = w.run().pop().expect("an action");
         assert_eq!(done["outcome"], "blocked", "{done}");
@@ -1724,12 +1747,12 @@ mod r5_replacement_refs {
         )])
     }
 
-    /// A reviewer makes `refs/replace/<base>` a symbolic ref to the operator's `topic`. After
-    /// the step the symbolic ref is gone and `topic` still names its commit: the ref was removed
-    /// as the symbolic ref it was, not through it. The `violation` names it by its target
-    /// (`<zeros> ref:<target> <ref>`) and keeps nothing for it, and the review is void.
+    /// D21: a reviewer makes `refs/replace/<base>` a symbolic ref to the operator's `topic`.
+    /// After the step it is still that symbolic ref, and `topic` still names its commit: nothing
+    /// followed it. The `violation` names it in `shared_refs` by its target (`ref:<target>`)
+    /// and keeps nothing for it, and the review is void.
     #[test]
-    fn test_a_symbolic_replacement_ref_is_removed_without_following_it() {
+    fn test_a_symbolic_replacement_ref_is_kept_as_found_and_voids_the_attempt() {
         let (mut w, tip) = started_with_a_topic();
         let name = format!("refs/replace/{}", w.base);
         w.script(
@@ -1742,24 +1765,21 @@ mod r5_replacement_refs {
         );
         w.run();
         assert_eq!(held(&w.repo, TOPIC), Some(tip));
-        assert_eq!(held(&w.repo, &name), None);
+        let target = format!("ref:{TOPIC}");
+        assert_eq!(held(&w.repo, &name), Some(target.clone()));
         let v = one(common::engine::found(&w));
         assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
-        let line = format!("{} ref:{TOPIC} {name}", "0".repeat(40));
-        assert_json_eq!(
-            v["replace_refs"],
-            Json::Arr(vec![line.as_str().into()]),
-            "{v}"
-        );
+        assert_json_eq!(v["shared_refs"], shared_moved(&name, None, &target), "{v}");
         assert_json_eq!(v["preserved"], jv("{}"), "{v}");
         assert_first_review_voided(&w);
     }
 
-    /// A reviewer makes `refs/replace/<base>` a symbolic ref to `refs/heads/not-yet`, which
-    /// does not exist, so `for-each-ref` leaves the ref out. After the step it is gone and
-    /// `not-yet` was never made; the `violation` names it by its target and the review is void.
+    /// D21: a reviewer makes `refs/replace/<base>` a symbolic ref to `refs/heads/not-yet`,
+    /// which does not exist, so `for-each-ref` leaves the ref out. After the step it is still
+    /// that symbolic ref and `not-yet` was never made; the `violation` names it in
+    /// `shared_refs` by its target and the review is void.
     #[test]
-    fn test_a_dangling_symbolic_replacement_ref_is_seen_and_removed() {
+    fn test_a_dangling_symbolic_replacement_ref_is_seen_kept_and_voids_the_attempt() {
         let (mut w, _) = started_with_a_topic();
         let name = format!("refs/replace/{}", w.base);
         w.script(
@@ -1771,17 +1791,143 @@ mod r5_replacement_refs {
             ],
         );
         w.run();
-        assert_eq!(held(&w.repo, &name), None);
+        let target = format!("ref:{NOT_YET}");
+        assert_eq!(held(&w.repo, &name), Some(target.clone()));
         assert_eq!(held(&w.repo, NOT_YET), None);
         let v = one(common::engine::found(&w));
         assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
-        let line = format!("{} ref:{NOT_YET} {name}", "0".repeat(40));
-        assert_json_eq!(
-            v["replace_refs"],
-            Json::Arr(vec![line.as_str().into()]),
-            "{v}"
-        );
+        assert_json_eq!(v["shared_refs"], shared_moved(&name, None, &target), "{v}");
         assert_first_review_voided(&w);
+    }
+
+    /// The refs outside the run a test watches, read without following a symbolic one: each
+    /// name with what it holds (`held`).
+    #[track_caller]
+    fn holding(repo: &Path, names: &[&str]) -> Vec<(String, Option<String>)> {
+        names
+            .iter()
+            .map(|n| (n.to_string(), held(repo, n)))
+            .collect()
+    }
+
+    /// D21: a reviewer stashes an edit (`refs/stash`), makes a branch that isn't the run's and
+    /// tags its card's tip, none of which was there when the review was issued. After the step
+    /// each is as the reviewer left it, the stash entry with its edit; the `violation` names
+    /// the three in `shared_refs` and keeps nothing for them; and the review is void.
+    #[test]
+    fn test_the_stash_a_branch_and_a_tag_are_kept_named_and_void_the_attempt() {
+        const STASH: &str = "refs/stash";
+        const SIDE: &str = "refs/heads/side";
+        const TAG: &str = "refs/tags/reviewed";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let stash = Step {
+            verdict: Some("defects".into()),
+            ..tampering(|_w, ws, _a| {
+                write(ws, &[("README.md", "stashed by the reviewer\n")]);
+                run_git(ws, &["stash", "push", "--quiet"]);
+                run_git(ws, &["branch", "side"]);
+                run_git(ws, &["tag", "reviewed"]);
+            })
+        };
+        w.script(1, "review", [stash]);
+        act_through(&mut w, "review");
+        let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
+        let left = holding(&w.repo, &[STASH, SIDE, TAG]);
+        w.run();
+        assert_eq!(holding(&w.repo, &[STASH, SIDE, TAG]), left);
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{STASH}:README.md")]),
+            "stashed by the reviewer"
+        );
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        let stashed = left[0].1.clone().expect("a stash");
+        let want = Json::object([
+            (SIDE, ref_move(None, &tip)),
+            (STASH, ref_move(None, &stashed)),
+            (TAG, ref_move(None, &tip)),
+        ]);
+        assert_json_eq!(v["shared_refs"], want, "{v}");
+        assert_json_eq!(v["preserved"], jv("{}"), "{v}");
+        assert_first_review_voided(&w);
+    }
+
+    /// D21, in a guarded run (`launched{guard: on}`), where a worker can't write the shared
+    /// store: a reviewer adds a replacement ref, changes the one made before `start`, makes a
+    /// third one symbolic, stashes an edit, makes a branch that isn't the run's and tags its
+    /// card's tip. The review counts, as nothing records a violation; each ref is as the
+    /// reviewer left it; and `status` and the report list each among the refs outside the run
+    /// that changed.
+    #[test]
+    fn test_in_a_guarded_run_moved_shared_refs_are_reported_and_void_nothing() {
+        let (mut w, _, unrelated, _) = started_with_a_replacement();
+        w.guarded();
+        let tree = format!("{}^{{tree}}", w.base);
+        let added = loose(&w.repo, &tree, "the reviewer's replacement");
+        let changed = loose(&w.repo, &tree, "the reviewer's other replacement");
+        let symbolic = loose(
+            &w.repo,
+            &tree,
+            "an object a symbolic replacement ref replaces",
+        );
+        let names = [
+            format!("refs/replace/{}", w.base),
+            format!("refs/replace/{unrelated}"),
+            format!("refs/replace/{symbolic}"),
+            "refs/stash".to_string(),
+            "refs/heads/side".to_string(),
+            "refs/tags/reviewed".to_string(),
+        ];
+        let commands: Vec<Vec<String>> = [
+            vec!["replace", &w.base, &added],
+            vec!["replace", "-f", &unrelated, &changed],
+            vec!["branch", "side"],
+            vec!["symbolic-ref", &names[2], "refs/heads/side"],
+            vec!["tag", "reviewed"],
+        ]
+        .iter()
+        .map(|c| c.iter().map(|a| a.to_string()).collect())
+        .collect();
+        w.script(
+            1,
+            "review",
+            [tampering(move |_w, ws, _a| {
+                write(ws, &[("README.md", "stashed by the reviewer\n")]);
+                run_git(ws, &["stash", "push", "--quiet"]);
+                for c in &commands {
+                    run_git(ws, &c.iter().map(String::as_str).collect::<Vec<_>>());
+                }
+            })],
+        );
+        act_through(&mut w, "review");
+        let watched: Vec<&str> = names.iter().map(String::as_str).collect();
+        let left = holding(&w.repo, &watched);
+        assert!(left.iter().all(|(_, v)| v.is_some()), "{left:?}");
+        w.run();
+        assert_eq!(holding(&w.repo, &watched), left);
+        assert_empty!(w.events("violation"));
+        assert_eq!(w.dispatch_ids(), ["c1-a1-implement-1", "c1-a1-review-1"]);
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-1"]"#)
+        );
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+        let rd = run_dir(&w);
+        let status = w.cli(&os_args!["status", rd]).ok().stdout_text();
+        w.cli(&os_args!["report", rd]).ok();
+        let report = read_text(&w.paths().report);
+        let heading = "These refs outside the run changed during the run; check whether you \
+                       intended them:";
+        for out in [&status, &report] {
+            let listed = out
+                .split_once(heading)
+                .unwrap_or_else(|| panic!("no list of refs outside the run:\n{out}"))
+                .1;
+            for name in &names {
+                assert!(listed.contains(&format!("  - {name}: ")), "{name}\n{out}");
+            }
+        }
     }
 
     /// A reviewer makes the run branch a symbolic ref to the operator's `topic`. Right after

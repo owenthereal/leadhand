@@ -31,6 +31,19 @@ pub struct RunPaths {
     pub refs_at_start: PathBuf,
 }
 
+impl RunPaths {
+    /// `dispatches/<dispatch id>/refs.json`: every ref outside the run's own, with what it held,
+    /// when the dispatch was issued (D21), which its handback compares with the refs then.
+    pub fn dispatch_refs(&self, dispatch_id: &str) -> PathBuf {
+        let rel = Path::new("dispatches").join(dispatch_id).join("refs.json");
+        if self.root == Path::new(".") {
+            rel
+        } else {
+            self.root.join(rel)
+        }
+    }
+}
+
 /// The files of the run directory `root`, spelled as `pathlib` spells them
 /// (`Path(root) / name`): `root` normalized as `PurePath` normalizes it, and a `.` root
 /// dropped, so `run_paths(".").report` is `report.md`, as the Python prints it.
@@ -146,6 +159,19 @@ mod tests {
         assert_eq!(
             run_paths(Path::new(".")).refs_at_start,
             Path::new("refs-at-start.json")
+        );
+    }
+
+    #[test]
+    fn a_dispatchs_refs_snapshot_is_in_its_folder_under_dispatches() {
+        let root = Path::new("/tmp/run with spaces");
+        assert_eq!(
+            run_paths(root).dispatch_refs("c1-a1-review-1"),
+            root.join("dispatches/c1-a1-review-1/refs.json")
+        );
+        assert_eq!(
+            run_paths(Path::new(".")).dispatch_refs("run-evidence-1"),
+            Path::new("dispatches/run-evidence-1/refs.json")
         );
     }
 

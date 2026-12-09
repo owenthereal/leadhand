@@ -688,6 +688,8 @@ pub(super) fn append_request(
     for name in [report_name.as_str(), REPLY_FILE] {
         remove_scratch_file(&run.ws, r.card.map(i64::from), r.dispatch_id, name)?;
     }
+    // What its handback compares the refs outside the run with (D21).
+    violations::snapshot_shared_refs(run, r.dispatch_id)?;
     let resume = r.resume.and_then(|id| st.log.dispatch(Some(id)));
     let (mut resume_worker, mut resume_session) = (None, None);
     if let Some(resume) = &resume {

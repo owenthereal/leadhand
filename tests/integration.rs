@@ -976,6 +976,78 @@ mod violations {
         assert_eq!(run_git(&w.repo, &["rev-parse", &format!("{RUN}^")]), w.base);
     }
 
+    /// D21: a reviewer commits on its card branch, moves the run branch to that commit, makes
+    /// a ref under this run's `refs/leadhand/<run id>/` and tags the commit. Only the run's own
+    /// refs are put back, each first kept on a ref of the run's: the card branch and the run
+    /// branch hold none of the reviewer's commit, the note is gone, and the commit is on the
+    /// violation's refs. The tag, a ref outside the run, still names the reviewer's commit,
+    /// and the violation names it in `shared_refs`. The review is void and runs again.
+    #[test]
+    fn test_only_the_runs_own_refs_are_put_back() {
+        let tamper = |world: &FakeSupervisor, ws: &Path, _a: &Json| {
+            let run_id = text(&world.meta()["run_id"]).to_string();
+            commit(
+                ws,
+                &[("src/sneaky.txt", "the reviewer's commit\n")],
+                "reviewer commit on the card branch",
+            );
+            run_git(ws, &["update-ref", &format!("refs/heads/{RUN}"), "HEAD"]);
+            run_git(
+                ws,
+                &[
+                    "update-ref",
+                    &format!("refs/leadhand/{run_id}/note"),
+                    "HEAD",
+                ],
+            );
+            run_git(ws, &["tag", "reviewed"]);
+        };
+        let mut w = world("review", tampering(tamper));
+        w.run();
+        let run_ref = format!("refs/heads/{RUN}");
+        let note = format!("refs/leadhand/{}/note", run_id(&w));
+        let v = one(found(&w));
+        let sneaky = text(&v["refs"][run_ref.as_str()]["new"]).to_string();
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{sneaky}:src/sneaky.txt")]),
+            "the reviewer's commit"
+        );
+        // The run's own: the workspace saved on the violation's ref, each moved ref's commit on
+        // a ref of its own, and each put back.
+        let card_ref = format!("refs/heads/{CARD1}");
+        assert!(truthy(&v["head_moved"]), "{v}");
+        assert_eq!(run_git(&w.repo, &["rev-parse", text(&v["ref"])]), sneaky);
+        let refs: BTreeSet<String> = v["refs"].keys().into_iter().collect();
+        let own = BTreeSet::from([card_ref.clone(), note.clone(), run_ref.clone()]);
+        assert_eq!(refs, own);
+        for name in &own {
+            let keep = text(&v["preserved"][name.as_str()]);
+            assert_eq!(run_git(&w.repo, &["rev-parse", keep]), sneaky, "{name}");
+        }
+        assert!(!git_ok(
+            &w.repo,
+            &["show-ref", "--verify", "--quiet", &note]
+        ));
+        check_rerun(&w, "review", "c1-a1-review-1", "c1-a1-review-2");
+        let accepted = assert_run_tip_is_accepted!(w, 1);
+        assert_ne!(accepted, sneaky);
+        assert!(!on_branch(&w, RUN, "src/sneaky.txt"));
+        assert!(!on_branch(&w, CARD1, "src/sneaky.txt"));
+        // Outside the run: kept as found, and named.
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]),
+            sneaky
+        );
+        assert_json_eq!(
+            v["shared_refs"],
+            Json::object([(
+                "refs/tags/reviewed",
+                Json::object([("old", Json::Null), ("new", sneaky.as_str().into())]),
+            )]),
+            "{v}"
+        );
+    }
+
     #[test]
     fn test_violation_interrupted_before_restore_still_voids_on_restart() {
         // The Python test made engine.preserve_and_restore raise. Here a ref under the

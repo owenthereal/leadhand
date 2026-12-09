@@ -539,11 +539,12 @@ event!(
         untracked: Opt<Vec<PyStr>>,
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         hidden: Opt<Vec<PyStr>>,
-        /// Each replacement ref the worker added or changed, as Git's line for a ref update,
-        /// `<old> <new> <ref>`: the object `start` recorded for the ref (zeros when it recorded
-        /// none, or a symbolic ref) and what the ref held after the step, its object or, for a
-        /// symbolic ref, `ref:<target>` (S1-R91; then 40 zeros for `<old>` when no side is an
-        /// object ID). Left out when there is none.
+        /// 0.3.0's: each replacement ref the worker added or changed, as Git's line for a ref
+        /// update, `<old> <new> <ref>`: the object `start` recorded for the ref (zeros when it
+        /// recorded none, or a symbolic ref) and what the ref held after the step, its object
+        /// or, for a symbolic ref, `ref:<target>` (S1-R91; then 40 zeros for `<old>` when no
+        /// side is an object ID). Left out when there is none. From 0.4.0 these are among
+        /// `shared_refs` instead, and none is written.
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         replace_refs: Opt<Vec<PyStr>>,
         /// H4 (spec 1.8): each path, from the tree's top, whose bytes or mode differed from a
@@ -552,6 +553,13 @@ event!(
         /// none.
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         copy_differs: Opt<Vec<PyStr>>,
+        /// D21, in an unguarded run: each ref outside the run's own (a replacement ref, the
+        /// stash, a branch or tag that isn't the run's, any other) that moved during the
+        /// attempt, with what it held when the dispatch was issued and after it (`None`: no
+        /// ref; a symbolic one as `ref:<target>`). Kept as found: nothing is put back. Left out
+        /// when there is none.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        shared_refs: Opt<PyMap<RefMove>>,
     }
 );
 
