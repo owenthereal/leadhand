@@ -2786,9 +2786,22 @@ mod shared_refs {
         assert!(snapshot.is_file(), "{}", snapshot.display());
         fs::remove_file(&snapshot).unwrap();
         let tagged = run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]);
-        assert_fails!(
-            w.cli(&os_args!["next", run_dir(&w)]),
-            snapshot.to_str().unwrap()
+        let r = w.cli(&os_args!["next", run_dir(&w)]);
+        assert_fails!(r.clone(), snapshot.to_str().unwrap());
+        // The way on, alone on the last line: a new run of the deck.
+        let stderr = lines(&r.stderr_text());
+        let argv = common::shlex_split(stderr.last().unwrap()).expect("a shell line");
+        let meta = w.meta();
+        assert_eq!(
+            argv[1..],
+            [
+                "start",
+                text(&meta["deck_source"]),
+                "--repo",
+                text(&meta["repo"]),
+                "--new"
+            ],
+            "{r}"
         );
         assert_empty!(w.events("violation"));
         assert_empty!(w.events("verdict_recorded"));
@@ -2796,6 +2809,51 @@ mod shared_refs {
             run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]),
             tagged
         );
+    }
+
+    /// A run a leadhand before 0.4.0 started (its events have no `requires_leadhand_0_4`), resumed
+    /// while a review 0.3.0 issued is in flight: that review has no snapshot of the refs outside
+    /// the run (its `refs.json` is gone here), so they can't be compared. Its attempt is voided,
+    /// the `violation`'s `why` naming the missing snapshot, with nothing outside the run named
+    /// or put back; the review issued in its place has its snapshot, counts, and card 1 is
+    /// accepted.
+    #[test]
+    fn test_an_unmarked_runs_handback_without_its_refs_snapshot_is_voided() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let rd = w.start();
+        let events = rd.join("events.jsonl");
+        let unmarked: String = read_text(&events)
+            .lines()
+            .filter(|l| !l.contains(r#""kind": "requires_leadhand_0_4""#))
+            .filter(|l| !l.contains(r#""kind":"requires_leadhand_0_4""#))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_ne!(unmarked, read_text(&events), "no mark to drop");
+        write_text(&events, unmarked);
+        w.script(1, "review", [Step::default(), Step::default()]);
+        for _ in 0..2 {
+            let a = w.next();
+            w.act(&a); // implement, review
+        }
+        let snapshot = |id: &str| rd.join("dispatches").join(id).join("refs.json");
+        fs::remove_file(snapshot("c1-a1-review-1")).unwrap();
+        w.run();
+        let violations = w.events("violation");
+        assert_json_eq!(field(&violations, "stage"), jv(r#"["found", "restored"]"#));
+        let v = one(found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        assert_eq!(
+            v["why"],
+            "issued by a leadhand before 0.4.0: refs outside the run could not be compared",
+            "{v}"
+        );
+        assert!(v.get("shared_refs").is_none(), "{v}");
+        assert!(snapshot("c1-a1-review-2").is_file());
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-2"]"#)
+        );
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
     }
 
     /// A void that fails after its `found` is recorded (a ref under the violation ref's name,

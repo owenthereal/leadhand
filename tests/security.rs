@@ -1800,6 +1800,43 @@ mod r5_replacement_refs {
         assert_first_review_voided(&w);
     }
 
+    /// D21: a reviewer deletes a tag and a replacement ref, both made before `start`. After the
+    /// step each is still gone, as the reviewer left it; the `violation` names both in
+    /// `shared_refs` with what each held and `new: null`; and the review is void.
+    #[test]
+    fn test_a_shared_ref_deleted_during_an_attempt_stays_deleted_and_voids_it() {
+        const TAG: &str = "refs/tags/operator";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tree = format!("{}^{{tree}}", w.base);
+        let unrelated = loose(&w.repo, &tree, "an object outside the run's history");
+        let kept = loose(&w.repo, &tree, "the operator's replacement");
+        run_git(&w.repo, &["replace", &unrelated, &kept]);
+        run_git(&w.repo, &["tag", "operator", &w.base]);
+        w.start();
+        let name = format!("refs/replace/{unrelated}");
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[&["tag", "-d", "operator"], &["replace", "-d", &unrelated]]),
+                Step::default(),
+            ],
+        );
+        w.run();
+        assert_eq!(held(&w.repo, TAG), None);
+        assert_eq!(held(&w.repo, &name), None);
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        let gone = |old: &str| Json::object([("old", old.into()), ("new", Json::Null)]);
+        assert_json_eq!(
+            v["shared_refs"],
+            Json::object([(name.as_str(), gone(&kept)), (TAG, gone(&w.base))]),
+            "{v}"
+        );
+        assert_json_eq!(v["preserved"], jv("{}"), "{v}");
+        assert_first_review_voided(&w);
+    }
+
     /// The refs outside the run a test watches, read without following a symbolic one: each
     /// name with what it holds (`held`).
     #[track_caller]

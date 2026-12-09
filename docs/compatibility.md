@@ -486,8 +486,11 @@ gives the exact files, errors and events.
 - **A ref leadhand can't read.** A ref Git lists under `refs/replace/` or among the run's own
   refs but can't read, or a symbolic one whose target isn't a valid ref name, stops `start`
   (for one under `refs/replace/`) and `next` at each later handback (and, for the run's own
-  refs, before a check is dispatched), with an error naming it (or the folder it is in). The
-  operator removes or repairs it.
+  refs, before a check is dispatched), with an error naming it (or the folder it is in). From
+  0.4.0 a dispatch records every ref outside the run when it is issued and compares them at
+  its handback, so a symbolic ref anywhere in the repository whose target isn't a valid ref
+  name stops `next` too, both when a dispatch is issued and at its handback. The operator
+  removes or repairs it.
 - **Instruction files.** A run that changes a file agents or tools take instructions from
   (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, `.leadhand.toml`,
   `.gitattributes`, `.lfsconfig` or `.gitmodules` in any folder, or a `.claude` or `.codex`
@@ -688,8 +691,12 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
 - External ref movements (C5): other processes may move refs outside the run during a run.
   Leadhand reports the observed changes (`status` and `report`, from `refs-at-start.json`),
   and in an unguarded run voids the attempt during which one moved, keeping the ref as found
-  (above), and reads the run's commits for its own work from its copy, by the IDs the run recorded, not
-  through refs outside the run (the copy has a limit of its own, above).
+  (above), and reads the run's commits for its own work from its copy, by the IDs the run
+  recorded, not through refs outside the run (the copy has a limit of its own, above).
+- Dangling symbolic refs outside `refs/replace/`: a dispatch's record of the refs outside the
+  run leaves out a symbolic ref outside `refs/replace/` whose target doesn't exist (a dangling
+  symbolic branch, say), as `for-each-ref` skips it, so one a worker makes or removes voids
+  nothing. It names no object, so it holds none of the worker's work.
 - A worker can change the instructions a later worker reads (C27): workers are meant to read
   the project's instructions. The change gets the security gate and is named in the report.
 - Symbolic refs and Git's own commands: Git's checkout, reset, rebase and merge have no way

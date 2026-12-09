@@ -62,14 +62,20 @@ use crate::git::cards::{
 use crate::git::preserve::{
     checkout_top, detect_violation, lexists, preserve_and_restore, violation_paths,
 };
-use crate::git::workspace::head;
+use crate::git::workspace::{head, start_new_command};
 use crate::git::{Copy, GIT_TIMEOUT, Git, Tree, split_nul, untracked_files};
-use crate::launch::history::{GuardMode, run_mode};
+use crate::launch::history::{GuardMode, marked, run_mode};
 use crate::pytext::path_text;
 use crate::state::events::{self, RefMove, given};
 use crate::state::{Event, append_event};
 use crate::store::write_json_atomic;
 use crate::wire::{PyMap, PyStr};
+
+/// `why` of a check violation whose dispatch a leadhand before 0.4.0 issued, in a run one
+/// started: it has no snapshot of the refs outside the run, so they can't be compared, and the
+/// attempt is voided as unaccounted (D21).
+const NO_SNAPSHOT: &str =
+    "issued by a leadhand before 0.4.0: refs outside the run could not be compared";
 
 /// `by` of a violation no dispatch is charged with: a tree that differed from its commit's
 /// checkout where no dispatch was handing it back (H4, `copy_check`). It voids nothing.
@@ -166,7 +172,14 @@ pub(super) fn find_violation(
             ));
         }
     }
-    let mut shared = shared_ref_moves(run, d)?;
+    // A run a leadhand before 0.4.0 started may have a dispatch that leadhand issued, with no
+    // snapshot: nothing can be compared, so its attempt is void.
+    let unsnapshotted = !marked(&log.events) && !lexists(&run.paths.dispatch_refs(d.id()));
+    let mut shared = if unsnapshotted {
+        PyMap::default()
+    } else {
+        shared_ref_moves(run, d)?
+    };
     if run_mode(&log.events) == GuardMode::On {
         shared = PyMap::default();
     }
@@ -183,7 +196,8 @@ pub(super) fn find_violation(
         }
         _ => Vec::new(),
     };
-    if v.is_none() && moved.is_empty() && shared.is_empty() && differs.is_empty() {
+    if v.is_none() && moved.is_empty() && shared.is_empty() && differs.is_empty() && !unsnapshotted
+    {
         return Ok(None);
     }
     let n = 1 + log
@@ -230,6 +244,7 @@ pub(super) fn find_violation(
         hidden: (!hidden.is_empty()).then_some(Some(hidden)),
         copy_differs: (!differs.is_empty()).then_some(Some(differs)),
         shared_refs: (!shared.is_empty()).then_some(Some(shared)),
+        why: unsnapshotted.then(|| Some(PyStr::from(NO_SNAPSHOT))),
         ..events::Violation::default()
     }))
 }
@@ -261,17 +276,23 @@ pub(super) fn snapshot_shared_refs(run: &Run, dispatch_id: &str) -> Result<()> {
 /// Each ref outside the run's own that differs from dispatch `d`'s snapshot (D21), in byte
 /// order of its name, with what it held then and what it holds now (`None`: no ref). A symbolic
 /// one is compared by its target, as recorded, and never followed. A snapshot that is missing
-/// or unreadable is an error naming it: nothing then shows which of those refs the worker
-/// moved.
+/// or unreadable is an error naming it, with the command that starts a new run of the deck:
+/// nothing then shows which of those refs the worker moved.
 fn shared_ref_moves(run: &Run, d: &Dispatch) -> Result<PyMap<RefMove>> {
     let path = run.paths.dispatch_refs(d.id());
-    let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
-    let then: SharedRefs = serde_json::from_slice(&bytes).map_err(|e| {
+    let unusable = |why: String| {
+        let fix = start_new_command(&run.meta, &crate::testing::self_path());
         Error::msg(format!(
-            "{}: not a snapshot of the refs outside the run: {e}",
-            path.display()
+            "{}: the snapshot of the refs outside the run taken when {} was issued {why}, so \
+             nothing shows which of them its worker moved; start a new run of the deck with:",
+            path.display(),
+            d.id()
         ))
-    })?;
+        .with_fix(fix.to_string_lossy().into_owned())
+    };
+    let bytes = std::fs::read(&path).map_err(|e| unusable(format!("can't be read ({e})")))?;
+    let then: SharedRefs =
+        serde_json::from_slice(&bytes).map_err(|e| unusable(format!("is not one ({e})")))?;
     let now = shared_refs(&main_git(run)?, &run.branch, run_id(run)?)?;
     let names: BTreeSet<&PyStr> = then.refs.0.iter().chain(&now.0).map(|(n, _)| n).collect();
     let mut moves = PyMap::default();
