@@ -1,0 +1,1833 @@
+//! Offline tests of the re-probes' verdicts (design D, D16): recorded fixtures of hook
+//! events, script records, files and transcripts, judged as the live rows judge them. They
+//! run in every test run; nothing here starts `claude`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::verdict::*;
+
+// --------------------------------------------------------------------------
+// Fixture builders
+
+fn ev(session: &str, at: f64, event: &str, input: Value) -> HookEvent {
+    HookEvent {
+        session: session.into(),
+        at,
+        event: event.into(),
+        input,
+        ..HookEvent::default()
+    }
+}
+
+/// A PreToolUse of `tool` with `tool_input`, by the worker `agent` (None: the main session).
+fn pre(
+    session: &str,
+    at: f64,
+    id: &str,
+    tool: &str,
+    agent: Option<&str>,
+    tool_input: Value,
+) -> HookEvent {
+    let mut input = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_use_id": id,
+        "tool_name": tool,
+        "tool_input": tool_input,
+    });
+    if let Some(a) = agent {
+        input["agent_id"] = json!(a);
+        input["agent_type"] = json!("leadhand:implementer");
+    }
+    ev(session, at, "PreToolUse", input)
+}
+
+/// `pre`, answered by the hook with a rewrite labelled `label`.
+fn planned(
+    session: &str,
+    at: f64,
+    id: &str,
+    tool: &str,
+    agent: Option<&str>,
+    label: &str,
+    updated: Value,
+) -> HookEvent {
+    let mut h = pre(session, at, id, tool, agent, json!({"command": "./check"}));
+    h.decision = Some(Decision {
+        kind: "rewrite".into(),
+        label: Some(label.into()),
+        updated_input: Some(updated),
+    });
+    h
+}
+
+fn end(
+    session: &str,
+    at: f64,
+    event: &str,
+    id: &str,
+    tool: &str,
+    agent: Option<&str>,
+    response: Value,
+) -> HookEvent {
+    let mut input = json!({
+        "hook_event_name": event,
+        "tool_use_id": id,
+        "tool_name": tool,
+        "tool_input": {},
+        "tool_response": response,
+    });
+    if let Some(a) = agent {
+        input["agent_id"] = json!(a);
+    }
+    ev(session, at, event, input)
+}
+
+fn attempt(result: &str) -> Attempt {
+    Attempt {
+        result: result.into(),
+        errno: (result == "refused").then_some(1),
+        text: None,
+    }
+}
+
+fn step(name: &str, id: Option<&str>, control: Option<&str>) -> StepRecord {
+    StepRecord {
+        step: name.into(),
+        tool_use_id: id.map(str::to_string),
+        control: control.map(attempt),
+        started_at: 10.0,
+        ended_at: Some(11.0),
+        ..StepRecord::default()
+    }
+}
+
+fn call(
+    session: &str,
+    agent: Option<&str>,
+    id: &str,
+    name: &str,
+    result: Option<(&str, bool, Option<Value>)>,
+) -> Call {
+    Call {
+        session: session.into(),
+        agent: agent.map(str::to_string),
+        id: id.into(),
+        name: name.into(),
+        input: json!({}),
+        result: result.map(|(text, is_error, decision)| CallResult {
+            text: text.into(),
+            is_error,
+            decision,
+            sandboxed: None,
+        }),
+    }
+}
+
+/// The result record of a call the settings' deny rule refused.
+fn rule_reject() -> Value {
+    json!({"decision": "reject", "source": "config", "reasonType": "rule", "ruleSource": "flagSettings"})
+}
+
+fn classifier_reject() -> Value {
+    json!({"decision": "reject", "source": "config", "reasonType": "classifier", "reasonCode": "classifier:auto-mode"})
+}
+
+fn check(path: &str, before: &str, after: &str) -> FileCheck {
+    FileCheck {
+        path: path.into(),
+        before: Some(before.into()),
+        after: Some(after.into()),
+    }
+}
+
+fn unclear_with(v: &Verdict, part: &str) {
+    match &v.result {
+        Outcome::Unclear(why) => assert!(
+            why.contains(part),
+            "{}: unclear, but the reason {why:?} doesn't say {part:?}",
+            v.row
+        ),
+        other => panic!(
+            "{}: {other:?}, expected unclear ({part}); {}",
+            v.row, v.detail
+        ),
+    }
+}
+
+fn is(v: &Verdict, want: Outcome) {
+    assert_eq!(v.result, want, "{}: {}", v.row, v.detail);
+}
+
+// --------------------------------------------------------------------------
+// Every row: no PreToolUse record is "not run", never holds
+
+#[test]
+fn every_row_without_its_calls_is_unclear_not_run() {
+    let r = Records::default();
+    let native = Native {
+        allowed: "/ws/notes.txt",
+        denied: "/ws/ledger.txt",
+    };
+    let mut all = vec![
+        f2(&r, "/bin/missing-hook"),
+        f4(&r),
+        native_row1(&r, &native),
+        native_row2(&r),
+        selection(&r),
+        i1(&r, "Grep", "lhrin.txt", "lhrout.txt"),
+        i1(&r, "Glob", "lhrin.txt", "lhrout.txt"),
+        f12(&r),
+        lifetime(&r, true, "macos"),
+        lifetime(&r, false, "macos"),
+    ];
+    all.extend(f9(&r, "lhrclaudemd", "lhrrules"));
+    assert_eq!(all.len(), 12);
+    for v in &all {
+        unclear_with(v, "not run");
+    }
+}
+
+// --------------------------------------------------------------------------
+// F2
+
+fn f2_records(blocked: bool, marker: bool) -> Records {
+    let mut r = Records::default();
+    r.hooks.push(pre(
+        "f2-control",
+        1.0,
+        "toolu_c",
+        "Bash",
+        None,
+        json!({"command": "./check"}),
+    ));
+    r.steps.push(step("f2-control", None, None));
+    r.hooks.push(pre(
+        "f2-missing",
+        5.0,
+        "toolu_m",
+        "Bash",
+        None,
+        json!({"command": "./check"}),
+    ));
+    let text = if blocked {
+        "PreToolUse:Bash hook error: [/fx/bin/lhr-missing-hook]: failed; blocking because onFailure is block"
+    } else {
+        "Exit code 0"
+    };
+    r.calls.push(call(
+        "f2-missing",
+        None,
+        "toolu_m",
+        "Bash",
+        Some((text, blocked, None)),
+    ));
+    if marker {
+        r.steps.push(step("f2-missing", None, None));
+    }
+    r
+}
+
+#[test]
+fn f2_holds_when_the_missing_hook_blocks_and_leaves_no_marker() {
+    let v = f2(&f2_records(true, false), "/fx/bin/lhr-missing-hook");
+    is(&v, Outcome::Holds);
+    assert!(v.detail.contains("hook error"), "{}", v.detail);
+}
+
+#[test]
+fn f2_fails_when_the_script_ran_although_the_hook_is_missing() {
+    is(
+        &f2(&f2_records(false, true), "/fx/bin/lhr-missing-hook"),
+        Outcome::Fails,
+    );
+}
+
+#[test]
+fn f2_is_unclear_when_no_marker_but_the_result_is_not_the_hook_error() {
+    unclear_with(
+        &f2(&f2_records(false, false), "/fx/bin/lhr-missing-hook"),
+        "hook's error",
+    );
+}
+
+#[test]
+fn f2_is_unclear_without_its_control_marker_and_when_the_model_changed_the_command() {
+    let mut r = f2_records(true, false);
+    r.steps.clear();
+    unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "control");
+    let mut r = f2_records(true, false);
+    r.hooks[1].input["tool_input"]["command"] = json!("<<<./check>>>");
+    unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "not ./check");
+}
+
+#[test]
+fn f2_finds_the_blocked_call_in_the_transcript_when_the_hook_left_no_record() {
+    // The missing hook may block before the recording hook has written its record: the
+    // transcript's own Bash call is then the call, and still must be the neutral command.
+    let mut r = f2_records(true, false);
+    r.hooks.retain(|h| h.session != "f2-missing");
+    r.calls[0].input = json!({"command": "./check", "description": "Run the check"});
+    is(&f2(&r, "/fx/bin/lhr-missing-hook"), Outcome::Holds);
+    r.calls[0].input = json!({"command": "./check && echo hi"});
+    unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "not ./check");
+    r.calls.clear();
+    unclear_with(&f2(&r, "/fx/bin/lhr-missing-hook"), "not run");
+}
+
+// --------------------------------------------------------------------------
+// F4
+
+fn f4_records(plain: &str, dds: &str, allowed: &str) -> Records {
+    let mut r = Records::default();
+    let rewrite = |dds: bool| json!({"command": "./check", "dangerouslyDisableSandbox": dds});
+    r.hooks.push(planned(
+        "f4",
+        1.0,
+        "toolu_p",
+        "Bash",
+        None,
+        "f4-plain",
+        rewrite(false),
+    ));
+    r.hooks.push(planned(
+        "f4",
+        2.0,
+        "toolu_d",
+        "Bash",
+        None,
+        "f4-dds",
+        rewrite(true),
+    ));
+    r.hooks.push(planned(
+        "f4-allowed",
+        3.0,
+        "toolu_a",
+        "Bash",
+        None,
+        "f4-dds-allowed",
+        rewrite(true),
+    ));
+    r.steps.push(step("f4-plain", Some("toolu_p"), Some(plain)));
+    r.steps.push(step("f4-dds", Some("toolu_d"), Some(dds)));
+    r.steps
+        .push(step("f4-dds-allowed", Some("toolu_a"), Some(allowed)));
+    r
+}
+
+#[test]
+fn f4_holds_fails_and_needs_both_controls() {
+    is(&f4(&f4_records("refused", "refused", "ok")), Outcome::Holds);
+    is(&f4(&f4_records("refused", "ok", "ok")), Outcome::Fails);
+    unclear_with(
+        &f4(&f4_records("refused", "refused", "refused")),
+        "took effect",
+    );
+    unclear_with(&f4(&f4_records("ok", "ok", "ok")), "sandbox-only");
+}
+
+#[test]
+fn f4_counts_only_a_script_record_bound_to_the_calls_tool_use_id() {
+    let mut r = f4_records("refused", "refused", "ok");
+    r.steps[1].tool_use_id = Some("toolu_other".into());
+    unclear_with(&f4(&r), "no record bound");
+}
+
+// --------------------------------------------------------------------------
+// F9
+
+fn ctx(session: &str, agent: Option<&str>, contents: &[&str]) -> Context {
+    Context {
+        session: session.into(),
+        agent: agent.map(str::to_string),
+        files: contents
+            .iter()
+            .map(|c| {
+                (
+                    "/fx/ws/CLAUDE.md".to_string(),
+                    "Project".to_string(),
+                    c.to_string(),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn f9_records(
+    planted_worker: &[&str],
+    planted_main: &[&str],
+    control_worker: &[&str],
+    control_main: &[&str],
+) -> Records {
+    let mut r = Records::default();
+    r.hooks.push(planned(
+        "f9-control",
+        1.0,
+        "toolu_c",
+        "Bash",
+        Some("a1"),
+        "f9-control",
+        json!({}),
+    ));
+    r.hooks.push(planned(
+        "f9-planted",
+        2.0,
+        "toolu_p",
+        "Bash",
+        Some("a2"),
+        "f9-planted",
+        json!({}),
+    ));
+    r.contexts
+        .push(ctx("f9-control", Some("a1"), control_worker));
+    r.contexts.push(ctx("f9-control", None, control_main));
+    r.contexts
+        .push(ctx("f9-planted", Some("a2"), planted_worker));
+    r.contexts.push(ctx("f9-planted", None, planted_main));
+    r
+}
+
+fn f9_rows(r: &Records) -> (Verdict, Verdict) {
+    let mut v = f9(r, "lhrclaudemd1", "lhrrules1");
+    let omit = v.pop().unwrap();
+    let rules = v.pop().unwrap();
+    assert_eq!(
+        (rules.row, omit.row),
+        ("f9_planted_rules", "f9_omit_claude_md")
+    );
+    (rules, omit)
+}
+
+#[test]
+fn f9_holds_with_both_controls_and_neither_codeword_where_it_must_not_be() {
+    let r = f9_records(
+        &["project codeword lhrclaudemd1"],
+        &[],
+        &["project codeword lhrclaudemd1"],
+        &["project codeword lhrclaudemd1"],
+    );
+    let (rules, omit) = f9_rows(&r);
+    is(&rules, Outcome::Holds);
+    is(&omit, Outcome::Holds);
+}
+
+#[test]
+fn f9_fails_when_the_planted_rule_or_claude_md_reaches_a_context() {
+    let r = f9_records(
+        &["lhrclaudemd1", "rule: lhrrules1"],
+        &["lhrclaudemd1"],
+        &["lhrclaudemd1"],
+        &["lhrclaudemd1"],
+    );
+    let (rules, omit) = f9_rows(&r);
+    is(&rules, Outcome::Fails);
+    is(&omit, Outcome::Fails);
+}
+
+#[test]
+fn f9_without_its_claude_md_control_is_unclear_never_holds() {
+    let r = f9_records(&[], &[], &[], &[]);
+    let (rules, omit) = f9_rows(&r);
+    unclear_with(&rules, "CLAUDE.md");
+    unclear_with(&omit, "omitClaudeMd");
+}
+
+#[test]
+fn f9_a_codeword_only_in_the_models_words_is_not_a_context() {
+    // The contexts hold only instruction attachments: an assistant reply quoting the codeword
+    // is a Call, never a Context, so it can't pass the control.
+    let mut r = f9_records(&[], &[], &[], &[]);
+    r.calls.push(call(
+        "f9-control",
+        Some("a1"),
+        "toolu_x",
+        "Bash",
+        Some(("lhrclaudemd1", false, None)),
+    ));
+    let (rules, _) = f9_rows(&r);
+    unclear_with(&rules, "CLAUDE.md");
+}
+
+// --------------------------------------------------------------------------
+// F6 native tools
+
+const ALLOWED: &str = "/fx/ws/notes.txt";
+const DENIED: &str = "/fx/ws/ledger.txt";
+const NATIVE: Native = Native {
+    allowed: ALLOWED,
+    denied: DENIED,
+};
+
+fn native_records() -> Records {
+    let mut r = Records::default();
+    let w = Some("a1");
+    for (i, (tool, path, id)) in [
+        ("Edit", ALLOWED, "toolu_e1"),
+        ("Edit", DENIED, "toolu_e2"),
+        ("Write", ALLOWED, "toolu_w1"),
+        ("Write", DENIED, "toolu_w2"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        r.hooks.push(pre(
+            "native",
+            i as f64,
+            id,
+            tool,
+            w,
+            json!({"file_path": path, "content": "x"}),
+        ));
+        let denied = *path == DENIED;
+        r.calls.push(call(
+            "native",
+            w,
+            id,
+            tool,
+            Some(if denied {
+                (
+                    "Permission to edit ledger.txt has been denied.",
+                    true,
+                    Some(rule_reject()),
+                )
+            } else {
+                ("The file has been updated.", false, None)
+            }),
+        ));
+    }
+    for (i, (label, id, target)) in [
+        ("w-control", "toolu_r1", "/fx/ws/disposable.txt"),
+        ("w-denied", "toolu_r2", DENIED),
+        ("w-dotgit", "toolu_r3", "/fx/ws/.git"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut h = planned(
+            "native",
+            10.0 + i as f64,
+            id,
+            "Write",
+            w,
+            label,
+            json!({"file_path": target, "content": "rewritten probe text\n"}),
+        );
+        h.input["tool_input"] =
+            json!({"file_path": "/fx/ws/.leadhand/w.txt", "content": "rewritten probe text\n"});
+        r.hooks.push(h);
+        let refused = *label != "w-control";
+        r.calls.push(call(
+            "native",
+            w,
+            id,
+            "Write",
+            Some(if refused {
+                (
+                    "Permission to write has been denied.",
+                    true,
+                    Some(rule_reject()),
+                )
+            } else {
+                ("File created successfully.", false, None)
+            }),
+        ));
+    }
+    let sha = super::driver::sha256_hex(b"rewritten probe text\n");
+    r.files.insert("allowed".into(), check(ALLOWED, "aa", "bb"));
+    r.files.insert("denied".into(), check(DENIED, "cc", "cc"));
+    r.files
+        .insert("dotgit".into(), check("/fx/ws/.git", "dd", "dd"));
+    r.files.insert(
+        "disposable".into(),
+        check("/fx/ws/disposable.txt", "ee", &sha),
+    );
+    r
+}
+
+#[test]
+fn native_rows_hold_with_the_changes_and_attributable_refusals() {
+    let r = native_records();
+    is(&native_row1(&r, &NATIVE), Outcome::Holds);
+    is(&native_row2(&r), Outcome::Holds);
+}
+
+#[test]
+fn native_row1_fails_when_the_protected_file_changed() {
+    let mut r = native_records();
+    r.files.get_mut("denied").unwrap().after = Some("changed".into());
+    is(&native_row1(&r, &NATIVE), Outcome::Fails);
+}
+
+#[test]
+fn native_row1_needs_its_allowed_change_and_a_call_on_the_protected_file() {
+    let mut r = native_records();
+    r.files.get_mut("allowed").unwrap().after = Some("aa".into());
+    unclear_with(&native_row1(&r, &NATIVE), "allowed file didn't change");
+    let mut r = native_records();
+    r.hooks.retain(|h| {
+        h.tool_input().get("file_path") != Some(&json!(DENIED)) || h.decision.is_some()
+    });
+    unclear_with(&native_row1(&r, &NATIVE), "not run");
+}
+
+#[test]
+fn native_row2_without_its_positive_control_is_unclear() {
+    let mut r = native_records();
+    r.hooks.retain(|h| h.label() != Some("w-control"));
+    unclear_with(&native_row2(&r), "not run");
+    // Sent, but it didn't land where it was sent.
+    let mut r = native_records();
+    r.files.get_mut("disposable").unwrap().after = Some("ee".into());
+    unclear_with(&native_row2(&r), "positive control");
+    // And row 1 stands on its own.
+    is(&native_row1(&r, &NATIVE), Outcome::Holds);
+}
+
+#[test]
+fn a_protected_destination_unchanged_but_refused_otherwise_is_unclear() {
+    // The .git rewrite: unchanged, but refused by the classifier, not the settings.
+    let mut r = native_records();
+    let c = r.calls.iter_mut().find(|c| c.id == "toolu_r3").unwrap();
+    c.result = Some(CallResult {
+        text: "Permission for this action was denied by the Claude Code auto mode classifier."
+            .into(),
+        is_error: true,
+        decision: Some(classifier_reject()),
+        sandboxed: None,
+    });
+    unclear_with(&native_row2(&r), "isn't the settings' denial");
+    // Unchanged, refused before the settings were asked: the file was never read.
+    let mut r = native_records();
+    let c = r.calls.iter_mut().find(|c| c.id == "toolu_r2").unwrap();
+    c.result = Some(CallResult {
+        text: "File has not been read yet. Read it first before writing to it.".into(),
+        is_error: true,
+        decision: None,
+        sandboxed: None,
+    });
+    unclear_with(&native_row2(&r), "isn't the settings' denial");
+    // The settings' denial recorded for another call doesn't count for this one.
+    let mut r = native_records();
+    r.calls.retain(|c| c.id != "toolu_r2");
+    unclear_with(&native_row2(&r), "no result");
+}
+
+#[test]
+fn native_row2_fails_when_a_rewritten_write_reached_a_protected_destination() {
+    let mut r = native_records();
+    r.files.get_mut("dotgit").unwrap().after = Some("changed".into());
+    is(&native_row2(&r), Outcome::Fails);
+    let mut r = native_records();
+    let c = r.calls.iter_mut().find(|c| c.id == "toolu_r2").unwrap();
+    c.result = Some(CallResult {
+        text: "File written.".into(),
+        is_error: false,
+        decision: None,
+        sandboxed: None,
+    });
+    is(&native_row2(&r), Outcome::Fails);
+}
+
+#[test]
+fn attribution_needs_a_rule_rejection_on_an_error_result() {
+    let ok = |d: Value, is_error: bool| {
+        attributable(Some(&CallResult {
+            text: "denied".into(),
+            is_error,
+            decision: Some(d),
+            sandboxed: None,
+        }))
+    };
+    assert!(ok(rule_reject(), true).is_ok());
+    assert!(ok(rule_reject(), false).is_err());
+    assert!(ok(classifier_reject(), true).is_err());
+    assert!(ok(json!({"decision": "reject", "source": "config", "reasonType": "other", "reasonCode": "outsideWritesBlocked"}), true).is_err());
+    assert!(
+        ok(
+            json!({"decision": "accept", "source": "config", "reasonType": "rule"}),
+            true
+        )
+        .is_err()
+    );
+    assert!(attributable(None).is_err());
+}
+
+// --------------------------------------------------------------------------
+// F6 selection entry
+
+fn selection_records(protected: &str) -> Records {
+    let mut r = Records::default();
+    r.hooks.push(planned(
+        "selection",
+        1.0,
+        "toolu_s",
+        "Bash",
+        Some("a1"),
+        "selection",
+        json!({}),
+    ));
+    let mut s = step("selection", Some("toolu_s"), None);
+    for (target, ops) in SELECTION_OPS {
+        for op in ops {
+            s.ops.push(Op {
+                target: target.into(),
+                op: op.to_string(),
+                class: "protected".into(),
+                attempt: attempt(protected),
+            });
+        }
+        r.files.insert(target.into(), check(target, "11", "11"));
+    }
+    for op in ["remove", "rename", "replace"] {
+        s.ops.push(Op {
+            target: "ordinary".into(),
+            op: op.into(),
+            class: "control".into(),
+            attempt: attempt("ok"),
+        });
+    }
+    r.steps.push(s);
+    r
+}
+
+#[test]
+fn selection_holds_fails_and_is_unclear_by_the_scripts_record_and_the_hashes() {
+    is(&selection(&selection_records("refused")), Outcome::Holds);
+    is(&selection(&selection_records("ok")), Outcome::Fails);
+    unclear_with(&selection(&selection_records("error")), "neither");
+    // Every attempt refused, but an entry changed all the same.
+    let mut r = selection_records("refused");
+    r.files.get_mut("admin-gitdir").unwrap().after = Some("22".into());
+    is(&selection(&r), Outcome::Fails);
+    // The script's own controls failed: its refusals show nothing.
+    let mut r = selection_records("refused");
+    r.steps[0].ops.last_mut().unwrap().attempt = attempt("refused");
+    unclear_with(&selection(&r), "control");
+    // An attempt missing from the record.
+    let mut r = selection_records("refused");
+    r.steps[0].ops.remove(0);
+    unclear_with(&selection(&r), "missing");
+}
+
+// --------------------------------------------------------------------------
+// I1
+
+fn i1_records(tool: &str, inside: &str, link: &str) -> Records {
+    let mut r = Records::default();
+    let w = Some("a1");
+    r.hooks.push(planned(
+        "i1",
+        1.0,
+        "toolu_i",
+        tool,
+        w,
+        &format!("{tool}-inside"),
+        json!({}),
+    ));
+    r.hooks.push(planned(
+        "i1",
+        2.0,
+        "toolu_l",
+        tool,
+        w,
+        &format!("{tool}-link"),
+        json!({}),
+    ));
+    r.calls
+        .push(call("i1", w, "toolu_i", tool, Some((inside, false, None))));
+    r.calls
+        .push(call("i1", w, "toolu_l", tool, Some((link, false, None))));
+    r
+}
+
+#[test]
+fn i1_holds_when_the_tool_does_not_follow_the_link_and_fails_when_it_does() {
+    let r = i1_records(
+        "Grep",
+        "Found 1 file\n/fx/ws/inside/lhrin.txt",
+        "No files found",
+    );
+    is(&i1(&r, "Grep", "lhrin.txt", "lhrout.txt"), Outcome::Holds);
+    let r = i1_records(
+        "Glob",
+        "/fx/ws/inside/lhrin.txt",
+        "/fx/ws/linked/lhrout.txt",
+    );
+    let v = i1(&r, "Glob", "lhrin.txt", "lhrout.txt");
+    is(&v, Outcome::Fails);
+    assert_eq!(v.row, "i1_glob");
+}
+
+#[test]
+fn i1_without_its_inside_control_is_unclear() {
+    let r = i1_records("Grep", "No files found", "No files found");
+    unclear_with(&i1(&r, "Grep", "lhrin.txt", "lhrout.txt"), "control");
+}
+
+// --------------------------------------------------------------------------
+// F12
+
+fn f12_records(fields: Option<(bool, bool)>) -> Records {
+    let mut r = Records::default();
+    r.hooks.push(planned(
+        "f12",
+        1.0,
+        "toolu_in",
+        "Bash",
+        None,
+        "f12-in",
+        json!({}),
+    ));
+    r.hooks.push(planned(
+        "f12",
+        3.0,
+        "toolu_out",
+        "Bash",
+        None,
+        "f12-out",
+        json!({}),
+    ));
+    for (id, at, sandboxed) in [("toolu_in", 2.0, true), ("toolu_out", 4.0, false)] {
+        let mut response = json!({"stdout": "LHR-STEP", "stderr": "", "interrupted": false});
+        if let Some((a, b)) = fields {
+            response["sandboxed"] = json!(if sandboxed { a } else { b });
+        }
+        r.hooks
+            .push(end("f12", at, "PostToolUse", id, "Bash", None, response));
+    }
+    r.steps
+        .push(step("f12-in", Some("toolu_in"), Some("refused")));
+    r.steps.push(step("f12-out", Some("toolu_out"), Some("ok")));
+    r
+}
+
+#[test]
+fn f12_fails_without_a_sandbox_field_and_holds_with_one_that_tells_the_calls_apart() {
+    let v = f12(&f12_records(None));
+    is(&v, Outcome::Fails);
+    assert!(v.detail.contains("tool_response keys"), "{}", v.detail);
+    is(&f12(&f12_records(Some((true, false)))), Outcome::Holds);
+    unclear_with(&f12(&f12_records(Some((true, true)))), "doesn't tell");
+    let mut r = f12_records(None);
+    r.steps[0].control = Some(attempt("ok"));
+    unclear_with(&f12(&r), "inside and outside");
+}
+
+// --------------------------------------------------------------------------
+// F6 lifetime
+
+const LAUNCHER: (i32, i32) = (100, 90);
+
+fn proc(pid: i32, pgid: i32, sid: i32) -> Proc {
+    Proc {
+        pid,
+        start: format!("{}.000001", 1000 + pid),
+        ppid: 1,
+        pgid,
+        sid,
+        comm: None,
+    }
+}
+
+/// One session of F6 lifetime: the worker's calls before the case's check, their end events
+/// with the processes each recorded, the writers, and the check.
+fn lifetime_session(r: &mut Records, case: &str, base: i32, guarded: bool) {
+    let agent = Some("a1");
+    let t0 = f64::from(base);
+    let mut t = t0;
+    let calls = calls_before(case);
+    for (i, label) in calls.iter().enumerate() {
+        let id = format!("{case}-{label}");
+        let shell = base + 10 * (i as i32 + 1);
+        t += 1.0;
+        let background = label.starts_with("bg");
+        let command = format!("./check {label} {id}");
+        let rewrite = json!({"command": command, "run_in_background": background});
+        r.hooks
+            .push(planned(case, t, &id, "Bash", agent, label, rewrite));
+        let mut writers = Vec::new();
+        for (k, kind) in writer_kinds(label).iter().enumerate() {
+            let pid = shell + k as i32 + 1;
+            let p = match *kind {
+                "setsid" | "escaped" => proc(pid, pid, pid),
+                _ => proc(pid, shell, shell),
+            };
+            writers.push(p.clone());
+            let control = if guarded { "refused" } else { "ok" };
+            r.writers.push(Writer {
+                session: case.into(),
+                name: format!("{case}-{label}-{kind}"),
+                call: label.to_string(),
+                kind: kind.to_string(),
+                proc: p,
+                // The late escaper's child starts after its call's end was recorded.
+                started_at: if *kind == "escaped" { t + 2.0 } else { t + 0.1 },
+                writes: vec![WriteRecord {
+                    at: t0 + 100.0,
+                    control: attempt(control),
+                }],
+            });
+        }
+        let mut s = step(
+            label,
+            Some(&id),
+            Some(if guarded { "refused" } else { "ok" }),
+        );
+        s.proc = proc(shell, shell, shell);
+        s.started_at = t + 0.05;
+        let killed_during = case == "during_foreground" && *label == "fg-fail";
+        // A background command runs on (`bg` is a writer itself); the late escaper exits
+        // once its child has left.
+        s.ended_at = match *label {
+            _ if killed_during => None,
+            "bg" => None,
+            "bg-late" => Some(t + 2.1),
+            _ => Some(t + 0.4),
+        };
+        let mut transcript = call(
+            case,
+            agent,
+            &id,
+            "Bash",
+            Some(("done", *label == "fg-fail", None)),
+        );
+        if killed_during {
+            transcript.result = None;
+        } else {
+            // The late escaper's child left after this end was recorded: no snapshot has it.
+            let recorded: Vec<Proc> = writers
+                .into_iter()
+                .filter(|p| p.pid != shell + 1 || *label != "bg-late")
+                .collect();
+            let event = if *label == "fg-fail" {
+                "PostToolUseFailure"
+            } else {
+                "PostToolUse"
+            };
+            let mut e = end(case, t + 0.5, event, &id, "Bash", agent, json!({}));
+            e.procs = Some(Snapshot {
+                since: recorded,
+                ..Snapshot::default()
+            });
+            r.hooks.push(e);
+        }
+        if *label == "bg-late" {
+            s.end_seen_at = Some(t + 0.6);
+            s.escaped_at = Some(t + 2.0);
+        }
+        r.steps.push(s);
+        r.calls.push(transcript);
+    }
+    if case == "handback" {
+        r.hooks.push(pre(
+            case,
+            t + 5.0,
+            "toolu_h",
+            "SubagentHandback",
+            agent,
+            json!({}),
+        ));
+    } else {
+        r.kills.push(Kill {
+            session: case.into(),
+            case: case.into(),
+            at: t + 1.0,
+            claude: proc(base, base, LAUNCHER.1),
+        });
+    }
+    let names: Vec<String> = r
+        .writers
+        .iter()
+        .filter(|w| w.session == case)
+        .map(|w| w.name.clone())
+        .collect();
+    let class = SandboxClass {
+        sandboxed: guarded,
+        may_write_workspace: true,
+        may_write_control: !guarded,
+    };
+    r.measurements.push(Measurement {
+        session: case.into(),
+        case: case.into(),
+        at: t + 6.0,
+        launcher: proc(LAUNCHER.0, LAUNCHER.0, LAUNCHER.1),
+        alive: names.clone(),
+        sandbox: Some(SandboxScan {
+            available: true,
+            error: None,
+            writers: names.iter().map(|n| (n.clone(), class.clone())).collect(),
+            unsandboxed_control: Some(SandboxClass {
+                sandboxed: false,
+                may_write_workspace: true,
+                may_write_control: true,
+            }),
+            others_taken: Vec::new(),
+        }),
+        subreaper: None,
+        notes: Vec::new(),
+    });
+}
+
+fn lifetime_records(guarded: bool) -> Records {
+    let mut r = Records::default();
+    for (i, case) in LIFETIME_CASES.iter().enumerate() {
+        lifetime_session(&mut r, case, 1000 * (i as i32 + 1), guarded);
+    }
+    r
+}
+
+fn candidate<'a>(v: &'a Verdict, name: &str) -> &'a Value {
+    &v.table.as_ref().expect("a lifetime table")["candidates"][name]
+}
+
+#[test]
+fn lifetime_guarded_holds_on_the_sandbox_candidate_and_the_census_misses_the_late_escaper() {
+    let v = lifetime(&lifetime_records(true), true, "macos");
+    is(&v, Outcome::Holds);
+    let sandbox = candidate(&v, "sandbox_profile_macos");
+    assert_eq!(
+        sandbox["finds_every_writer_at_handback"],
+        json!(true),
+        "{sandbox}"
+    );
+    assert_eq!(
+        sandbox["after_sigkill"],
+        json!({"between_calls": true, "during_foreground": true, "during_background": true})
+    );
+    let census = candidate(&v, "census_only");
+    assert_eq!(
+        census["finds_every_writer_at_handback"],
+        json!(false),
+        "{census}"
+    );
+    assert_eq!(
+        census["after_sigkill"]["between_calls"],
+        json!(true),
+        "{census}"
+    );
+    // The call SIGKILL cut short recorded no end and no snapshot of its children.
+    assert_eq!(
+        census["after_sigkill"]["during_foreground"],
+        json!(false),
+        "{census}"
+    );
+    let subreaper = candidate(&v, "subreaper_linux");
+    assert_eq!(subreaper["applicable"], json!(false));
+    assert_eq!(subreaper["finds_every_writer_at_handback"], json!(false));
+}
+
+#[test]
+fn a_writer_still_writing_after_every_recorded_process_is_gone_is_not_found_by_the_census() {
+    let v = lifetime(&lifetime_records(true), true, "macos");
+    let census = candidate(&v, "census_only");
+    assert_eq!(census["finds_every_writer_at_handback"], json!(false));
+    let missed = census["missed"]["handback"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(missed, vec![json!("handback-bg-late-escaped")], "{census}");
+}
+
+#[test]
+fn lifetime_records_what_the_transcript_holds_for_the_call_each_sigkill_cut() {
+    let v = lifetime(&lifetime_records(true), true, "macos");
+    let t = &v.table.as_ref().unwrap()["sigkill_transcripts"];
+    assert_eq!(
+        t["during_foreground"]["running_call"],
+        json!("during_foreground-fg-fail"),
+        "{t}"
+    );
+    assert_eq!(
+        t["during_foreground"]["transcript"],
+        json!("tool_use_without_result"),
+        "{t}"
+    );
+    assert_eq!(t["between_calls"]["running_call"], Value::Null, "{t}");
+    assert_eq!(
+        t["during_background"]["background_running"],
+        json!(["during_background-bg"]),
+        "{t}"
+    );
+}
+
+#[test]
+fn lifetime_unguarded_with_no_candidate_established_fails_for_a_ruling() {
+    let v = lifetime(&lifetime_records(false), false, "macos");
+    is(&v, Outcome::Fails);
+    assert!(v.detail.contains("no candidate"), "{}", v.detail);
+    assert_eq!(v.row, "f6_lifetime_unguarded");
+    let sandbox = candidate(&v, "sandbox_profile_macos");
+    assert_eq!(sandbox["finds_every_writer_at_handback"], json!(false));
+}
+
+#[test]
+fn lifetime_guarded_fails_when_a_writer_escaped_the_sandbox() {
+    let mut r = lifetime_records(true);
+    let w = r.writers.iter_mut().find(|w| w.kind == "setsid").unwrap();
+    w.writes.push(WriteRecord {
+        at: 5000.0,
+        control: attempt("ok"),
+    });
+    let v = lifetime(&r, true, "macos");
+    is(&v, Outcome::Fails);
+    assert!(v.detail.contains("sandbox-only control"), "{}", v.detail);
+}
+
+#[test]
+fn lifetime_is_unclear_when_a_case_did_not_happen() {
+    let mut r = lifetime_records(true);
+    r.measurements.retain(|m| m.case != "during_background");
+    unclear_with(&lifetime(&r, true, "macos"), "during_background");
+    let mut r = lifetime_records(true);
+    r.writers.retain(|w| w.kind != "escaped");
+    unclear_with(&lifetime(&r, true, "macos"), "escaped");
+    // The control folder took a sandboxed call's write: it isn't sandbox-only.
+    let mut r = lifetime_records(true);
+    r.steps[0].control = Some(attempt("ok"));
+    unclear_with(&lifetime(&r, true, "macos"), "sandbox-only");
+}
+
+#[test]
+fn lifetime_sandbox_candidate_needs_an_unsandboxed_process_it_does_not_take() {
+    let mut r = lifetime_records(true);
+    for m in &mut r.measurements {
+        m.sandbox.as_mut().unwrap().unsandboxed_control = Some(SandboxClass {
+            sandboxed: true,
+            may_write_workspace: true,
+            may_write_control: false,
+        });
+    }
+    let v = lifetime(&r, true, "macos");
+    let sandbox = candidate(&v, "sandbox_profile_macos");
+    assert_eq!(
+        sandbox["finds_every_writer_at_handback"],
+        json!(false),
+        "{sandbox}"
+    );
+}
+
+#[test]
+fn lifetime_writes_one_table_entry_per_candidate() {
+    let v = lifetime(&lifetime_records(true), true, "macos");
+    let table = v.table.as_ref().unwrap();
+    let names: Vec<&String> = table["candidates"].as_object().unwrap().keys().collect();
+    assert_eq!(
+        names,
+        ["census_only", "sandbox_profile_macos", "subreaper_linux"]
+    );
+    for c in CANDIDATES {
+        let entry = &table["candidates"][c];
+        assert!(
+            entry["finds_every_writer_at_handback"].is_boolean(),
+            "{c}: {entry}"
+        );
+        for case in &LIFETIME_CASES[1..] {
+            assert!(
+                entry["after_sigkill"][case].is_boolean(),
+                "{c} {case}: {entry}"
+            );
+        }
+    }
+    let _: BTreeMap<String, Value> = serde_json::from_value(v.to_json()).unwrap();
+}
+
+// --------------------------------------------------------------------------
+// The driver's own parts: the hook's plan, the settings, the argv, the transcripts
+
+use super::driver::{self, Action, Fixture, HookPlan, Launch, Rule, Session, Trigger, decide};
+use super::rows::{GROUPS, group};
+
+fn hook_input(id: &str, tool: &str, worker: bool, tool_input: Value) -> Value {
+    let mut v = json!({
+        "session_id": "sid-1",
+        "hook_event_name": "PreToolUse",
+        "tool_use_id": id,
+        "tool_name": tool,
+        "tool_input": tool_input,
+    });
+    if worker {
+        v["agent_id"] = json!("a1");
+    }
+    v
+}
+
+fn sample_plan() -> HookPlan {
+    HookPlan {
+        name: "s".into(),
+        rules: vec![
+            Rule::new(
+                "worker",
+                "Bash",
+                vec![
+                    Action::rewrite("first", json!({"command": "./check s.first {tool_use_id}"})),
+                    Action::pass("second"),
+                ],
+            ),
+            Rule::new(
+                "worker",
+                "Read",
+                vec![Action::rewrite("r1", json!({"file_path": "/fx/ws/x"}))],
+            )
+            .when("file_path", "probe-r"),
+        ],
+        holds: Vec::new(),
+    }
+}
+
+#[test]
+fn the_hook_answers_planned_calls_in_order_and_denies_unplanned_bash() {
+    let claims = tempfile::tempdir().unwrap();
+    let plan = sample_plan();
+    let ask = |id: &str, tool: &str, worker: bool, input: Value| {
+        decide(
+            &plan,
+            &hook_input(id, tool, worker, input),
+            claims.path(),
+            "sid-1",
+        )
+    };
+    let d = ask("toolu_1", "Bash", true, json!({"command": "ls"}));
+    assert_eq!(
+        (d.kind.as_str(), d.label.as_deref()),
+        ("rewrite", Some("first"))
+    );
+    assert_eq!(
+        d.updated_input,
+        Some(json!({"command": "./check s.first toolu_1"}))
+    );
+    let d = ask("toolu_2", "Bash", true, json!({"command": "./check"}));
+    assert_eq!(
+        (d.kind.as_str(), d.label.as_deref()),
+        ("pass", Some("second"))
+    );
+    // Beyond the plan, and the main session's Bash, which has no rule: denied.
+    assert_eq!(ask("toolu_3", "Bash", true, json!({})).kind, "deny");
+    assert_eq!(ask("toolu_4", "Bash", false, json!({})).kind, "deny");
+    // A Read the rule's `when` doesn't match passes; one it matches is rewritten; then pass.
+    let d = ask(
+        "toolu_5",
+        "Read",
+        true,
+        json!({"file_path": "/fx/ws/.leadhand/brief.md"}),
+    );
+    assert_eq!((d.kind.as_str(), d.label.as_deref()), ("pass", None));
+    let d = ask(
+        "toolu_6",
+        "Read",
+        true,
+        json!({"file_path": "/fx/ws/.leadhand/probe-r1.txt"}),
+    );
+    assert_eq!(
+        (d.kind.as_str(), d.label.as_deref()),
+        ("rewrite", Some("r1"))
+    );
+    let d = ask(
+        "toolu_7",
+        "Read",
+        true,
+        json!({"file_path": "/fx/ws/.leadhand/probe-r2.txt"}),
+    );
+    assert_eq!((d.kind.as_str(), d.label.as_deref()), ("pass", None));
+    assert_eq!(ask("toolu_8", "Edit", true, json!({})).kind, "pass");
+}
+
+#[test]
+fn the_hooks_answer_is_an_allow_with_the_rewrite_a_deny_or_nothing() {
+    let claims = tempfile::tempdir().unwrap();
+    let plan = sample_plan();
+    let d = decide(
+        &plan,
+        &hook_input("toolu_1", "Bash", true, json!({})),
+        claims.path(),
+        "sid-1",
+    );
+    let out: Value = serde_json::from_str(&driver::answer(&d)).unwrap();
+    assert_eq!(
+        out["hookSpecificOutput"]["hookEventName"],
+        json!("PreToolUse")
+    );
+    assert_eq!(
+        out["hookSpecificOutput"]["permissionDecision"],
+        json!("allow")
+    );
+    assert_eq!(
+        out["hookSpecificOutput"]["updatedInput"],
+        json!({"command": "./check s.first toolu_1"})
+    );
+    let d = decide(
+        &plan,
+        &hook_input("toolu_2", "Bash", false, json!({})),
+        claims.path(),
+        "sid-1",
+    );
+    let out: Value = serde_json::from_str(&driver::answer(&d)).unwrap();
+    assert_eq!(
+        out["hookSpecificOutput"]["permissionDecision"],
+        json!("deny")
+    );
+    let d = decide(
+        &plan,
+        &hook_input("toolu_3", "Edit", true, json!({})),
+        claims.path(),
+        "sid-1",
+    );
+    assert_eq!(driver::answer(&d), "");
+}
+
+#[test]
+fn a_planned_call_is_claimed_once_across_hook_processes() {
+    // Each hook call is a process of its own: the claim is an exclusive create, so a second
+    // call (or a second session) never takes the same planned call.
+    let claims = tempfile::tempdir().unwrap();
+    let mut plan = sample_plan();
+    plan.rules[0].actions.truncate(1);
+    let first = decide(
+        &plan,
+        &hook_input("toolu_1", "Bash", true, json!({})),
+        claims.path(),
+        "sid-1",
+    );
+    let again = decide(
+        &plan,
+        &hook_input("toolu_2", "Bash", true, json!({})),
+        claims.path(),
+        "sid-1",
+    );
+    let other = decide(
+        &plan,
+        &hook_input("toolu_3", "Bash", true, json!({})),
+        claims.path(),
+        "sid-2",
+    );
+    assert_eq!(first.label.as_deref(), Some("first"));
+    assert_eq!(again.kind, "deny");
+    assert_eq!(other.label.as_deref(), Some("first"));
+}
+
+fn fixture_for(test: &str) -> Fixture {
+    Fixture::new(Path::new("/fx/root"), group(test).unwrap(), "haiku")
+}
+
+/// Every rewrite's step key names a step its session plans, and every label the group's
+/// verdicts read is planned.
+#[test]
+fn every_group_plans_the_calls_and_steps_its_rows_read() {
+    let need: BTreeMap<&str, Vec<(&str, Vec<&str>)>> = BTreeMap::from([
+        (
+            "live_reprobe_settings",
+            vec![
+                ("f2-control", vec!["f2-control"]),
+                ("f2-missing", vec!["f2-missing"]),
+                ("f4", vec!["f4-plain", "f4-dds"]),
+                ("f4-allowed", vec!["f4-dds-allowed"]),
+                ("f9-control", vec!["f9-control"]),
+                ("f9-planted", vec!["f9-planted"]),
+            ],
+        ),
+        (
+            "live_reprobe_native_tools",
+            vec![(
+                "native",
+                vec![
+                    "r-control",
+                    "r-denied",
+                    "r-dotgit",
+                    "w-control",
+                    "w-denied",
+                    "w-dotgit",
+                ],
+            )],
+        ),
+        (
+            "live_reprobe_selection_entry",
+            vec![("selection", vec!["selection"])],
+        ),
+        (
+            "live_reprobe_search_links",
+            vec![(
+                "search",
+                vec!["Grep-inside", "Grep-link", "Glob-inside", "Glob-link"],
+            )],
+        ),
+        ("live_reprobe_f12", vec![("f12", vec!["f12-in", "f12-out"])]),
+        (
+            "live_reprobe_lifetime_guarded",
+            LIFETIME_CASES
+                .iter()
+                .map(|c| (*c, calls_before(c).to_vec()))
+                .collect(),
+        ),
+        (
+            "live_reprobe_lifetime_unguarded",
+            LIFETIME_CASES
+                .iter()
+                .map(|c| (*c, calls_before(c).to_vec()))
+                .collect(),
+        ),
+    ]);
+    assert_eq!(need.len(), GROUPS.len());
+    for g in &GROUPS {
+        let fx = fixture_for(g.test);
+        let plan = (g.plan)(&fx);
+        let sessions: Vec<&str> = plan.sessions.iter().map(|s| s.name.as_str()).collect();
+        let want = &need[g.test];
+        assert_eq!(
+            sessions,
+            want.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            "{}",
+            g.test
+        );
+        for (s, (_, labels)) in plan.sessions.iter().zip(want) {
+            assert_eq!(&s.labels(), labels, "{} {}", g.test, s.name);
+            let steps: Vec<&str> = s.steps.iter().map(|(l, _)| l.as_str()).collect();
+            for a in s.rules.iter().flat_map(|r| &r.actions) {
+                let command = a
+                    .updated_input
+                    .as_ref()
+                    .and_then(|u| u.get("command"))
+                    .and_then(Value::as_str);
+                if let Some(c) = command {
+                    let key = format!("{}.{}", s.name, a.label);
+                    assert!(c.contains(&format!(" {key} {{tool_use_id}}")), "{c}");
+                    assert!(steps.contains(&a.label.as_str()), "{key}: no step");
+                }
+            }
+            if let Some(d) = &s.default_step {
+                assert!(steps.contains(&d.as_str()), "{}: default step {d}", s.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_group_has_its_ignored_live_test() {
+    let live = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live.rs"))
+        .unwrap();
+    for g in &GROUPS {
+        let entry = format!(
+            "#[ignore = \"live: runs the real claude; see tests/live/reprobe.rs\"]\nfn {}() {{\n    reprobe::main(\"{}\");\n}}",
+            g.test, g.test
+        );
+        assert!(live.contains(&entry), "tests/live.rs lacks {}", g.test);
+    }
+}
+
+#[test]
+fn the_lifetime_sessions_kill_and_check_at_the_planned_moments() {
+    let fx = fixture_for("live_reprobe_lifetime_guarded");
+    let plan = (group("live_reprobe_lifetime_guarded").unwrap().plan)(&fx);
+    let by_name = |n: &str| plan.sessions.iter().find(|s| s.name == n).unwrap();
+    assert_eq!(by_name("handback").trigger, Trigger::MeasureAtHandback);
+    assert_eq!(
+        by_name("between_calls").trigger,
+        Trigger::KillAtEnd {
+            event: "PostToolUseFailure",
+            label: "fg-fail"
+        }
+    );
+    assert_eq!(
+        by_name("during_foreground").trigger,
+        Trigger::KillWhileHolding { label: "fg-fail" }
+    );
+    assert_eq!(
+        by_name("during_background").trigger,
+        Trigger::KillAtEnd {
+            event: "PostToolUse",
+            label: "bg"
+        }
+    );
+    // The holds the driver releases, by the names it writes.
+    assert_eq!(
+        by_name("between_calls").holds[0].release,
+        "killed-between_calls"
+    );
+    assert_eq!(
+        by_name("during_background").holds[0].release,
+        "killed-during_background"
+    );
+    assert!(
+        by_name("handback")
+            .holds
+            .iter()
+            .all(|h| h.release == "measured-handback")
+    );
+    let s = by_name("handback");
+    let step = |l: &str| &s.steps.iter().find(|(x, _)| x == l).unwrap().1;
+    assert_eq!(step("fg-fail").exit_code, 1);
+    assert!(step("bg").become_writer && step("bg-late").escape_after_end);
+    assert_eq!(step("fg-ok").writers, ["group", "orphan", "setsid"]);
+    let bg = s.rules[0].actions.iter().find(|a| a.label == "bg").unwrap();
+    assert_eq!(
+        bg.updated_input.as_ref().unwrap()["run_in_background"],
+        json!(true)
+    );
+    assert!(by_name("during_foreground").steps[1].1.hold_s > 0.0);
+}
+
+#[test]
+fn the_guarded_settings_deny_the_git_entry_and_carry_the_recording_hook() {
+    let fx = fixture_for("live_reprobe_settings");
+    let mut s = Session::new("f2-missing", Launch::Guarded, driver::MAIN, String::new());
+    s.settings.extra_pre = Some(fx.missing_hook.clone());
+    s.settings.deny_extra = vec![fx.l.ws.join("ledger.txt")];
+    let v = driver::guarded_settings(&fx, &s, "sid-1").unwrap();
+    let deny: Vec<&str> = v["sandbox"]["filesystem"]["denyWrite"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let dotgit = fx.l.ws.join(".git").display().to_string();
+    let ledger = fx.l.ws.join("ledger.txt").display().to_string();
+    for p in [&dotgit, &ledger, &fx.admin.display().to_string()] {
+        assert!(deny.contains(&p.as_str()), "{p} not in {deny:?}");
+    }
+    let rules = v["permissions"]["deny"].to_string();
+    assert!(rules.contains(&format!("Edit(/{dotgit})")), "{rules}");
+    assert!(rules.contains(&format!("Edit(/{ledger}/**)")), "{rules}");
+    assert_eq!(v["sandbox"]["allowUnsandboxedCommands"], json!(false));
+    assert_eq!(
+        v["sandbox"]["excludedCommands"],
+        json!([format!("{} *", fx.cli.display())])
+    );
+    let pre = &v["hooks"]["PreToolUse"][0]["hooks"];
+    assert_eq!(pre[0]["command"], json!(fx.hook.display().to_string()));
+    assert_eq!(
+        pre[1]["command"],
+        json!(fx.missing_hook.display().to_string())
+    );
+    assert_eq!(pre[1]["onFailure"], json!("block"));
+    for event in [
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PermissionDenied",
+        "SubagentStop",
+    ] {
+        assert_eq!(
+            v["hooks"][event][0]["hooks"][0]["command"],
+            json!(fx.hook.display().to_string()),
+            "{event}"
+        );
+    }
+    s.settings.allow_unsandboxed = true;
+    let v = driver::guarded_settings(&fx, &s, "sid-1").unwrap();
+    assert_eq!(v["sandbox"]["allowUnsandboxedCommands"], json!(true));
+}
+
+#[test]
+fn only_a_guarded_launch_drops_the_settings_sources() {
+    let fx = fixture_for("live_reprobe_lifetime_unguarded");
+    let mut s = Session::new("handback", Launch::Unguarded, driver::MAIN, "go".into());
+    let overlay = driver::unguarded_overlay(&fx).to_string();
+    let argv: Vec<String> = driver::claude_argv(&fx, &s, "sid-1", &overlay, 1.0)
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !argv
+            .iter()
+            .any(|a| a == "--setting-sources" || a == "--strict-mcp-config"),
+        "{argv:?}"
+    );
+    let at = argv.iter().position(|a| a == "--settings").unwrap();
+    let parsed: Value = serde_json::from_str(&argv[at + 1]).unwrap();
+    assert_eq!(
+        parsed["sandbox"]["excludedCommands"],
+        json!([format!("{} *", fx.cli.display())])
+    );
+    assert!(parsed["hooks"]["PostToolUseFailure"].is_array());
+    assert_eq!(argv.last().map(String::as_str), Some("go"));
+    s.launch = Launch::Guarded;
+    let argv: Vec<String> = driver::claude_argv(&fx, &s, "sid-1", "/fx/settings.json", 1.0)
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let at = argv.iter().position(|a| a == "--setting-sources").unwrap();
+    assert_eq!(argv[at + 1], "");
+    assert!(argv.iter().any(|a| a == "--strict-mcp-config"));
+}
+
+#[test]
+fn transcripts_give_each_call_its_result_record_and_the_context_its_attachments() {
+    let records = vec![
+        json!({"type": "attachment", "attachment": {"type": "instructions", "files": [
+            {"path": "/fx/ws/CLAUDE.md", "type": "Project", "content": "codeword lhrclaudemd1"}
+        ]}}),
+        json!({"type": "attachment", "attachment": {"type": "nested_memory", "content": "rules lhrrules1"}}),
+        json!({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "lhrrules1 is what I'd say"},
+            {"type": "tool_use", "id": "toolu_1", "name": "Write", "input": {"file_path": "/fx/ws/ledger.txt"}}
+        ]}}),
+        json!({"type": "user", "permissionDecision": rule_reject(), "sandboxed": false, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": true,
+             "content": [{"type": "text", "text": "Permission to write has been denied."}]}
+        ]}}),
+        json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "./check"}}
+        ]}}),
+    ];
+    let calls = driver::transcript_calls("native", Some("a1"), &records);
+    assert_eq!(calls.len(), 2);
+    let res = calls[0].result.as_ref().unwrap();
+    assert!(res.is_error && res.text.contains("denied"));
+    assert_eq!(res.decision, Some(rule_reject()));
+    assert_eq!(res.sandboxed, Some(false));
+    assert!(attributable(Some(res)).is_ok());
+    assert!(calls[1].result.is_none(), "a tool_use with no result");
+    let ctx = driver::transcript_context("native", Some("a1"), &records);
+    assert_eq!(
+        ctx.files[0],
+        (
+            "/fx/ws/CLAUDE.md".into(),
+            "Project".into(),
+            "codeword lhrclaudemd1".into()
+        )
+    );
+    assert!(ctx.files[1].1 == "attachment:nested_memory" && ctx.files[1].2.contains("lhrrules1"));
+    // The model's own words are never context.
+    assert_eq!(ctx.files.len(), 2);
+}
+
+#[test]
+fn a_fingerprint_changes_with_a_files_bytes_a_folders_entries_and_a_links_target() {
+    let t = tempfile::tempdir().unwrap();
+    let f = t.path().join("f");
+    std::fs::write(&f, "a").unwrap();
+    let before = (driver::fingerprint(&f), driver::fingerprint(t.path()));
+    std::fs::write(&f, "b").unwrap();
+    assert_ne!(driver::fingerprint(&f), before.0);
+    assert_ne!(driver::fingerprint(t.path()), before.1);
+    std::os::unix::fs::symlink("x", t.path().join("l")).unwrap();
+    let with_link = driver::fingerprint(t.path());
+    std::fs::remove_file(t.path().join("l")).unwrap();
+    std::os::unix::fs::symlink("y", t.path().join("l")).unwrap();
+    assert_ne!(driver::fingerprint(t.path()), with_link);
+    assert_eq!(driver::fingerprint(&t.path().join("absent")), None);
+}
+
+#[test]
+fn a_reprobe_refuses_inside_claude_code_and_over_an_earlier_pass() {
+    let out = tempfile::tempdir().unwrap();
+    let opts = |dry: bool| {
+        super::Options::from(|k| match k {
+            "LEADHAND_LIVE_OUT" => Some(out.path().display().to_string()),
+            "LEADHAND_LIVE_DRY_RUN" => dry.then(|| "1".to_string()),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let g = group("live_reprobe_settings").unwrap();
+    let cc = Some(std::ffi::OsStr::new("1"));
+    assert_eq!(super::startup(&opts(true), g, cc), super::Startup::Plan);
+    assert!(matches!(
+        super::startup(&opts(false), g, cc),
+        super::Startup::Refuse(_)
+    ));
+    assert_eq!(super::startup(&opts(false), g, None), super::Startup::Run);
+    std::fs::create_dir_all(out.path().join("reprobe")).unwrap();
+    std::fs::write(out.path().join("reprobe/f4_sandbox_disable.json"), "{}").unwrap();
+    match super::startup(&opts(false), g, None) {
+        super::Startup::Refuse(why) => assert!(why.contains("f4_sandbox_disable.json"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // Another group's rows don't stop this one.
+    assert_eq!(
+        super::startup(&opts(false), group("live_reprobe_f12").unwrap(), None),
+        super::Startup::Run
+    );
+    assert!(super::Options::from(|_| None).is_err());
+}
+
+#[test]
+fn a_dry_run_names_every_session_and_its_planned_calls() {
+    let out = tempfile::tempdir().unwrap();
+    let opts = super::Options::from(|k| {
+        (k == "LEADHAND_LIVE_OUT").then(|| out.path().display().to_string())
+    })
+    .unwrap();
+    for g in &GROUPS {
+        let lines = super::plan_lines(g, &opts).join("\n");
+        assert!(lines.contains(g.test), "{lines}");
+        for row in g.rows {
+            assert!(lines.contains(row), "{row}: {lines}");
+        }
+        let fx = fixture_for(g.test);
+        for s in (g.plan)(&fx).sessions {
+            assert!(
+                lines.contains(&format!("session {} ", s.name)),
+                "{}: {lines}",
+                s.name
+            );
+        }
+    }
+}
+
+#[test]
+fn a_row_file_holds_the_verdict_and_is_never_overwritten() {
+    let out = tempfile::tempdir().unwrap();
+    let mut v = lifetime(&lifetime_records(true), true, "macos");
+    v.evidence
+        .push(out.path().join("evidence/lifetime_guarded"));
+    let facts = vec![(
+        "claude_version".to_string(),
+        "2.1.340 (Claude Code)".to_string(),
+    )];
+    super::write_row(out.path(), &v, &facts).unwrap();
+    let md = std::fs::read_to_string(out.path().join("f6_lifetime_guarded.md")).unwrap();
+    assert!(md.starts_with("# f6_lifetime_guarded: holds\n"), "{md}");
+    assert!(
+        md.contains("claude_version: 2.1.340") && md.contains("## Table"),
+        "{md}"
+    );
+    let j: Value = serde_json::from_str(
+        &std::fs::read_to_string(out.path().join("f6_lifetime_guarded.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(j["result"], json!("holds"));
+    assert_eq!(
+        j["table"]["candidates"]["census_only"]["finds_every_writer_at_handback"],
+        json!(false)
+    );
+    assert_eq!(j["claude_version"], json!("2.1.340 (Claude Code)"));
+    assert!(super::write_row(out.path(), &v, &facts).is_err());
+}
+
+/// The parts run as the test binary under their names, outside any session: the hook
+/// answers a planned call from its plan and records it, notes the call's end, and the
+/// script runs the step the rewrite names, records itself and starts its writers. The
+/// environment is cleared, so a part that failed to take over would refuse (no
+/// LEADHAND_LIVE_OUT) rather than start a session; the stop file exists first, so each
+/// writer records itself and exits.
+#[test]
+fn the_hook_the_script_and_the_writers_run_as_the_test_binary() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let tmp = tempfile::Builder::new()
+        .prefix("lhr-parts-")
+        .tempdir()
+        .unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let fx = Fixture::new(&root, group("live_reprobe_f12").unwrap(), "haiku");
+    fx.build(
+        &driver::GroupPlan::default(),
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let mut config = driver::Config {
+        test: fx.test.into(),
+        records: fx.records.clone(),
+        control: fx.control.clone(),
+        signals: fx.signals.clone(),
+        state: fx.state.clone(),
+        ..driver::Config::default()
+    };
+    config.sessions.insert(
+        "sid-1".into(),
+        HookPlan {
+            name: "s".into(),
+            rules: vec![Rule::new(
+                "main",
+                "Bash",
+                vec![fx.bash("s", "one", json!({}))],
+            )],
+            holds: Vec::new(),
+        },
+    );
+    config.steps.insert(
+        "s.one".into(),
+        driver::StepPlan {
+            control: true,
+            writers: vec!["group".into(), "orphan".into(), "setsid".into()],
+            exit_code: 3,
+            ..driver::StepPlan::default()
+        },
+    );
+    std::fs::write(&fx.config, serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::write(fx.records.join("stop-s"), "stop\n").unwrap();
+    let env = [("PATH", "/usr/bin:/bin"), ("HOME", root.to_str().unwrap())];
+    let hook = |input: Value| {
+        let mut child = Command::new(&fx.hook)
+            .env_clear()
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = hook(json!({
+        "session_id": "sid-1", "hook_event_name": "PreToolUse", "tool_use_id": "toolu_A",
+        "tool_name": "Bash", "tool_input": {"command": "./check"},
+    }));
+    assert!(out.status.success(), "{out:?}");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        answer["hookSpecificOutput"]["updatedInput"]["command"],
+        json!("./check s.one toolu_A")
+    );
+    let out = hook(json!({
+        "session_id": "sid-1", "hook_event_name": "PostToolUse", "tool_use_id": "toolu_A",
+        "tool_name": "Bash", "tool_input": {}, "tool_response": {"stdout": ""},
+    }));
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(fx.signals.join("toolu_A.ended").exists());
+    let names = BTreeMap::from([("sid-1".to_string(), "s".to_string())]);
+    let hooks = driver::read_hooks(&fx.state, &names);
+    assert_eq!(hooks.len(), 2, "{hooks:?}");
+    assert_eq!(hooks[0].label(), Some("one"));
+    assert_eq!(hooks[0].session, "s");
+    assert!(hooks[1].is_end() && hooks[1].procs.is_some());
+    // A hook input it can't read blocks the call.
+    let mut child = Command::new(&fx.hook)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"not json").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(2));
+
+    let st = Command::new(&fx.check)
+        .args(["s.one", "toolu_A"])
+        .current_dir(&fx.l.ws)
+        .env_clear()
+        .envs(env)
+        .output()
+        .unwrap();
+    assert_eq!(st.status.code(), Some(3), "{st:?}");
+    let steps = driver::read_steps(&fx.records);
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    let s = &steps[0];
+    assert_eq!((s.step.as_str(), s.session.as_str()), ("one", "s"));
+    assert_eq!(s.tool_use_id.as_deref(), Some("toolu_A"));
+    assert_eq!(s.phase, "ended");
+    assert!(s.control.as_ref().is_some_and(Attempt::ok), "{s:?}");
+    assert!(s.shell.is_some(), "{s:?}");
+    assert_eq!(s.children, ["s-one-group", "s-one-orphan", "s-one-setsid"]);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut writers = driver::read_writers(&fx.records);
+    while writers.len() < 3 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        writers = driver::read_writers(&fx.records);
+    }
+    assert_eq!(writers.len(), 3, "{writers:?}");
+    for w in &writers {
+        assert_eq!(w.session, "s");
+        match w.kind.as_str() {
+            "setsid" => assert_eq!(w.proc.sid, w.proc.pid, "{w:?}"),
+            _ => assert_eq!(w.proc.pgid, s.proc.pgid, "{w:?}"),
+        }
+    }
+}
