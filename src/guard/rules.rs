@@ -276,7 +276,9 @@ fn worker_bash(
         .assignments
         .iter()
         .chain(seen.commands.iter().flatten());
-    if settings.any(|word| gives_git_an_alias(word)) {
+    if settings.any(|word| gives_git_an_alias(word))
+        || seen.rough.iter().any(|text| may_give_git_an_alias(text))
+    {
         let why = "it gives git an alias through its environment, which may be a push";
         return Err(deny(rule::WORKER_BASH_PUBLISH, why));
     }
@@ -292,6 +294,9 @@ struct Seen {
     commands: Vec<Vec<String>>,
     /// What stands before the command words: the assignments, as `NAME=value`.
     assignments: Vec<String>,
+    /// The texts read roughly, as [`roughly`] reads them, whose words may part what a shell
+    /// keeps whole.
+    rough: Vec<String>,
 }
 
 /// Every command the guard can see in `command`: those [`split`] reads, and those in the
@@ -303,6 +308,7 @@ fn commands_of(command: &str) -> Result<Seen, Refusal> {
     let mut all = Seen {
         commands: Vec::new(),
         assignments: Vec::new(),
+        rough: Vec::new(),
     };
     let mut seen = HashSet::new();
     let mut texts = vec![command.to_string()];
@@ -324,6 +330,7 @@ fn commands_of(command: &str) -> Result<Seen, Refusal> {
             Err(_) => {
                 let rough = roughly(&text);
                 all.assignments.extend(rough.assignments);
+                all.rough.extend(rough.rough);
                 (rough.commands, Vec::new())
             }
         };
@@ -348,8 +355,10 @@ fn is_token(word: &str) -> bool {
 /// The commands of a text [`split`] refuses, read roughly: parted where a shell parts
 /// commands, each part's words parted by blanks with their quote signs dropped, and what a
 /// shell reads before a command word (its own words, an assignment) left out of the
-/// commands. What is left out is kept among the assignments.
+/// commands. What is left out is kept among the assignments. A backslash before a line
+/// break is taken out with it first, as a shell joins the two lines.
 fn roughly(text: &str) -> Seen {
+    let text = text.replace("\\\n", "");
     let before = |word: &String| {
         let own = [
             "!", "coproc", "do", "elif", "else", "if", "then", "time", "until", "while",
@@ -362,6 +371,7 @@ fn roughly(text: &str) -> Seen {
     let mut rough = Seen {
         commands: Vec::new(),
         assignments: Vec::new(),
+        rough: Vec::new(),
     };
     for part in text.split([';', '|', '&', '(', ')', '{', '}', '`', '\n']) {
         let mut words: Vec<String> = part
@@ -376,6 +386,7 @@ fn roughly(text: &str) -> Seen {
             rough.commands.push(command);
         }
     }
+    rough.rough.push(text);
     rough
 }
 
@@ -423,19 +434,42 @@ fn publishes(words: &[String]) -> Option<String> {
     None
 }
 
+/// What a shell may make of a word something other than its text with: a parameter, a
+/// substitution, braces, a pattern or a home folder.
+const UNSURE: [char; 8] = ['$', '`', '{', '}', '*', '?', '[', '~'];
+
 /// `word`, an assignment or a command's word, sets a variable through which git reads its
-/// configuration from the environment (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>`) to a
-/// value that names an alias, or to one only a shell can tell. An alias given so may be a
-/// push, as one given with `-c alias.*` may.
+/// configuration from the environment (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>`), or one
+/// whose name only a shell can tell, to a value that names an alias or that only a shell can
+/// tell. An alias given so may be a push, as one given with `-c alias.*` may.
 fn gives_git_an_alias(word: &str) -> bool {
     let Some((name, value)) = word.split_once('=') else {
         return false;
     };
     let name = name.strip_suffix('+').unwrap_or(name);
     let numbered = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    // A name that may be one once a shell has expanded it, as `GIT_CONFIG_{KEY,X}_0` is.
+    let unsure_name = || {
+        let rest: String = name
+            .chars()
+            .filter(|c| !UNSURE.contains(c) && *c != ',')
+            .collect();
+        rest.len() < name.len()
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
     let reads_config = name == "GIT_CONFIG_PARAMETERS"
-        || name.strip_prefix("GIT_CONFIG_KEY_").is_some_and(numbered);
-    reads_config && (value.to_ascii_lowercase().contains("alias.") || value.contains(['$', '`']))
+        || name.strip_prefix("GIT_CONFIG_KEY_").is_some_and(numbered)
+        || unsure_name();
+    reads_config && (value.to_ascii_lowercase().contains("alias.") || value.contains(UNSURE))
+}
+
+/// `text`, read roughly, names a variable through which git reads its configuration from
+/// the environment, and holds an alias or what only a shell can tell. Its words are parted at
+/// blanks a quoted value may hold, so it is judged whole.
+fn may_give_git_an_alias(text: &str) -> bool {
+    (text.contains("GIT_CONFIG_PARAMETERS") || text.contains("GIT_CONFIG_KEY_"))
+        && (text.to_ascii_lowercase().contains("alias.") || text.contains(UNSURE))
 }
 
 /// git's options before its subcommand that take the next word as their value.
@@ -513,6 +547,10 @@ fn git_pushes(args: &[String]) -> Option<String> {
         };
         if matches!(flag, "-c" | "--config-env") && value.is_some_and(alias) {
             return Some("it gives git an alias, which may be a push".to_string());
+        }
+        if matches!(flag, "-c" | "--config-env") && value.is_some_and(|v| v.contains(UNSURE)) {
+            let why = "it gives git a setting only a shell can tell, which may be an alias";
+            return Some(why.to_string());
         }
         // Should a git take no value where this reader gives it one.
         if value.is_some_and(|value| value.eq_ignore_ascii_case("push")) {
@@ -5813,16 +5851,16 @@ mod tests {
         for path in ["src", ".", "inner", "src/new", "link"] {
             passes(searched_from(Some(&ws), Some(path), &w.facts), path);
         }
-        // Where it leads is judged as an absolute path's would be.
-        for path in [
-            "peek",
-            "peekrun/guard",
-            "../run/guard",
-            "src/../../outside",
-            "~",
-            "~/x",
-            "~root",
-        ] {
+        // Where it leads is judged as an absolute path's would be: the same answer, reason
+        // and all, as for the path spelled from the root.
+        for path in ["peek", "peekrun/guard", "../run/guard", "src/../../outside"] {
+            let got = searched_from(Some(&ws), Some(path), &w.facts);
+            let absolute = searched_from(None, Some(&format!("{ws}/{path}")), &w.facts);
+            assert_eq!(got, absolute, "{path}");
+            refused(got, "worker.read.denied", path);
+        }
+        // A leading `~` is a home folder to the tool.
+        for path in ["~", "~/x", "~root"] {
             refused(
                 searched_from(Some(&ws), Some(path), &w.facts),
                 "worker.read.denied",
@@ -5954,6 +5992,24 @@ mod tests {
             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=\"${KEY}\" GIT_CONFIG_VALUE_0=push git p",
             "GIT_CONFIG_PARAMETERS=\"$(cat params)\" git p",
             "GIT_CONFIG_PARAMETERS=`cat params` git p",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=ali{,a}s.p GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=al?as.p GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=al[i]as.p GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=~/k GIT_CONFIG_VALUE_0=push git p",
+            // A name only a shell can tell.
+            "env GIT_CONFIG_PARAMETERS{,}=\"'alias.p=push'\" git p",
+            "env GIT_CONFIG_{KEY,X}_0=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            "env GIT_CONFIG_KEY_?=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            // Read roughly: a value a blank parts is kept whole.
+            "sh -c \"cd . && GIT_CONFIG_PARAMETERS=\\\"'core.pager=cat' 'alias.p=push'\\\" git p # x\"",
+            "sh -c 'cd . && GIT_CONFIG_PARAMETERS=\"a.b=c ALIAS.p=push\" git p # x'",
+            // A setting of git's own `-c` that only a shell can tell.
+            "git -c {alias.p=push,} p",
+            "X=alias.p=push; git -c \"$X\" p",
+            "git -c `cat setting` p",
+            "git -c al?as.p=push p",
+            "git --config-env=\"$X\" p",
+            "git --config-env {alias.p=V,} p",
         ] {
             for agent in [Agent::Implementer, Agent::Codex] {
                 refused(
@@ -5971,6 +6027,9 @@ mod tests {
             "GIT_CONFIG_PARAMETERS=\"'core.pager=cat'\" git log",
             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git log",
             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=$PAGER git log",
+            "git -c 'user.name=A B' commit -m x",
+            "git -c core.sshCommand='ssh -i k' fetch",
+            "env {A,B}=1 make",
         ] {
             passes(bash(Agent::Implementer, command, &facts), command);
         }
@@ -5998,6 +6057,9 @@ mod tests {
             "cat <<EOF\n$(gh pr create)\nEOF",
             "cat <<EOF\n`git push`\nEOF",
             "git commit -m \"$(cat <<EOF\nx $(git push)\nEOF\n)\"",
+            // A line a backslash joins to the next, as a shell joins it.
+            "sh <<'EOF'\ngit \\\npush\nEOF",
+            "sh -c 'git \\\npush'",
             // A mention, refused as one in a quoted word is.
             "git commit -F - <<'EOF'\nthen git push\nEOF",
         ] {

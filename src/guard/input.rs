@@ -20,8 +20,8 @@ pub enum HookEvent {
         error: String,
         /// `is_interrupt`, where the input has it.
         is_interrupt: Option<bool>,
-        /// `duration_ms`: how long the call ran.
-        duration_ms: u64,
+        /// `duration_ms`, where the input has it: how long the call ran.
+        duration_ms: Option<u64>,
     },
     /// `PermissionDenied`: Claude Code's permission flow refused the call, so it never ran.
     PermissionDenied,
@@ -234,8 +234,8 @@ fn text_if_there(top: &mut Map<String, Value>, key: &str) -> Result<Option<Strin
     }
 }
 
-/// A PostToolUseFailure input's own fields: `error`, `is_interrupt` where it is there, and
-/// `duration_ms`, a whole number of milliseconds.
+/// A PostToolUseFailure input's own fields: `error`, and `is_interrupt` and `duration_ms` (a
+/// whole number of milliseconds) where each is there.
 fn failure(top: &mut Map<String, Value>) -> Result<HookEvent, Refusal> {
     let error = text(top, "error")?;
     let is_interrupt = match top.remove("is_interrupt") {
@@ -244,11 +244,9 @@ fn failure(top: &mut Map<String, Value>) -> Result<HookEvent, Refusal> {
         Some(_) => return Err(unreadable("`is_interrupt` isn't true or false")),
     };
     let duration_ms = match top.remove("duration_ms") {
-        Some(Value::Number(ms)) => ms.as_u64(),
-        Some(_) | None => None,
-    };
-    let Some(duration_ms) = duration_ms else {
-        return Err(unreadable("it has no `duration_ms` that is a whole number"));
+        None => None,
+        Some(Value::Number(ms)) if ms.as_u64().is_some() => ms.as_u64(),
+        Some(_) => return Err(unreadable("`duration_ms` isn't a whole number")),
     };
     Ok(HookEvent::PostFailure {
         error,
@@ -860,7 +858,7 @@ mod tests {
         let want = HookEvent::PostFailure {
             error: "Exit code 1".to_string(),
             is_interrupt: Some(false),
-            duration_ms: 12,
+            duration_ms: Some(12),
         };
         assert_eq!(got.event, want);
         assert_eq!(got.tool, "Bash");
@@ -873,7 +871,7 @@ mod tests {
         let want = HookEvent::PostFailure {
             error: "Interrupted".to_string(),
             is_interrupt: Some(true),
-            duration_ms: 0,
+            duration_ms: Some(0),
         };
         assert_eq!(got.event, want);
         let unsaid = json!({"error": "Exit code 2", "duration_ms": 7});
@@ -881,9 +879,18 @@ mod tests {
         let want = HookEvent::PostFailure {
             error: "Exit code 2".to_string(),
             is_interrupt: None,
-            duration_ms: 7,
+            duration_ms: Some(7),
         };
         assert_eq!(got.event, want);
+        // With no duration: the census never reads it, so its absence is no lost record.
+        let timeless =
+            parse(built("PostToolUseFailure", failed.clone(), &["duration_ms"]).as_bytes());
+        let want = HookEvent::PostFailure {
+            error: "Exit code 1".to_string(),
+            is_interrupt: Some(false),
+            duration_ms: None,
+        };
+        assert_eq!(timeless.map(|input| input.event), Ok(want));
         // A PermissionDenied input, with a key the guard has no field for.
         let denied = json!({"reason": "denied by the settings"});
         let got = parse(built("PermissionDenied", denied, &[]).as_bytes()).unwrap();
@@ -911,10 +918,6 @@ mod tests {
             (
                 "no error",
                 built("PostToolUseFailure", failed.clone(), &["error"]),
-            ),
-            (
-                "no duration",
-                built("PostToolUseFailure", failed.clone(), &["duration_ms"]),
             ),
             ("an empty error", failure("error", json!(""))),
             ("an error that isn't text", failure("error", json!(1))),

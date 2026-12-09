@@ -110,10 +110,16 @@ From hook inputs saved with Claude Code 2.1.334 (`tests/fixtures/guard/hook-inpu
 - The publish rule (`worker.bash.publish`) reads `git` past its global options (`-C`, `-c`,
   `--git-dir`, `--work-tree`, `--namespace`, `--config-env`, `--attr-source`) and a quoted or
   escaped command word, and refuses a `push` subcommand. It refuses an alias given on the
-  command line too: `-c alias.*`, `--config-env=alias.*`, or `GIT_CONFIG_PARAMETERS` or
-  `GIT_CONFIG_KEY_<n>` set to a value that names an alias or that only a shell can tell. `gh`
-  as a command word stays refused. It is a policy check: an alias in a configuration file, or
-  a value a command reads from a file, gets past it.
+  command line too: `-c alias.*` or `--config-env=alias.*`, a `-c` or `--config-env` value
+  only a shell can tell (one holding `$`, a backquote, `{`, `}`, `*`, `?`, `[` or `~`), and
+  `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>` or a name only a shell can tell set to a value
+  that names an alias or that only a shell can tell. `gh` as a command word stays refused. It
+  is a policy check: an alias in a configuration file, or a value a command reads from a
+  file, gets past it.
+- Known refusal of honest work: a here-document's body is checked as a quoted word is, so a
+  body in which `git push` or `gh` stands where a command could start (at a line's start,
+  say) is refused, even when it is only data for a file or a commit message. Write the body
+  without them there, or give the commit message from a file (`git commit -F <file>`).
 
 ## Worker lifecycle
 

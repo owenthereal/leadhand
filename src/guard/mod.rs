@@ -2,9 +2,10 @@
 //! makes it, and whether it may go on.
 //!
 //! [`parse`] reads the JSON Claude Code gives a PreToolUse, PostToolUse, PostToolUseFailure
-//! or PermissionDenied hook, and [`who`] tells the supervisor from a worker. [`split`] reads a shell command's words without
-//! running a shell. [`decide`] gives the answer for one call: let it go on to Claude Code's
-//! own permission flow, refuse it under a rule's name, or approve a call of leadhand's CLI.
+//! or PermissionDenied hook, and [`who`] tells the supervisor from a worker. [`split`] reads a
+//! shell command's words without running a shell. [`decide`] gives the answer for one call:
+//! let it go on to Claude Code's own permission flow, refuse it under a rule's name, or
+//! approve a call of leadhand's CLI.
 //!
 //! Nothing here fails open: input that can't be read, a caller the guard doesn't know, a
 //! tool or a key it has never heard of and command text it can't split are refusals, each
