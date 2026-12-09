@@ -10,9 +10,13 @@
 //! tool or a key it has never heard of and command text it can't split are refusals, each
 //! under a rule's name.
 //!
-//! Nothing calls this module yet: the hook that will is a later task.
+//! Nothing calls the rules yet: the hook that will is a later task.
+//!
+//! [`probe`] is the launch probe program (design C): the binary started by its second name,
+//! `leadhand-probe`, which only probes.
 
 pub mod input;
+pub mod probe;
 pub mod rules;
 pub mod words;
 

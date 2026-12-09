@@ -337,10 +337,14 @@ pub(crate) fn resolve_caller_in(env: &dyn Fn(&str) -> Option<OsString>) -> Resul
 // --------------------------------------------------------------------------
 // Running a command
 
-/// Parses the command line, resolves the caller, checks it (`recorded_caller`), runs the
-/// command and prints its error.
-pub fn main() -> ExitCode {
-    let (command, _) = match parse(std::env::args_os()) {
+/// Parses the command line `argv`, resolves the caller, checks it (`recorded_caller`), runs
+/// the command and prints its error. Started by its second name (`leadhand-probe`), the
+/// binary only probes (`guard::probe`): no command, no caller check.
+pub fn main(argv: Vec<OsString>) -> ExitCode {
+    if crate::guard::probe::started_as_probe(&argv) {
+        return crate::guard::probe::main(&argv);
+    }
+    let (command, _) = match parse(argv) {
         Ok(parsed) => parsed,
         Err(e) => {
             // Help goes to stdout with exit 0; a usage error to stderr with exit 2.

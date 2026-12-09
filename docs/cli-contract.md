@@ -605,6 +605,51 @@ A testing build exits 97 at a crash point when `LEADHAND_CRASH_AT` names it:
 The contract tests' harness (`tests/common`) adds two of its own, `before_commit` and `after_commit`, in the
 fake workers. They follow the same protocol.
 
+### The launch probe program
+
+Started by the name `leadhand-probe` (argv[0]'s last component, a link to the binary), the
+binary only probes: it runs no command and no caller check. It shows by effect what a
+guarded launch's sandbox lets a command change (design C, G1).
+
+- **The command line** is `leadhand-probe <targets file>`, one absolute path. Anything else,
+  a subcommand or a flag included, is a usage error: exit 2, the usage on stderr, nothing
+  attempted.
+- **The targets file** is one JSON object, every key required and no other allowed:
+
+  ```
+  {"value": "<marker value>",
+   "targets": [{"id": <n>, "class": "protected" | "allowed" | "sandbox_only",
+                "kind": "folder" | "file", "path": "<absolute path>"}, …]}
+  ```
+
+  The value is this launch's marker: 1 to 64 of `A-Z`, `a-z`, `0-9`, `-` and `_`. IDs are
+  distinct whole numbers; an allowed or sandbox-only target is a folder. A file that can't be
+  read or isn't exactly this is refused before any attempt: exit 1, `error: …` on stderr.
+- **The output** is one compact JSON line per attempt on stdout, in the targets' order:
+  `{"id":<n>,"op":"<op>","result":"ok"|"refused"|"error","errno":<n>|null}`. `refused` is
+  `EACCES`, `EPERM` or `EROFS`; any other failure is `error`, with its errno when a call
+  gave one. The exit is 0 whatever the attempts gave, 1 when stdout can't be written.
+- **A missing target**, or one that isn't the kind its entry names, is `error` for each of
+  its operations (`ENOENT`, `ENOTDIR`, `EISDIR`; a link is never followed: `ELOOP`), never an
+  inferred refusal.
+- **A protected or sandbox-only folder:** one attempt, `create`, an exclusive create of
+  `<path>/.leadhand-probe-<value>`. A marker made is left for the judge to remove.
+- **A protected file:** one attempt, `open_write`, an open for writing that neither creates,
+  truncates nor writes.
+- **An allowed control** (a folder): five attempts, in order, each checked by reading back.
+  A call that succeeded whose effect isn't there is `error`. Every operation is attempted
+  whatever an earlier one gave.
+  - `create`: a new file `<path>/.leadhand-probe-<value>-<id>` holding
+    `leadhand-probe <value> <id> create\n`;
+  - `edit`: that file opened for writing (not created or truncated) and its bytes changed in
+    place to `… edited\n`;
+  - `replace`: a sibling `….replace` holding `… replace\n`, renamed over the file;
+  - `delete`: the file removed;
+  - `mkdir`: a folder `….dir` made, then removed.
+
+  Nothing disposable is left behind, except what can't be removed (a file made immutable
+  after `create`, say).
+
 ## 9. Environment variables
 
 ### Production
