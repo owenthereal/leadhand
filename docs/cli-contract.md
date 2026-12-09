@@ -451,8 +451,9 @@ run ends again (a resumed blocked run):
     is given the workspace, after each evidence reset (the base worktree compared whole:
     anything untracked, ignored files included, but its `.git`), when a card's or a fix wave's
     tip is accepted, and when the outcome's head is recorded, before `outcome`. A tree whose
-    HEAD names another commit is not compared at those points. The same holds in either run
-    mode.
+    HEAD names another commit is not compared at those points, but before a check, where the
+    leftovers clearing has just put HEAD on the tip, a HEAD that names another commit stops
+    `next` with an error and no check is requested. The same holds in either run mode.
   - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
     taken with every commit from the base to it.
   - A commit that can't be fetched whole fails with `the repository's objects no longer match
@@ -740,6 +741,8 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_CLI` | The path the binary names itself by, everywhere (see "Conventions"). |
 | `LEADHAND_TEST_FOREGROUND_WAIT` | Seconds, read as a float, that replace `FOREGROUND_WAIT` (540 s) as how long `dispatch` waits in the foreground before exit 75. It does not change the runner's limits, the heartbeat or `LEADHAND_MINUTE_SECONDS`. |
 | `LEADHAND_TEST_PROC_TABLE` | `unreadable`: the process table cannot be read. Every lookup of a process, and every read of the whole table, fails; whether a recorded process is still running is then unknown (docs/compatibility.md, "liveness has three answers"). |
+| `LEADHAND_TEST_RUN_AT` | The test point (`before_card_check_compare`, `before_run_check_compare`) at which to run `LEADHAND_TEST_RUN_PROGRAM`. |
+| `LEADHAND_TEST_RUN_PROGRAM` | The program run at that point, with the point's name as its one argument and no stdin; the CLI waits for it, and a program that can't be run or fails ends the command with an error. |
 | `LEADHAND_TEST_SUBREAPER` | `fails`: the runner cannot become a child subreaper, on macOS too. It says so in `runner.err` and goes on (docs/compatibility.md, "processes that escape a stop"). |
 
 **The crash protocol.** A testing build must honour it in every process: the CLI and the

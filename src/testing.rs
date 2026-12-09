@@ -99,8 +99,44 @@ pub fn crash_point(name: &str) {
     }
 }
 
+/// A test's way to change the world at a point no worker reaches: when `LEADHAND_TEST_RUN_AT`
+/// names this point, runs the program `LEADHAND_TEST_RUN_PROGRAM` names, with the point's name
+/// as its one argument and no stdin, and waits for it. A program that is missing, can't be
+/// run or fails ends this process loudly.
+pub fn run_point(name: &str) {
+    if let Err(e) = run_point_in(&process_env, name) {
+        fail_loudly(e);
+    }
+}
+
 // --------------------------------------------------------------------------
 // The hooks, reading a given environment
+
+fn run_point_in(env: Env, name: &str) -> Result<()> {
+    if hook_set(env, "LEADHAND_TEST_RUN_AT").as_deref() != Some(OsStr::new(name)) {
+        return Ok(());
+    }
+    let program = hook_set(env, "LEADHAND_TEST_RUN_PROGRAM").ok_or_else(|| {
+        Error::msg("LEADHAND_TEST_RUN_AT is set but LEADHAND_TEST_RUN_PROGRAM is not")
+    })?;
+    let status = std::process::Command::new(&program)
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|e| {
+            Error::msg(format!(
+                "LEADHAND_TEST_RUN_PROGRAM {}: {e}",
+                program.to_string_lossy()
+            ))
+        })?;
+    if !status.success() {
+        return Err(Error::msg(format!(
+            "LEADHAND_TEST_RUN_PROGRAM {} failed at {name}: {status}",
+            program.to_string_lossy()
+        )));
+    }
+    Ok(())
+}
 
 #[cfg(feature = "testing")]
 fn enabled_in(env: Env) -> bool {

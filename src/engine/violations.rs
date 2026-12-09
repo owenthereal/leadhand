@@ -785,6 +785,25 @@ pub(super) fn copy_check(
     Ok(true)
 }
 
+/// H4 before a check is given the workspace (a card's check or a run-level one): `copy_check`
+/// on the run's worktree against `sha`, the tip the check examines. The leftovers clearing has
+/// just put HEAD there, so a HEAD that names anything else is an error, never a skip: the check
+/// would be handed a tree nobody compared. Nothing is recorded then.
+pub(super) fn copy_check_before_check(run: &Run, sha: &str, why: &PyStr) -> Result<bool> {
+    let at = ref_sha(&run.git()?, os("HEAD"))?;
+    if at.as_deref() != Some(sha) {
+        return Err(Error::msg(format!(
+            "{}: HEAD is at {}, not {sha}, the tip the check examines ({}); it moved after the \
+             workspace was cleared, so the workspace can't be compared with that commit's \
+             checkout. Put HEAD back on the check's branch, then run next again",
+            run.ws.display(),
+            at.as_deref().unwrap_or("no commit"),
+            why.shown()
+        )));
+    }
+    copy_check(run, &run.ws, sha, false, why)
+}
+
 /// Puts back and records `restored` for every `unattributed` violation recorded `found` and not
 /// yet restored. Repeat-safe: a path already put back is its checkout again. A tree whose HEAD
 /// has moved since is an error, for a person to put back.

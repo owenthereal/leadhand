@@ -28,7 +28,7 @@ use super::protocol::{
 use super::record::{cancel_codex, store_result};
 use super::recover::{self, Flag};
 use super::report_text::read_text;
-use super::violations::{self, copy_check, ensure_clean, find_violation};
+use super::violations::{self, copy_check, copy_check_before_check, ensure_clean, find_violation};
 use super::{gates, integrate};
 use crate::briefs_write::{BriefSpec, remove_scratch_file, write_brief};
 use crate::config::{Route, limits_key};
@@ -607,7 +607,8 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
             // branch, and every ref of the run.
             let expected_head = head(&git, &card_ref)?;
             // H4: the workspace the check is given is that head's checkout.
-            copy_check(run, &run.ws, &expected_head, false, &why)?;
+            crate::testing::run_point("before_card_check_compare");
+            copy_check_before_check(run, &expected_head, &why)?;
             if r.kind == "verify" {
                 let tip = r.extra.get(&PyStr::from("tip")).cloned().flatten();
                 if tip.as_ref() != Some(&PyStr::from(expected_head.as_str())) {

@@ -3283,9 +3283,8 @@ mod h4_copy_differences {
         assert_eq!(found[0]["expected_head"], outcome["head"], "{found:?}");
         assert_eq!(restored.len(), 1, "{restored:?}");
         assert!(restored[0]["seq"].as_i64() < outcome["seq"].as_i64());
-        if ws.is_dir() {
-            assert_eq!(readme(&ws), LF);
-        }
+        assert!(ws.is_dir(), "the workspace {} is gone", ws.display());
+        assert_eq!(readme(&ws), LF);
     }
 
     /// Every point spec 1.8 lists, each in a world of its own; the points where the change was
@@ -3317,6 +3316,77 @@ mod h4_copy_differences {
             failed.is_empty(),
             "not a violation with a restore: {failed:?}"
         );
+    }
+
+    /// Arms the test hook at point `at`, after the leftovers are cleared and before the
+    /// workspace is compared: the workspace's HEAD is detached at the base there, as by a
+    /// writer leadhand doesn't account for, so it no longer names the tip the check is given.
+    fn moving_head_at(w: &mut FakeSupervisor, at: &str) {
+        let script = w.tmp.join("move-head.sh");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nexec git -C '{}' checkout --quiet --detach '{}'\n",
+                w.workspace().display(),
+                w.base
+            ),
+        );
+        w.env
+            .set("LEADHAND_TEST_RUN_AT", at)
+            .set("LEADHAND_TEST_RUN_PROGRAM", &script);
+    }
+
+    /// `next` and `act` until `next` fails: that failure. Panics when the run finishes first.
+    #[track_caller]
+    fn until_next_fails(w: &mut FakeSupervisor) -> Out {
+        for _ in 0..40 {
+            let out = w.engine_cli(&os_args!["next", run_dir(w)]);
+            if out.code != 0 {
+                return out;
+            }
+            let a = out.json();
+            assert_ne!(
+                a["action"], "done",
+                "the check was given the workspace: {a}"
+            );
+            w.act(&a);
+        }
+        panic!("next never failed in 40 actions");
+    }
+
+    /// Before a card's check is given the workspace, a HEAD that isn't the card's tip (which
+    /// the leftovers clearing has just put it on) is an error, never a tree passed over
+    /// uncompared: no review is requested, and nothing is recorded as found.
+    #[test]
+    fn test_a_head_off_the_tip_before_a_card_check_is_an_error() {
+        let mut w = lf_world(&[card(1)], Options::default());
+        w.start();
+        moving_head_at(&mut w, "before_card_check_compare");
+        let failed = until_next_fails(&mut w);
+        assert!(failed.stderr_text().contains("HEAD"), "{failed}");
+        assert_eq!(w.dispatch_ids(), ["c1-a1-implement-1"]);
+        assert_eq!(records(&w, "unattributed").0, Vec::<Json>::new());
+        assert_eq!(records(&w, "check").0, Vec::<Json>::new());
+    }
+
+    /// As before a card's check, before a run-level check (the final review) is given the
+    /// workspace: no gate is started and no run-level check requested.
+    #[test]
+    fn test_a_head_off_the_tip_before_a_run_level_check_is_an_error() {
+        let mut w = lf_world(
+            &[card(1)],
+            Options {
+                gates: true,
+                ..Options::default()
+            },
+        );
+        w.start();
+        moving_head_at(&mut w, "before_run_check_compare");
+        let failed = until_next_fails(&mut w);
+        assert!(failed.stderr_text().contains("HEAD"), "{failed}");
+        assert_eq!(w.run_dispatch_ids(), Vec::<String>::new());
+        assert_eq!(w.events("gate_started"), Vec::<Json>::new());
+        assert_eq!(records(&w, "unattributed").0, Vec::<Json>::new());
     }
 
     /// The restore's checkout reads none of the copy's own settings: a smudge filter its

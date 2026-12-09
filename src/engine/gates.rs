@@ -27,7 +27,7 @@ use super::protocol::RUN_CHECK_KINDS;
 use super::shell::{
     Guard, NewDispatch, append_request, check_out, checked_commits, fast_forward_run, holding,
 };
-use super::violations::{copy_check, ensure_clean, run_id};
+use super::violations::{copy_check, copy_check_before_check, ensure_clean, run_id};
 use crate::briefs_write::{BriefSpec, write_brief};
 use crate::error::{Error, Result};
 use crate::git::Git;
@@ -72,7 +72,8 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
         // The head the gate examines, the final head, is taken before it runs (C32).
         holding(run, &[&expected_head])?;
         // H4: the workspace the check is given is that head's checkout.
-        copy_check(run, &run.ws, &expected_head, false, &why)?;
+        crate::testing::run_point("before_run_check_compare");
+        copy_check_before_check(run, &expected_head, &why)?;
         let snap = ref_snapshot(&git, &run.branch, run_id(run)?)?;
         guard.expected_branch = Some(Some(branch.clone()));
         guard.expected_head = Some(Some(expected_head));
