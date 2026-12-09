@@ -27,7 +27,7 @@ use super::protocol::RUN_CHECK_KINDS;
 use super::shell::{
     Guard, NewDispatch, append_request, check_out, checked_commits, fast_forward_run, holding,
 };
-use super::violations::{ensure_clean, run_id};
+use super::violations::{copy_check, ensure_clean, run_id};
 use crate::briefs_write::{BriefSpec, write_brief};
 use crate::error::{Error, Result};
 use crate::git::Git;
@@ -71,6 +71,8 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
         let expected_head = head(&git, &branch_ref(&branch)?)?;
         // The head the gate examines, the final head, is taken before it runs (C32).
         holding(run, &[&expected_head])?;
+        // H4: the workspace the check is given is that head's checkout.
+        copy_check(run, &run.ws, &expected_head, false, &why)?;
         let snap = ref_snapshot(&git, &run.branch, run_id(run)?)?;
         guard.expected_branch = Some(Some(branch.clone()));
         guard.expected_head = Some(Some(expected_head));
@@ -328,6 +330,9 @@ pub(super) fn accept_fix(
     if started {
         two_phase_resume(&run.paths, act, "after_fast_forward", done)?;
     } else {
+        // H4: the tip accepted is its checkout in the workspace.
+        let why = PyStr::from(format!("accepting the fix wave's tip {target}"));
+        copy_check(run, &run.ws, target, false, &why)?;
         let intent = Event::AcceptStarted(events::AcceptStarted {
             card: Some(final_card()),
             wave: Some(wave),
@@ -395,7 +400,7 @@ pub(super) fn base_worktree(run: &Run) -> Result<PathBuf> {
         run_dir: &run.root,
         crash_window: added > ready,
     };
-    prepare(&b, &mut |step| {
+    let path = prepare(&b, &mut |step| {
         let event = match step {
             Record::Added => Event::BaseWorktreeAdded(events::BaseWorktreeAdded {
                 path: Some(shown.clone()),
@@ -407,7 +412,16 @@ pub(super) fn base_worktree(run: &Run) -> Result<PathBuf> {
             }),
         };
         append_event(&run.paths, event).map(drop)
-    })
+    })?;
+    // H4: the reset left the base's checkout, compared whole, ignored files included.
+    copy_check(
+        run,
+        &path,
+        &run.base_sha,
+        true,
+        &PyStr::from("after the evidence reset"),
+    )?;
+    Ok(path)
 }
 
 fn seq(e: &Event) -> i64 {

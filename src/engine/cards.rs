@@ -452,9 +452,11 @@ impl Log {
         last
     }
 
-    /// The violations recorded, other than an implementer's leftovers (`_by(e) != "implementer"`).
+    /// The violations recorded, other than an implementer's leftovers (`_by(e) != "implementer"`)
+    /// and a difference from the run's copy no dispatch is charged with (`unattributed`, H4).
     pub fn check_violations(&self) -> impl Iterator<Item = &events::Violation> {
-        self.violations().filter(|v| by(v) != "implementer")
+        self.violations()
+            .filter(|v| !matches!(by(v), "implementer" | super::violations::UNATTRIBUTED))
     }
 
     /// Every violation event.

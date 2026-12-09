@@ -544,6 +544,12 @@ event!(
         /// object ID). Left out when there is none.
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         replace_refs: Opt<Vec<PyStr>>,
+        /// H4 (spec 1.8): each path, from the tree's top, whose bytes or mode differed from a
+        /// checkout of `expected_head` made from the run's copy (in the evidence base worktree,
+        /// of the base), each put back from the copy before `restored`. Left out when there is
+        /// none.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        copy_differs: Opt<Vec<PyStr>>,
     }
 );
 

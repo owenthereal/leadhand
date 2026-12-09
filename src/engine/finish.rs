@@ -24,6 +24,7 @@ use super::protocol::{Action, DoneAction};
 use super::record::cancel_codex;
 use super::release::release;
 use super::shell::holding;
+use super::violations::copy_check;
 use crate::cli::human::shell_quote;
 use crate::config::docs_dir_for;
 use crate::dispatch::field;
@@ -87,6 +88,14 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         match holding(run, &commits) {
             Ok(held) => copy = Some(held),
             Err(e) => failure = Some(copy_failure(&e).ok_or(e)?),
+        }
+    }
+    // H4: the head the outcome records is its checkout in the workspace, put back before the
+    // outcome is recorded.
+    if let (Some(tip), None, true) = (&run_tip, &failure, run.ws.is_dir()) {
+        let why = PyStr::from("recording the outcome");
+        if let Err(e) = copy_check(run, &run.ws, tip, false, &why) {
+            failure = Some(copy_failure(&e).ok_or(e)?);
         }
     }
     let mut unreconciled = ending

@@ -430,6 +430,29 @@ run ends again (a resumed blocked run):
     at another transport. The copy has no alternates and no hard links into the shared store,
     and replacement refs reach it from neither side. Every Git call on the copy sets
     `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, so an inherited one lends it nothing.
+  - Two settings are pinned off in the copy: `start` writes `fetch.bundleURI` and
+    `core.alternateRefsCommand` empty into its `config`, and every Git call on the copy passes
+    `-c fetch.bundleURI= -c core.alternateRefsCommand=` after the settings above, which win over
+    whatever its `config` says later. So no fetch into the copy fetches a bundle a URI names
+    first, and none runs an alternate-refs command.
+  - A tree something reads or runs must be its commit's checkout, byte for byte (H4). Leadhand
+    compares the tree with a checkout of the commit made from the copy alone, through a bare
+    repository of its own made empty in `<copy>/leadhand-checkout` and deleted afterwards. That
+    checkout reads the copy's objects and the commit's own `.gitattributes` (`GIT_ATTR_SOURCE`),
+    never the copy's `config` or `info/attributes` nor a `.gitattributes` in the tree compared,
+    so no filter driver planted there runs. A path whose bytes, mode or symlink target differ is
+    put back from the copy, never from the shared store, and the tree compared again (a file the
+    commit holds as a Git LFS pointer matches as the pointer, or as the object it names, checked
+    by its size and SHA-256 with no filter run); one that still differs stops `next` with an
+    error naming it. A path Git itself shows as changed against HEAD is left to the other rules.
+    The points: when a check hands the workspace back (the difference is that check's violation,
+    `copy_differs`, and voids it); when an evidence worker hands the base worktree back
+    (likewise); and, recorded `violation{by: unattributed}`, which voids nothing, before a check
+    is given the workspace, after each evidence reset (the base worktree compared whole:
+    anything untracked, ignored files included, but its `.git`), when a card's or a fix wave's
+    tip is accepted, and when the outcome's head is recorded, before `outcome`. A tree whose
+    HEAD names another commit is not compared at those points. The same holds in either run
+    mode.
   - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
     taken with every commit from the base to it.
   - A commit that can't be fetched whole fails with `the repository's objects no longer match
@@ -502,8 +525,10 @@ run ends again (a resumed blocked run):
   Claude) carry the trailer `Leadhand-Dispatch: <dispatch id>`.
 - **How leadhand runs Git.** Every Git call leadhand makes:
   - sets `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1` and `GIT_NO_REPLACE_OBJECTS=1`;
-  - drops inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR` and
-    `GIT_OBJECT_DIRECTORY`. For work in a run's tree, leadhand sets `GIT_DIR`,
+  - drops inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+    `GIT_OBJECT_DIRECTORY` and `GIT_ALTERNATE_OBJECT_DIRECTORIES`, so an inherited one never
+    lends a call in the run's trees or the shared store another store's objects. For work in a
+    run's tree, leadhand sets `GIT_DIR`,
     `GIT_COMMON_DIR` and `GIT_WORK_TREE` using the run record. For bare Git operations it
     sets `GIT_DIR` to the selected directory. An unknown worktree or missing recorded common
     directory prevents the run from using Git there;
@@ -545,7 +570,7 @@ only in some cases.
 | `parked` | `card`, `reason`; *opt* `decision`, `cap_dispatch`, `cap_kind` |
 | `unparked` | `card`, `note` |
 | `ruling` | `card`, `dispatch_id`, `text` |
-| `violation` | `stage` (`found` or `restored`), `by` (`check`, `implementer`, …), `dispatch_id`, `card`, `n`, `ref`. `found` adds `dispatch_kind`, `paths`, `head_moved`, `index_dirty`, `expected_head`, `expected_branch`, `refs` (`{ref: {old, new}}`), `preserved` (`{ref: kept ref}`), and *opt* `hidden`, `untracked`, `operation`, `after_dispatch`, `why`, `base_worktree`, `base_head`, `replace_refs`. `replace_refs` lists each ref under `refs/replace/` that the step left different from `run.json`'s `replace_refs`, added or pointed elsewhere, as Git's line for a ref update, `<old> <new> <ref>`: the object recorded at `start` (all zeros when there was none), then the one the ref named after the step. Each is removed or put back to the recorded object, its object kept under `preserved`, and the attempt voided as for any violation. A recorded one that is gone is left as it is. A `git replace` made by hand while a run is under way is found at the next handback and charged to that dispatch, as a worker's would be. A symbolic ref among the refs compared (the run's own and those under `refs/replace/`), a dangling one included, is always a change, and nothing follows it: its value is `ref:<target>` (in `refs`, the `new`; in a `replace_refs` line, the `<new>`, with 40 zeros for `<old>` when no side is an object ID). It is removed only while it names that target, the ref it took the place of is made again at its old value only where no ref is, and nothing is kept for it. The exception is the branch the dispatch's own worker had checked out, its `expected_branch`: putting the worktree back comes first, and stops `next` while that branch is a symbolic ref, with the command that makes it a branch again at `expected_head` (section 7). Every `update-ref` on this path passes `--no-deref`. A kept ref is made only where no ref is (a retry leaves one that already holds its object); a symbolic ref there, or one holding another object, stops `next` with an error naming it. `restored` adds `saved`, `siblings` and `preserved`. |
+| `violation` | `stage` (`found` or `restored`), `by` (`check`, `implementer`, `unattributed`), `dispatch_id`, `card`, `n`, `ref`. `found` adds `dispatch_kind`, `paths`, `head_moved`, `index_dirty`, `expected_head`, `expected_branch`, `refs` (`{ref: {old, new}}`), `preserved` (`{ref: kept ref}`), and *opt* `hidden`, `untracked`, `operation`, `after_dispatch`, `why`, `base_worktree`, `base_head`, `replace_refs`, `copy_differs`. `copy_differs` lists each path, from the tree's top, that wasn't its commit's checkout made from the run's copy (H4, under the copy in section 7): at a check's handback, the workspace against `expected_head`, which voids the attempt as any change does; at an evidence handback, the base worktree against the base. Each is put back from the copy before `restored`. `by: unattributed` is the same difference where no dispatch hands the tree back (before a check is given the workspace, after an evidence reset, when a tip is accepted, when the outcome's head is recorded): its `found` has `n` (counted among `unattributed` ones), `expected_head` (the commit compared against), `why`, `copy_differs`, and `base_worktree` for the base worktree; its `restored` repeats them. It voids nothing and counts toward no cap. `replace_refs` lists each ref under `refs/replace/` that the step left different from `run.json`'s `replace_refs`, added or pointed elsewhere, as Git's line for a ref update, `<old> <new> <ref>`: the object recorded at `start` (all zeros when there was none), then the one the ref named after the step. Each is removed or put back to the recorded object, its object kept under `preserved`, and the attempt voided as for any violation. A recorded one that is gone is left as it is. A `git replace` made by hand while a run is under way is found at the next handback and charged to that dispatch, as a worker's would be. A symbolic ref among the refs compared (the run's own and those under `refs/replace/`), a dangling one included, is always a change, and nothing follows it: its value is `ref:<target>` (in `refs`, the `new`; in a `replace_refs` line, the `<new>`, with 40 zeros for `<old>` when no side is an object ID). It is removed only while it names that target, the ref it took the place of is made again at its old value only where no ref is, and nothing is kept for it. The exception is the branch the dispatch's own worker had checked out, its `expected_branch`: putting the worktree back comes first, and stops `next` while that branch is a symbolic ref, with the command that makes it a branch again at `expected_head` (section 7). Every `update-ref` on this path passes `--no-deref`. A kept ref is made only where no ref is (a retry leaves one that already holds its object); a symbolic ref there, or one holding another object, stops `next` with an error naming it. `restored` adds `saved`, `siblings` and `preserved`. |
 | `gate_started` | `gate`, `examined_sha`, `dispatch_id` |
 | `gate_result` | `gate`, `examined_sha`, `passed`, `findings`, `dispatch_id` |
 | `outcome` | `outcome`, `qualifier`, `reasons`, `next_step`, `head` |

@@ -25,6 +25,14 @@
 //! - After an evidence result, the evidence base worktree must still be at the base commit with
 //!   no tracked change; otherwise the result is void too (`violation{base_worktree}`), its moved
 //!   HEAD kept on `refs/leadhand/<run id>/violations/<n>-base` and the base worktree put back.
+//! - A tree something reads or runs must be its commit's checkout, byte for byte (H4, spec
+//!   1.8), compared with a checkout made from the run's copy (`Copy::differences`); a path Git
+//!   itself shows as changed is left to the rules above. At a check's handback a difference
+//!   voids the check like any other change (`copy_differs`). Before a check is given the
+//!   workspace, after the evidence reset, when a card's or a fix wave's tip is accepted and when
+//!   the outcome's head is recorded (`copy_check`), it is recorded `violation{by: unattributed}`,
+//!   which voids nothing. Either way each path is put back from the copy, never from the shared
+//!   store, and the tree compared again: one still differing is an error, never passed over.
 //!
 //! Every Git call runs in the run's worktree (`Run::git`), or in the run's evidence base
 //! worktree, never in the operator's checkout. The one exception is `refs/replace/`, read and
@@ -33,12 +41,13 @@
 //! the card parked at the cap, or the run ended blocked at a run-level cap) is `next`'s.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::cards::{Dispatch, Log, Run, by, heads, os};
 use super::next::RunState;
-use super::shell::recorded_tip;
+use super::shell::{holding, recorded_tip};
 use crate::dispatch::untracked_to_take;
 use crate::error::{Error, Result};
 use crate::git::cards::{
@@ -49,11 +58,15 @@ use crate::git::preserve::{
     checkout_top, detect_violation, lexists, preserve_and_restore, violation_paths,
 };
 use crate::git::workspace::head;
-use crate::git::{GIT_TIMEOUT, Git, untracked_files};
+use crate::git::{Copy, GIT_TIMEOUT, Git, Tree, split_nul, untracked_files};
 use crate::pytext::path_text;
 use crate::state::events::{self, RefMove, given};
 use crate::state::{Event, append_event};
 use crate::wire::{PyMap, PyStr};
+
+/// `by` of a violation no dispatch is charged with: a tree that differed from its commit's
+/// checkout where no dispatch was handing it back (H4, `copy_check`). It voids nothing.
+pub(crate) const UNATTRIBUTED: &str = "unattributed";
 
 /// The run's ID, which every leadhand ref of the run is named under (`ctx.meta["run_id"]`).
 pub(super) fn run_id(run: &Run) -> Result<&str> {
@@ -145,7 +158,20 @@ pub(super) fn find_violation(
         }
     }
     let replaced = replace_drift(run)?;
-    if v.is_none() && moved.is_empty() && replaced.is_empty() {
+    // H4: compared only while HEAD still names the head the check was given; a moved HEAD is
+    // put back first, and the restore compares again.
+    let differs = match given(&req.expected_head).filter(|h| !h.is_empty()) {
+        Some(expected) if ref_sha(&git, os("HEAD"))?.as_deref() == Some(expected.as_str()) => {
+            copy_differs(
+                &holding(run, &[expected])?,
+                &run.tree(&run.ws)?,
+                expected,
+                false,
+            )?
+        }
+        _ => Vec::new(),
+    };
+    if v.is_none() && moved.is_empty() && replaced.is_empty() && differs.is_empty() {
         return Ok(None);
     }
     let n = 1 + log
@@ -193,6 +219,7 @@ pub(super) fn find_violation(
         hidden: (!hidden.is_empty()).then_some(Some(hidden)),
         replace_refs: (!replaced.is_empty())
             .then(|| Some(replaced.0.iter().map(|(n, m)| replace_line(n, m)).collect())),
+        copy_differs: (!differs.is_empty()).then_some(Some(differs)),
         ..events::Violation::default()
     }))
 }
@@ -486,6 +513,13 @@ fn restore_violation(
         saved = saved.or_else(|| now.get(saved_ref).cloned());
         siblings = present_siblings(saved_ref, &now);
     }
+    // H4: with the workspace back on its head, whatever still isn't that commit's checkout is
+    // put back from the copy (what the record lists, and what a moved HEAD hid from it).
+    let tree_changed = found.r#ref.as_ref().is_some_and(|r| !r.is_empty());
+    if tree_changed || given(&found.copy_differs).is_some_and(|p| !p.is_empty()) {
+        let expected_head = given(&found.expected_head).cloned().unwrap_or_default();
+        put_back_from_copy(run, &run.ws, &expected_head, false)?;
+    }
     put_back(&git, refs, &ref_snapshot(&git, &run.branch, id)?, found)?;
     if !replaced.is_empty() {
         let main = main_git(run)?;
@@ -587,6 +621,212 @@ fn put_back(
 }
 
 // --------------------------------------------------------------------------
+// A tree that isn't its commit's checkout (H4)
+
+/// The paths in `tree` whose bytes or mode differ from a checkout of `sha` made from the run's
+/// copy (`Copy::differences`; with `pristine`, anything else in the folder too), but for those
+/// Git itself shows as changed against HEAD, which the other rules keep and clear.
+fn copy_differs(copy: &Copy, tree: &Tree, sha: &str, pristine: bool) -> Result<Vec<PyStr>> {
+    let shown = Git::in_tree(tree)?.run(&[
+        os("diff"),
+        os("--name-only"),
+        os("-z"),
+        os("--no-renames"),
+        os("--no-ext-diff"),
+        os("HEAD"),
+        os("--"),
+    ])?;
+    let visible: HashSet<PyStr> = split_nul(&shown)
+        .iter()
+        .map(|p| PyStr::from_os(OsStr::from_bytes(p)))
+        .collect();
+    Ok(copy
+        .differences(sha, tree, pristine)?
+        .into_iter()
+        .filter(|p| !visible.contains(p))
+        .collect())
+}
+
+/// Puts back from the run's copy whatever in the tree at `path` isn't `sha`'s checkout (as
+/// `copy_differs` lists it), then compares again. An error, with nothing put back, unless the
+/// tree's HEAD names `sha`; an error too for a path still differing afterwards, never passed
+/// over.
+fn put_back_from_copy(run: &Run, path: &Path, sha: &str, pristine: bool) -> Result<()> {
+    let tree = run.tree(path)?;
+    let at = ref_sha(&Git::in_tree(&tree)?, os("HEAD"))?;
+    if at.as_deref() != Some(sha) {
+        return Err(Error::msg(format!(
+            "{}: HEAD is at {}, not {sha}, so it can't be put back as that commit's checkout; \
+             put it back by hand",
+            path.display(),
+            at.as_deref().unwrap_or("no commit")
+        )));
+    }
+    let copy = holding(run, &[sha])?;
+    let differs = copy_differs(&copy, &tree, sha, pristine)?;
+    if differs.is_empty() {
+        return Ok(());
+    }
+    copy.restore(sha, &tree, &differs)?;
+    let left = copy_differs(&copy, &tree, sha, pristine)?;
+    if !left.is_empty() {
+        return Err(Error::msg(format!(
+            "{} still differs from {sha} in leadhand's copy after it was put back: {}",
+            path.display(),
+            PyStr::join(&left, ", ").shown()
+        )));
+    }
+    refresh_index(&tree, &differs)
+}
+
+/// After a restore: records in the tree's own index the stat of each path put back whose
+/// entry is still HEAD's and whose bytes Git reads back as that entry (`update-index`). Git
+/// reads a file whose size changed as modified until its stat is recorded, even when its bytes
+/// clean to the same blob. A path Git reads otherwise is left as Git shows it, for the other
+/// rules; nothing is staged.
+fn refresh_index(tree: &Tree, paths: &[PyStr]) -> Result<()> {
+    let git = Git::in_tree(tree)?;
+    let mut wanted = HashSet::new();
+    for p in paths {
+        wanted.insert(p.to_os()?.as_bytes().to_vec());
+    }
+    let staged = git.run(&[os("ls-files"), os("--stage"), os("-z")])?;
+    let changed = git.run(&[
+        os("diff"),
+        os("--cached"),
+        os("--name-only"),
+        os("-z"),
+        os("--no-renames"),
+        os("--no-ext-diff"),
+        os("HEAD"),
+        os("--"),
+    ])?;
+    let changed: HashSet<Vec<u8>> = split_nul(&changed).into_iter().collect();
+    let mut refresh = Vec::new();
+    // `<mode> <blob> <stage>\t<path>`; a path in conflict (stage 1 to 3), and a submodule, is
+    // left.
+    for record in split_nul(&staged) {
+        let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+            return Err(Error::msg("git ls-files: unexpected output"));
+        };
+        let (meta, name) = (&record[..tab], &record[tab + 1..]);
+        let fields: Vec<&[u8]> = meta.split(|b| *b == b' ').collect();
+        let [mode, blob, b"0"] = fields.as_slice() else {
+            continue;
+        };
+        if !wanted.contains(name) || changed.contains(name) || *mode == b"160000" {
+            continue;
+        }
+        // A symlink's blob is its target, which the comparison found to be the commit's; a
+        // file's bytes are read back through the tree's own settings, as Git reads them.
+        if *mode != b"120000" {
+            let mut at = b"--path=".to_vec();
+            at.extend_from_slice(name);
+            let read = git.run(&[
+                os("hash-object"),
+                OsStr::from_bytes(&at),
+                os("--"),
+                OsStr::from_bytes(name),
+            ])?;
+            if read.trim_ascii_end() != *blob {
+                continue;
+            }
+        }
+        refresh.extend_from_slice(name);
+        refresh.push(0);
+    }
+    if !refresh.is_empty() {
+        git.run_input(&[os("update-index"), os("-z"), os("--stdin")], &refresh)?;
+    }
+    Ok(())
+}
+
+/// H4 where no dispatch hands the tree back (spec 1.8): before a check is given the workspace,
+/// after the evidence reset (`base`: the tree is the evidence base worktree, compared whole,
+/// ignored files included), when a card's or a fix wave's tip is accepted, and when the
+/// outcome's head is recorded. When the tree at `path` has HEAD at `sha` and differs from that
+/// commit's checkout made from the run's copy (`copy_differs`), records
+/// `violation{stage: found, by: unattributed}` naming the paths, puts the tree back from the
+/// copy, and records `restored`. It voids nothing. A tree whose HEAD names another commit is
+/// not compared here. A `found` recorded without its `restored` (a crash came between) is
+/// finished first. Whether anything was found.
+pub(super) fn copy_check(
+    run: &Run,
+    path: &Path,
+    sha: &str,
+    base: bool,
+    why: &PyStr,
+) -> Result<bool> {
+    finish_unattributed(run)?;
+    let tree = run.tree(path)?;
+    if ref_sha(&Git::in_tree(&tree)?, os("HEAD"))?.as_deref() != Some(sha) {
+        return Ok(false);
+    }
+    let differs = copy_differs(&holding(run, &[sha])?, &tree, sha, base)?;
+    if differs.is_empty() {
+        return Ok(false);
+    }
+    let n = 1 + Log::read(&run.paths)?
+        .violations()
+        .filter(|e| by(e) == UNATTRIBUTED && e.stage.as_deref() == Some("found"))
+        .count();
+    let found = events::Violation {
+        stage: Some("found".into()),
+        by: Some(UNATTRIBUTED.into()),
+        n: Some(i64::try_from(n).unwrap_or(i64::MAX)),
+        expected_head: Some(Some(sha.to_string())),
+        base_worktree: base.then(|| Some(path_text(path))),
+        why: Some(Some(why.clone())),
+        copy_differs: Some(Some(differs)),
+        ..events::Violation::default()
+    };
+    append_event(&run.paths, Event::Violation(found))?;
+    finish_unattributed(run)?;
+    Ok(true)
+}
+
+/// Puts back and records `restored` for every `unattributed` violation recorded `found` and not
+/// yet restored. Repeat-safe: a path already put back is its checkout again. A tree whose HEAD
+/// has moved since is an error, for a person to put back.
+fn finish_unattributed(run: &Run) -> Result<()> {
+    let log = Log::read(&run.paths)?;
+    let mine: Vec<&events::Violation> =
+        log.violations().filter(|v| by(v) == UNATTRIBUTED).collect();
+    let restored: HashSet<Option<i64>> = mine
+        .iter()
+        .filter(|v| v.stage.as_deref() == Some("restored"))
+        .map(|v| v.n)
+        .collect();
+    for f in mine
+        .iter()
+        .filter(|v| v.stage.as_deref() == Some("found") && !restored.contains(&v.n))
+    {
+        let sha = given(&f.expected_head)
+            .cloned()
+            .ok_or_else(|| key_error("expected_head"))?;
+        let base = given(&f.base_worktree).filter(|p| !p.is_empty());
+        let path = match base {
+            Some(p) => PathBuf::from(p.to_os()?),
+            None => run.ws.clone(),
+        };
+        put_back_from_copy(run, &path, &sha, base.is_some())?;
+        append_event(
+            &run.paths,
+            Event::Violation(events::Violation {
+                stage: Some("restored".into()),
+                by: Some(UNATTRIBUTED.into()),
+                n: f.n,
+                expected_head: Some(Some(sha)),
+                base_worktree: f.base_worktree.clone(),
+                copy_differs: f.copy_differs.clone(),
+                ..events::Violation::default()
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------------------
 // The evidence base worktree
 
 /// After an evidence result, whether the base worktree is still at the base commit with no
@@ -604,7 +844,18 @@ pub(super) fn base_violation(
     let base = &run.base_sha;
     let git = Git::in_tree(&run.tree(&path)?)?;
     let (hidden, now, dirty) = base_state(&git, &path)?;
-    if now.as_deref() == Some(base.as_str()) && dirty.is_empty() && hidden.is_empty() {
+    // H4, as at a check's handback: what the evidence worker built and Git ignores is not
+    // compared here (the next reset cleans it, and compares the whole folder).
+    let differs = if now.as_deref() == Some(base.as_str()) {
+        copy_differs(&holding(run, &[base])?, &run.tree(&path)?, base, false)?
+    } else {
+        Vec::new()
+    };
+    if now.as_deref() == Some(base.as_str())
+        && dirty.is_empty()
+        && hidden.is_empty()
+        && differs.is_empty()
+    {
         return Ok(None);
     }
     let n = 1 + log
@@ -637,6 +888,7 @@ pub(super) fn base_violation(
         expected_branch: Some(given(&req.expected_branch).cloned()),
         refs: Some(Some(PyMap::default())),
         preserved: Some(Some(preserved)),
+        copy_differs: (!differs.is_empty()).then_some(Some(differs)),
         ..events::Violation::default()
     }))
 }

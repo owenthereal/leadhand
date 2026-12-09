@@ -28,7 +28,7 @@ use super::protocol::{
 use super::record::{cancel_codex, store_result};
 use super::recover::{self, Flag};
 use super::report_text::read_text;
-use super::violations::{self, ensure_clean, find_violation};
+use super::violations::{self, copy_check, ensure_clean, find_violation};
 use super::{gates, integrate};
 use crate::briefs_write::{BriefSpec, remove_scratch_file, write_brief};
 use crate::config::{Route, limits_key};
@@ -606,6 +606,8 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
             // What the worker must leave as it found it (R14'): the card tip on the card
             // branch, and every ref of the run.
             let expected_head = head(&git, &card_ref)?;
+            // H4: the workspace the check is given is that head's checkout.
+            copy_check(run, &run.ws, &expected_head, false, &why)?;
             if r.kind == "verify" {
                 let tip = r.extra.get(&PyStr::from("tip")).cloned().flatten();
                 if tip.as_ref() != Some(&PyStr::from(expected_head.as_str())) {
@@ -759,6 +761,9 @@ fn accept(run: &Run, card: u32, target: Option<String>) -> Result<()> {
     cards.get(&card).ok_or_else(|| key_error(card))?;
     // The commit the acceptance records is taken first (C32).
     holding(run, &[&target])?;
+    // H4: the tip accepted is its checkout in the workspace.
+    let why = PyStr::from(format!("accepting card {card} at {target}"));
+    copy_check(run, &run.ws, &target, false, &why)?;
     let git = run.git()?;
     let intent = Event::AcceptStarted(events::AcceptStarted {
         card: Some(CardRef::Number(card.into())),

@@ -5,10 +5,11 @@
 //! - prepends the pinned settings (`SAFE_CONFIG`), which win over the user's Git config: no
 //!   repository hook or fsmonitor command, nested repositories never looked into, and diff
 //!   output named from the top with `a/` and `b/`;
-//! - drops the variables that point Git at another repository (`REPO_VARS`), and sets
-//!   `SAFE_ENV` (no terminal prompt, no git-lfs smudge);
-//! - in leadhand's own bare repository (`Git::own`), empties `GIT_ALTERNATE_OBJECT_DIRECTORIES`
-//!   and sets `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=file`;
+//! - drops the variables that point Git at another repository or object store (`REPO_VARS`),
+//!   and sets `SAFE_ENV` (no terminal prompt, no git-lfs smudge);
+//! - in leadhand's own bare repository (`Git::own`), empties `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+//!   sets `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=file`, and prepends the copy's pins
+//!   (`OWN_CONFIG`) after the pinned settings;
 //! - reads nothing from stdin unless the call gives it input (`run_input`, the Python's
 //!   `input=`), and is killed at its deadline;
 //! - returns stdout as bytes, with Git's stderr carried in the error.
@@ -62,14 +63,24 @@ pub const SAFE_ENV: [(&str, &str); 3] = [
     ("GIT_NO_REPLACE_OBJECTS", "1"),
 ];
 
-/// Removed from the environment of every Git call (`gitops._REPO_VARS`).
-pub const REPO_VARS: [&str; 5] = [
+/// Removed from the environment of every Git call (`gitops._REPO_VARS`, and
+/// `GIT_ALTERNATE_OBJECT_DIRECTORIES`, S1-R72): an inherited one never selects another
+/// repository or lends a call another store's objects. A call that needs one sets it itself
+/// (`run_env`); every call in leadhand's own repository sets the alternates empty.
+pub const REPO_VARS: [&str; 6] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 ];
+
+/// Prepended, after `SAFE_CONFIG`, to every Git call in leadhand's own repository (`Git::own`,
+/// the run's copy; design E3, D13): no bundle a `fetch.bundleURI` names is fetched, and no
+/// `core.alternateRefsCommand` runs. An empty value turns each off. `Copy::create` writes the
+/// same two settings into the copy's `config`; these win over whatever that file says later.
+pub const OWN_CONFIG: [&str; 4] = ["-c", "fetch.bundleURI=", "-c", "core.alternateRefsCommand="];
 
 /// How often the end of a Git process is polled once it has closed its output.
 const EXIT_POLL: Duration = Duration::from_millis(1);
@@ -119,12 +130,13 @@ impl Git {
     }
 
     /// Git in a bare repository of leadhand's own (a run's copy of its commits): as `bare`, and
-    /// every call sets `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, which Git reads as none, so an
-    /// inherited one never lends it another store's objects; `GIT_NO_LAZY_FETCH=1`, so no read
-    /// fetches a missing object from a promisor remote (on a Git that knows the variable: 2.45.0
-    /// on, and the May 2024 security releases 2.39.4 to 2.44.1); and `GIT_ALLOW_PROTOCOL=file`,
-    /// which wins over any `protocol.*.allow` setting, so nothing it runs uses a transport but
-    /// Git's local one.
+    /// every call has the copy's pins (`OWN_CONFIG`) on its command line and sets
+    /// `GIT_ALTERNATE_OBJECT_DIRECTORIES` empty, which Git reads as none, so no alternates
+    /// variable, inherited or given, lends it another store's objects; `GIT_NO_LAZY_FETCH=1`, so
+    /// no read fetches a missing object from a promisor remote (on a Git that knows the
+    /// variable: 2.45.0 on, and the May 2024 security releases 2.39.4 to 2.44.1); and
+    /// `GIT_ALLOW_PROTOCOL=file`, which wins over any `protocol.*.allow` setting, so nothing it
+    /// runs uses a transport but Git's local one.
     pub fn own(dir: &Path) -> Result<Git> {
         let mut git = Self::validated(dir)?;
         git.selection = Selection::Own(dir.to_path_buf());
@@ -353,8 +365,13 @@ impl Git {
         let started = Instant::now();
         #[cfg(test)]
         TEST_INVOCATIONS.with(|count| count.set(count.get() + 1));
+        let own: &[&str] = match self.selection {
+            Selection::Own(_) => &OWN_CONFIG,
+            _ => &[],
+        };
         let mut child = Command::new("git")
             .args(SAFE_CONFIG)
+            .args(own)
             .args(args)
             .current_dir(child_cwd)
             .env_clear()
@@ -828,10 +845,12 @@ mod tests {
                 ("GIT_NO_REPLACE_OBJECTS", "1"),
             ]
         );
-        // The golden remains the prior contract; C3 adds exactly the third pair above.
+        // The golden remains the prior contract; C3 adds exactly the third pair above, and the
+        // guard stage's E3 (S1-R72) exactly the sixth variable below.
+        assert_eq!(REPO_VARS[5], "GIT_ALTERNATE_OBJECT_DIRECTORIES");
         let mut env: Vec<[&str; 2]> = SAFE_ENV[..2].iter().map(|(k, v)| [*k, *v]).collect();
         env.sort();
-        let ours = serde_json::to_string(&(SAFE_CONFIG, env, REPO_VARS)).unwrap();
+        let ours = serde_json::to_string(&(SAFE_CONFIG, env, &REPO_VARS[..5])).unwrap();
         let theirs = &rows[0];
         assert_eq!(
             &serde_json::from_str::<serde_json::Value>(&ours).unwrap(),

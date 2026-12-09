@@ -3057,6 +3057,361 @@ mod r13_copy {
     }
 }
 
+/// H4 (spec 1.8, "A tree that something reads or runs must be the commit's checkout"; design
+/// E3, D12): a tree that differs from its commit's checkout, made from the run's copy alone,
+/// is a violation, and its files are put back from the copy. Each scenario changes README.md
+/// so that Git reads it as unchanged: the base holds `.gitattributes` `* text eol=lf`, and
+/// README.md is written with CRLF line endings, which clean back to its blob. Git's own status
+/// sees nothing; only the byte comparison with the copy's checkout does.
+///
+/// D12 runs H4 in both modes, through one code path that reads no mode. Until the run's mode
+/// is recorded (the guard stage's Task 5), every world here is what a 0.3.0 launch makes, an
+/// unguarded one; Task 5's guarded worlds run the same scenarios.
+mod h4_copy_differences {
+    use std::cell::RefCell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+
+    use super::*;
+
+    /// README.md as the base holds it.
+    const LF: &[u8] = b"hello\n";
+
+    /// A world of `cards` whose base adds `.gitattributes` `* text eol=lf`.
+    #[track_caller]
+    fn lf_world(cards: &[String], o: Options) -> FakeSupervisor {
+        let mut w = FakeSupervisor::with_options(cards, o);
+        let repo = w.repo.clone();
+        w.base = commit(
+            &repo,
+            &[(".gitattributes", "* text eol=lf\n")],
+            "line endings",
+        );
+        w.write_deck(cards);
+        w
+    }
+
+    /// README.md in `tree` rewritten with CRLF line endings, which Git reads as unchanged: it
+    /// is staged, which stores the same blob and the new file's size in the index.
+    #[track_caller]
+    fn crlf(tree: &Path) {
+        fs::write(tree.join("README.md"), "hello\r\n").unwrap();
+        run_git(tree, &["add", "README.md"]);
+        assert_eq!(
+            run_git(tree, &["status", "--porcelain", "--untracked-files=no"]),
+            "",
+            "Git reads the CRLF README.md as changed; the scenario needs it unchanged"
+        );
+    }
+
+    #[track_caller]
+    fn readme(tree: &Path) -> Vec<u8> {
+        fs::read(tree.join("README.md")).unwrap()
+    }
+
+    /// The `violation` records of `by`: those `found`, then those `restored`.
+    #[track_caller]
+    fn records(w: &FakeSupervisor, by: &str) -> (Vec<Json>, Vec<Json>) {
+        let mine: Vec<Json> = w
+            .events("violation")
+            .into_iter()
+            .filter(|v| v["by"] == by)
+            .collect();
+        let stage =
+            |s: &str| -> Vec<Json> { mine.iter().filter(|v| v["stage"] == s).cloned().collect() };
+        (stage("found"), stage("restored"))
+    }
+
+    /// A step whose worker saves README.md's bytes, as it finds them in the tree `at` names
+    /// (the workspace, or the evidence base worktree), in `seen`.
+    fn looking(
+        seen: &Rc<RefCell<Vec<Vec<u8>>>>,
+        at: fn(&FakeSupervisor, &Path) -> PathBuf,
+    ) -> Step {
+        let seen = Rc::clone(seen);
+        tampering(move |w, ws, _| seen.borrow_mut().push(readme(&at(w, ws))))
+    }
+
+    fn workspace(_: &FakeSupervisor, ws: &Path) -> PathBuf {
+        ws.to_path_buf()
+    }
+
+    fn base_worktree(w: &FakeSupervisor, _: &Path) -> PathBuf {
+        base_wt(w)
+    }
+
+    /// A step that writes and commits a file, then leaves README.md with CRLF line endings.
+    fn implementing_with_crlf() -> Step {
+        Step {
+            tamper: Some(Box::new(|_, ws, _| crlf(ws))),
+            ..files(&[("src/widget.py", "W = 1\n")])
+        }
+    }
+
+    /// When a check hands the workspace back: the review that left README.md changed is void,
+    /// its violation names the file under `copy_differs`, the file is put back, and the
+    /// review's re-run finds the base's bytes.
+    fn at_a_checks_handback() {
+        let mut w = lf_world(&[card(1)], Options::default());
+        w.start();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        w.script(
+            1,
+            "review",
+            [tampering(|_, ws, _| crlf(ws)), looking(&seen, workspace)],
+        );
+        w.run();
+        let (found, restored) = records(&w, "check");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["dispatch_id"], "c1-a1-review-1", "{found:?}");
+        assert_eq!(common::strs(&found[0]["copy_differs"]), ["README.md"]);
+        assert_eq!(restored.len(), 1, "{restored:?}");
+        assert_eq!(restored[0]["dispatch_id"], "c1-a1-review-1");
+        assert_eq!(
+            *seen.borrow(),
+            [LF.to_vec()],
+            "the re-run review's README.md"
+        );
+        assert_eq!(readme(&w.workspace()), LF);
+    }
+
+    /// Before a check is given the workspace: the implementer left README.md changed beside
+    /// its commit. Before the review is requested the change is a violation no dispatch is
+    /// charged with (`by: unattributed`), the file is put back, and the reviewer finds the
+    /// base's bytes; no check is voided.
+    fn before_a_check_is_given_the_workspace() {
+        let mut w = lf_world(&[card(1)], Options::default());
+        w.start();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        w.script(1, "implement", [implementing_with_crlf()]);
+        w.script(1, "review", [looking(&seen, workspace)]);
+        w.run();
+        let tip = w.branch_tip("leadhand/demo--card-1");
+        let (found, restored) = records(&w, "unattributed");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(common::strs(&found[0]["copy_differs"]), ["README.md"]);
+        assert_eq!(found[0]["expected_head"], tip.as_str(), "{found:?}");
+        assert_eq!(restored.len(), 1, "{restored:?}");
+        assert_eq!(restored[0]["n"], found[0]["n"]);
+        assert_eq!(*seen.borrow(), [LF.to_vec()], "the reviewer's README.md");
+        assert_eq!(records(&w, "check").0, Vec::<Json>::new());
+    }
+
+    /// After the evidence reset: card 1's implementer plants `README.md text eol=crlf` in the
+    /// repository's `info/attributes`, so Git checks the evidence base worktree out with CRLF
+    /// line endings. The reset's result is a violation (`by: unattributed`, naming the base
+    /// worktree), the file is put back from the copy, and the evidence worker finds the base's
+    /// bytes.
+    fn after_an_evidence_reset() {
+        let mut w = lf_world(
+            &[card(1)],
+            Options {
+                gates: true,
+                ..Options::default()
+            },
+        );
+        w.start();
+        let info = w.repo.join(".git").join("info");
+        w.script(
+            1,
+            "implement",
+            [tampering(move |_, _, _| {
+                fs::create_dir_all(&info).unwrap();
+                fs::write(info.join("attributes"), "README.md text eol=crlf\n").unwrap();
+            })],
+        );
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        w.script(None, "evidence", [looking(&seen, base_worktree)]);
+        w.run();
+        let (found, restored) = records(&w, "unattributed");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(common::strs(&found[0]["copy_differs"]), ["README.md"]);
+        assert_eq!(found[0]["expected_head"], w.base.as_str(), "{found:?}");
+        assert_eq!(
+            resolve(&os_path(&found[0]["base_worktree"])),
+            resolve(&base_wt(&w)),
+            "{found:?}"
+        );
+        assert_eq!(restored.len(), 1, "{restored:?}");
+        assert_eq!(
+            *seen.borrow(),
+            [LF.to_vec()],
+            "the evidence worker's README.md"
+        );
+    }
+
+    /// When a card's tip is accepted: with `card_review = "by-risk"`, a low-risk card is
+    /// accepted with no review, and its implementer left README.md changed beside its commit.
+    /// The acceptance finds it (`by: unattributed`, against the tip it accepts) and puts the
+    /// file back.
+    fn when_a_cards_tip_is_accepted() {
+        let mut w = lf_world(
+            &[card(1)],
+            Options {
+                config: "[run]\ncard_review = \"by-risk\"\n",
+                ..Options::default()
+            },
+        );
+        w.start();
+        w.script(1, "implement", [implementing_with_crlf()]);
+        w.run();
+        let accepted = text(&one(w.events("accepted"))["sha"]).to_string();
+        assert_eq!(w.dispatch_ids(), ["c1-a1-implement-1"]);
+        let (found, restored) = records(&w, "unattributed");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(common::strs(&found[0]["copy_differs"]), ["README.md"]);
+        assert_eq!(found[0]["expected_head"], accepted.as_str(), "{found:?}");
+        assert_eq!(restored.len(), 1, "{restored:?}");
+        assert_eq!(readme(&w.workspace()), LF);
+    }
+
+    /// When the outcome's head is recorded: README.md is changed in the workspace and the run
+    /// is cancelled before any dispatch. The outcome finds it (`by: unattributed`, against the
+    /// head it records), and it is put back before the outcome is recorded.
+    fn when_the_outcomes_head_is_recorded() {
+        let mut w = lf_world(&[card(1)], Options::default());
+        w.start();
+        let ws = w.workspace();
+        crlf(&ws);
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        let done = w.next();
+        assert_eq!(done["outcome"], "incomplete", "{done}");
+        let outcome = one(w.events("outcome"));
+        let (found, restored) = records(&w, "unattributed");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(common::strs(&found[0]["copy_differs"]), ["README.md"]);
+        assert_eq!(found[0]["expected_head"], outcome["head"], "{found:?}");
+        assert_eq!(restored.len(), 1, "{restored:?}");
+        assert!(restored[0]["seq"].as_i64() < outcome["seq"].as_i64());
+        if ws.is_dir() {
+            assert_eq!(readme(&ws), LF);
+        }
+    }
+
+    /// Every point spec 1.8 lists, each in a world of its own; the points where the change was
+    /// not a violation with a restore are named together.
+    #[test]
+    fn test_a_changed_workspace_is_a_violation_and_restored() {
+        let points: [(&str, fn()); 5] = [
+            ("at a check's handback", at_a_checks_handback),
+            (
+                "before a check is given the workspace",
+                before_a_check_is_given_the_workspace,
+            ),
+            ("after an evidence reset", after_an_evidence_reset),
+            (
+                "when a card's tip is accepted",
+                when_a_cards_tip_is_accepted,
+            ),
+            (
+                "when the outcome's head is recorded",
+                when_the_outcomes_head_is_recorded,
+            ),
+        ];
+        let failed: Vec<&str> = points
+            .iter()
+            .filter(|(_, point)| catch_unwind(AssertUnwindSafe(point)).is_err())
+            .map(|(name, _)| *name)
+            .collect();
+        assert!(
+            failed.is_empty(),
+            "not a violation with a restore: {failed:?}"
+        );
+    }
+
+    /// The restore's checkout reads none of the copy's own settings: a smudge filter its
+    /// `config` names, routed to every file by its `info/attributes` (both of which a worker who
+    /// can write the common Git directory can write), never runs, so its marker is never
+    /// written. Inert: the filter only appends to a marker file and passes the bytes through.
+    #[test]
+    fn test_the_restore_runs_no_filter_driver_the_copy_config_names() {
+        let mut w = lf_world(&[card(1)], Options::default());
+        w.start();
+        let marker = w.tmp.join("smudge ran");
+        let script = w.tmp.join("smudge.sh");
+        write_script(
+            &script,
+            &format!("#!/bin/sh\necho ran >> '{}'\ncat\n", marker.display()),
+        );
+        let copy = w.repo.join(".git/leadhand").join(text(&w.meta()["run_id"]));
+        fs::create_dir_all(copy.join("info")).unwrap();
+        fs::write(copy.join("info/attributes"), "* filter=x\n").unwrap();
+        let dir = format!("--git-dir={}", copy.display());
+        let smudge = format!("'{}'", script.display());
+        run_git(&copy, &[&dir, "config", "filter.x.smudge", &smudge]);
+        w.script(1, "review", [tampering(|_, ws, _| crlf(ws))]);
+        w.run();
+        let (found, restored) = records(&w, "check");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(common::strs(&found[0]["copy_differs"]), ["README.md"]);
+        assert_eq!(restored.len(), 1, "{restored:?}");
+        assert_eq!(readme(&w.workspace()), LF);
+        assert!(
+            !marker.exists(),
+            "a filter driver the copy's config names ran: {}",
+            fs::read_to_string(&marker).unwrap_or_default()
+        );
+    }
+}
+
+/// `REPO_VARS` (design E3, S1-R72): every Git call leadhand makes drops an inherited
+/// `GIT_ALTERNATE_OBJECT_DIRECTORIES`, a workspace call as much as one in the copy (which sets it
+/// empty). Read from Git's own trace2 events: with `GIT_TRACE2_ENV_VARS` naming the variable,
+/// each Git process that has it set to anything but empty logs it as a `def_param`.
+mod repo_vars {
+    use super::*;
+
+    #[test]
+    fn test_git_alternate_object_directories_is_cleared_for_every_git_call() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let mirror = w.tmp.join("mirror.git");
+        run_git(
+            &w.tmp,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                "--no-local",
+                w.repo.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        let log = w.tmp.join("trace2.json");
+        w.env
+            .set("GIT_ALTERNATE_OBJECT_DIRECTORIES", mirror.join("objects"))
+            .set("GIT_TRACE2_EVENT", &log)
+            .set("GIT_TRACE2_ENV_VARS", "GIT_ALTERNATE_OBJECT_DIRECTORIES");
+        w.start();
+        // Cuts card 1's branch in the workspace and asks for its implementer.
+        let a = w.next();
+        assert_eq!(a["action"], "dispatch", "{a}");
+        let events: Vec<Json> = read_text(&log)
+            .lines()
+            .map(|line| json::parse(line.as_bytes()))
+            .collect();
+        let ws = resolve(&w.workspace());
+        let in_workspace = events
+            .iter()
+            .filter(|e| e["event"] == "def_repo")
+            .filter(|e| e["worktree"].as_str().map(PathBuf::from).as_ref() == Some(&ws))
+            .count();
+        assert!(
+            in_workspace > 0,
+            "no Git call in the workspace {}",
+            ws.display()
+        );
+        let inherited: Vec<&Json> = events
+            .iter()
+            .filter(|e| e["event"] == "def_param")
+            .filter(|e| e["param"] == "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .collect();
+        assert!(
+            inherited.is_empty(),
+            "Git calls with the inherited variable: {inherited:#?}"
+        );
+    }
+}
+
 /// An environment of `env`'s variables less those `drop` names (Python's
 /// `{k: v for k, v in env.items() if not drop(k)}`).
 fn env_without(env: &Env, drop: impl Fn(&str) -> bool) -> Env {

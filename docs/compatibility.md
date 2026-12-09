@@ -460,7 +460,13 @@ gives the exact files, errors and events.
   partial clone (`git clone --filter=…`) that lacks some of the base commit's files, one cloned
   with `--no-checkout` say, `start` fails with `the repository's objects no longer match their
   IDs`: the copy takes the base from the repository, whose upload-pack fetches no missing
-  object for it (Git 2.45.0 and the May 2024 security releases on).
+  object for it (Git 2.45.0 and the May 2024 security releases on). From 0.4.0 the copy's
+  `config` has `fetch.bundleURI` and `core.alternateRefsCommand` set empty, and every Git call
+  on the copy passes both empty with `-c`, so no fetch into it fetches a bundle first or runs
+  an alternate-refs command, whatever its `config` says later.
+- **Alternate object stores (0.4.0).** Every Git call leadhand makes drops an inherited
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, in the run's worktree and the shared repository as well
+  as in the copy, so no store named there lends a call its objects.
 - **Replacement refs.** Leadhand's own Git calls ignore replacement refs (`refs/replace/`).
   Codex and its tool shells get `GIT_NO_REPLACE_OBJECTS=1` too, so a Codex worker's Git
   commands ignore them unless the worker unsets it. `start` records the replacement refs
@@ -494,6 +500,25 @@ gives the exact files, errors and events.
 - **The evidence reset.** Each reset of the evidence base worktree cleans it with
   `git clean -f -f -d -x`, so untracked files, ignored files and nested repositories in it are
   removed, not only tracked changes.
+- **A tree that isn't its commit's checkout (H4, 0.4.0).** A file Git reads as unchanged can
+  still differ from what the commit checks out: line endings rewritten with the index's stat
+  refreshed, or a checkout made through attributes from outside the commit (the repository's
+  `info/attributes`, say). Leadhand compares the tree with a checkout of the commit made from
+  the run's copy, under the commit's own `.gitattributes` and none of the copy's settings, and
+  puts each path that differs back from the copy. A Git LFS file matches as its pointer or as
+  the object the pointer names (content fetched with `git lfs pull`, checked by its size and
+  SHA-256):
+  - when a check hands the workspace back, or an evidence worker the base worktree: the
+    attempt is void, as for any other change, and the violation lists the paths
+    (`copy_differs`);
+  - before a check is given the workspace, after each evidence reset (the base worktree
+    compared whole, ignored files included), when a card's or a fix wave's tip is accepted,
+    and when the outcome's head is recorded: recorded as `violation{by: unattributed}`, which
+    voids nothing.
+
+  A path Git shows as changed is left to the rules above, and a tree whose HEAD names another
+  commit isn't compared at those points. A path that still differs after it is put back stops
+  `next` with an error naming it. The check is the same in every run mode.
 - **A command typed in a worktree.** A command that takes its repository or run from the
   current directory doesn't trust the worktree it is typed in. Under a `.worktrees` folder it
   runs no Git there and takes the folder's parent, which must be a main working tree, as the
@@ -579,7 +604,10 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   run's copy of its commits has a `config` of its own
   (`<git common dir>/leadhand/<run id>/config`), which every Git call on the copy reads, its
   fetches included: a worker who can write under the common Git directory could change it as
-  it could the repository's config. Every Git call leadhand makes on the copy may use only
+  it could the repository's config. The checkout leadhand compares a tree with, and puts one
+  back from, reads neither that `config` nor the copy's `info/attributes`, so no filter driver
+  planted there runs on it; and `fetch.bundleURI` and `core.alternateRefsCommand` there are
+  overridden empty on every call. Every Git call leadhand makes on the copy may use only
   Git's local transport (`GIT_ALLOW_PROTOCOL=file`) and never fetches a missing object lazily
   (`GIT_NO_LAZY_FETCH=1`), whatever that `config` says: a promisor remote planted there starts
   no fetch, and a `url.<x>.insteadOf` planted there can point leadhand's fetch at another local
