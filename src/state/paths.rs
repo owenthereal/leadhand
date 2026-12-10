@@ -42,6 +42,17 @@ impl RunPaths {
             self.root.join(rel)
         }
     }
+
+    /// `integrations/<id>.json`: a conflicting card's integration record (design E4, D22, D23),
+    /// written before its replay changes anything.
+    pub fn integration(&self, id: &str) -> PathBuf {
+        let rel = Path::new("integrations").join(format!("{id}.json"));
+        if self.root == Path::new(".") {
+            rel
+        } else {
+            self.root.join(rel)
+        }
+    }
 }
 
 /// The files of the run directory `root`, spelled as `pathlib` spells them
@@ -172,6 +183,19 @@ mod tests {
         assert_eq!(
             run_paths(Path::new(".")).dispatch_refs("run-evidence-1"),
             Path::new("dispatches/run-evidence-1/refs.json")
+        );
+    }
+
+    #[test]
+    fn an_integrations_record_is_in_integrations_by_its_id() {
+        let root = Path::new("/tmp/run with spaces");
+        assert_eq!(
+            run_paths(root).integration("c1-i1"),
+            root.join("integrations/c1-i1.json")
+        );
+        assert_eq!(
+            run_paths(Path::new(".")).integration("c2-i3"),
+            Path::new("integrations/c2-i3.json")
         );
     }
 

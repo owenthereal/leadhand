@@ -294,6 +294,12 @@ impl Git {
         Ok(self.spawn(args, &[], None)?)
     }
 
+    /// As `output`, with `env` set last as `run_env` sets it: a command whose exit status is
+    /// part of the answer, run against an object store it is given.
+    pub fn output_env(&self, args: &[&OsStr], env: &[(&str, &OsStr)]) -> Result<Output> {
+        Ok(self.spawn(args, env, None)?)
+    }
+
     /// As `output`, with the error's text kept lossless.
     pub fn try_output(&self, args: &[&OsStr]) -> std::result::Result<Output, Failure> {
         Ok(self.spawn(args, &[], None)?)

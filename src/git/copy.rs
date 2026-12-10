@@ -114,7 +114,7 @@ const FETCH: [&str; 6] = [
 const PINS: [&str; 2] = ["fetch.bundleURI", "core.alternateRefsCommand"];
 
 /// How a folder under `<common>` is opened: never through a symlink.
-const DIR_FLAGS: OFlags = OFlags::RDONLY
+pub(super) const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
@@ -347,7 +347,7 @@ impl Copy {
     /// whose calls read the copy's objects (`GIT_OBJECT_DIRECTORY`, set by `checkout_env`).
     /// The copy's `config` (a filter driver it names, say) and its `info/attributes` are never
     /// read; only the object format is, so the two agree. The path of the copy's objects.
-    fn checkout_git(&self, at: &OwnedFd, scratch: &Path) -> Result<(Git, PathBuf)> {
+    pub(super) fn checkout_git(&self, at: &OwnedFd, scratch: &Path) -> Result<(Git, PathBuf)> {
         let format = self
             .git
             .run(&[os("rev-parse"), os("--show-object-format")])?;
@@ -367,7 +367,10 @@ impl Copy {
 
     /// `act` with the copy's scratch folder (`leadhand-checkout`, open, and its path) made empty
     /// first and deleted afterwards, whatever `act` returned.
-    fn with_scratch<T>(&self, act: impl FnOnce(&OwnedFd, &Path) -> Result<T>) -> Result<T> {
+    pub(super) fn with_scratch<T>(
+        &self,
+        act: impl FnOnce(&OwnedFd, &Path) -> Result<T>,
+    ) -> Result<T> {
         let path = Copy::path(&self.common, &self.run_id)?;
         let parent = folder(&self.common, false)?.ok_or_else(|| missing(&path))?;
         let dir = openat(&parent, self.run_id.as_str(), DIR_FLAGS, Mode::empty())
@@ -582,7 +585,7 @@ fn reached(git: &Git, sha: &str) -> bool {
 }
 
 /// What is at a path in a tree, reached without following a symlink.
-enum Found {
+pub(super) enum Found {
     /// A regular file, open, and whether its owner may execute it.
     File(File, bool),
     /// A symlink, by its target.
@@ -595,7 +598,7 @@ enum Found {
 /// What is at the repository-relative path `name` under the folder `root`, each folder on the
 /// way opened without following a symlink. A component Git never checks out (empty, `.` or
 /// `..`) is not found.
-fn entry(root: &OwnedFd, name: &[u8]) -> rustix::io::Result<Found> {
+pub(super) fn entry(root: &OwnedFd, name: &[u8]) -> rustix::io::Result<Found> {
     let mut parts = name.split(|b| *b == b'/');
     let last = OsStr::from_bytes(parts.next_back().unwrap_or_default());
     let mut opened: Option<OwnedFd> = None;
