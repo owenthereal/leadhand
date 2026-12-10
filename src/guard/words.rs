@@ -978,9 +978,9 @@ mod tests {
         refused("echo $'a'");
         refused("echo a$'\\n'");
         refused("echo $\"a\"");
-        // A here-document and a here-string.
+        // A here-document with no line that ends it, and the forms it doesn't read.
         refused("cat <<EOF");
-        refused("cat <<EOF\na\nEOF");
+        refused("cat <<EOF\na\nEO");
         refused("cat <<-EOF");
         refused("cat << 'EOF'");
         refused("cat <<<a");

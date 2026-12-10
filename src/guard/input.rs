@@ -780,7 +780,7 @@ mod tests {
         let whole = around(r#"{"command":"ls"}"#);
         let more = whole.replacen(
             '{',
-            r#"{"cwd":"/x","effort":{"level":"low"},"new":[1,null],"#,
+            r#"{"transcript_path":"/x","effort":{"level":"low"},"new":[1,null],"#,
             1,
         );
         assert_eq!(parse(more.as_bytes()), parse(whole.as_bytes()));

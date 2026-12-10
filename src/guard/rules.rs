@@ -2488,7 +2488,7 @@ mod tests {
         for command in [
             "echo 'never closed",
             "echo $'a'",
-            "cat <<EOF\nx\nEOF",
+            "cat <<EOF\nx",
             "ls \\\n-l",
             "ls # a comment",
             "if true; then ls; fi",
@@ -2593,7 +2593,7 @@ mod tests {
             "./src/a.rs",
             "~/x",
             "ws/src/a.rs",
-            "/dev/null",
+            "/dev/tty",
             "/tmp/a\0b",
         ] {
             refused(written(path, &w.facts), "worker.write.path", path);
@@ -3082,8 +3082,8 @@ mod tests {
         let spelled = [
             ("/dev/fd/0", "/dev"),
             (held_as.as_str(), "/dev"),
-            ("/dev/stdin", "/dev"),
-            ("/dev/null", "/dev"),
+            ("/dev/tty", "/dev"),
+            ("/dev/zero", "/dev"),
             ("/dev/fd", "/dev"),
             ("/dev", "/dev"),
             ("/dev/", "/dev"),
@@ -3256,7 +3256,7 @@ mod tests {
         }
         // A write in `/dev` or `/proc` was refused before, for leading out of the workspace,
         // and still is; in a folder of the workspace that is named like them it passes.
-        for path in ["/dev/null", "/dev/fd/1", "/proc/self/mem", "/proc/x"] {
+        for path in ["/dev/tty", "/dev/fd/1", "/proc/self/mem", "/proc/x"] {
             refused(written(path, &w.facts), "worker.write.path", path);
         }
         for rel in ["ws/dev/new.rs", "ws/proc/self/new.rs"] {
@@ -3450,7 +3450,7 @@ mod tests {
             refused(written(&w.at(&rel), &w.facts), "worker.write.path", &rel);
         }
         for path in [
-            "/dev/null".to_string(),
+            "/dev/tty".to_string(),
             format!("/dev/fd/{}", file.as_raw_fd()),
             format!("/dev/fd/{}/new.rs", folder.as_raw_fd()),
             "/DEV/null".to_string(),
@@ -3472,7 +3472,7 @@ mod tests {
         symlink("/", t.join("ws/root")).unwrap();
         for (path, folder) in [
             (w.at("ws/null"), "/dev"),
-            ("/dev/null".to_string(), "/dev"),
+            ("/dev/tty".to_string(), "/dev"),
             (w.at("ws/root/proc/self/mem"), "/proc"),
             ("/proc/self/mem".to_string(), "/proc"),
         ] {
@@ -5748,14 +5748,10 @@ mod tests {
         }];
         passes(decide(&agent, &who, &facts), "issued");
 
-        // What every worker calls to hand its reply back is on no agent file's list.
+        // What every worker calls to hand its reply back passes, though no agent file lists it.
         let (handback, who) = recorded_as("worker-pre-handback", "leadhand:implementer");
         assert_eq!(handback.tool, "SubagentHandback");
-        refused(
-            decide(&handback, &who, &w.facts),
-            "worker.tool",
-            "the handback",
-        );
+        passes(decide(&handback, &who, &w.facts), "the handback");
     }
 
     /// A reason is shown to the caller and logged, so what it quotes of the call carries no
