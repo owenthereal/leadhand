@@ -934,7 +934,7 @@ mod ownership {
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0]["run_id"], w.run_id.as_str());
         let mut want = kinds.clone();
-        want.push("resumed".to_string());
+        want.extend(["launched".to_string(), "resumed".to_string()]);
         assert_eq!(w.kinds(), want);
     }
 
@@ -944,7 +944,10 @@ mod ownership {
         let r = w.run(&[]);
         assert_eq!(r.code, 0, "{r}");
         assert_eq!(w.starts().len(), 1);
-        assert_eq!(w.kinds(), ["run_started"]);
+        assert_eq!(
+            w.kinds(),
+            ["run_started", "requires_leadhand_0_4", "launched"]
+        );
     }
 
     /// Covers R7: the recorded start time is the process table's, read without `ps`.

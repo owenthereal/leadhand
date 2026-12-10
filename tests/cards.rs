@@ -1134,7 +1134,10 @@ mod start {
             fs::read(first.join("deck.md")).unwrap(),
             fs::read(&w.deck_path).unwrap()
         );
-        assert_json_eq!(field(&w.events(None), "kind"), jv(r#"["run_started"]"#));
+        assert_json_eq!(
+            field(&w.events(None), "kind"),
+            jv(r#"["run_started", "requires_leadhand_0_4"]"#)
+        );
 
         let r = w
             .cli(&os_args!["start", w.deck_path, "--repo", w.repo])

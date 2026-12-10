@@ -861,7 +861,7 @@ mod evidence {
         assert_eq!(w.branch_tip(RUN), head);
         assert!(!w.paths().handoff.exists()); // the blocked run's handoff is gone
         assert_eq!(runs_lines(&w).len(), 1);
-        assert!(runs_lines(&w)[0].contains("| complete |"));
+        assert!(runs_lines(&w)[0].contains("| complete, unguarded |"));
     }
 
     #[test]
@@ -910,7 +910,11 @@ mod evidence {
             .collect();
         let [ours] = <[usize; 1]>::try_from(ours)
             .unwrap_or_else(|o| panic!("expected one line of this run: {o:?} in {all:#?}"));
-        assert!(all[ours].contains("| complete |"), "{}", all[ours]);
+        assert!(
+            all[ours].contains("| complete, unguarded |"),
+            "{}",
+            all[ours]
+        );
         let theirs = all
             .iter()
             .position(|l| l == other)
@@ -1310,7 +1314,7 @@ mod guards {
             done["reasons"]
         );
         assert_eq!(w.branch_tip(RUN), w.base);
-        assert!(runs_lines(&w)[0].contains("| failed |"));
+        assert!(runs_lines(&w)[0].contains("| failed, unguarded |"));
     }
 
     #[test]

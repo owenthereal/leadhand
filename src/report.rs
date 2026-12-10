@@ -530,7 +530,8 @@ mod tests {
             .tempdir()
             .unwrap();
         let mut text = String::new();
-        for (i, fields) in events.iter().enumerate() {
+        let mark = r#""kind":"requires_leadhand_0_4""#;
+        for (i, fields) in [mark].iter().chain(events).enumerate() {
             text += &format!("{{\"seq\":{},\"ts\":\"t\",{fields}}}\n", i + 1);
         }
         fs::write(dir.path().join("events.jsonl"), text).unwrap();

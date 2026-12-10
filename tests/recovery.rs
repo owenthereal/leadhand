@@ -455,7 +455,7 @@ mod reconcile {
         assert!(seq(&rec) < seq(&last_request));
         assert_eq!(
             status_lines(&w)[0],
-            "Resumed at card 1; card 1's report was found and recorded"
+            "Resumed at card 1; card 1's report was found and recorded · guard: off"
         );
         let implements = w
             .events("dispatch_requested")
@@ -523,7 +523,7 @@ mod reconcile {
         );
         assert_eq!(
             status_lines(&w)[0],
-            "Resumed at card 1; card 1's commits were found and recorded"
+            "Resumed at card 1; card 1's commits were found and recorded · guard: off"
         );
         w.act(&nxt);
         w.run();

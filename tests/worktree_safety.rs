@@ -147,6 +147,15 @@ fn ref_of(v: &Json) -> String {
     text(&v["ref"]).to_string()
 }
 
+/// The kinds of the run's events, in order.
+#[track_caller]
+fn event_kinds(root: &Path) -> Vec<String> {
+    common::read_jsonl(&root.join("events.jsonl"))
+        .iter()
+        .map(|e| text(&e["kind"]).to_string())
+        .collect()
+}
+
 // --------------------------------------------------------------------------
 // A reviewer hiding an edit behind an index flag (Codex round 10)
 
@@ -1797,7 +1806,11 @@ fn start_retries_interrupted_setup_and_returns_one_usable_run() {
         assert_eq!(final_meta["workspace"], workspace);
         assert!(final_meta.get("initializing").is_none());
         let events = read_text(&root.join("events.jsonl"));
-        assert_eq!(events.lines().count(), 1, "{events}");
+        assert_eq!(
+            event_kinds(&root),
+            ["run_started", "requires_leadhand_0_4"],
+            "{events}"
+        );
         assert!(events.contains("run_started"), "{events}");
         assert!(root.join("untracked-at-start.json").is_file());
         let next = w.cli(&os_args!["next", root]);
@@ -1839,7 +1852,7 @@ fn start_recovers_an_interrupted_add_only_with_its_creation_record() {
             assert_eq!(w.start(), root);
             assert!(!creation.exists());
             assert_eq!(w.start(), root);
-            assert_eq!(read_text(&root.join("events.jsonl")).lines().count(), 1);
+            assert_eq!(event_kinds(&root), ["run_started", "requires_leadhand_0_4"]);
             assert_eq!(w.cli(&os_args!["next", root]).json()["action"], "dispatch");
         } else {
             fs::remove_file(creation).unwrap();
