@@ -356,12 +356,13 @@ fn parse_replace_line(line: &PyStr) -> Option<(PyStr, RefMove)> {
 }
 
 /// The refs outside the run a `found` record names, for the reason a person reads when the cap
-/// is reached (S1-R90): its `shared_refs`, and a 0.3.0 record's `replace_refs` (a line that is
-/// not one is left out).
+/// is reached (S1-R90): its `shared_refs` but those that void nothing (`voids_nothing`), which
+/// are never a cause, and a 0.3.0 record's `replace_refs` (a line that is not one is left out).
 pub(super) fn outside_ref_names(v: &events::Violation) -> Vec<PyStr> {
     given(&v.shared_refs)
         .into_iter()
         .flat_map(|m| m.0.iter().map(|(name, _)| name.clone()))
+        .filter(|name| !voids_nothing(name))
         .chain(
             given(&v.replace_refs)
                 .map(Vec::as_slice)
@@ -1193,6 +1194,28 @@ mod tests {
         let mut line = PyStr::from(format!("{} {} ", id(&m.old), id(&m.new)));
         line.push(name);
         line
+    }
+
+    // D21, the owner's ruling B: the exemption is the three namespaces as folders, matched by
+    // name; a sibling name that only begins like one, or the folder's own name, voids.
+    #[test]
+    fn only_the_three_namespaces_void_nothing() {
+        for name in [
+            "refs/remotesx/a",
+            "refs/heads/leadhandx/a",
+            "refs/leadhandx/a",
+            "refs/heads/leadhand",
+            "refs/tags/x",
+        ] {
+            assert!(!voids_nothing(&PyStr::from(name)), "{name}");
+        }
+        for name in [
+            "refs/remotes/origin/main",
+            "refs/heads/leadhand/other--card-1",
+            "refs/leadhand/0123456789ab/violations/1",
+        ] {
+            assert!(voids_nothing(&PyStr::from(name)), "{name}");
+        }
     }
 
     // S2-R54, bug class 1: an evidence base worktree folder whose `.git` file is gone lies

@@ -1672,6 +1672,42 @@ mod r5_replacement_refs {
         );
     }
 
+    /// D21, the owner's ruling B: each of three reviews points `refs/remotes/origin/x` and
+    /// `refs/replace/<base>` at a fresh commit, so each is void for the replacement ref and names
+    /// both. The card parked at the cap names only the ref that voids, never the remote one.
+    #[test]
+    fn test_a_cap_reason_names_no_ref_that_voids_nothing() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let planted = fresh_replacements(&w, 3, "the reviewer's replacement");
+        let steps: Vec<Step> = planted
+            .iter()
+            .map(|p| {
+                let (base, p) = (w.base.clone(), p.clone());
+                tampering(move |_w, ws, _a| {
+                    run_git(ws, &["update-ref", "refs/remotes/origin/x", &p]);
+                    run_git(ws, &["replace", "-f", &base, &p]);
+                })
+            })
+            .collect();
+        w.script(1, "review", steps);
+        w.run();
+        let found = common::engine::found(&w);
+        assert_eq!(found.len(), 3, "{found:?}");
+        for v in &found {
+            assert!(
+                v["shared_refs"].get("refs/remotes/origin/x").is_some(),
+                "{v}"
+            );
+        }
+        let parked = one(w.events("parked"));
+        assert_eq!(
+            parked["reason"],
+            format!("review workers move refs: refs/replace/{}", w.base).as_str(),
+            "{parked}"
+        );
+    }
+
     /// S1-R90: a run ended blocked at the run-level violation cap for replacement refs alone
     /// names them in its reason, as it names the refs a worker moved.
     #[test]
