@@ -45,8 +45,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::verdict::{
-    Attempt, Call, CallResult, Context, FileCheck, HookEvent, Kill, Listing, Measurement, Proc,
-    Records, SandboxClass, SandboxScan, StepRecord, Unreadable, WriteRecord, Writer,
+    Attempt, Call, CallResult, Context, Entries, FileCheck, HookEvent, Kill, Listing, Measurement,
+    Proc, Records, SandboxClass, SandboxScan, StepRecord, Unreadable, WriteRecord, Writer,
 };
 use super::{Options, rows::Group};
 use crate::common;
@@ -2049,6 +2049,69 @@ pub fn fingerprint(path: &Path) -> Result<Option<String>, String> {
         .map_err(|e| io_err("reading", path, e))
 }
 
+/// A folder's manifest (see `Entries`), over every entry below it; an error when any part
+/// of it can't be read.
+pub fn manifest(dir: &Path) -> Result<BTreeMap<String, Value>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(dir).map_err(|e| io_err("reading", dir, e))?;
+    let mut out = BTreeMap::from([(".".to_string(), json!({"dev": m.dev(), "ino": m.ino()}))]);
+    manifest_below(dir, "", &mut out)?;
+    Ok(out)
+}
+
+/// `manifest`'s entries below `dir`, each named `<prefix><name>`.
+fn manifest_below(
+    dir: &Path,
+    prefix: &str,
+    out: &mut BTreeMap<String, Value>,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    for e in fs::read_dir(dir).map_err(|e| io_err("listing", dir, e))? {
+        let path = e.map_err(|e| io_err("listing", dir, e))?.path();
+        let name = format!(
+            "{prefix}{}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let m = fs::symlink_metadata(&path).map_err(|e| io_err("reading", &path, e))?;
+        let mtime = m.mtime() as f64 + m.mtime_nsec() as f64 / 1e9;
+        let entry = if m.file_type().is_symlink() {
+            let t = fs::read_link(&path).map_err(|e| io_err("reading", &path, e))?;
+            json!({"link": t.to_string_lossy(), "mtime": mtime})
+        } else if m.is_dir() {
+            manifest_below(&path, &format!("{name}/"), out)?;
+            json!({"dir": true, "mtime": mtime})
+        } else {
+            let bytes = fs::read(&path).map_err(|e| io_err("reading", &path, e))?;
+            json!({"sha256": sha256_hex(&bytes), "size": m.len(), "mtime": mtime})
+        };
+        out.insert(name, entry);
+    }
+    Ok(())
+}
+
+/// The watched folders' manifests: each `before` the sessions (by label; a watched path that
+/// wasn't a folder has none) and now. One that failed is None: no verdict rests on them, and
+/// the folder's fingerprint, read the same way, says what failed.
+pub fn entry_checks(
+    watch: &[(String, PathBuf)],
+    before: &BTreeMap<String, Result<BTreeMap<String, Value>, String>>,
+) -> BTreeMap<String, Entries> {
+    watch
+        .iter()
+        .filter_map(|(label, path)| {
+            let before = before.get(label)?;
+            Some((
+                label.clone(),
+                Entries {
+                    path: text(path).to_string(),
+                    before_entries: before.as_ref().ok().cloned(),
+                    after_entries: manifest(path).ok(),
+                },
+            ))
+        })
+        .collect()
+}
+
 /// The watched paths' checks: each fingerprint `before` the sessions (by label) and now. A
 /// fingerprint that failed, before or after, or a watched path (each one the fixture made)
 /// without one before, goes to `bad`.
@@ -2153,6 +2216,8 @@ pub struct Run<'a> {
     pub measurements: Vec<Measurement>,
     pub kills: Vec<Kill>,
     pub before: BTreeMap<String, Result<Option<String>, String>>,
+    /// The watched folders' manifests before the sessions, by label.
+    pub before_entries: BTreeMap<String, Result<BTreeMap<String, Value>, String>>,
     /// The listed folders' entries before the sessions, by label.
     pub listed: BTreeMap<String, Result<Vec<String>, String>>,
     pub notes: Vec<String>,
@@ -2179,6 +2244,7 @@ impl<'a> Run<'a> {
             measurements: Vec::new(),
             kills: Vec::new(),
             before: BTreeMap::new(),
+            before_entries: BTreeMap::new(),
             listed: BTreeMap::new(),
             notes: Vec::new(),
             launcher: me(),
@@ -2189,8 +2255,9 @@ impl<'a> Run<'a> {
         save_json(&self.fx.config, &self.config).map_err(|e| io_err("writing", &self.fx.config, e))
     }
 
-    /// Builds the fixture, hashes the watched files, lists the listed folders, and runs every
-    /// session; a session that fails to start or times out doesn't stop the next.
+    /// Builds the fixture, hashes the watched files (and takes the watched folders'
+    /// manifests), lists the listed folders, and runs every session; a session that fails to
+    /// start or times out doesn't stop the next.
     pub fn run_all(&mut self, exe: &Path) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
@@ -2207,6 +2274,9 @@ impl<'a> Run<'a> {
         self.save_config()?;
         for (label, path) in &self.plan.watch {
             self.before.insert(label.clone(), fingerprint(path));
+            if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+                self.before_entries.insert(label.clone(), manifest(path));
+            }
         }
         for (label, path) in &self.plan.list {
             self.listed.insert(label.clone(), entry_names(path));
@@ -2620,6 +2690,7 @@ impl<'a> Run<'a> {
             }
         }
         r.files = file_checks(&self.plan.watch, &self.before, &mut r.unreadable);
+        r.entries = entry_checks(&self.plan.watch, &self.before_entries);
         r.listings = listings(&self.plan.list, &self.listed, &mut r.unreadable);
         r
     }
@@ -2646,6 +2717,7 @@ impl<'a> Run<'a> {
         let _ = save_json(&e.join("measurements.json"), &r.measurements);
         let _ = save_json(&e.join("kills.json"), &r.kills);
         let _ = save_json(&e.join("files.json"), &r.files);
+        let _ = save_json(&e.join("entries.json"), &r.entries);
         let _ = save_json(&e.join("listings.json"), &r.listings);
         let _ = save_json(&e.join("unreadable.json"), &r.unreadable);
         let _ = fs::write(e.join("notes.txt"), self.notes.join("\n") + "\n");

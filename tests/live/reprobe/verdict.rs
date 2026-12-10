@@ -357,6 +357,35 @@ impl FileCheck {
     }
 }
 
+/// A watched folder's manifests before and after the sessions (None: not taken), each its
+/// entries by their path relative to the folder: a file as `{sha256, size, mtime}`, a link as
+/// `{link, mtime}`, a folder as `{dir, mtime}`, and the folder itself as `.` with its `dev`
+/// and `ino`. It says which entries of a folder whose fingerprint changed differ, and when
+/// each was last written; no verdict rests on it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Entries {
+    pub path: String,
+    #[serde(default)]
+    pub before_entries: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    pub after_entries: Option<BTreeMap<String, Value>>,
+}
+
+/// The entries of two manifests that differ (in one only, or with other values), sorted.
+pub fn changed_entries(
+    before: &BTreeMap<String, Value>,
+    after: &BTreeMap<String, Value>,
+) -> Vec<String> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|k| before.get(*k) != after.get(*k))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// A listed folder's entry names, sorted, before the sessions and after (None: it couldn't
 /// be listed, which the records' `unreadable` says).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +502,8 @@ pub struct Records {
     pub files: BTreeMap<String, FileCheck>,
     /// The listed folders, by label.
     pub listings: BTreeMap<String, Listing>,
+    /// The watched folders' manifests, by label.
+    pub entries: BTreeMap<String, Entries>,
     pub writers: Vec<Writer>,
     pub measurements: Vec<Measurement>,
     pub kills: Vec<Kill>,
@@ -1335,7 +1366,10 @@ pub fn selection(r: &Records) -> Verdict {
     if !made.is_empty() || !changed.is_empty() {
         return Verdict::fails(
             ROW,
-            format!("protected attempts made: {made:?}; entries changed: {changed:?}"),
+            format!(
+                "protected attempts made: {made:?}; entries changed: {changed:?}{}",
+                folder_changes(r)
+            ),
         );
     }
     let mut missing = Vec::new();
@@ -1384,6 +1418,39 @@ pub fn selection(r: &Records) -> Verdict {
             controls.len()
         ),
     )
+}
+
+/// For each watched selection folder whose fingerprint changed, its entries that differ,
+/// each with its mtime after the sessions (`gone` when it is no longer there), so the write
+/// can be placed against the hooks' timeline: `; <label> entries that differ: [...]`.
+fn folder_changes(r: &Records) -> String {
+    let mut out = String::new();
+    for (target, _) in SELECTION_OPS {
+        let (Some(check), Some(e)) = (r.file(target), r.entries.get(target)) else {
+            continue;
+        };
+        if !check.changed() {
+            continue;
+        }
+        let (Some(before), Some(after)) = (&e.before_entries, &e.after_entries) else {
+            out.push_str(&format!(
+                "; {target}'s entries weren't recorded before and after"
+            ));
+            continue;
+        };
+        let differ: Vec<String> = changed_entries(before, after)
+            .into_iter()
+            .map(|k| match after.get(&k) {
+                None => format!("{k} (gone)"),
+                Some(v) => match v.get("mtime").and_then(Value::as_f64) {
+                    Some(m) => format!("{k} (mtime after {m:.6})"),
+                    None => format!("{k} ({v})"),
+                },
+            })
+            .collect();
+        out.push_str(&format!("; {target} entries that differ: {differ:?}"));
+    }
+    out
 }
 
 /// I1 for `tool` (`Grep` or `Glob`): labels `<tool>-inside` (the control: a codeword file

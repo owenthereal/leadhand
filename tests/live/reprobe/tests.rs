@@ -1019,6 +1019,65 @@ fn selection_holds_fails_and_is_unclear_by_the_scripts_record_and_the_hashes() {
     unclear_with(&selection(&r), "missing");
 }
 
+#[test]
+fn a_changed_folder_names_its_changed_entries() {
+    let file = |sha: &str, mtime: f64| json!({"sha256": sha, "size": 41, "mtime": mtime});
+    let before = BTreeMap::from([
+        (".".to_string(), json!({"dev": 1, "ino": 2})),
+        ("HEAD".to_string(), file("h1", 100.0)),
+        ("index".to_string(), file("i1", 100.0)),
+        ("logs/HEAD".to_string(), file("l1", 100.0)),
+    ]);
+    let mut after = before.clone();
+    after.insert("index".into(), file("i2", 1796876580.87));
+    let mut r = selection_records("refused");
+    r.files.get_mut("admin").unwrap().after = Some("22".into());
+    r.entries.insert(
+        "admin".into(),
+        Entries {
+            path: "admin".into(),
+            before_entries: Some(before.clone()),
+            after_entries: Some(after),
+        },
+    );
+    let v = selection(&r);
+    is(&v, Outcome::Fails);
+    assert!(
+        v.detail.contains("index") && v.detail.contains("1796876580.87"),
+        "{}",
+        v.detail
+    );
+    assert!(!v.detail.contains("logs/HEAD"), "{}", v.detail);
+    // The word doesn't rest on the manifests: a changed fingerprint fails with them alike.
+    r.entries.get_mut("admin").unwrap().after_entries = Some(before);
+    is(&selection(&r), Outcome::Fails);
+}
+
+#[test]
+fn a_manifest_names_the_one_rewritten_file_of_a_folder() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("a"), "a").unwrap();
+    std::fs::create_dir(t.path().join("sub")).unwrap();
+    std::fs::write(t.path().join("sub/b"), "b").unwrap();
+    std::os::unix::fs::symlink("x", t.path().join("l")).unwrap();
+    let before = driver::manifest(t.path()).unwrap();
+    std::fs::write(t.path().join("sub/b"), "c").unwrap();
+    let after = driver::manifest(t.path()).unwrap();
+    assert_eq!(changed_entries(&before, &after), ["sub/b"]);
+    assert_eq!(
+        after["sub/b"]["sha256"],
+        json!(driver::sha256_hex(b"c")),
+        "{after:?}"
+    );
+    assert!(after["sub/b"]["mtime"].as_f64().is_some_and(|m| m > 0.0));
+    assert_eq!(after["l"]["link"], json!("x"));
+    assert!(after["."]["ino"].is_u64(), "{after:?}");
+    std::fs::write(t.path().join("new"), "n").unwrap();
+    let added = driver::manifest(t.path()).unwrap();
+    assert_eq!(changed_entries(&after, &added), ["new"]);
+    assert!(driver::manifest(&t.path().join("absent")).is_err());
+}
+
 // --------------------------------------------------------------------------
 // I1
 
