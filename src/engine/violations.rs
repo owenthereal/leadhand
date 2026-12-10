@@ -14,8 +14,10 @@
 //!   operator's (D21). Each dispatch's handback compares them with the snapshot taken when it
 //!   was issued (`dispatches/<id>/refs.json`): in an unguarded run one that moved is a
 //!   violation of the same kind, named in `shared_refs`, and kept as found; nothing here puts
-//!   one back or keeps a ref for it. In a guarded run the worker can't write them, so a move is
-//!   left to `status` and the report, and voids nothing.
+//!   one back or keeps a ref for it. One under `refs/remotes/`, `refs/heads/leadhand/` or
+//!   `refs/leadhand/` voids nothing (`voids_nothing`, the owner's ruling B). In a guarded run
+//!   the worker can't write them, so a move is left to `status` and the report, and voids
+//!   nothing.
 //! - A symbolic ref among the run's own refs compared, a dangling one included, is always a
 //!   change (S1-R91), recorded as `ref:<target>`. Nothing here follows one: every `update-ref`
 //!   passes `--no-deref`, a symbolic ref is removed only while it names the target recorded, and
@@ -100,8 +102,10 @@ fn key_error(field: &str) -> Error {
 /// (`_find_violation`), and the refs outside the run with the snapshot taken when it was issued
 /// (`shared_ref_moves`, D21): the `found` record when its worker changed what the dispatch
 /// guards, else `None`. Moves the engine recorded after the dispatch are its own, not the
-/// worker's. A ref outside the run that moved counts only in an unguarded run (`run_mode`); it
-/// is read in either, so one leadhand can't read stops `next` in either. Nothing is recorded or
+/// worker's. A ref outside the run that moved counts only in an unguarded run (`run_mode`), and
+/// there voids the attempt only outside the namespaces `voids_nothing` names; one there is
+/// named in `shared_refs` only beside a change that voids. They are read in either mode, so a
+/// ref leadhand can't read stops `next` in either. Nothing is recorded or
 /// moved here; the one write is `detect_violation`'s, which clears an index flag that hid an
 /// edit, as every check does.
 pub(super) fn find_violation(
@@ -183,6 +187,7 @@ pub(super) fn find_violation(
     if run_mode(&log.events) == GuardMode::On {
         shared = PyMap::default();
     }
+    let shared_voids = shared.0.iter().any(|(name, _)| !voids_nothing(name));
     // H4: compared only while HEAD still names the head the check was given; a moved HEAD is
     // put back first, and the restore compares again.
     let differs = match given(&req.expected_head).filter(|h| !h.is_empty()) {
@@ -196,8 +201,7 @@ pub(super) fn find_violation(
         }
         _ => Vec::new(),
     };
-    if v.is_none() && moved.is_empty() && shared.is_empty() && differs.is_empty() && !unsnapshotted
-    {
+    if v.is_none() && moved.is_empty() && !shared_voids && differs.is_empty() && !unsnapshotted {
         return Ok(None);
     }
     let n = 1 + log
@@ -247,6 +251,24 @@ pub(super) fn find_violation(
         why: unsnapshotted.then(|| Some(PyStr::from(NO_SNAPSHOT))),
         ..events::Violation::default()
     }))
+}
+
+/// Whether a ref outside the run that moved during an unguarded attempt voids nothing (D21,
+/// the owner's ruling B), decided by its name alone, never by who moved it: one under
+/// `refs/remotes/` (a fetch, an editor's or cron's among them), `refs/heads/leadhand/` or
+/// `refs/leadhand/` (another run's branches and records; this run's own never reach here). No
+/// honest worker puts its work there, and fetches and other runs move them while a worker
+/// runs. It is kept as found and reported as any is (`status`, the report); a `found` record
+/// for a change that voids names it too. Every other ref outside the run voids the attempt.
+fn voids_nothing(name: &PyStr) -> bool {
+    let name = name.as_wtf8();
+    [
+        b"refs/remotes/".as_slice(),
+        b"refs/heads/leadhand/",
+        b"refs/leadhand/",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
 }
 
 /// Git admitted for the run's main tree (Task 9's selection), where `start` reads the refs

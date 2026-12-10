@@ -554,8 +554,12 @@ gives the exact files, errors and events.
   changed during the attempt is kept exactly as found, named in the `violation` event
   (`shared_refs`), and voids the attempt, which counts toward the cap like any other
   violation, since the worker may have put part of its work there. So the operator's own
-  stash, branch or tag, or another run's step, made while a worker runs costs that attempt,
-  never the ref. In a guarded run a worker can't write them, so a change is only listed by
+  stash, branch or tag made while a worker runs costs that attempt, never the ref. Three
+  namespaces are exempt, by the ref's name alone: `refs/remotes/`, and another run's
+  `refs/heads/leadhand/` and `refs/leadhand/` refs. No honest worker puts its work there,
+  and fetches (an editor's or cron's) and other runs move them while a worker runs, so a
+  change there is kept as found and listed by `status` and `report`, and voids nothing; a
+  `violation` that something else records for the attempt names it too. In a guarded run a worker can't write them, so a change is only listed by
   `status` and `report`, and voids nothing. What leadhand puts back is only what the run
   owns: its branch, its card branches and `refs/leadhand/<run id>/`, each first kept on a ref
   of the run's. A handback whose record is missing or unreadable stops `next`, naming it.

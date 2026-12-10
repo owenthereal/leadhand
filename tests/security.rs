@@ -1984,6 +1984,110 @@ mod r5_replacement_refs {
         }
     }
 
+    /// `status` and the report each list every one of `names` among the refs outside the run
+    /// that changed.
+    #[track_caller]
+    fn assert_listed_as_changed(w: &FakeSupervisor, names: &[&str]) {
+        let rd = run_dir(w);
+        let status = w.cli(&os_args!["status", rd]).ok().stdout_text();
+        w.cli(&os_args!["report", rd]).ok();
+        let report = read_text(&w.paths().report);
+        let heading = "These refs outside the run changed during the run; check whether you \
+                       intended them:";
+        for out in [&status, &report] {
+            let listed = out
+                .split_once(heading)
+                .unwrap_or_else(|| panic!("no list of refs outside the run:\n{out}"))
+                .1;
+            for name in names {
+                assert!(listed.contains(&format!("  - {name}: ")), "{name}\n{out}");
+            }
+        }
+    }
+
+    /// A run ID that isn't this run's: another run's namespace.
+    const OTHER_RUN: &str = "0123456789ab";
+
+    /// D21, the owner's ruling B: in an unguarded run, a reviewer adds `refs/remotes/origin/x`,
+    /// moves `refs/remotes/origin/y` (made before `start`), and makes another run's branch, card
+    /// branch and violation ref, as an auto-fetch or another run would. No honest worker puts
+    /// work there, so none of them voids anything: the review counts and records no violation,
+    /// each ref is as the reviewer left it, and `status` and the report list each among the
+    /// refs outside the run that changed.
+    #[test]
+    fn test_in_an_unguarded_run_remotes_and_other_runs_refs_are_reported_and_void_nothing() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        run_git(&w.repo, &["update-ref", "refs/remotes/origin/y", &w.base]);
+        w.start();
+        let names = [
+            "refs/remotes/origin/x".to_string(),
+            "refs/remotes/origin/y".to_string(),
+            "refs/heads/leadhand/other".to_string(),
+            "refs/heads/leadhand/other--card-1".to_string(),
+            format!("refs/leadhand/{OTHER_RUN}/violations/1"),
+        ];
+        let moved = names.clone();
+        w.script(
+            1,
+            "review",
+            [tampering(move |_w, ws, _a| {
+                for name in &moved {
+                    run_git(ws, &["update-ref", name, "HEAD"]);
+                }
+            })],
+        );
+        act_through(&mut w, "review");
+        let watched: Vec<&str> = names.iter().map(String::as_str).collect();
+        let left = holding(&w.repo, &watched);
+        let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
+        assert!(
+            left.iter().all(|(_, v)| v.as_deref() == Some(tip.as_str())),
+            "{left:?}"
+        );
+        w.run();
+        assert_eq!(holding(&w.repo, &watched), left);
+        assert_empty!(w.events("violation"));
+        assert_eq!(w.dispatch_ids(), ["c1-a1-implement-1", "c1-a1-review-1"]);
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-1"]"#)
+        );
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+        assert_listed_as_changed(&w, &watched);
+    }
+
+    /// D21, the owner's ruling B: in an unguarded run, a reviewer adds `refs/remotes/origin/x`,
+    /// which alone voids nothing, and tags its card's tip, which does. The review is void, and the
+    /// `violation` names both in `shared_refs`; each ref is as the reviewer left it.
+    #[test]
+    fn test_a_mixed_attempt_voids_and_names_both_refs() {
+        const REMOTE: &str = "refs/remotes/origin/x";
+        const TAG: &str = "refs/tags/reviewed";
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "review",
+            [
+                review_running(&[&["update-ref", REMOTE, "HEAD"], &["tag", "reviewed"]]),
+                Step::default(),
+            ],
+        );
+        act_through(&mut w, "review");
+        let tip = run_git(&w.repo, &["rev-parse", CARD_BRANCH]);
+        let left = holding(&w.repo, &[REMOTE, TAG]);
+        w.run();
+        assert_eq!(holding(&w.repo, &[REMOTE, TAG]), left);
+        let v = one(common::engine::found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        assert_json_eq!(
+            v["shared_refs"],
+            Json::object([(REMOTE, ref_move(None, &tip)), (TAG, ref_move(None, &tip))]),
+            "{v}"
+        );
+        assert_first_review_voided(&w);
+    }
+
     /// A reviewer makes the run branch a symbolic ref to the operator's `topic`. Right after
     /// the step `topic` still names its commit, and the run branch is a plain ref again at the
     /// commit it was at: the symbolic ref was removed as what it was, and the run branch made
