@@ -1806,6 +1806,7 @@ fn start_retries_interrupted_setup_and_returns_one_usable_run() {
         assert_eq!(final_meta["workspace"], workspace);
         assert!(final_meta.get("initializing").is_none());
         let events = read_text(&root.join("events.jsonl"));
+        assert_eq!(events.lines().count(), 2, "{events}");
         assert_eq!(
             event_kinds(&root),
             ["run_started", "requires_leadhand_0_4"],
@@ -1852,6 +1853,7 @@ fn start_recovers_an_interrupted_add_only_with_its_creation_record() {
             assert_eq!(w.start(), root);
             assert!(!creation.exists());
             assert_eq!(w.start(), root);
+            assert_eq!(read_text(&root.join("events.jsonl")).lines().count(), 2);
             assert_eq!(event_kinds(&root), ["run_started", "requires_leadhand_0_4"]);
             assert_eq!(w.cli(&os_args!["next", root]).json()["action"], "dispatch");
         } else {

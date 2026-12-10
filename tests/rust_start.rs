@@ -649,6 +649,7 @@ mod start {
             let copy = folder.join(&run_id);
             assert_eq!(in_copy(&copy, &["cat-file", "-t", &w.base]), "commit");
             let events = fs::read_to_string(root.join("events.jsonl")).unwrap();
+            assert_eq!(events.lines().count(), 2, "{crash}: {events}");
             let kinds: Vec<String> = history(&root).into_iter().map(|(k, _, _)| k).collect();
             assert_eq!(
                 kinds,
