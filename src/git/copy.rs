@@ -1,10 +1,12 @@
 //! leadhand's own copy of the history a run trusts (spec 1.8, "Verified history", C32, R13, R18): a
 //! bare repository at `<common>/leadhand/<run id>`, made at `start` with the base; leadhand puts
-//! objects in it only by fetch. It isn't write-protected, so a worker who can write the common
-//! folder can write it too (`docs/compatibility.md`'s known limit for the copy). Everything
-//! leadhand later reads of a run's commits comes from it, never from the shared store again.
+//! commits in it only by fetch, and otherwise writes there only the objects of a conflicting
+//! card's replay (`replay`), which Git hashes itself. It isn't write-protected, so a worker who
+//! can write the common folder can write it too (`docs/compatibility.md`'s known limit for the
+//! copy). Everything leadhand later reads of a run's commits comes from it, never from the
+//! shared store again.
 //!
-//! - **leadhand's objects enter only by fetch.** `git fetch` from `<common>`, named by its path
+//! - **Commits enter only by fetch.** `git fetch` from `<common>`, named by its path
 //!   (never a remote the repository's config names), with the sealed environment and the pinned
 //!   settings of every leadhand Git call. A fetch re-hashes every object it receives, so each
 //!   object leadhand takes is checked against its ID; one already in the copy is not checked
@@ -17,6 +19,11 @@
 //!   `GIT_NO_REPLACE_OBJECTS` on this side; Git's local transport strips that variable from
 //!   upload-pack's environment, and upload-pack and pack-objects ignore replacement refs
 //!   themselves.
+//! - **The replay's own objects.** `replay::merge` writes merge-tree's blobs and trees into the
+//!   copy's objects (from a scratch repository of leadhand's own), and `replay::candidate_tree`
+//!   the checkout's files (`hash-object -w`) and the candidate's tree. Git hashes each itself,
+//!   so each is the object its ID names, and none is a commit the run trusts: `has` takes only
+//!   a commit a ref under `refs/leadhand/` reaches, and the replay writes no commit and no ref.
 //! - **What it holds (R18).** The base, under `refs/leadhand/base`, and every commit from the base
 //!   to each commit taken, each with its trees and files, under `refs/leadhand/taken/<id>`. When a
 //!   remote-tracking ref of `origin` in `<common>` already contains the base, the base comes
@@ -119,7 +126,8 @@ pub(super) const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-/// A run's copy: a bare repository leadhand puts objects in only by fetch.
+/// A run's copy: a bare repository leadhand puts commits in only by fetch (the replay adds
+/// objects of its own, which Git hashes itself; see the module's doc).
 #[derive(Debug)]
 pub struct Copy {
     common: PathBuf,

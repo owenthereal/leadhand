@@ -17,10 +17,13 @@
 //!   conflicted, or that differs from the run tip into replayed, resolved, an admitted worker
 //!   edit, or refused, comparing the checkout's bytes with the record's objects by hashing them
 //!   in the copy (`hash-object --stdin`, nothing written, no filter), never with the sides'
-//!   scratch files, which a worker can rewrite. A path is read without following a symlink.
-//! - **Unverifiable conflicts (D23).** `unverifiable` names each reported conflict leadhand
-//!   can't check: an informational record whose paths aren't all resolved conflicted paths, and
-//!   an exit status of 1 with no conflicted file.
+//!   scratch files, which a worker can rewrite. A path is read without following a symlink. At
+//!   a gitlink, or a nested repository, only the run tip's entry is taken, as the candidate tree
+//!   keeps it there (`Reason::Gitlink`).
+//! - **Unverifiable conflicts (D23).** `unverifiable` names, from the classification, each
+//!   reported conflict leadhand can't check: an informational record whose paths aren't all
+//!   conflicted paths resolved by a line the checkout agrees with, and an exit status of 1 with
+//!   no conflicted file.
 //! - **The candidate tree.** `candidate_tree` is the run tip with exactly the classified paths
 //!   as the checkout holds them, built in the copy; a gitlink is never staged.
 //!
@@ -212,6 +215,12 @@ pub enum Reason {
     NotAWorkerEdit,
     /// A `record <n>` line for a record Git didn't write: its index, counted from 0.
     NoSuchRecord(usize),
+    /// A path where a conflict stage, the replay or the run tip holds a gitlink, or where the
+    /// checkout holds a nested repository. The candidate tree never stages a gitlink and keeps
+    /// the run tip's entry there, so nothing else is taken: not a line whose outcome isn't the
+    /// run tip's entry (`kept run`, or a side the same as it), not the card's change there, and
+    /// not a worker edit there.
+    Gitlink,
 }
 
 /// A reported conflict leadhand can't verify (D23).
@@ -624,14 +633,22 @@ fn unquote(s: &str) -> std::result::Result<(Vec<u8>, &str), String> {
 /// caller lists it with the commit's exclusions), exactly once (D22):
 ///
 /// - **resolved:** a conflicted path with exactly one resolution line (`edited`, `kept …`,
-///   `deleted`) that the checkout agrees with: `deleted`, absent; `kept …`, that stage's
-///   bytes and mode, or absent where that side has none; `edited`, a file or symlink whose
-///   content or mode differs from what the replay wrote, holding none of this integration's
-///   conflict markers (a line that starts with a run of `<`, `|` or `>`, a space and the ID of
-///   the run tip, the card or the merge base). A gitlink stage is held by a folder.
+///   `deleted`) that the checkout agrees with: `deleted`, absent (or a plain folder); `kept …`,
+///   that stage's bytes and mode, or absent where that side has none; `edited`, a file or
+///   symlink whose content or mode differs from what the replay wrote, holding none of this
+///   integration's conflict markers (a line that starts with a run of `<`, `|` or `>`, a space
+///   and the ID of the run tip, the card or the merge base). A gitlink stage is held by a
+///   folder, nested repository or not; its commit isn't checked.
 /// - **replayed:** a replay path that didn't conflict and is still as the replay wrote it.
 /// - **a worker edit:** anything else; admitted only with a `worker edit` line and inside
 ///   `allowed`.
+///
+/// At a gitlink path (a conflict stage, the replay or the run tip holds a gitlink there, or the
+/// checkout holds a nested repository), the candidate tree keeps the run tip's entry, so only
+/// that entry is taken: a conflicted path resolves only by a line whose outcome is the run tip's
+/// entry (`kept run`, or a side the same as it), and the card's change there, any other line
+/// and a worker edit there (that has its line, inside `allowed`) are refused as
+/// `Reason::Gitlink`.
 ///
 /// A line that applies to nothing is refused too. A Git call or a read that fails is an error.
 pub fn classify(
@@ -687,13 +704,26 @@ pub fn classify(
             reason,
         })
     };
+    let is_gitlink = |entry: Option<&Object>| entry.is_some_and(|(mode, _)| *mode == GITLINK);
     let (mut replayed, mut resolved, mut admitted) = (Vec::new(), Vec::new(), Vec::new());
     for path in paths {
+        let held = look.held(path)?;
+        let run = tree_entry(copy.git(), &record.run_tip, path)?;
+        let run_gitlink = is_gitlink(run.as_ref());
+        let entry = replay.get(path);
         if let Some(sides) = stages.get(path) {
+            let gitlink = run_gitlink
+                || matches!(held, Held::Nested)
+                || sides.iter().any(|side| is_gitlink(side.as_ref()))
+                || entry.is_some_and(|e| e.mode == GITLINK);
             let said = lines.get(path).map_or(&[][..], Vec::as_slice);
             let why = match said {
                 [] => Some(Reason::Unresolved),
-                [line] => look.check(record, path, sides, line, labels)?,
+                // The candidate tree keeps the run tip's entry: nothing else is taken.
+                [line] if gitlink && outcome(line, sides) != Some(run.as_ref()) => {
+                    Some(Reason::Gitlink)
+                }
+                [line] => look.check(record, path, &held, sides, line, labels)?,
                 _ => Some(Reason::Ambiguous),
             };
             match why {
@@ -702,9 +732,14 @@ pub fn classify(
             }
             continue;
         }
-        if let Some(entry) = replay.get(path) {
+        if let Some(entry) = entry {
+            // The card's change at a gitlink, which the candidate tree never stages.
+            if entry.mode == GITLINK || run_gitlink {
+                refuse(path, Reason::Gitlink);
+                continue;
+            }
             let wrote = entry.blob.clone().map(|blob| (entry.mode, blob));
-            if look.agrees(&look.held(path)?, wrote.as_ref())? {
+            if look.agrees(&held, wrote.as_ref())? {
                 replayed.push(path.clone());
                 continue;
             }
@@ -715,6 +750,8 @@ pub fn classify(
             refuse(path, Reason::NoLine);
         } else if !allowed.contains(path) {
             refuse(path, Reason::OutsideAllowed);
+        } else if run_gitlink || matches!(held, Held::Nested) {
+            refuse(path, Reason::Gitlink);
         } else {
             admitted.push(path.clone());
         }
@@ -752,6 +789,18 @@ fn resolved_path(line: &Resolution) -> Option<&PyStr> {
     }
 }
 
+/// What a `kept …` or `deleted` line says a conflicted path holds, given its stages: that
+/// side's entry, or none; `None` for any other line.
+fn outcome<'s>(line: &Resolution, sides: &'s [Option<Object>; 3]) -> Option<Option<&'s Object>> {
+    match line {
+        Resolution::KeptBase(_) => Some(sides[0].as_ref()),
+        Resolution::KeptRun(_) => Some(sides[1].as_ref()),
+        Resolution::KeptCard(_) => Some(sides[2].as_ref()),
+        Resolution::Deleted(_) => Some(None),
+        Resolution::Edited(_) | Resolution::Message(_) | Resolution::WorkerEdit(_) => None,
+    }
+}
+
 /// A mode and object ID, as Git records them at a path.
 type Object = (u32, String);
 
@@ -759,13 +808,15 @@ const REGULAR: u32 = 0o100644;
 const EXECUTABLE: u32 = 0o100755;
 const SYMLINK: u32 = 0o120000;
 const GITLINK: u32 = 0o160000;
-const FOLDER: u32 = 0o040000;
 
 /// What the checkout holds at a path, read without following a symlink.
 enum Held {
     /// Nothing, or something reached only through a symlink or a file on the way.
     Absent,
+    /// A folder with nothing named `.git` in it.
     Folder,
+    /// A folder with something named `.git` in it: a nested repository.
+    Nested,
     File {
         exec: bool,
         bytes: Vec<u8>,
@@ -790,8 +841,18 @@ impl<'a> Checkout<'a> {
         Ok(Checkout { copy, root, path })
     }
 
+    /// What the checkout holds at `path`.
     fn held(&self, path: &PyStr) -> Result<Held> {
-        self.held_at(path.to_os()?.as_bytes())
+        let mut rel = path.to_os()?.into_vec();
+        let held = self.held_at(&rel)?;
+        if !matches!(held, Held::Folder) {
+            return Ok(held);
+        }
+        rel.extend_from_slice(b"/.git");
+        Ok(match self.held_at(&rel)? {
+            Held::Absent => Held::Folder,
+            _ => Held::Nested,
+        })
     }
 
     fn held_at(&self, rel: &[u8]) -> Result<Held> {
@@ -811,13 +872,6 @@ impl<'a> Checkout<'a> {
         }
     }
 
-    /// Whether a nested repository is at `path`: something named `.git` in a folder there.
-    fn nested(&self, path: &PyStr) -> Result<bool> {
-        let mut rel = path.to_os()?.into_vec();
-        rel.extend_from_slice(b"/.git");
-        Ok(!matches!(self.held_at(&rel)?, Held::Absent))
-    }
-
     /// The blob ID of `bytes` in the copy, with no filter; written there with `write`.
     fn blob(&self, bytes: &[u8], write: bool) -> Result<String> {
         let mut args = vec![os("hash-object"), os("--stdin")];
@@ -832,12 +886,13 @@ impl<'a> Checkout<'a> {
         Ok(String::from_utf8_lossy(id).into_owned())
     }
 
-    /// Whether `held` is `want`: absent, or a folder, for no entry; a folder for a gitlink or
-    /// a tree; else a file with that executable bit, or a symlink, whose bytes hash to its ID.
+    /// Whether `held` is `want`: absent, or a plain folder, for no entry; a folder, nested
+    /// repository or not, for a gitlink (its commit unchecked); else a file with that executable
+    /// bit, or a symlink, whose bytes hash to its ID. A nested repository is nothing else.
     fn agrees(&self, held: &Held, want: Option<&Object>) -> Result<bool> {
         Ok(match (want, held) {
             (None, Held::Absent | Held::Folder) => true,
-            (Some((mode, _)), Held::Folder) => matches!(*mode, GITLINK | FOLDER),
+            (Some((GITLINK, _)), Held::Folder | Held::Nested) => true,
             (Some((mode, id)), Held::File { exec, bytes }) if mode & 0o170000 == 0o100000 => {
                 *exec == (*mode == EXECUTABLE) && self.blob(bytes, false)? == *id
             }
@@ -846,41 +901,36 @@ impl<'a> Checkout<'a> {
         })
     }
 
-    /// Why `line` doesn't resolve the conflicted `path`, whose stages are `sides`; `None` when
-    /// the checkout agrees with it.
+    /// Why `line` doesn't resolve the conflicted `path`, whose stages are `sides` and where the
+    /// checkout holds `held`; `None` when the checkout agrees with it.
     fn check(
         &self,
         record: &IntegrationRecord,
         path: &PyStr,
+        held: &Held,
         sides: &[Option<Object>; 3],
         line: &Resolution,
         labels: [&str; 3],
     ) -> Result<Option<Reason>> {
-        let held = self.held(path)?;
-        let kept = |side: usize| -> Result<Option<Reason>> {
-            Ok((!self.agrees(&held, sides[side].as_ref())?).then_some(Reason::Disagrees))
-        };
-        match line {
-            Resolution::Deleted(_) => Ok((!self.agrees(&held, None)?).then_some(Reason::Disagrees)),
-            Resolution::KeptBase(_) => kept(0),
-            Resolution::KeptRun(_) => kept(1),
-            Resolution::KeptCard(_) => kept(2),
-            Resolution::Edited(_) => {
-                let content = match &held {
-                    Held::File { bytes, .. } => bytes,
-                    Held::Link(target) => target,
-                    _ => return Ok(Some(Reason::Disagrees)),
-                };
-                if has_marker(content, labels) {
-                    return Ok(Some(Reason::MarkerLeft));
-                }
-                let wrote = tree_entry(self.copy.git(), &record.merge.tree, path)?;
-                Ok(self
-                    .agrees(&held, wrote.as_ref())?
-                    .then_some(Reason::SameAsReplay))
-            }
-            Resolution::Message(_) | Resolution::WorkerEdit(_) => Ok(Some(Reason::Disagrees)),
+        if let Some(want) = outcome(line, sides) {
+            return Ok((!self.agrees(held, want)?).then_some(Reason::Disagrees));
         }
+        // Past `kept …` and `deleted`, only `edited` resolves a path.
+        let Resolution::Edited(_) = line else {
+            return Ok(Some(Reason::Disagrees));
+        };
+        let content = match held {
+            Held::File { bytes, .. } => bytes,
+            Held::Link(target) => target,
+            _ => return Ok(Some(Reason::Disagrees)),
+        };
+        if has_marker(content, labels) {
+            return Ok(Some(Reason::MarkerLeft));
+        }
+        let wrote = tree_entry(self.copy.git(), &record.merge.tree, path)?;
+        Ok(self
+            .agrees(held, wrote.as_ref())?
+            .then_some(Reason::SameAsReplay))
     }
 }
 
@@ -938,14 +988,22 @@ fn tree_entry(git: &Git, treeish: &str, path: &PyStr) -> Result<Option<Object>> 
     Ok(None)
 }
 
-/// The reported conflicts leadhand can't verify (D23), given the classification's `resolved`
-/// lines: `Record(i)` for each informational record other than `Auto-merging` (so a type a
-/// later Git spells differently still counts as a conflict) that names no path, or any path
-/// that isn't a conflicted path with a resolution here; then `ExitOnly` when Git's exit status
-/// is 1 and its conflicted-file list is empty, whatever records there are.
-pub fn unverifiable(record: &IntegrationRecord, resolutions: &[Resolution]) -> Vec<Unverifiable> {
+/// The reported conflicts leadhand can't verify (D23), given `classify`'s classification of
+/// the checkout: `Record(i)` for each informational record other than `Auto-merging` (so a type
+/// a later Git spells differently still counts as a conflict) that names no path, or any path
+/// that isn't a conflicted path the classification resolved (by a line the checkout agrees
+/// with); then `ExitOnly` when Git's exit status is 1 and its conflicted-file list is empty,
+/// whatever records there are.
+pub fn unverifiable(
+    record: &IntegrationRecord,
+    classification: &Classification,
+) -> Vec<Unverifiable> {
     let conflicted: BTreeSet<&PyStr> = record.merge.conflicted.iter().map(|e| &e.path).collect();
-    let resolved: BTreeSet<&PyStr> = resolutions.iter().filter_map(resolved_path).collect();
+    let resolved: BTreeSet<&PyStr> = classification
+        .resolved
+        .iter()
+        .filter_map(resolved_path)
+        .collect();
     let verified = |paths: &[PyStr]| {
         !paths.is_empty()
             && paths
@@ -973,8 +1031,9 @@ const AUTO_MERGING: &[u8] = b"Auto-merging";
 /// resolved and admitted paths as `checkout` holds it now (a file's bytes and executable bit, a
 /// symlink's target, never followed, with no filter; absent, or a plain folder, as no entry),
 /// written in the copy. A gitlink is never staged: a path the run tip holds a gitlink at, or
-/// that the checkout holds a nested repository at, keeps the run tip's entry. Anything else at
-/// a path is an error, as is a tree that differs from the run tip anywhere else.
+/// that the checkout holds a nested repository at, keeps the run tip's entry (`classify` takes
+/// nothing else there). Anything else at a path is an error, as is a tree that differs from the
+/// run tip anywhere else.
 pub fn candidate_tree(
     copy: &Copy,
     run_tip: &str,
@@ -998,9 +1057,8 @@ pub fn candidate_tree(
             continue;
         }
         let (mode, id) = match look.held(path)? {
-            Held::Absent => (0, zero.clone()),
-            Held::Folder if look.nested(path)? => continue,
-            Held::Folder => (0, zero.clone()),
+            Held::Absent | Held::Folder => (0, zero.clone()),
+            Held::Nested => continue,
             Held::File { exec, bytes } => {
                 let mode = if exec { EXECUTABLE } else { REGULAR };
                 (mode, look.blob(&bytes, true)?)
@@ -1189,6 +1247,16 @@ mod tests {
                     (mode, id)
                 })
             })
+        }
+
+        /// The tree of `commit`.
+        fn tree(&self, commit: &str) -> String {
+            trimmed(
+                self.copy
+                    .git()
+                    .run(&[os("rev-parse"), os(&format!("{commit}^{{tree}}"))])
+                    .unwrap(),
+            )
         }
 
         /// The blob ID of `bytes`.
@@ -2068,12 +2136,12 @@ mod tests {
             .collect();
         want.push(Unverifiable::ExitOnly);
         assert!(want.contains(&Unverifiable::Record(split)));
-        assert_eq!(unverifiable(&r, &[]), want);
+        assert_eq!(unverifiable(&r, &Classification::default()), want);
         let dir = w.replayed(&r.merge.tree);
         let c = w.classify(&r, &dir, &[], &[Resolution::Message(split)], &[]);
         assert_eq!(c.replayed, [ps("dir/c")]);
         assert_eq!(c.refused, []);
-        assert_eq!(unverifiable(&r, &c.resolved), want);
+        assert_eq!(unverifiable(&r, &c), want);
     }
 
     #[test]
@@ -2085,9 +2153,12 @@ mod tests {
             conflicted: Vec::new(),
             messages: Vec::new(),
         };
-        assert_eq!(unverifiable(&r, &[]), [Unverifiable::ExitOnly]);
+        assert_eq!(
+            unverifiable(&r, &Classification::default()),
+            [Unverifiable::ExitOnly]
+        );
         r.merge.exit = 0;
-        assert_eq!(unverifiable(&r, &[]), []);
+        assert_eq!(unverifiable(&r, &Classification::default()), []);
     }
 
     #[test]
@@ -2123,7 +2194,7 @@ mod tests {
         assert_eq!(c.replayed, [ps("auto")]);
         assert_eq!(c.refused, []);
         // `kept` is resolved, but the record also names `keep`, which no line can resolve.
-        assert_eq!(unverifiable(&r, &c.resolved), [Unverifiable::Record(mixed)]);
+        assert_eq!(unverifiable(&r, &c), [Unverifiable::Record(mixed)]);
         // Records whose every path is a resolved conflict are verified; any other type counts.
         let mut more = r.clone();
         let record = |paths: &[&str], kind: &str| InfoRecord {
@@ -2140,19 +2211,47 @@ mod tests {
             record(&["kept", "kept"], "CONFLICT (twice)"),
         ];
         assert_eq!(
-            unverifiable(&more, &c.resolved),
+            unverifiable(&more, &c),
             [Unverifiable::Record(3), Unverifiable::Record(4)]
         );
         // Unresolved, even a record naming only conflicted paths is unverified.
         assert_eq!(
-            unverifiable(&more, &[]),
+            unverifiable(&more, &Classification::default()),
             [0, 1, 3, 4, 5].map(Unverifiable::Record)
         );
         // An informational line is no resolution.
         assert_eq!(
-            unverifiable(&more, &[Resolution::Message(0)]),
+            unverifiable(
+                &more,
+                &Classification {
+                    resolved: vec![Resolution::Message(0)],
+                    ..Classification::default()
+                }
+            ),
             [0, 1, 3, 4, 5].map(Unverifiable::Record)
         );
+    }
+
+    #[test]
+    fn a_record_is_verified_only_by_a_line_the_checkout_agrees_with() {
+        let w = World::new(&[(b"a.txt", Put::File(b"base\n"))]);
+        let run = w.commit(&w.base, &[(b"a.txt", Put::File(b"run\n"))]);
+        let card = w.commit(&w.base, &[(b"a.txt", Put::File(b"card\n"))]);
+        let r = w.integration(&run, &card);
+        let content = record_of(&r, "CONFLICT (contents)");
+        assert_eq!(r.merge.messages[content].paths, [ps("a.txt")]);
+        let dir = w.replayed(&r.merge.tree);
+        let lines = [Resolution::KeptCard(ps("a.txt"))];
+        // The line says the card's side; the checkout holds the run's.
+        write(&dir, "a.txt", b"run\n");
+        let c = w.classify(&r, &dir, &[], &lines, &[]);
+        assert_eq!(c.refused, [refused("a.txt", Reason::Disagrees)]);
+        assert_eq!(unverifiable(&r, &c), [Unverifiable::Record(content)]);
+        // The checkout agreeing, the same line verifies the record.
+        write(&dir, "a.txt", b"card\n");
+        let c = w.classify(&r, &dir, &[], &lines, &[]);
+        assert_eq!(c.resolved, lines);
+        assert_eq!(unverifiable(&r, &c), []);
     }
 
     // --- Review Focus 4: unusual paths and modes ---
@@ -2182,7 +2281,7 @@ mod tests {
             w.at(&tree, b"nl\nname"),
             Some(("100644".into(), w.blob(b"a\nboth\n")))
         );
-        assert_eq!(unverifiable(&r, &c.resolved), []);
+        assert_eq!(unverifiable(&r, &c), []);
     }
 
     #[test]
@@ -2211,7 +2310,7 @@ mod tests {
         let c = w.classify(&r, &dir, &[], &lines, &[]);
         assert_eq!(c.resolved, [Resolution::Deleted(p(b"bad\xffname"))]);
         assert_eq!(c.refused, []);
-        assert_eq!(unverifiable(&r, &c.resolved), []);
+        assert_eq!(unverifiable(&r, &c), []);
         let tree = candidate_tree(&w.copy, &run, &c, &dir).unwrap();
         assert_eq!(w.at(&tree, b"bad\xffname"), None);
         assert_eq!(w.at(&tree, b"README.md"), w.at(&run, b"README.md"));
@@ -2274,10 +2373,15 @@ mod tests {
     }
 
     #[test]
-    fn a_gitlink_is_never_staged_in_the_candidate_tree() {
+    fn a_gitlink_path_takes_only_the_run_tips_entry_and_is_never_staged() {
         let g = |c: char| c.to_string().repeat(40);
         let (g1, g2, g3) = (g('1'), g('2'), g('3'));
-        let w = World::new(&[(b"sub", Put::Gitlink(&g1)), (b"sub2", Put::Gitlink(&g1))]);
+        let w = World::new(&[
+            (b"sub", Put::Gitlink(&g1)),
+            (b"sub2", Put::Gitlink(&g1)),
+            (b"sub4", Put::Gitlink(&g1)),
+            (b"sub5", Put::Gitlink(&g1)),
+        ]);
         let run = w.commit(&w.base, &[(b"sub", Put::Gitlink(&g2))]);
         let card = w.commit(
             &w.base,
@@ -2285,71 +2389,176 @@ mod tests {
                 (b"sub", Put::Gitlink(&g3)),
                 (b"sub2", Put::Gitlink(&g3)),
                 (b"sub3", Put::Gitlink(&g3)),
+                (b"sub4", Put::Gone),
             ],
         );
         let r = w.integration(&run, &card);
         assert_eq!(stages(&r, b"sub"), [1, 2, 3]);
         assert!(r.merge.conflicted.iter().all(|e| e.mode == 0o160000));
-        assert!(
-            r.replay
-                .iter()
-                .any(|e| e.path == ps("sub2") && e.mode == 0o160000)
+        // The card changes, adds and deletes a gitlink, with no conflict.
+        let replay: Vec<(PyStr, u32)> = r.replay.iter().map(|e| (e.path.clone(), e.mode)).collect();
+        assert_eq!(
+            replay,
+            [
+                (ps("sub2"), 0o160000),
+                (ps("sub3"), 0o160000),
+                (ps("sub4"), 0)
+            ]
         );
         let dir = w.replayed(&r.merge.tree);
         for sub in ["sub", "sub2", "sub3"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
+        // `sub5`, which the card leaves alone, holds a nested repository a worker changed.
+        std::fs::create_dir_all(dir.join("sub5/.git")).unwrap();
+        let changed = [ps("sub5")];
+        let edit = Resolution::WorkerEdit(ps("sub5"));
+        let with = |line: &Resolution| {
+            w.classify(&r, &dir, &changed, &[line.clone(), edit.clone()], &["sub5"])
+        };
+        let elsewhere = ["sub2", "sub3", "sub4", "sub5"].map(|path| refused(path, Reason::Gitlink));
+        // `kept run` is the run tip's entry: resolved. Nothing else at a gitlink is taken.
+        let kept_run = Resolution::KeptRun(ps("sub"));
+        let c = with(&kept_run);
+        assert_eq!(c.resolved, std::slice::from_ref(&kept_run));
+        assert_eq!((c.replayed.len(), c.admitted_edits.len()), (0, 0));
+        assert_eq!(c.refused, elsewhere);
+        let tree = candidate_tree(&w.copy, &run, &c, &dir).unwrap();
+        assert_eq!(w.at(&tree, b"sub"), Some(("160000".into(), g2.clone())));
+        assert_eq!(tree, w.tree(&run));
+        // A nested repository there is a checkout of the run tip's gitlink too.
+        std::fs::create_dir_all(dir.join("sub/.git")).unwrap();
+        assert_eq!(with(&kept_run).resolved, std::slice::from_ref(&kept_run));
+        // Any other line names an outcome the candidate tree never holds.
         for line in [
             Resolution::KeptCard(ps("sub")),
-            Resolution::KeptRun(ps("sub")),
+            Resolution::KeptBase(ps("sub")),
+            Resolution::Deleted(ps("sub")),
+            Resolution::Edited(ps("sub")),
         ] {
-            let c = w.classify(&r, &dir, &[], std::slice::from_ref(&line), &[]);
-            assert_eq!(c.resolved, std::slice::from_ref(&line));
-            assert_eq!(c.replayed, [ps("sub2"), ps("sub3")]);
-            assert_eq!(c.refused, []);
-            let tree = candidate_tree(&w.copy, &run, &c, &dir).unwrap();
-            // Each keeps the run tip's entry: the run's gitlink, the base's, and none.
-            assert_eq!(w.at(&tree, b"sub"), Some(("160000".into(), g2.clone())));
-            assert_eq!(w.at(&tree, b"sub2"), Some(("160000".into(), g1.clone())));
-            assert_eq!(w.at(&tree, b"sub3"), None);
-            assert_eq!(
-                tree,
-                trimmed(
-                    w.copy
-                        .git()
-                        .run(&[os("rev-parse"), os(&format!("{run}^{{tree}}"))])
-                        .unwrap()
-                )
-            );
+            let c = with(&line);
+            assert_eq!(c.resolved, [], "{line:?}");
+            let mut want = vec![refused("sub", Reason::Gitlink)];
+            want.extend(elsewhere.clone());
+            assert_eq!(c.refused, want, "{line:?}");
         }
-        // With no folder there, `kept card` disagrees with the card's gitlink.
-        std::fs::remove_dir(dir.join("sub")).unwrap();
-        let c = w.classify(&r, &dir, &[], &[Resolution::KeptCard(ps("sub"))], &[]);
-        assert_eq!(c.refused, [refused("sub", Reason::Disagrees)]);
+        // With nothing there, `kept run` disagrees; `deleted` agrees, and is still refused.
+        std::fs::remove_dir_all(dir.join("sub")).unwrap();
+        let first = |line: &Resolution| with(line).refused[0].clone();
+        assert_eq!(first(&kept_run), refused("sub", Reason::Disagrees));
+        let deleted = Resolution::Deleted(ps("sub"));
+        assert_eq!(first(&deleted), refused("sub", Reason::Gitlink));
+        // A worker edit at a gitlink with no line is still one with no line.
+        let c = w.classify(&r, &dir, &changed, &[deleted], &["sub5"]);
+        assert_eq!(c.refused.last(), Some(&refused("sub5", Reason::NoLine)));
     }
 
     #[test]
-    fn a_nested_repository_at_a_staged_path_keeps_the_run_tips_entry() {
-        let w = World::new(&[(b"lib", Put::File(b"file\n"))]);
-        let run = w.commit(&w.base, &[(b"r.txt", Put::File(b"r\n"))]);
-        let card = w.commit(&w.base, &[(b"c.txt", Put::File(b"c\n"))]);
+    fn a_file_against_a_gitlink_is_resolved_by_no_line_at_the_gitlink() {
+        let g3 = "3".repeat(40);
+        let w = World::new(&[]);
+        let run = w.commit(&w.base, &[(b"m", Put::File(b"m\n"))]);
+        let card = w.commit(&w.base, &[(b"m", Put::Gitlink(&g3))]);
         let r = w.integration(&run, &card);
+        // Git keeps the card's gitlink at `m` and moves the run's file aside.
+        let moved = format!("m~{run}");
+        assert_eq!(stages(&r, b"m"), [3]);
+        assert_eq!(stages(&r, moved.as_bytes()), [2]);
         let dir = w.replayed(&r.merge.tree);
-        std::fs::remove_file(dir.join("lib")).unwrap();
-        std::fs::create_dir_all(dir.join("lib").join(".git")).unwrap();
-        let lines = [Resolution::WorkerEdit(ps("lib"))];
+        std::fs::create_dir_all(dir.join("m")).unwrap();
+        let aside = Resolution::KeptRun(ps(&moved));
+        // The run tip holds a file at `m`, which no stage there holds: no line resolves it.
+        for line in [
+            Resolution::KeptCard(ps("m")),
+            Resolution::KeptRun(ps("m")),
+            Resolution::KeptBase(ps("m")),
+            Resolution::Deleted(ps("m")),
+            Resolution::Edited(ps("m")),
+        ] {
+            let c = w.classify(&r, &dir, &[], &[line.clone(), aside.clone()], &[]);
+            assert_eq!(c.resolved, std::slice::from_ref(&aside), "{line:?}");
+            assert_eq!(c.refused, [refused("m", Reason::Gitlink)], "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_nested_repository_is_taken_only_where_the_run_tip_holds_a_gitlink() {
+        let w = World::new(&[
+            (b"lib", Put::File(b"file\n")),
+            (b"a.txt", Put::File(b"base\n")),
+        ]);
+        let run = w.commit(&w.base, &[(b"a.txt", Put::File(b"run\n"))]);
+        let card = w.commit(
+            &w.base,
+            &[
+                (b"a.txt", Put::File(b"card\n")),
+                (b"c.txt", Put::File(b"c\n")),
+            ],
+        );
+        let r = w.integration(&run, &card);
+        assert_eq!(stages(&r, b"a.txt"), [1, 2, 3]);
+        let dir = w.replayed(&r.merge.tree);
+        // Nested repositories where the run tip holds a conflicted file, another file, and
+        // nothing.
+        for path in ["a.txt", "lib", "vendor"] {
+            let at = dir.join(path);
+            if at.is_file() {
+                std::fs::remove_file(&at).unwrap();
+            }
+            std::fs::create_dir_all(at.join(".git")).unwrap();
+        }
+        let changed = [ps("lib"), ps("vendor")];
+        let edits = [
+            Resolution::WorkerEdit(ps("lib")),
+            Resolution::WorkerEdit(ps("vendor")),
+        ];
+        let with = |line: Resolution, edits: &[Resolution]| {
+            let mut lines = vec![line];
+            lines.extend_from_slice(edits);
+            w.classify(&r, &dir, &changed, &lines, &["lib", "vendor"])
+        };
+        // A folder counts as absent for `deleted`; a nested repository doesn't, as the
+        // candidate tree would keep the run tip's file there.
+        let c = with(Resolution::Deleted(ps("a.txt")), &edits);
+        assert_eq!(c.replayed, [ps("c.txt")]);
+        assert_eq!((c.resolved.len(), c.admitted_edits.len()), (0, 0));
+        assert_eq!(
+            c.refused,
+            ["a.txt", "lib", "vendor"].map(|path| refused(path, Reason::Gitlink))
+        );
+        // `kept run` is the run tip's entry, which the checkout doesn't hold.
+        let c = with(Resolution::KeptRun(ps("a.txt")), &edits);
+        assert_eq!(c.refused[0], refused("a.txt", Reason::Disagrees));
+        // Without a line, such an edit is one with no line, which voids the attempt.
+        let c = with(Resolution::Deleted(ps("a.txt")), &[]);
+        assert_eq!(
+            c.refused[1..],
+            ["lib", "vendor"].map(|path| refused(path, Reason::NoLine))
+        );
+        // Given one such path all the same, the candidate tree keeps the run tip's entry.
+        let admitted = Classification {
+            admitted_edits: vec![ps("lib")],
+            ..Classification::default()
+        };
+        let tree = candidate_tree(&w.copy, &run, &admitted, &dir).unwrap();
+        assert_eq!(tree, w.tree(&run));
+        // A plain folder is no entry at its path: the edit is admitted and the file deleted.
+        std::fs::remove_dir(dir.join("lib/.git")).unwrap();
+        std::fs::remove_dir_all(dir.join("a.txt")).unwrap();
+        write(&dir, "a.txt", b"run\n");
+        let lines = [
+            Resolution::KeptRun(ps("a.txt")),
+            Resolution::WorkerEdit(ps("lib")),
+        ];
         let c = w.classify(&r, &dir, &[ps("lib")], &lines, &["lib"]);
         assert_eq!(c.admitted_edits, [ps("lib")]);
+        assert_eq!(c.refused, []);
         let tree = candidate_tree(&w.copy, &run, &c, &dir).unwrap();
-        assert_eq!(w.at(&tree, b"lib"), w.at(&run, b"lib"));
+        assert_eq!(w.at(&tree, b"lib"), None);
         assert_eq!(
             w.at(&tree, b"c.txt").map(|(_, id)| id),
             Some(w.blob(b"c\n"))
         );
-        // A plain folder there is no entry at that path: the file is deleted.
-        std::fs::remove_dir(dir.join("lib").join(".git")).unwrap();
-        let tree = candidate_tree(&w.copy, &run, &c, &dir).unwrap();
-        assert_eq!(w.at(&tree, b"lib"), None);
     }
 
     #[test]
@@ -2376,7 +2585,7 @@ mod tests {
         assert_eq!(c.replayed, [ps("d"), ps("d/x")]);
         assert_eq!(c.refused, []);
         // `d`, named beside the conflicted path, is outside the conflicted-file list.
-        assert_eq!(unverifiable(&r, &c.resolved), [Unverifiable::Record(fd)]);
+        assert_eq!(unverifiable(&r, &c), [Unverifiable::Record(fd)]);
         let tree = candidate_tree(&w.copy, &run, &c, &dir).unwrap();
         assert_eq!(
             w.at(&tree, b"d").map(|(mode, _)| mode),
