@@ -19,7 +19,7 @@
 //!   in the copy (`hash-object --stdin`, nothing written, no filter), never with the sides'
 //!   scratch files, which a worker can rewrite. A path is read without following a symlink. At
 //!   a gitlink, or a nested repository, only the run tip's entry is taken, as the candidate tree
-//!   keeps it there (`Reason::Gitlink`).
+//!   keeps it there, and nothing beneath one is (`Reason::Gitlink`).
 //! - **Unverifiable conflicts (D23).** `unverifiable` names, from the classification, each
 //!   reported conflict leadhand can't check: an informational record whose paths aren't all
 //!   conflicted paths resolved by a line the checkout agrees with, and an exit status of 1 with
@@ -219,7 +219,7 @@ pub enum Reason {
     /// checkout holds a nested repository. The candidate tree never stages a gitlink and keeps
     /// the run tip's entry there, so nothing else is taken: not a line whose outcome isn't the
     /// run tip's entry (`kept run`, or a side the same as it), not the card's change there, and
-    /// not a worker edit there.
+    /// not a worker edit there. Beneath such a path (at a folder above it), nothing is taken.
     Gitlink,
 }
 
@@ -646,9 +646,12 @@ fn unquote(s: &str) -> std::result::Result<(Vec<u8>, &str), String> {
 /// At a gitlink path (a conflict stage, the replay or the run tip holds a gitlink there, or the
 /// checkout holds a nested repository), the candidate tree keeps the run tip's entry, so only
 /// that entry is taken: a conflicted path resolves only by a line whose outcome is the run tip's
-/// entry (`kept run`, or a side the same as it), and the card's change there, any other line
-/// and a worker edit there (that has its line, inside `allowed`) are refused as
-/// `Reason::Gitlink`.
+/// entry (`kept run`, or a side the same as it). Beneath one (such a gitlink, or nested
+/// repository, is at a folder above the path), nothing is taken, whatever the caller's
+/// `changed` leaves out. At or beneath one, any other line is refused as `Reason::Gitlink`, as
+/// are the card's change as the replay wrote it and a worker edit that has its line inside
+/// `allowed`; a worker edit without them is refused as any other is (`NoLine`,
+/// `OutsideAllowed`).
 ///
 /// A line that applies to nothing is refused too. A Git call or a read that fails is an error.
 pub fn classify(
@@ -705,22 +708,59 @@ pub fn classify(
         })
     };
     let is_gitlink = |entry: Option<&Object>| entry.is_some_and(|(mode, _)| *mode == GITLINK);
+    // The paths where the record holds a gitlink: a conflict's stage, or the replay's entry.
+    let mut recorded = BTreeSet::new();
+    for (path, sides) in &stages {
+        if sides.iter().any(|side| is_gitlink(side.as_ref())) {
+            recorded.insert(path.to_os()?.into_vec());
+        }
+    }
+    for e in record.replay.iter().filter(|e| e.mode == GITLINK) {
+        recorded.insert(e.path.to_os()?.into_vec());
+    }
+    // Whether a folder above `path` is a gitlink (in the record or the run tip) or a nested
+    // repository (in the checkout); each folder is looked at once.
+    let mut linked: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
+    let mut linked_above = |path: &PyStr| -> Result<bool> {
+        let rel = path.to_os()?.into_vec();
+        let folders = rel.iter().enumerate().filter(|&(i, &b)| b == b'/' && i > 0);
+        for folder in folders.map(|(i, _)| &rel[..i]) {
+            let found = match linked.get(folder) {
+                Some(&found) => found,
+                None => {
+                    let at = text(folder);
+                    let found = recorded.contains(folder)
+                        || matches!(look.held(&at)?, Held::Nested)
+                        || is_gitlink(tree_entry(copy.git(), &record.run_tip, &at)?.as_ref());
+                    linked.insert(folder.to_vec(), found);
+                    found
+                }
+            };
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     let (mut replayed, mut resolved, mut admitted) = (Vec::new(), Vec::new(), Vec::new());
     for path in paths {
+        let under = linked_above(path)?;
         let held = look.held(path)?;
         let run = tree_entry(copy.git(), &record.run_tip, path)?;
         let run_gitlink = is_gitlink(run.as_ref());
         let entry = replay.get(path);
+        let entry_gitlink = entry.is_some_and(|e| e.mode == GITLINK);
         if let Some(sides) = stages.get(path) {
             let gitlink = run_gitlink
                 || matches!(held, Held::Nested)
                 || sides.iter().any(|side| is_gitlink(side.as_ref()))
-                || entry.is_some_and(|e| e.mode == GITLINK);
+                || entry_gitlink;
             let said = lines.get(path).map_or(&[][..], Vec::as_slice);
             let why = match said {
                 [] => Some(Reason::Unresolved),
-                // The candidate tree keeps the run tip's entry: nothing else is taken.
-                [line] if gitlink && outcome(line, sides) != Some(run.as_ref()) => {
+                // The candidate tree keeps the run tip's entry at a gitlink and stages nothing
+                // beneath one: nothing else is taken.
+                [line] if under || (gitlink && outcome(line, sides) != Some(run.as_ref())) => {
                     Some(Reason::Gitlink)
                 }
                 [line] => look.check(record, path, &held, sides, line, labels)?,
@@ -733,14 +773,15 @@ pub fn classify(
             continue;
         }
         if let Some(entry) = entry {
-            // The card's change at a gitlink, which the candidate tree never stages.
-            if entry.mode == GITLINK || run_gitlink {
-                refuse(path, Reason::Gitlink);
-                continue;
-            }
             let wrote = entry.blob.clone().map(|blob| (entry.mode, blob));
             if look.agrees(&held, wrote.as_ref())? {
-                replayed.push(path.clone());
+                // The card's change at or beneath a gitlink, which the candidate tree never
+                // stages.
+                if entry_gitlink || run_gitlink || under {
+                    refuse(path, Reason::Gitlink);
+                } else {
+                    replayed.push(path.clone());
+                }
                 continue;
             }
         }
@@ -750,7 +791,7 @@ pub fn classify(
             refuse(path, Reason::NoLine);
         } else if !allowed.contains(path) {
             refuse(path, Reason::OutsideAllowed);
-        } else if run_gitlink || matches!(held, Held::Nested) {
+        } else if under || run_gitlink || entry_gitlink || matches!(held, Held::Nested) {
             refuse(path, Reason::Gitlink);
         } else {
             admitted.push(path.clone());
@@ -2558,6 +2599,131 @@ mod tests {
         assert_eq!(
             w.at(&tree, b"c.txt").map(|(_, id)| id),
             Some(w.blob(b"c\n"))
+        );
+    }
+
+    #[test]
+    fn a_worker_change_at_a_gitlink_the_card_changed_needs_its_line() {
+        let g = |c: char| c.to_string().repeat(40);
+        let (g1, g3) = (g('1'), g('3'));
+        let w = World::new(&[(b"sub2", Put::Gitlink(&g1)), (b"sub4", Put::Gitlink(&g1))]);
+        let run = w.commit(&w.base, &[(b"r.txt", Put::File(b"r\n"))]);
+        let card = w.commit(
+            &w.base,
+            &[
+                (b"sub2", Put::Gitlink(&g3)),
+                (b"sub3", Put::Gitlink(&g3)),
+                (b"sub4", Put::Gone),
+            ],
+        );
+        let r = w.integration(&run, &card);
+        assert_eq!(r.merge.exit, 0);
+        let dir = w.replayed(&r.merge.tree);
+        for sub in ["sub2", "sub3"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let gitlink = |path: &str| refused(path, Reason::Gitlink);
+        // As the replay left them, the card's gitlink changes are refused as such.
+        let c = w.classify(&r, &dir, &[], &[], &[]);
+        assert_eq!(
+            c.refused,
+            [gitlink("sub2"), gitlink("sub3"), gitlink("sub4")]
+        );
+        // The worker puts a file where the card added a gitlink, and a nested repository where
+        // the card deleted one.
+        std::fs::remove_dir(dir.join("sub3")).unwrap();
+        write(&dir, "sub3", b"a file\n");
+        std::fs::create_dir_all(dir.join("sub4/.git")).unwrap();
+        let c = w.classify(&r, &dir, &[], &[], &[]);
+        assert_eq!(
+            c.refused,
+            [
+                gitlink("sub2"),
+                refused("sub3", Reason::NoLine),
+                refused("sub4", Reason::NoLine)
+            ]
+        );
+        // With their lines, inside the allowance or not.
+        let lines = [
+            Resolution::WorkerEdit(ps("sub3")),
+            Resolution::WorkerEdit(ps("sub4")),
+        ];
+        let c = w.classify(&r, &dir, &[], &lines, &["sub3"]);
+        assert_eq!(
+            c.refused,
+            [
+                gitlink("sub2"),
+                gitlink("sub3"),
+                refused("sub4", Reason::OutsideAllowed)
+            ]
+        );
+        assert_eq!((c.replayed.len(), c.admitted_edits.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_path_beneath_a_gitlink_or_a_nested_repository_is_never_taken() {
+        let g = |c: char| c.to_string().repeat(40);
+        let (g1, g3) = (g('1'), g('3'));
+        let w = World::new(&[
+            (b"sub", Put::Gitlink(&g1)),
+            (b"s", Put::Gitlink(&g1)),
+            (b"vendor/x", Put::File(b"x\n")),
+        ]);
+        let run = w.commit(&w.base, &[(b"s", Put::Gone)]);
+        let card = w.commit(
+            &w.base,
+            &[
+                (b"s", Put::Gitlink(&g3)),
+                (b"sub3", Put::Gitlink(&g3)),
+                (b"vendor/x", Put::File(b"X\n")),
+            ],
+        );
+        let mut r = w.integration(&run, &card);
+        assert_eq!(stages(&r, b"s"), [1, 3]);
+        // Git leaves the card's gitlink at `s` in the merge's tree; without it in the replay
+        // set, only the conflict's stages say a gitlink is there.
+        r.replay.retain(|e| e.path != ps("s"));
+        let dir = w.replayed(&r.merge.tree);
+        // Files beneath a gitlink of the run tip (`sub`), of a conflict's stages (`s`) and of
+        // the replay set (`sub3`), and beneath a nested repository in the checkout (`vendor`).
+        for path in ["sub/f", "s/f", "sub3/f", "vendor/y"] {
+            let at = dir.join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, b"f\n").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("vendor/.git")).unwrap();
+        let changed = [ps("s/f"), ps("sub/f"), ps("sub3/f"), ps("vendor/y")];
+        let lines = changed.clone().map(Resolution::WorkerEdit);
+        let allowed = ["s", "sub", "sub3", "vendor"];
+        let gitlink = |path: &str| refused(path, Reason::Gitlink);
+        let c = w.classify(&r, &dir, &changed, &lines, &allowed);
+        assert_eq!((c.replayed.len(), c.admitted_edits.len()), (0, 0));
+        assert_eq!(
+            c.refused,
+            [
+                refused("s", Reason::Unresolved),
+                gitlink("s/f"),
+                gitlink("sub/f"),
+                gitlink("sub3"),
+                gitlink("sub3/f"),
+                gitlink("vendor/x"),
+                gitlink("vendor/y"),
+            ]
+        );
+        // Without their lines, the worker's files are edits with no line; the card's change
+        // beneath the nested repository, as the replay wrote it, is still refused as such.
+        let c = w.classify(&r, &dir, &changed, &[], &allowed);
+        assert_eq!(
+            c.refused,
+            [
+                refused("s", Reason::Unresolved),
+                refused("s/f", Reason::NoLine),
+                refused("sub/f", Reason::NoLine),
+                gitlink("sub3"),
+                refused("sub3/f", Reason::NoLine),
+                gitlink("vendor/x"),
+                refused("vendor/y", Reason::NoLine),
+            ]
         );
     }
 
