@@ -1115,32 +1115,49 @@ mod r5_replacement_refs {
     }
 
     /// Adds `refs/replace/<commit>`, with the object it names now, to the run's run.json
-    /// `replace_refs`, the record of `start` leadhand trusts: the ref then counts as one that
-    /// was there at `start`, so the violation check leaves it, and a test that plants it goes on
-    /// testing that leadhand's reads ignore it (the operator's ruling of 2026-12-07).
+    /// `replace_refs`, the record of `start` leadhand trusts, and to the newest dispatch's
+    /// `dispatches/<id>/refs.json`, its snapshot of the refs outside the run when it was issued
+    /// (D21): the ref then counts as one that was there at `start` and when that dispatch was
+    /// issued, so neither the violation check nor the snapshot comparison counts it, and a test
+    /// that plants it goes on testing that leadhand's reads ignore it (the operator's ruling of
+    /// 2026-12-07).
     #[track_caller]
     fn record_as_at_start(w: &FakeSupervisor, commit: &str) {
         let name = format!("refs/replace/{commit}");
         let value = run_git(&w.repo, &["rev-parse", &name]);
-        let path = run_dir(w).join("run.json");
-        let Json::Obj(mut members) = read_json(&path) else {
+        add_member(&run_dir(w).join("run.json"), "replace_refs", &name, &value);
+        let newest = w
+            .events("dispatch_requested")
+            .pop()
+            .unwrap_or_else(|| panic!("no dispatch was issued"));
+        let snapshot = run_dir(w)
+            .join("dispatches")
+            .join(text(&newest["dispatch_id"]))
+            .join("refs.json");
+        add_member(&snapshot, "refs", &name, &value);
+    }
+
+    /// Sets `name` to `value` in the object at `field` of the JSON object in the file at `path`.
+    #[track_caller]
+    fn add_member(path: &Path, field: &str, name: &str, value: &str) {
+        let Json::Obj(mut members) = read_json(path) else {
             panic!("{} is not a JSON object", path.display())
         };
         let (_, record) = members
             .iter_mut()
-            .find(|(k, _)| k.as_slice() == b"replace_refs")
-            .unwrap_or_else(|| panic!("run.json has no replace_refs"));
+            .find(|(k, _)| k.as_slice() == field.as_bytes())
+            .unwrap_or_else(|| panic!("{} has no {field}", path.display()));
         let Json::Obj(refs) = record else {
-            panic!("run.json's replace_refs is not an object: {record}")
+            panic!("{}'s {field} is not an object: {record}", path.display())
         };
         match refs
             .iter_mut()
             .find(|(k, _)| k.as_slice() == name.as_bytes())
         {
-            Some((_, v)) => *v = value.as_str().into(),
-            None => refs.push((name.into_bytes(), value.as_str().into())),
+            Some((_, v)) => *v = value.into(),
+            None => refs.push((name.as_bytes().to_vec(), value.into())),
         }
-        write_text(&path, json::dumps(&Json::Obj(members)));
+        write_text(path, json::dumps(&Json::Obj(members)));
     }
 
     /// Before `start`, `refs/replace/<README.md's blob>` names another blob the fixture writes,

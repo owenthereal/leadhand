@@ -1329,6 +1329,7 @@ mod fix_round1 {
             commit(ws, &[("README.md", "side\n")], "side change");
             run_git(ws, &["checkout", "--quiet", &back]);
             run_git(ws, &["merge", "--quiet", "--no-ff", "--no-commit", "side"]);
+            run_git(ws, &["branch", "-D", "side"]);
         };
         let mut w = FakeSupervisor::new(&[card(1)]);
         w.start();
