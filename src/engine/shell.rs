@@ -1124,10 +1124,19 @@ mod tests {
     #[test]
     fn an_empty_expected_head_is_no_head_to_check() {
         let f = Fixture::new();
-        let (root, _, ws) = run_dir(&f, false);
+        let (root, repo, ws) = run_dir(&f, false);
         let sha = f.git(&ws, &["rev-parse", "HEAD"]);
         let paths = crate::state::run_paths(&root);
+        // The run's copy, which a check whose HEAD is the expected head compares the tree with
+        // (H4), and the snapshot of the refs outside the run its issue takes (D21).
+        let common = repo.join(".git");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("run.json")).unwrap()).unwrap();
+        meta["git_common"] = serde_json::json!(common);
+        std::fs::write(root.join("run.json"), meta.to_string()).unwrap();
+        Copy::create(&common, "abc123abc123", &sha).unwrap();
         let run = Run::load(&root).unwrap();
+        violations::snapshot_shared_refs(&run, "c1-a1-review-1").unwrap();
         let guarded = |expected_head: &str| {
             let line = format!(
                 r#"{{"seq":1,"ts":"2026-11-14T00:00:00.000Z","kind":"dispatch_requested","dispatch_id":"c1-a1-review-1","card":1,"attempt":1,"dispatch_kind":"review","role":"reviewer","vendor":"claude","model":"sonnet","effort":"medium","brief":"/b","report":"/r","extra":{{}},"notes":"","resumes":null,"resume_worker":null,"resume_session":null,"minutes":60,"expected_branch":"leadhand/demo","expected_head":"{expected_head}","refs":{{"refs/heads/leadhand/demo":"{sha}"}},"ref_scope":["refs/heads/leadhand/demo"]}}
