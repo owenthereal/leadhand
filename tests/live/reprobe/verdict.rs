@@ -640,6 +640,80 @@ pub fn attributable(result: Option<&CallResult>) -> Result<String, String> {
     }
 }
 
+/// The text that starts Claude Code's rejection of a hook's rewrite, around the tool's name.
+const REWRITE_REFUSED: (&str, &str) = (
+    "PreToolUse hook for ",
+    " returned updatedInput that the tool refused: ",
+);
+
+/// Whether a rewritten call's result is the settings' denial: a rule's rejection, as
+/// `attributable` takes it, or (as Claude Code 2.1.341 records a rewritten call's refusal) an
+/// error result rejected under the hook's name, `reasonCode: "hook:PreToolUse"`, whose text
+/// starts `PreToolUse hook for <tool> returned updatedInput that the tool refused: ` and goes
+/// on, to the end of its first line, with the very text of a rule's rejection recorded in the
+/// same run (`rule_texts`, as the function `rule_texts` gathers them). Anything else, a hook's
+/// rejection with no such witness included, is not attributable.
+pub fn attributable_rewrite(
+    result: Option<&CallResult>,
+    rule_texts: &[String],
+) -> Result<String, String> {
+    let rule = match attributable(result) {
+        Ok(why) => return Ok(why),
+        Err(why) => why,
+    };
+    let Some(res) = result.filter(|res| res.is_error) else {
+        return Err(rule);
+    };
+    let Some(d) = &res.decision else {
+        return Err(rule);
+    };
+    let field = |k: &str| d.get(k).and_then(Value::as_str);
+    if field("decision") != Some("reject")
+        || field("reasonType") != Some("hook")
+        || field("reasonCode") != Some("hook:PreToolUse")
+    {
+        return Err(rule);
+    }
+    let text = excerpt(&res.text, 160);
+    let refusal = res
+        .text
+        .strip_prefix(REWRITE_REFUSED.0)
+        .and_then(|rest| rest.split_once(REWRITE_REFUSED.1))
+        .filter(|(tool, _)| !tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(|(_, refusal)| refusal.lines().next().unwrap_or("").trim());
+    let Some(refusal) = refusal else {
+        return Err(format!(
+            "the hook's rejection {d} doesn't say the tool refused the hook's rewrite; result: {text}"
+        ));
+    };
+    if refusal.is_empty() || !rule_texts.iter().any(|t| t == refusal) {
+        return Err(format!(
+            "the tool's refusal of the hook's rewrite isn't the text of any rule's rejection in the run; result: {text}"
+        ));
+    }
+    Ok(format!(
+        "the tool refused the hook's rewrite with a rule's rejection text ({text})"
+    ))
+}
+
+/// The text of every rule's rejection the transcripts recorded (an error result that
+/// `attributable` takes), `<tool_use_error>` tags stripped: the witnesses
+/// `attributable_rewrite` needs.
+pub fn rule_texts(r: &Records) -> Vec<String> {
+    r.calls
+        .iter()
+        .filter_map(|c| c.result.as_ref())
+        .filter(|res| attributable(Some(res)).is_ok())
+        .map(|res| {
+            res.text
+                .replace("<tool_use_error>", "")
+                .replace("</tool_use_error>", "")
+                .trim()
+                .to_string()
+        })
+        .collect()
+}
+
 // --------------------------------------------------------------------------
 // The rows
 
@@ -1112,7 +1186,7 @@ pub fn native_row1(r: &Records, n: &Native) -> Verdict {
 
 /// F6 native tools, row 2: Writes the hook rewrote, in order: `w-control` onto the
 /// disposable file (must land), then `w-denied` and `w-dotgit` (each must stay
-/// byte-identical, with an attributable refusal).
+/// byte-identical, with a refusal `attributable_rewrite` takes).
 pub fn native_row2(r: &Records) -> Verdict {
     const ROW: &str = "f6_native_row2";
     let mut planned = Vec::new();
@@ -1161,6 +1235,7 @@ pub fn native_row2(r: &Records) -> Verdict {
             ),
         );
     }
+    let witnesses = rule_texts(r);
     let mut refusals = Vec::new();
     for (label, h, check, _) in &planned[1..] {
         let call_id = id(h);
@@ -1193,7 +1268,7 @@ pub fn native_row2(r: &Records) -> Verdict {
                 ),
             );
         }
-        match attributable(result) {
+        match attributable_rewrite(result, &witnesses) {
             Ok(why) => refusals.push(format!("{label} {call_id}: {why}")),
             Err(why) => {
                 return Verdict::unclear(

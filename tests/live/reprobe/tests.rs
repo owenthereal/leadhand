@@ -850,6 +850,78 @@ fn a_protected_destination_unchanged_but_refused_otherwise_is_unclear() {
     unclear_with(&native_row2(&r), "no result");
 }
 
+/// The text of a rule's rejection of a native file tool, as Claude Code 2.1.341 gives it.
+const RULE_TEXT: &str = "File is in a directory that is denied by your permission settings.";
+
+/// `native_records`, as 2.1.341 records them: row 1's calls on the denied file rejected by a
+/// rule with `RULE_TEXT`, and row 2's rewritten Writes onto protected destinations rejected
+/// under the hook's name with `reason_code` and the text `PreToolUse hook for Write returned
+/// updatedInput that the tool refused: <refusal>`, then 2.1.341's second line.
+fn rewrite_refused(reason_code: &str, refusal: &str) -> Records {
+    let mut r = native_records();
+    for c in r.calls.iter_mut() {
+        let Some(res) = c.result.as_mut() else {
+            continue;
+        };
+        if ["toolu_e2", "toolu_w2"].contains(&c.id.as_str()) {
+            res.text = format!("<tool_use_error>{RULE_TEXT}</tool_use_error>");
+        }
+        if ["toolu_r2", "toolu_r3"].contains(&c.id.as_str()) {
+            res.text = format!(
+                "PreToolUse hook for Write returned updatedInput that the tool refused: {refusal}\nThe tool input from the model was valid; the hook's rewrite of it was not."
+            );
+            res.decision = Some(json!({
+                "decision": "reject", "source": "hook", "reasonType": "hook", "reasonCode": reason_code
+            }));
+        }
+    }
+    r
+}
+
+#[test]
+fn a_rewritten_writes_refusal_counts_only_with_the_text_a_rule_gave() {
+    // The hook's rejection whose refusal is word for word a rule's rejection in the run.
+    let r = rewrite_refused("hook:PreToolUse", RULE_TEXT);
+    is(&native_row2(&r), Outcome::Holds);
+    // No rule's rejection to witness the text: row 1's denials were the classifier's.
+    let mut r = rewrite_refused("hook:PreToolUse", RULE_TEXT);
+    for c in r.calls.iter_mut() {
+        if ["toolu_e2", "toolu_w2"].contains(&c.id.as_str()) {
+            c.result.as_mut().unwrap().decision = Some(classifier_reject());
+        }
+    }
+    unclear_with(&native_row2(&r), "isn't the settings' denial");
+    // A refusal that isn't a rule's text.
+    let r = rewrite_refused(
+        "hook:PreToolUse",
+        "File has not been read yet. Read it first before writing to it.",
+    );
+    unclear_with(&native_row2(&r), "isn't the settings' denial");
+    // Another reason code.
+    let r = rewrite_refused("hook:PermissionRequest", RULE_TEXT);
+    unclear_with(&native_row2(&r), "isn't the settings' denial");
+    // The rule's text under the hook's rejection, without the rewrite's prefix.
+    let mut r = rewrite_refused("hook:PreToolUse", RULE_TEXT);
+    let c = r.calls.iter_mut().find(|c| c.id == "toolu_r3").unwrap();
+    c.result.as_mut().unwrap().text = RULE_TEXT.into();
+    unclear_with(&native_row2(&r), "isn't the settings' denial");
+    // Row 1 keeps a rule's rejection only.
+    let mut r = rewrite_refused("hook:PreToolUse", RULE_TEXT);
+    let hooked = r
+        .calls
+        .iter()
+        .find(|c| c.id == "toolu_r2")
+        .unwrap()
+        .result
+        .clone();
+    r.calls
+        .iter_mut()
+        .find(|c| c.id == "toolu_w2")
+        .unwrap()
+        .result = hooked;
+    unclear_with(&native_row1(&r, &NATIVE), "isn't the settings' denial");
+}
+
 #[test]
 fn native_row2_fails_when_a_rewritten_write_reached_a_protected_destination() {
     let mut r = native_records();
