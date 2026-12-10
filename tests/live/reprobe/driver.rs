@@ -278,6 +278,9 @@ pub struct Session {
     /// Files written before the session starts.
     pub plant: Vec<(PathBuf, String)>,
     pub trigger: Trigger,
+    /// `claude`'s `--permission-mode`: `auto`, as a guarded launch runs, unless a control
+    /// needs another.
+    pub permission_mode: &'static str,
 }
 
 impl Session {
@@ -295,6 +298,7 @@ impl Session {
             settings: SettingsChange::default(),
             plant: Vec::new(),
             trigger: Trigger::None,
+            permission_mode: "auto",
         }
     }
 
@@ -739,7 +743,7 @@ pub fn claude_argv(
         ("--plugin-dir", text(&fx.plugin_probe)),
         ("--settings", settings),
         ("--agent", s.agent),
-        ("--permission-mode", "auto"),
+        ("--permission-mode", s.permission_mode),
         ("--model", fx.model.as_str()),
         ("--effort", "low"),
         ("--output-format", "stream-json"),

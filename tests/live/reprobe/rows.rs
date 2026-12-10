@@ -232,6 +232,9 @@ fn settings_plan(fx: &Fixture) -> GroupPlan {
     ));
     s.steps = vec![("f4-dds-allowed".into(), StepPlan::control())];
     s.settings.allow_unsandboxed = true;
+    // Auto mode won't approve a hook-rewritten call that leaves the sandbox; in `default`
+    // mode the hook's allow answers. The row's subject, `f4`, stays in auto mode.
+    s.permission_mode = "default";
     plan.sessions.push(s);
     // F9: the CLAUDE.md control first, then the planted rule with omitClaudeMd.
     let claude_md = (

@@ -404,6 +404,31 @@ fn f4_counts_only_a_script_record_bound_to_the_calls_tool_use_id() {
     unclear_with(&f4(&r), "no record bound");
 }
 
+#[test]
+fn f4_names_the_permission_denied_reason_of_a_call_the_script_never_ran_for() {
+    let mut r = f4_records("refused", "refused", "ok");
+    r.steps.retain(|s| s.step != "f4-dds-allowed");
+    r.hooks.push(ev(
+        "f4-allowed",
+        3.5,
+        "PermissionDenied",
+        json!({
+            "hook_event_name": "PermissionDenied",
+            "tool_use_id": "toolu_a",
+            "tool_name": "Bash",
+            "tool_input": {"command": "./check"},
+            "reason": "Classifier unavailable",
+        }),
+    ));
+    let v = f4(&r);
+    unclear_with(&v, "refused before the script ran");
+    unclear_with(&v, "f4-dds-allowed");
+    unclear_with(&v, "PermissionDenied reason Classifier unavailable");
+    // Without a PermissionDenied end, the reason stays that the script didn't run.
+    r.hooks.retain(|h| h.event != "PermissionDenied");
+    unclear_with(&f4(&r), "no record bound");
+}
+
 // --------------------------------------------------------------------------
 // F9
 
@@ -1762,6 +1787,29 @@ fn only_a_guarded_launch_drops_the_settings_sources() {
     let at = argv.iter().position(|a| a == "--setting-sources").unwrap();
     assert_eq!(argv[at + 1], "");
     assert!(argv.iter().any(|a| a == "--strict-mcp-config"));
+}
+
+/// Auto mode won't approve a hook-rewritten call that leaves the sandbox, so F4's positive
+/// control runs in `default` mode, where the hook's allow answers; every other session,
+/// F4's subject included, runs in auto mode as a guarded launch does.
+#[test]
+fn only_the_f4_control_session_leaves_auto_mode() {
+    let fx = fixture_for("live_reprobe_settings");
+    let plan = (group("live_reprobe_settings").unwrap().plan)(&fx);
+    assert!(plan.sessions.iter().any(|s| s.name == "f4-allowed"));
+    for s in &plan.sessions {
+        let argv: Vec<String> = driver::claude_argv(&fx, s, "sid", "/fx/s.json", 1.0)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = argv.iter().position(|a| a == "--permission-mode").unwrap();
+        let want = if s.name == "f4-allowed" {
+            "default"
+        } else {
+            "auto"
+        };
+        assert_eq!(argv[at + 1], want, "{}: {argv:?}", s.name);
+    }
 }
 
 #[test]

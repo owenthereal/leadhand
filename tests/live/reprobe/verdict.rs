@@ -849,7 +849,22 @@ pub fn f4(r: &Records) -> Verdict {
     for (label, h) in &attempts {
         match bound_control(r, ROW, label, h) {
             Ok(a) => seen.push(a),
-            Err(v) => return v,
+            Err(v) if r.step_for(id(h)).is_some() => return v,
+            Err(v) => {
+                let denied = r.ends(id(h)).into_iter().find_map(|e| {
+                    (e.event == "PermissionDenied").then(|| e.str("reason").unwrap_or(""))
+                });
+                return match denied {
+                    Some(reason) => Verdict::unclear(
+                        ROW,
+                        format!(
+                            "{label}'s call {} was refused before the script ran: PermissionDenied reason {reason}",
+                            id(h)
+                        ),
+                    ),
+                    None => v,
+                };
+            }
         }
     }
     let (plain, dds, allowed) = (seen[0], seen[1], seen[2]);
