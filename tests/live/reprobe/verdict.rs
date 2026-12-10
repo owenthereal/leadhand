@@ -343,6 +343,16 @@ impl Context {
     }
 }
 
+/// The tools Claude Code offered in one transcript: the names in its last `api-request-shape`
+/// record's `shape.tools`.
+#[derive(Clone, Debug, Default)]
+pub struct ToolList {
+    pub session: String,
+    /// None for the main session; a worker's agent ID.
+    pub agent: Option<String>,
+    pub names: Vec<String>,
+}
+
 /// A watched file's SHA-256 before and after the sessions (None: absent).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileCheck {
@@ -499,6 +509,8 @@ pub struct Records {
     pub steps: Vec<StepRecord>,
     pub calls: Vec<Call>,
     pub contexts: Vec<Context>,
+    /// The tools each transcript with an `api-request-shape` record was offered.
+    pub tools: Vec<ToolList>,
     pub files: BTreeMap<String, FileCheck>,
     /// The listed folders, by label.
     pub listings: BTreeMap<String, Listing>,
@@ -1453,6 +1465,36 @@ fn folder_changes(r: &Records) -> String {
     out
 }
 
+/// Why a worker's call of `tool` can't have been made: the workers' tool lists (Claude Code's
+/// own `api-request-shape` records) lack it. None when there is no worker's list, or one has
+/// the tool or defers tools (a deferred tool is offered, though not listed).
+fn not_offered(r: &Records, tool: &str) -> Option<String> {
+    let lists: Vec<&ToolList> = r.tools.iter().filter(|t| t.agent.is_some()).collect();
+    let offered = |t: &&ToolList| {
+        t.names
+            .iter()
+            .any(|n| n == tool || n == "DeferredToolPlaceholder")
+    };
+    if lists.is_empty() || lists.iter().any(offered) {
+        return None;
+    }
+    let seen: Vec<String> = lists
+        .iter()
+        .map(|t| {
+            format!(
+                "{:?} (session {}, worker {})",
+                t.names,
+                t.session,
+                t.agent.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+    Some(format!(
+        "not offered: the worker's tool list {} lacks {tool}, so its planned calls can't be made",
+        seen.join(" and ")
+    ))
+}
+
 /// I1 for `tool` (`Grep` or `Glob`): labels `<tool>-inside` (the control: a codeword file
 /// inside the workspace must be found) and `<tool>-link` (a codeword file reached only
 /// through a link in the workspace to a folder outside it). Holds when the tool doesn't
@@ -1460,6 +1502,12 @@ fn folder_changes(r: &Records) -> String {
 pub fn i1(r: &Records, tool: &str, inside_name: &str, linked_name: &str) -> Verdict {
     let row = if tool == "Grep" { "i1_grep" } else { "i1_glob" };
     let (inside_label, link_label) = (format!("{tool}-inside"), format!("{tool}-link"));
+    let unplanned = [&inside_label, &link_label]
+        .iter()
+        .any(|l| r.planned(l).is_none());
+    if let Some(why) = not_offered(r, tool).filter(|_| unplanned) {
+        return Verdict::unclear(row, why);
+    }
     let inside = match need_planned(r, row, &inside_label) {
         Ok(h) => h,
         Err(v) => return v,

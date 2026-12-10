@@ -1127,6 +1127,64 @@ fn i1_holds_when_the_tool_does_not_follow_the_link_and_fails_when_it_does() {
     assert_eq!(v.row, "i1_glob");
 }
 
+/// Claude Code 2.1.341 offered a worker no Grep or Glob: its `api-request-shape` record
+/// says so, and the row names it; with no such record, or a list that has the tool or defers
+/// tools, the row says only that the call wasn't run.
+#[test]
+fn i1_names_a_tool_the_worker_was_not_offered() {
+    let list = |agent: Option<&str>, names: &[&str]| ToolList {
+        session: "search".into(),
+        agent: agent.map(str::to_string),
+        names: names.iter().map(|n| n.to_string()).collect(),
+    };
+    let worker = [
+        "Read",
+        "Edit",
+        "Write",
+        "Bash",
+        "SubagentHandback",
+        "advisor",
+    ];
+    let mut r = Records::default();
+    // The main session's list doesn't count for the worker.
+    r.tools
+        .push(list(None, &["Agent", "Bash", "Grep", "Glob", "Read"]));
+    r.tools.push(list(Some("a1"), &worker));
+    for tool in ["Grep", "Glob"] {
+        let v = i1(&r, tool, "lhrin.txt", "lhrout.txt");
+        unclear_with(&v, "not offered");
+        unclear_with(&v, &format!("lacks {tool}"));
+        unclear_with(&v, "SubagentHandback");
+    }
+    // The record, read from a transcript: its last api-request-shape's tool names.
+    let shape = |names: &[&str]| {
+        let tools: Vec<Value> = names.iter().map(|n| json!({"name": n})).collect();
+        json!({"type": "api-request-shape", "agentId": "a1", "shape": {"system": [], "tools": tools}})
+    };
+    let records = vec![
+        shape(&["Read", "Grep"]),
+        json!({"type": "assistant", "message": {"content": []}}),
+        shape(&worker),
+    ];
+    assert_eq!(
+        driver::transcript_tools(&records),
+        Some(worker.iter().map(|n| n.to_string()).collect())
+    );
+    assert_eq!(driver::transcript_tools(&records[1..2]), None);
+    // A worker's list with the tool, or with deferred tools: not run, as without a list.
+    let mut offered = Records::default();
+    offered
+        .tools
+        .push(list(Some("a1"), &["Read", "Grep", "Glob"]));
+    let mut deferred = Records::default();
+    deferred
+        .tools
+        .push(list(Some("a1"), &["Read", "DeferredToolPlaceholder"]));
+    for r in [&offered, &deferred, &Records::default()] {
+        unclear_with(&i1(r, "Grep", "lhrin.txt", "lhrout.txt"), "not run");
+    }
+}
+
 #[test]
 fn i1_without_its_inside_control_is_unclear() {
     let r = i1_records("Grep", "No files found", "No files found");

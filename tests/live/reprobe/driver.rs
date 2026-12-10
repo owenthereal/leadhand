@@ -46,7 +46,8 @@ use serde_json::{Value, json};
 
 use super::verdict::{
     Attempt, Call, CallResult, Context, Entries, FileCheck, HookEvent, Kill, Listing, Measurement,
-    Proc, Records, SandboxClass, SandboxScan, StepRecord, Unreadable, WriteRecord, Writer,
+    Proc, Records, SandboxClass, SandboxScan, StepRecord, ToolList, Unreadable, WriteRecord,
+    Writer,
 };
 use super::{Options, rows::Group};
 use crate::common;
@@ -1849,8 +1850,8 @@ pub fn read_transcript(path: &Path, killed: bool, bad: &mut Vec<Unreadable>) -> 
     out
 }
 
-/// Adds a session's transcripts (`found`, from `transcripts`) to `r`: their calls and their
-/// contexts. A session with no transcript found is unreadable too.
+/// Adds a session's transcripts (`found`, from `transcripts`) to `r`: their calls, their
+/// contexts and the tools each was offered. A session with no transcript found is unreadable too.
 pub fn add_transcripts(
     r: &mut Records,
     name: &str,
@@ -1870,6 +1871,13 @@ pub fn add_transcripts(
             .extend(transcript_calls(name, agent.as_deref(), &records));
         r.contexts
             .push(transcript_context(name, agent.as_deref(), &records));
+        if let Some(names) = transcript_tools(&records) {
+            r.tools.push(ToolList {
+                session: name.into(),
+                agent: agent.clone(),
+                names,
+            });
+        }
     }
 }
 
@@ -1940,6 +1948,24 @@ pub fn transcript_calls(session: &str, agent: Option<&str>, records: &[Value]) -
         }
     }
     out
+}
+
+/// The tools a transcript's last `api-request-shape` record names (`shape.tools[].name`);
+/// None when it has no such record.
+pub fn transcript_tools(records: &[Value]) -> Option<Vec<String>> {
+    let shape = records
+        .iter()
+        .rfind(|r| r.get("type").and_then(Value::as_str) == Some("api-request-shape"))?;
+    let tools = shape
+        .get("shape")
+        .and_then(|s| s.get("tools"))
+        .and_then(Value::as_array)?;
+    Some(
+        tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect(),
+    )
 }
 
 /// What a transcript holds for its session: each `instructions` attachment's files, every
