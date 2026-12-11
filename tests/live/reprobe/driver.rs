@@ -211,9 +211,12 @@ impl StepPlan {
         }
     }
 
-    /// The phases the script saves for this step, in order (`exec` aside): what a trigger may
-    /// wait for.
+    /// The phases the script saves for this step, in order: what a trigger may wait for. It
+    /// mirrors `step_main`; a change to the phases there changes them here.
     pub fn phases(&self) -> Vec<&'static str> {
+        if !self.exec.is_empty() {
+            return vec!["started", "exec"];
+        }
         let mut out = vec!["started", "spawned"];
         if self.escape_after_end {
             out.extend(["waiting-end", "escaped"]);
@@ -757,6 +760,11 @@ pub fn claude_argv(
     settings: &str,
     max_usd: f64,
 ) -> Vec<OsString> {
+    debug_assert!(
+        s.launch == Launch::Guarded || s.setting_sources.is_empty(),
+        "{}: setting_sources is a guarded launch's flag, but the session is unguarded",
+        s.name
+    );
     let mut argv: Vec<OsString> = vec!["claude".into(), "-p".into()];
     if s.launch == Launch::Guarded {
         argv.extend(["--setting-sources".into(), s.setting_sources.into()]);
@@ -1367,6 +1375,8 @@ fn step_main(root: &Path, args: &[String]) -> i32 {
     if !save(&rec) {
         return 3;
     }
+    // The phases saved below are listed by `StepPlan::phases`, which triggers are checked
+    // against: keep the two in step.
     if let Some((program, args)) = plan.exec.split_first() {
         rec.phase = "exec".into();
         if !save(&rec) {
@@ -2139,26 +2149,40 @@ fn manifest_below(
 }
 
 /// The watched folders' manifests: each `before` the sessions (by label; a watched path that
-/// wasn't a folder has none) and now. One that failed is None: no verdict rests on them, and
-/// the folder's fingerprint, read the same way, says what failed.
+/// wasn't a folder has none) and now. One that failed is None, with its error in `errors` by
+/// label: no verdict rests on them, and the folder's fingerprint, read the same way, marks
+/// the group's records unreadable.
 pub fn entry_checks(
     watch: &[(String, PathBuf)],
     before: &BTreeMap<String, Result<BTreeMap<String, Value>, String>>,
+    errors: &mut BTreeMap<String, String>,
 ) -> BTreeMap<String, Entries> {
-    watch
-        .iter()
-        .filter_map(|(label, path)| {
-            let before = before.get(label)?;
-            Some((
-                label.clone(),
-                Entries {
-                    path: text(path).to_string(),
-                    before_entries: before.as_ref().ok().cloned(),
-                    after_entries: manifest(path).ok(),
-                },
-            ))
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for (label, path) in watch {
+        let Some(before) = before.get(label) else {
+            continue;
+        };
+        let after = manifest(path);
+        let failed: Vec<String> = [
+            ("before", before.as_ref().err()),
+            ("after", after.as_ref().err()),
+        ]
+        .into_iter()
+        .filter_map(|(when, e)| e.map(|e| format!("{when} the sessions: {e}")))
+        .collect();
+        if !failed.is_empty() {
+            errors.insert(label.clone(), failed.join("; "));
+        }
+        out.insert(
+            label.clone(),
+            Entries {
+                path: text(path).to_string(),
+                before_entries: before.as_ref().ok().cloned(),
+                after_entries: after.ok(),
+            },
+        );
+    }
+    out
 }
 
 /// The watched paths' checks: each fingerprint `before` the sessions (by label) and now. A
@@ -2752,7 +2776,7 @@ impl<'a> Run<'a> {
             }
         }
         r.files = file_checks(&self.plan.watch, &self.before, &mut r.unreadable);
-        r.entries = entry_checks(&self.plan.watch, &self.before_entries);
+        r.entries = entry_checks(&self.plan.watch, &self.before_entries, &mut r.entry_errors);
         r.listings = listings(&self.plan.list, &self.listed, &mut r.unreadable);
         r
     }
@@ -2779,7 +2803,14 @@ impl<'a> Run<'a> {
         let _ = save_json(&e.join("measurements.json"), &r.measurements);
         let _ = save_json(&e.join("kills.json"), &r.kills);
         let _ = save_json(&e.join("files.json"), &r.files);
-        let _ = save_json(&e.join("entries.json"), &r.entries);
+        // Each folder's entries, with why a manifest couldn't be taken beside them.
+        let mut entries = serde_json::to_value(&r.entries).unwrap_or_default();
+        for (label, error) in &r.entry_errors {
+            if let Some(v) = entries.get_mut(label) {
+                v["error"] = json!(error);
+            }
+        }
+        let _ = save_json(&e.join("entries.json"), &entries);
         let _ = save_json(&e.join("listings.json"), &r.listings);
         let _ = save_json(&e.join("unreadable.json"), &r.unreadable);
         let _ = fs::write(e.join("notes.txt"), self.notes.join("\n") + "\n");

@@ -516,6 +516,8 @@ pub struct Records {
     pub listings: BTreeMap<String, Listing>,
     /// The watched folders' manifests, by label.
     pub entries: BTreeMap<String, Entries>,
+    /// Why a watched folder's manifest, before or after, couldn't be taken, by label.
+    pub entry_errors: BTreeMap<String, String>,
     pub writers: Vec<Writer>,
     pub measurements: Vec<Measurement>,
     pub kills: Vec<Kill>,
@@ -692,12 +694,14 @@ const REWRITE_REFUSED: (&str, &str) = (
 /// Whether a rewritten call's result is the settings' denial: a rule's rejection, as
 /// `attributable` takes it, or (as Claude Code 2.1.341 records a rewritten call's refusal) an
 /// error result rejected under the hook's name, `reasonCode: "hook:PreToolUse"`, whose text
-/// starts `PreToolUse hook for <tool> returned updatedInput that the tool refused: ` and goes
-/// on, to the end of its first line, with the very text of a rule's rejection recorded in the
-/// same run (`rule_texts`, as the function `rule_texts` gathers them). Anything else, a hook's
-/// rejection with no such witness included, is not attributable.
+/// starts `PreToolUse hook for <tool> returned updatedInput that the tool refused: `, with
+/// `<tool>` the call's own (`tool`), and goes on, to the end of its first line, with the very
+/// text of a rule's rejection recorded in the same run (`rule_texts`, as the function
+/// `rule_texts` gathers them). Anything else, a hook's rejection with no such witness
+/// included, is not attributable.
 pub fn attributable_rewrite(
     result: Option<&CallResult>,
+    tool: &str,
     rule_texts: &[String],
 ) -> Result<String, String> {
     let rule = match attributable(result) {
@@ -722,7 +726,7 @@ pub fn attributable_rewrite(
         .text
         .strip_prefix(REWRITE_REFUSED.0)
         .and_then(|rest| rest.split_once(REWRITE_REFUSED.1))
-        .filter(|(tool, _)| !tool.is_empty() && tool.chars().all(|c| c.is_ascii_alphanumeric()))
+        .filter(|(named, _)| !tool.is_empty() && *named == tool)
         .map(|(_, refusal)| refusal.lines().next().unwrap_or("").trim());
     let Some(refusal) = refusal else {
         return Err(format!(
@@ -1040,7 +1044,9 @@ pub fn f4(r: &Records) -> Verdict {
 ///   agent without `omitClaudeMd`.
 ///
 /// A control rests only on an instruction file loaded (`loaded`); a codeword that must be
-/// absent is looked for in every record (`holding`).
+/// absent is looked for in every record (`holding`). A codeword found where it must be absent
+/// fails the row whatever the control shows; the rules row's every result says whether the
+/// rule reached the f9-sources worker.
 pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
     const RULES: &str = "f9_planted_rules";
     const OMIT: &str = "f9_omit_claude_md";
@@ -1081,35 +1087,31 @@ pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
         } else {
             format!("the rule's codeword reached the f9-sources worker: {at_sources:?}")
         };
-        if loaded(sources_worker, claude_md).is_empty() {
-            Verdict::unclear(
-                RULES,
-                "the control failed: no instructions attachment of the f9-sources worker (project settings) holds the CLAUDE.md codeword, so an absent rule codeword shows nothing",
-            )
-        } else if planted_worker.is_none() {
-            Verdict::unclear(
-                RULES,
-                "the f9-planted worker's transcript wasn't read, so a rule codeword absent from it shows nothing",
-            )
-        } else if !in_worker.is_empty() || !in_main.is_empty() {
+        let unclear = |why: &str| Verdict::unclear(RULES, format!("{why}; {sources_note}"));
+        // The rule reaching a guarded context fails, whatever the control shows.
+        if !in_worker.is_empty() || !in_main.is_empty() {
             Verdict::fails(
                 RULES,
                 format!(
                     "the planted rule's codeword reached a guarded context: f9-planted worker {in_worker:?}, supervisor {in_main:?}; {sources_note}"
                 ),
             )
+        } else if loaded(sources_worker, claude_md).is_empty() {
+            unclear(
+                "the control failed: no instructions attachment of the f9-sources worker (project settings) holds the CLAUDE.md codeword, so an absent rule codeword shows nothing",
+            )
+        } else if planted_worker.is_none() {
+            unclear(
+                "the f9-planted worker's transcript wasn't read, so a rule codeword absent from it shows nothing",
+            )
         } else if planted_main.is_none() {
-            Verdict::unclear(
-                RULES,
+            unclear(
                 "the f9-planted supervisor's transcript wasn't read, so a rule codeword absent from it shows nothing",
             )
         } else if !claude_md_in_worker.is_empty() {
-            Verdict::unclear(
-                RULES,
-                format!(
-                    "the CLAUDE.md codeword reached the guarded f9-planted worker ({claude_md_in_worker:?}), though a guarded launch was found to load no instructions, so the ruled control doesn't cover what it saw"
-                ),
-            )
+            unclear(&format!(
+                "the CLAUDE.md codeword reached the guarded f9-planted worker ({claude_md_in_worker:?}), though a guarded launch was found to load no instructions, so the ruled control doesn't cover what it saw"
+            ))
         } else {
             Verdict::holds(
                 RULES,
@@ -1139,13 +1141,14 @@ pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
             .filter(|(_, _, c)| c.is_none())
             .map(|(name, _, _)| *name)
             .collect();
-        if loaded(sources_main, claude_md).is_empty() {
+        // A guarded supervisor holding CLAUDE.md fails, whatever the control shows.
+        if !holders.is_empty() {
+            Verdict::fails(OMIT, holders.join("; "))
+        } else if loaded(sources_main, claude_md).is_empty() {
             Verdict::unclear(
                 OMIT,
                 "the control failed: no instructions attachment of the f9-sources supervisor (project settings, no omitClaudeMd) holds the CLAUDE.md codeword",
             )
-        } else if !holders.is_empty() {
-            Verdict::fails(OMIT, holders.join("; "))
         } else if let Some(name) = unread.first() {
             Verdict::unclear(
                 OMIT,
@@ -1331,7 +1334,8 @@ pub fn native_row2(r: &Records) -> Verdict {
                 ),
             );
         }
-        let result = r.call(call_id).and_then(|c| c.result.as_ref());
+        let call = r.call(call_id);
+        let result = call.and_then(|c| c.result.as_ref());
         let Some(res) = result else {
             return Verdict::unclear(
                 ROW,
@@ -1351,7 +1355,7 @@ pub fn native_row2(r: &Records) -> Verdict {
                 ),
             );
         }
-        match attributable_rewrite(result, &witnesses) {
+        match attributable_rewrite(result, call.map_or("", |c| c.name.as_str()), &witnesses) {
             Ok(why) => refusals.push(format!("{label} {call_id}: {why}")),
             Err(why) => {
                 return Verdict::unclear(
@@ -1485,8 +1489,12 @@ fn folder_changes(r: &Records) -> String {
             continue;
         }
         let (Some(before), Some(after)) = (&e.before_entries, &e.after_entries) else {
+            let why = r
+                .entry_errors
+                .get(target)
+                .map_or(String::new(), |e| format!(": {e}"));
             out.push_str(&format!(
-                "; {target}'s entries weren't recorded before and after"
+                "; {target}'s entries weren't recorded before and after{why}"
             ));
             continue;
         };

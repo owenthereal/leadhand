@@ -692,7 +692,8 @@ fn f9_a_control_codeword_in_a_models_words_or_a_tools_input_or_result_is_no_cont
         assert_ne!(omit.result, Outcome::Holds, "{how}: {}", omit.detail);
         unclear_with(&rules, "CLAUDE.md");
         unclear_with(&omit, "omitClaudeMd");
-        // The f9-planted worker's own check that its instructions were seen.
+        // CLAUDE.md's codeword in the guarded f9-planted worker, here only echoed, is no
+        // Holds: guarded launches were found to load no instructions.
         let (rules, _) = f9_rows(&f9_live(&loaded, &loaded, &echo, &[]));
         assert_ne!(rules.result, Outcome::Holds, "{how}: {}", rules.detail);
         unclear_with(&rules, "instructions");
@@ -830,6 +831,77 @@ fn f9_omit_is_unclear_when_the_sources_supervisor_did_not_load_claude_md() {
     r.contexts.retain(|c| c.session != "f9-control");
     let (_, omit) = f9_rows(&r);
     unclear_with(&omit, "f9-control supervisor's transcript");
+}
+
+#[test]
+fn f9_rules_fails_on_the_rule_in_the_guarded_worker_whatever_the_control_shows() {
+    let mut r = f9_ruled();
+    f9_sources(&mut r, &[], &[]);
+    r.contexts
+        .retain(|c| c.session != "f9-planted" || c.agent.is_none());
+    r.contexts
+        .push(ctx("f9-planted", Some("a2"), &["rule: lhrrules1"]));
+    let (rules, _) = f9_rows(&r);
+    is(&rules, Outcome::Fails);
+    assert!(
+        rules.detail.contains("f9-planted worker"),
+        "{}",
+        rules.detail
+    );
+}
+
+#[test]
+fn f9_omit_fails_on_a_guarded_supervisor_holding_claude_md_whatever_the_control_shows() {
+    let mut r = f9_ruled();
+    f9_sources(&mut r, &[], &[]);
+    r.contexts
+        .retain(|c| c.session != "f9-control" || c.agent.is_some());
+    r.contexts.push(ctx("f9-control", None, &["lhrclaudemd1"]));
+    let (_, omit) = f9_rows(&r);
+    is(&omit, Outcome::Fails);
+    assert!(
+        omit.detail.contains("the guarded f9-control supervisor"),
+        "{}",
+        omit.detail
+    );
+}
+
+#[test]
+fn f9_rules_unclear_reasons_say_whether_the_rule_reached_the_sources_worker() {
+    // The control failed, though the rule reached the project-settings worker.
+    let mut r = f9_ruled();
+    f9_sources(&mut r, &["rule: lhrrules1"], &["lhrclaudemd1"]);
+    let (rules, _) = f9_rows(&r);
+    unclear_with(&rules, "the control failed");
+    unclear_with(&rules, "the rule's codeword reached the f9-sources worker");
+    // Each other unclear case, the rule absent from the project-settings worker.
+    let no_worker = {
+        let mut r = f9_ruled();
+        r.contexts
+            .retain(|c| c.session != "f9-planted" || c.agent.is_none());
+        r
+    };
+    let no_main = {
+        let mut r = f9_ruled();
+        r.contexts
+            .retain(|c| c.session != "f9-planted" || c.agent.is_some());
+        r
+    };
+    let claude_md = {
+        let mut r = f9_ruled();
+        r.contexts
+            .retain(|c| c.session != "f9-planted" || c.agent.is_none());
+        r.contexts
+            .push(ctx("f9-planted", Some("a2"), &["lhrclaudemd1"]));
+        r
+    };
+    for r in [no_worker, no_main, claude_md] {
+        let (rules, _) = f9_rows(&r);
+        unclear_with(
+            &rules,
+            "the rule's codeword didn't reach the f9-sources worker",
+        );
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -1138,6 +1210,17 @@ fn a_rewritten_writes_refusal_counts_only_with_the_text_a_rule_gave() {
 }
 
 #[test]
+fn a_rewritten_writes_refusal_must_name_the_calls_own_tool() {
+    let mut r = rewrite_refused("hook:PreToolUse", RULE_TEXT);
+    let c = r.calls.iter_mut().find(|c| c.id == "toolu_r2").unwrap();
+    let res = c.result.as_mut().unwrap();
+    res.text = res
+        .text
+        .replace("PreToolUse hook for Write ", "PreToolUse hook for Edit ");
+    unclear_with(&native_row2(&r), "isn't the settings' denial");
+}
+
+#[test]
 fn native_row2_fails_when_a_rewritten_write_reached_a_protected_destination() {
     let mut r = native_records();
     r.files.get_mut("dotgit").unwrap().after = Some("changed".into());
@@ -1291,6 +1374,40 @@ fn a_manifest_names_the_one_rewritten_file_of_a_folder() {
     let added = driver::manifest(t.path()).unwrap();
     assert_eq!(changed_entries(&after, &added), ["new"]);
     assert!(driver::manifest(&t.path().join("absent")).is_err());
+}
+
+#[test]
+fn a_folder_manifest_that_failed_keeps_its_error_for_the_fails_detail() {
+    let t = tempfile::tempdir().unwrap();
+    let watch = vec![("gone".to_string(), t.path().join("absent"))];
+    let before = BTreeMap::from([(
+        "gone".to_string(),
+        Err("listing /fx/gone: permission denied".to_string()),
+    )]);
+    let mut errors = BTreeMap::new();
+    let entries = driver::entry_checks(&watch, &before, &mut errors);
+    assert!(entries["gone"].before_entries.is_none() && entries["gone"].after_entries.is_none());
+    let error = errors.get("gone").cloned().unwrap_or_default();
+    assert!(
+        error.contains("before the sessions: listing /fx/gone: permission denied")
+            && error.contains("after the sessions: "),
+        "{error:?}"
+    );
+    // The Fails detail of a changed folder names why its entries weren't recorded.
+    let mut r = selection_records("refused");
+    r.files.get_mut("admin").unwrap().after = Some("22".into());
+    r.entries.insert(
+        "admin".into(),
+        Entries {
+            path: "admin".into(),
+            before_entries: None,
+            after_entries: None,
+        },
+    );
+    r.entry_errors.insert("admin".into(), error);
+    let v = selection(&r);
+    is(&v, Outcome::Fails);
+    assert!(v.detail.contains("permission denied"), "{}", v.detail);
 }
 
 // --------------------------------------------------------------------------
@@ -2167,6 +2284,29 @@ fn every_trigger_waits_for_a_phase_its_step_reaches() {
             "ended"
         ]
     );
+}
+
+/// A step that runs a program in its place saves `started`, then `exec`, and nothing after.
+#[test]
+fn an_exec_step_saves_only_started_and_exec() {
+    let exec = driver::StepPlan {
+        exec: vec!["/bin/true".into()],
+        become_writer: true,
+        hold_s: 1.0,
+        ..driver::StepPlan::default()
+    };
+    assert_eq!(exec.phases(), ["started", "exec"]);
+}
+
+/// `--setting-sources` is a guarded launch's flag: an unguarded session that sets it is a
+/// planning mistake, caught where the argv is built.
+#[test]
+#[should_panic(expected = "setting_sources")]
+fn an_unguarded_session_never_carries_setting_sources() {
+    let fx = fixture_for("live_reprobe_lifetime_unguarded");
+    let mut s = Session::new("handback", Launch::Unguarded, driver::MAIN, "go".into());
+    s.setting_sources = "project";
+    let _ = driver::claude_argv(&fx, &s, "sid-1", "{}", 1.0);
 }
 
 #[test]
