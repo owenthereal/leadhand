@@ -1853,7 +1853,8 @@ fn the_lifetime_sessions_kill_and_check_at_the_planned_moments() {
         by_name("between_calls").trigger,
         Trigger::KillAtEnd {
             event: "PostToolUseFailure",
-            label: "fg-fail"
+            label: "fg-fail",
+            phase: None
         }
     );
     assert_eq!(
@@ -1864,7 +1865,8 @@ fn the_lifetime_sessions_kill_and_check_at_the_planned_moments() {
         by_name("during_background").trigger,
         Trigger::KillAtEnd {
             event: "PostToolUse",
-            label: "bg"
+            label: "bg",
+            phase: Some("writing")
         }
     );
     // The holds the driver releases, by the names it writes.
@@ -1893,6 +1895,62 @@ fn the_lifetime_sessions_kill_and_check_at_the_planned_moments() {
         json!(true)
     );
     assert!(by_name("during_foreground").steps[1].1.hold_s > 0.0);
+}
+
+/// A trigger that waits for a step's phase waits for one the step's plan reaches, so it can
+/// fire: `KillAtEnd`'s phase, and `KillWhileHolding`'s `holding`.
+#[test]
+fn every_trigger_waits_for_a_phase_its_step_reaches() {
+    for test in [
+        "live_reprobe_lifetime_guarded",
+        "live_reprobe_lifetime_unguarded",
+    ] {
+        let fx = fixture_for(test);
+        let plan = (group(test).unwrap().plan)(&fx);
+        let mut checked = 0;
+        for s in &plan.sessions {
+            let (label, phase) = match &s.trigger {
+                Trigger::KillAtEnd {
+                    label,
+                    phase: Some(p),
+                    ..
+                } => (*label, *p),
+                Trigger::KillWhileHolding { label } => (*label, "holding"),
+                _ => continue,
+            };
+            let step = &s.steps.iter().find(|(l, _)| l == label).unwrap().1;
+            assert!(
+                step.phases().contains(&phase),
+                "{test} {}: {label} never reaches {phase}: {:?}",
+                s.name,
+                step.phases()
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2, "{test}: the triggers that name a phase");
+    }
+    // The phases, by what the step does.
+    let bg = driver::StepPlan {
+        become_writer: true,
+        ..driver::StepPlan::default()
+    };
+    assert_eq!(bg.phases(), ["started", "spawned", "writing", "ended"]);
+    let late = driver::StepPlan {
+        escape_after_end: true,
+        hold_s: 1.0,
+        ..driver::StepPlan::default()
+    };
+    assert_eq!(
+        late.phases(),
+        [
+            "started",
+            "spawned",
+            "waiting-end",
+            "escaped",
+            "holding",
+            "ended"
+        ]
+    );
 }
 
 #[test]

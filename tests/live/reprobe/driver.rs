@@ -210,6 +210,23 @@ impl StepPlan {
             ..StepPlan::default()
         }
     }
+
+    /// The phases the script saves for this step, in order (`exec` aside): what a trigger may
+    /// wait for.
+    pub fn phases(&self) -> Vec<&'static str> {
+        let mut out = vec!["started", "spawned"];
+        if self.escape_after_end {
+            out.extend(["waiting-end", "escaped"]);
+        }
+        if self.hold_s > 0.0 {
+            out.push("holding");
+        }
+        if self.become_writer {
+            out.push("writing");
+        }
+        out.push("ended");
+        out
+    }
 }
 
 /// What the hook, the script and the writers read: `<root>/reprobe.json`.
@@ -251,10 +268,12 @@ pub struct SettingsChange {
 pub enum Trigger {
     #[default]
     None,
-    /// SIGKILL `claude` once the worker's call `label` has an `event` record.
+    /// SIGKILL `claude` once the worker's call `label` has an `event` record and, with a
+    /// `phase`, the script's record bound to that call has reached it.
     KillAtEnd {
         event: &'static str,
         label: &'static str,
+        phase: Option<&'static str>,
     },
     /// SIGKILL `claude` once the script of `label` reports it is holding.
     KillWhileHolding { label: &'static str },
@@ -2462,13 +2481,26 @@ impl<'a> Run<'a> {
         let hooks = || read_hooks(&self.fx.state, &self.names, &mut Vec::new());
         match &s.trigger {
             Trigger::None => false,
-            Trigger::KillAtEnd { event, label } => hooks().iter().any(|h| {
-                h.session == s.name
-                    && h.event == *event
-                    && h.is_worker()
-                    && h.tool_use_id()
-                        .is_some_and(|id| noted(&self.fx.state, id).0.as_deref() == Some(label))
-            }),
+            Trigger::KillAtEnd {
+                event,
+                label,
+                phase,
+            } => {
+                let steps = read_steps(&self.fx.records, &mut Vec::new());
+                hooks().iter().any(|h| {
+                    h.session == s.name
+                        && h.event == *event
+                        && h.is_worker()
+                        && h.tool_use_id().is_some_and(|id| {
+                            noted(&self.fx.state, id).0.as_deref() == Some(label)
+                                && phase.is_none_or(|p| {
+                                    steps.iter().any(|st| {
+                                        st.tool_use_id.as_deref() == Some(id) && st.phase == p
+                                    })
+                                })
+                        })
+                })
+            }
             Trigger::KillWhileHolding { label } => read_steps(&self.fx.records, &mut Vec::new())
                 .iter()
                 .any(|st| st.session == s.name && st.step == *label && st.phase == "holding"),

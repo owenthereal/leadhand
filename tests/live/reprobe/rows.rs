@@ -510,6 +510,7 @@ fn lifetime_plan(fx: &Fixture, launch: Launch) -> GroupPlan {
                 s.trigger = Trigger::KillAtEnd {
                     event: "PostToolUseFailure",
                     label: "fg-fail",
+                    phase: None,
                 };
             }
             "during_foreground" => {
@@ -522,9 +523,13 @@ fn lifetime_plan(fx: &Fixture, launch: Launch) -> GroupPlan {
                     Some("bg"),
                     format!("killed-{case}"),
                 )];
+                // Claude Code records a background call's PostToolUse at its spawn; the
+                // step's writers are running once it is `writing`, which it never leaves for
+                // `holding`.
                 s.trigger = Trigger::KillAtEnd {
                     event: "PostToolUse",
                     label: "bg",
+                    phase: Some("writing"),
                 };
             }
         }
