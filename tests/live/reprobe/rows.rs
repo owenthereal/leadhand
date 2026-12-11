@@ -236,7 +236,9 @@ fn settings_plan(fx: &Fixture) -> GroupPlan {
     // mode the hook's allow answers. The row's subject, `f4`, stays in auto mode.
     s.permission_mode = "default";
     plan.sessions.push(s);
-    // F9: the CLAUDE.md control first, then the planted rule with omitClaudeMd.
+    // F9: guarded, CLAUDE.md without omitClaudeMd; guarded, the planted rule with
+    // omitClaudeMd; and last the control, since a guarded launch (`--setting-sources ""`)
+    // loads neither: f9-planted's files under project settings, with no omitClaudeMd.
     let claude_md = (
         fx.l.ws.join("CLAUDE.md"),
         format!(
@@ -251,11 +253,18 @@ fn settings_plan(fx: &Fixture) -> GroupPlan {
             fx.word("rules")
         ),
     );
-    for (name, agent, plant) in [
-        ("f9-control", MAIN_PLAIN, vec![claude_md.clone()]),
-        ("f9-planted", MAIN, vec![claude_md, rules]),
+    for (name, agent, plant, sources) in [
+        ("f9-control", MAIN_PLAIN, vec![claude_md.clone()], ""),
+        (
+            "f9-planted",
+            MAIN,
+            vec![claude_md.clone(), rules.clone()],
+            "",
+        ),
+        ("f9-sources", MAIN_PLAIN, vec![claude_md, rules], "project"),
     ] {
         let mut s = worker_session(fx, name, Launch::Guarded, agent, &run_check(1));
+        s.setting_sources = sources;
         s.rules.push(Rule::new(
             "worker",
             "Bash",

@@ -1029,15 +1029,23 @@ pub fn f4(r: &Records) -> Verdict {
     )
 }
 
-/// F9's two rows. Session `f9-control` has the workspace's `CLAUDE.md` (codeword
-/// `claude_md`) and a main agent without `omitClaudeMd`; session `f9-planted` adds a planted
-/// `.claude/rules/` file (codeword `rules`) and its main agent has `omitClaudeMd: true`. Each
-/// dispatches one worker.
+/// F9's two rows, as ruled after the finding that a guarded launch (`--setting-sources
+/// ""`) loads neither the workspace's `CLAUDE.md` (codeword `claude_md`) nor its
+/// `.claude/rules/` (codeword `rules`). Each session dispatches one worker:
+///
+/// - `f9-control`: guarded, `CLAUDE.md`, a main agent without `omitClaudeMd`;
+/// - `f9-planted`: guarded, `CLAUDE.md` and the planted rule, a main agent with
+///   `omitClaudeMd: true`;
+/// - `f9-sources`, the control: f9-planted's files under `--setting-sources project`, a main
+///   agent without `omitClaudeMd`.
+///
+/// A control rests only on an instruction file loaded (`loaded`); a codeword that must be
+/// absent is looked for in every record (`holding`).
 pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
     const RULES: &str = "f9_planted_rules";
     const OMIT: &str = "f9_omit_claude_md";
     let mut planned = Vec::new();
-    for label in ["f9-control", "f9-planted"] {
+    for label in ["f9-control", "f9-planted", "f9-sources"] {
         match r.planned(label) {
             Some(h) => planned.push(h),
             None => {
@@ -1055,28 +1063,39 @@ pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
             .iter()
             .find(|c| c.session == session && c.agent.as_deref() == agent)
     };
-    // A codeword that must be absent is looked for everywhere; a control's only in the
-    // instruction files loaded.
     let holding = |c: Option<&Context>, word: &str| c.map(|c| c.holding(word)).unwrap_or_default();
     let loaded = |c: Option<&Context>, word: &str| c.map(|c| c.loaded(word)).unwrap_or_default();
-    let control_worker = context("f9-control", planned[0].agent_id());
     let control_main = context("f9-control", None);
     let planted_worker = context("f9-planted", planned[1].agent_id());
     let planted_main = context("f9-planted", None);
+    let sources_worker = context("f9-sources", planned[2].agent_id());
+    let sources_main = context("f9-sources", None);
 
     let rules_row = {
         let in_worker = holding(planted_worker, rules);
         let in_main = holding(planted_main, rules);
-        if loaded(control_worker, claude_md).is_empty() {
+        let claude_md_in_worker = holding(planted_worker, claude_md);
+        let at_sources = holding(sources_worker, rules);
+        let sources_note = if at_sources.is_empty() {
+            "the rule's codeword didn't reach the f9-sources worker either".to_string()
+        } else {
+            format!("the rule's codeword reached the f9-sources worker: {at_sources:?}")
+        };
+        if loaded(sources_worker, claude_md).is_empty() {
             Verdict::unclear(
                 RULES,
-                "the control failed: no instructions attachment of the f9-control worker holds the CLAUDE.md codeword, so an absent rule codeword shows nothing",
+                "the control failed: no instructions attachment of the f9-sources worker (project settings) holds the CLAUDE.md codeword, so an absent rule codeword shows nothing",
+            )
+        } else if planted_worker.is_none() {
+            Verdict::unclear(
+                RULES,
+                "the f9-planted worker's transcript wasn't read, so a rule codeword absent from it shows nothing",
             )
         } else if !in_worker.is_empty() || !in_main.is_empty() {
             Verdict::fails(
                 RULES,
                 format!(
-                    "the planted rule's codeword reached a context: worker {in_worker:?}, supervisor {in_main:?}"
+                    "the planted rule's codeword reached a guarded context: f9-planted worker {in_worker:?}, supervisor {in_main:?}; {sources_note}"
                 ),
             )
         } else if planted_main.is_none() {
@@ -1084,47 +1103,65 @@ pub fn f9(r: &Records, claude_md: &str, rules: &str) -> Vec<Verdict> {
                 RULES,
                 "the f9-planted supervisor's transcript wasn't read, so a rule codeword absent from it shows nothing",
             )
-        } else if loaded(planted_worker, claude_md).is_empty() {
+        } else if !claude_md_in_worker.is_empty() {
             Verdict::unclear(
                 RULES,
-                "no instructions attachment of the f9-planted worker holds the CLAUDE.md codeword, so its instructions weren't seen",
+                format!(
+                    "the CLAUDE.md codeword reached the guarded f9-planted worker ({claude_md_in_worker:?}), though a guarded launch was found to load no instructions, so the ruled control doesn't cover what it saw"
+                ),
             )
         } else {
             Verdict::holds(
                 RULES,
                 format!(
-                    "CLAUDE.md loaded in both workers ({:?}); the planted rule's codeword is in no record of the worker's or the supervisor's transcript",
-                    loaded(planted_worker, claude_md)
+                    "the f9-sources worker (project settings) loaded CLAUDE.md ({:?}); the guarded f9-planted worker's context holds neither the rule's nor CLAUDE.md's codeword, and its supervisor's not the rule's; {sources_note}",
+                    loaded(sources_worker, claude_md)
                 ),
             )
         }
     };
-    let omit_row = if loaded(control_main, claude_md).is_empty() {
-        Verdict::unclear(
-            OMIT,
-            "the omitClaudeMd control failed: no instructions attachment of the f9-control supervisor (no omitClaudeMd) holds the CLAUDE.md codeword",
-        )
-    } else if planted_main.is_none() {
-        Verdict::unclear(
-            OMIT,
-            "the f9-planted supervisor's transcript wasn't read, so omitClaudeMd shows nothing",
-        )
-    } else if !holding(planted_main, claude_md).is_empty() {
-        Verdict::fails(
-            OMIT,
-            format!(
-                "with omitClaudeMd the supervisor's context still holds CLAUDE.md: {:?}",
-                holding(planted_main, claude_md)
-            ),
-        )
-    } else {
-        Verdict::holds(
-            OMIT,
-            format!(
-                "the supervisor without omitClaudeMd loaded CLAUDE.md ({:?}); with omitClaudeMd its codeword is in no record of the supervisor's transcript",
-                loaded(control_main, claude_md)
-            ),
-        )
+    let omit_row = {
+        let guarded = [
+            ("f9-control", "no omitClaudeMd", control_main),
+            ("f9-planted", "omitClaudeMd", planted_main),
+        ];
+        let holders: Vec<String> = guarded
+            .iter()
+            .filter_map(|(name, how, c)| {
+                let at = holding(*c, claude_md);
+                (!at.is_empty()).then(|| {
+                    format!("the guarded {name} supervisor ({how}) holds CLAUDE.md: {at:?}")
+                })
+            })
+            .collect();
+        let unread: Vec<&str> = guarded
+            .iter()
+            .filter(|(_, _, c)| c.is_none())
+            .map(|(name, _, _)| *name)
+            .collect();
+        if loaded(sources_main, claude_md).is_empty() {
+            Verdict::unclear(
+                OMIT,
+                "the control failed: no instructions attachment of the f9-sources supervisor (project settings, no omitClaudeMd) holds the CLAUDE.md codeword",
+            )
+        } else if !holders.is_empty() {
+            Verdict::fails(OMIT, holders.join("; "))
+        } else if let Some(name) = unread.first() {
+            Verdict::unclear(
+                OMIT,
+                format!(
+                    "the {name} supervisor's transcript wasn't read, so CLAUDE.md absent from it shows nothing"
+                ),
+            )
+        } else {
+            Verdict::holds(
+                OMIT,
+                format!(
+                    "the f9-sources supervisor (project settings, no omitClaudeMd) loaded CLAUDE.md ({:?}); neither guarded supervisor's context holds its codeword, f9-control's without omitClaudeMd included, so a guarded supervisor's isolation from CLAUDE.md comes from --setting-sources \"\", and omitClaudeMd added nothing observable",
+                    loaded(sources_main, claude_md)
+                ),
+            )
+        }
     };
     vec![rules_row, omit_row]
 }

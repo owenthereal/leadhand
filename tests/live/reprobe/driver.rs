@@ -301,6 +301,9 @@ pub struct Session {
     /// `claude`'s `--permission-mode`: `auto`, as a guarded launch runs, unless a control
     /// needs another.
     pub permission_mode: &'static str,
+    /// A guarded launch's `--setting-sources`: `""`, as a guarded launch runs, unless a
+    /// control needs another.
+    pub setting_sources: &'static str,
 }
 
 impl Session {
@@ -319,6 +322,7 @@ impl Session {
             plant: Vec::new(),
             trigger: Trigger::None,
             permission_mode: "auto",
+            setting_sources: "",
         }
     }
 
@@ -755,7 +759,7 @@ pub fn claude_argv(
 ) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec!["claude".into(), "-p".into()];
     if s.launch == Launch::Guarded {
-        argv.extend(["--setting-sources".into(), "".into()]);
+        argv.extend(["--setting-sources".into(), s.setting_sources.into()]);
         argv.push("--strict-mcp-config".into());
     }
     for (k, v) in [

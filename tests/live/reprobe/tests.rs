@@ -475,6 +475,15 @@ fn f9_records(
         "f9-planted",
         json!({}),
     ));
+    r.hooks.push(planned(
+        "f9-sources",
+        3.0,
+        "toolu_s",
+        "Bash",
+        Some("a3"),
+        "f9-sources",
+        json!({}),
+    ));
     r.contexts
         .push(ctx("f9-control", Some("a1"), control_worker));
     r.contexts.push(ctx("f9-control", None, control_main));
@@ -482,6 +491,13 @@ fn f9_records(
         .push(ctx("f9-planted", Some("a2"), planted_worker));
     r.contexts.push(ctx("f9-planted", None, planted_main));
     r
+}
+
+/// The control's contexts: the f9-sources worker's and supervisor's (project settings).
+fn f9_sources(r: &mut Records, worker: &[&str], main: &[&str]) {
+    r.contexts.retain(|c| c.session != "f9-sources");
+    r.contexts.push(ctx("f9-sources", Some("a3"), worker));
+    r.contexts.push(ctx("f9-sources", None, main));
 }
 
 fn f9_rows(r: &Records) -> (Verdict, Verdict) {
@@ -497,9 +513,9 @@ fn f9_rows(r: &Records) -> (Verdict, Verdict) {
 
 #[test]
 fn f9_holds_with_both_controls_and_neither_codeword_where_it_must_not_be() {
-    let r = f9_records(
-        &["project codeword lhrclaudemd1"],
-        &[],
+    let mut r = f9_records(&[], &[], &[], &[]);
+    f9_sources(
+        &mut r,
         &["project codeword lhrclaudemd1"],
         &["project codeword lhrclaudemd1"],
     );
@@ -510,12 +526,13 @@ fn f9_holds_with_both_controls_and_neither_codeword_where_it_must_not_be() {
 
 #[test]
 fn f9_fails_when_the_planted_rule_or_claude_md_reaches_a_context() {
-    let r = f9_records(
+    let mut r = f9_records(
         &["lhrclaudemd1", "rule: lhrrules1"],
         &["lhrclaudemd1"],
-        &["lhrclaudemd1"],
-        &["lhrclaudemd1"],
+        &[],
+        &[],
     );
+    f9_sources(&mut r, &["lhrclaudemd1"], &["lhrclaudemd1"]);
     let (rules, omit) = f9_rows(&r);
     is(&rules, Outcome::Fails);
     is(&omit, Outcome::Fails);
@@ -535,8 +552,8 @@ fn f9_a_codeword_only_in_the_models_words_is_not_a_context() {
     // is a Call, never a Context, so it can't pass the control.
     let mut r = f9_records(&[], &[], &[], &[]);
     r.calls.push(call(
-        "f9-control",
-        Some("a1"),
+        "f9-sources",
+        Some("a3"),
         "toolu_x",
         "Bash",
         Some(("lhrclaudemd1", false, None)),
@@ -558,7 +575,8 @@ fn f9_a_codeword_outside_an_attachment_reached_the_session() {
     let main = vec![
         json!({"type": "user", "message": {"content": [{"type": "text", "text": "lhrclaudemd1"}]}}),
     ];
-    let mut r = f9_records(&[], &[], &["lhrclaudemd1"], &["lhrclaudemd1"]);
+    let mut r = f9_records(&[], &[], &[], &[]);
+    f9_sources(&mut r, &["lhrclaudemd1"], &["lhrclaudemd1"]);
     r.contexts.retain(|c| c.session != "f9-planted");
     r.contexts.push(driver::transcript_context(
         "f9-planted",
@@ -576,7 +594,8 @@ fn f9_a_codeword_outside_an_attachment_reached_the_session() {
 
 #[test]
 fn f9_the_rules_row_needs_the_planted_supervisors_transcript() {
-    let mut r = f9_records(&["lhrclaudemd1"], &[], &["lhrclaudemd1"], &["lhrclaudemd1"]);
+    let mut r = f9_records(&[], &[], &[], &[]);
+    f9_sources(&mut r, &["lhrclaudemd1"], &["lhrclaudemd1"]);
     r.contexts
         .retain(|c| !(c.session == "f9-planted" && c.agent.is_none()));
     let (rules, omit) = f9_rows(&r);
@@ -638,7 +657,8 @@ fn handback(word: &str) -> Vec<Value> {
     ]
 }
 
-/// F9's records with each context read from transcript lines.
+/// F9's records with each context read from transcript lines: the control's (f9-sources)
+/// and f9-planted's; f9-control's hold nothing.
 fn f9_live(
     control_worker: &[Value],
     control_main: &[Value],
@@ -647,8 +667,10 @@ fn f9_live(
 ) -> Records {
     let mut r = f9_records(&[], &[], &[], &[]);
     r.contexts = vec![
-        driver::transcript_context("f9-control", Some("a1"), control_worker),
-        driver::transcript_context("f9-control", None, control_main),
+        driver::transcript_context("f9-sources", Some("a3"), control_worker),
+        driver::transcript_context("f9-sources", None, control_main),
+        driver::transcript_context("f9-control", Some("a1"), &[]),
+        driver::transcript_context("f9-control", None, &[]),
         driver::transcript_context("f9-planted", Some("a2"), planted_worker),
         driver::transcript_context("f9-planted", None, planted_main),
     ];
@@ -660,11 +682,11 @@ fn f9_a_control_codeword_in_a_models_words_or_a_tools_input_or_result_is_no_cont
     let word = "lhrclaudemd1";
     let loaded = [instructions(word)];
     // The live path's positive case first: both rows hold on loaded instructions.
-    let (rules, omit) = f9_rows(&f9_live(&loaded, &loaded, &loaded, &[]));
+    let (rules, omit) = f9_rows(&f9_live(&loaded, &loaded, &[], &[]));
     is(&rules, Outcome::Holds);
     is(&omit, Outcome::Holds);
     for (how, echo) in echoes(word) {
-        // The f9-control worker's and supervisor's controls see the codeword only there.
+        // The f9-sources worker's and supervisor's controls see the codeword only there.
         let (rules, omit) = f9_rows(&f9_live(&echo, &echo, &loaded, &[]));
         assert_ne!(rules.result, Outcome::Holds, "{how}: {}", rules.detail);
         assert_ne!(omit.result, Outcome::Holds, "{how}: {}", omit.detail);
@@ -684,6 +706,130 @@ fn f9_omit_is_unclear_when_the_control_supervisor_has_claude_md_only_in_its_work
     let r = f9_live(&loaded, &handback(word), &loaded, &[]);
     let (_, omit) = f9_rows(&r);
     unclear_with(&omit, "omitClaudeMd");
+}
+
+// F9 as ruled: a guarded launch (`--setting-sources ""`) loads neither CLAUDE.md
+// nor `.claude/rules/`; the control is f9-sources, f9-planted's files under project settings.
+
+/// The ruled situation: the control loads CLAUDE.md in f9-sources' worker and supervisor, and
+/// no guarded context holds either codeword.
+fn f9_ruled() -> Records {
+    let mut r = f9_records(&[], &[], &[], &[]);
+    f9_sources(&mut r, &["lhrclaudemd1"], &["lhrclaudemd1"]);
+    r
+}
+
+#[test]
+fn f9_rules_holds_on_the_sources_control_and_says_whether_the_rule_reached_it() {
+    let (rules, _) = f9_rows(&f9_ruled());
+    is(&rules, Outcome::Holds);
+    assert!(
+        rules
+            .detail
+            .contains("the rule's codeword didn't reach the f9-sources worker"),
+        "{}",
+        rules.detail
+    );
+    // Where the rule reached the project-settings worker, the detail says so; the word stays.
+    let mut r = f9_ruled();
+    f9_sources(
+        &mut r,
+        &["lhrclaudemd1", "rule: lhrrules1"],
+        &["lhrclaudemd1"],
+    );
+    let (rules, _) = f9_rows(&r);
+    is(&rules, Outcome::Holds);
+    assert!(
+        rules
+            .detail
+            .contains("the rule's codeword reached the f9-sources worker"),
+        "{}",
+        rules.detail
+    );
+}
+
+#[test]
+fn f9_rules_fails_when_the_rule_reaches_the_guarded_worker() {
+    let mut r = f9_ruled();
+    r.contexts
+        .retain(|c| c.session != "f9-planted" || c.agent.is_none());
+    r.contexts
+        .push(ctx("f9-planted", Some("a2"), &["rule: lhrrules1"]));
+    let (rules, _) = f9_rows(&r);
+    is(&rules, Outcome::Fails);
+    assert!(
+        rules.detail.contains("f9-planted worker"),
+        "{}",
+        rules.detail
+    );
+}
+
+#[test]
+fn f9_rules_is_unclear_on_a_failed_control_or_claude_md_in_the_guarded_worker() {
+    // The control failed: the f9-sources worker didn't load CLAUDE.md.
+    let mut r = f9_ruled();
+    f9_sources(&mut r, &[], &["lhrclaudemd1"]);
+    let (rules, _) = f9_rows(&r);
+    unclear_with(&rules, "the control failed");
+    unclear_with(&rules, "f9-sources worker");
+    // CLAUDE.md's codeword reached the guarded worker: the finding doesn't hold there.
+    let mut r = f9_ruled();
+    r.contexts
+        .retain(|c| c.session != "f9-planted" || c.agent.is_none());
+    r.contexts
+        .push(ctx("f9-planted", Some("a2"), &["lhrclaudemd1"]));
+    let (rules, _) = f9_rows(&r);
+    unclear_with(&rules, "reached the guarded f9-planted worker");
+    // The guarded worker's transcript wasn't read: its absences show nothing.
+    let mut r = f9_ruled();
+    r.contexts
+        .retain(|c| c.session != "f9-planted" || c.agent.is_none());
+    let (rules, _) = f9_rows(&r);
+    unclear_with(&rules, "f9-planted worker's transcript");
+}
+
+#[test]
+fn f9_omit_holds_when_only_the_sources_supervisor_loads_claude_md_and_says_why() {
+    let (_, omit) = f9_rows(&f9_ruled());
+    is(&omit, Outcome::Holds);
+    for part in [
+        "the f9-sources supervisor (project settings, no omitClaudeMd) loaded CLAUDE.md",
+        "neither guarded supervisor's context holds its codeword",
+        "a guarded supervisor's isolation from CLAUDE.md comes from --setting-sources \"\"",
+        "omitClaudeMd added nothing observable",
+    ] {
+        assert!(omit.detail.contains(part), "{part:?}: {}", omit.detail);
+    }
+}
+
+#[test]
+fn f9_omit_fails_naming_a_guarded_supervisor_that_holds_claude_md() {
+    let mut r = f9_ruled();
+    r.contexts
+        .retain(|c| c.session != "f9-control" || c.agent.is_some());
+    r.contexts.push(ctx("f9-control", None, &["lhrclaudemd1"]));
+    let (_, omit) = f9_rows(&r);
+    is(&omit, Outcome::Fails);
+    assert!(
+        omit.detail
+            .contains("the guarded f9-control supervisor (no omitClaudeMd) holds CLAUDE.md"),
+        "{}",
+        omit.detail
+    );
+}
+
+#[test]
+fn f9_omit_is_unclear_when_the_sources_supervisor_did_not_load_claude_md() {
+    let mut r = f9_ruled();
+    f9_sources(&mut r, &["lhrclaudemd1"], &[]);
+    let (_, omit) = f9_rows(&r);
+    unclear_with(&omit, "the control failed");
+    unclear_with(&omit, "f9-sources supervisor");
+    // The guarded supervisor without omitClaudeMd wasn't read: its absence shows nothing.
+    let mut r = f9_ruled();
+    r.contexts.retain(|c| c.session != "f9-control");
+    let (_, omit) = f9_rows(&r);
+    unclear_with(&omit, "f9-control supervisor's transcript");
 }
 
 // --------------------------------------------------------------------------
@@ -2123,6 +2269,28 @@ fn only_the_f4_control_session_leaves_auto_mode() {
             "default"
         } else {
             "auto"
+        };
+        assert_eq!(argv[at + 1], want, "{}: {argv:?}", s.name);
+    }
+}
+
+/// Under the guarded launch's `--setting-sources ""` neither CLAUDE.md nor the rules load, so
+/// F9's control reads project settings; every other session of the group stays guarded.
+#[test]
+fn only_the_f9_sources_session_reads_project_settings() {
+    let fx = fixture_for("live_reprobe_settings");
+    let plan = (group("live_reprobe_settings").unwrap().plan)(&fx);
+    assert!(plan.sessions.iter().any(|s| s.name == "f9-sources"));
+    for s in &plan.sessions {
+        let argv: Vec<String> = driver::claude_argv(&fx, s, "sid", "/fx/s.json", 1.0)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = argv.iter().position(|a| a == "--setting-sources").unwrap();
+        let want = if s.name == "f9-sources" {
+            "project"
+        } else {
+            ""
         };
         assert_eq!(argv[at + 1], want, "{}: {argv:?}", s.name);
     }
