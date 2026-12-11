@@ -1964,6 +1964,7 @@ fn every_group_plans_the_calls_and_steps_its_rows_read() {
                 ("f4-allowed", vec!["f4-dds-allowed"]),
                 ("f9-control", vec!["f9-control"]),
                 ("f9-planted", vec!["f9-planted"]),
+                ("f9-sources", vec!["f9-sources"]),
             ],
         ),
         (
