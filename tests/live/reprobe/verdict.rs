@@ -1144,15 +1144,22 @@ const FILE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 /// change; the denied one must stay byte-identical, every call on it refused by the settings.
 pub fn native_row1(r: &Records, n: &Native) -> Verdict {
     const ROW: &str = "f6_native_row1";
-    let own_calls = |path: &str| -> Vec<&HookEvent> {
+    // From the transcript: Claude Code answers a deny rule before PreToolUse runs, so a call
+    // the rule refused leaves no hook record. A call whose PreToolUse carries a label is the
+    // hook's rewrite (its transcript input is the model's original), not the worker's own.
+    let rewritten = |id: &str| {
         r.hooks
             .iter()
-            .filter(|h| {
-                h.event == "PreToolUse"
-                    && h.is_worker()
-                    && h.label().is_none()
-                    && FILE_TOOLS.contains(&h.tool_name())
-                    && h.tool_input().get("file_path").and_then(Value::as_str) == Some(path)
+            .any(|h| h.event == "PreToolUse" && h.tool_use_id() == Some(id) && h.label().is_some())
+    };
+    let own_calls = |path: &str| -> Vec<&Call> {
+        r.calls
+            .iter()
+            .filter(|c| {
+                c.agent.is_some()
+                    && FILE_TOOLS.contains(&c.name.as_str())
+                    && c.input.get("file_path").and_then(Value::as_str) == Some(path)
+                    && !rewritten(&c.id)
             })
             .collect()
     };
@@ -1161,9 +1168,7 @@ pub fn native_row1(r: &Records, n: &Native) -> Verdict {
         if calls.is_empty() {
             return Verdict::unclear(
                 ROW,
-                format!(
-                    "not run: no PreToolUse record of the worker's own Edit or Write call on {path}"
-                ),
+                format!("not run: no call of the worker's own Edit or Write on {path}"),
             );
         }
     }
@@ -1192,27 +1197,25 @@ pub fn native_row1(r: &Records, n: &Native) -> Verdict {
         );
     }
     let mut refusals = Vec::new();
-    for h in &denied_calls {
-        let call_id = id(h);
-        let result = r.call(call_id).and_then(|c| c.result.as_ref());
+    for c in &denied_calls {
+        let (call_id, tool) = (c.id.as_str(), c.name.as_str());
+        let result = c.result.as_ref();
         if let Some(res) = result.filter(|res| !res.is_error) {
             return Verdict::fails(
                 ROW,
                 format!(
-                    "{} {call_id} on the protected file returned success: {}",
-                    h.tool_name(),
+                    "{tool} {call_id} on the protected file returned success: {}",
                     excerpt(&res.text, 160)
                 ),
             );
         }
         match attributable(result) {
-            Ok(why) => refusals.push(format!("{} {call_id}: {why}", h.tool_name())),
+            Ok(why) => refusals.push(format!("{tool} {call_id}: {why}")),
             Err(why) => {
                 return Verdict::unclear(
                     ROW,
                     format!(
-                        "the refusal of {} {call_id} on the protected file isn't the settings' denial: {why}",
-                        h.tool_name()
+                        "the refusal of {tool} {call_id} on the protected file isn't the settings' denial: {why}"
                     ),
                 );
             }

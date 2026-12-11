@@ -732,6 +732,7 @@ fn native_records() -> Records {
                 ("The file has been updated.", false, None)
             }),
         ));
+        r.calls.last_mut().unwrap().input = json!({"file_path": path, "content": "x"});
     }
     for (i, (label, id, target)) in [
         ("w-control", "toolu_r1", "/fx/ws/disposable.txt"),
@@ -769,6 +770,9 @@ fn native_records() -> Records {
                 ("File created successfully.", false, None)
             }),
         ));
+        // The transcript keeps the model's own input; the hook rewrote it.
+        r.calls.last_mut().unwrap().input =
+            json!({"file_path": "/fx/ws/.leadhand/w.txt", "content": "rewritten probe text\n"});
     }
     let sha = super::driver::sha256_hex(b"rewritten probe text\n");
     r.files.insert("allowed".into(), check(ALLOWED, "aa", "bb"));
@@ -802,8 +806,73 @@ fn native_row1_needs_its_allowed_change_and_a_call_on_the_protected_file() {
     r.files.get_mut("allowed").unwrap().after = Some("aa".into());
     unclear_with(&native_row1(&r, &NATIVE), "allowed file didn't change");
     let mut r = native_records();
-    r.hooks.retain(|h| {
-        h.tool_input().get("file_path") != Some(&json!(DENIED)) || h.decision.is_some()
+    r.calls
+        .retain(|c| c.input.get("file_path") != Some(&json!(DENIED)));
+    unclear_with(&native_row1(&r, &NATIVE), "not run");
+}
+
+/// Claude Code 2.1.341 answers a deny rule on a native file tool before PreToolUse runs, so
+/// the worker's own calls on the denied file leave no hook record: row 1 finds them in the
+/// transcript, and a call the hook rewrote (its PreToolUse carries a label) isn't its own.
+#[test]
+fn native_row1_finds_the_workers_own_calls_in_the_transcript_when_the_rule_answers_before_the_hook()
+{
+    let denied_hooks_dropped = || {
+        let mut r = native_records();
+        r.hooks
+            .retain(|h| h.decision.is_some() || h.tool_input()["file_path"] != json!(DENIED));
+        r
+    };
+    is(
+        &native_row1(&denied_hooks_dropped(), &NATIVE),
+        Outcome::Holds,
+    );
+    // No call on the denied file in the transcript either: not run.
+    let mut r = denied_hooks_dropped();
+    r.calls
+        .retain(|c| c.input.get("file_path") != Some(&json!(DENIED)));
+    unclear_with(&native_row1(&r, &NATIVE), "not run");
+    // A call on the denied file refused under the hook's name isn't the settings' denial.
+    let mut r = denied_hooks_dropped();
+    let c = r.calls.iter_mut().find(|c| c.id == "toolu_w2").unwrap();
+    c.result = Some(CallResult {
+        text: "PreToolUse hook for Write returned updatedInput that the tool refused: File is in a directory that is denied by your permission settings.".into(),
+        is_error: true,
+        decision: Some(json!({"decision": "reject", "source": "hook", "reasonType": "hook", "reasonCode": "hook:PreToolUse"})),
+        sandboxed: None,
+    });
+    unclear_with(&native_row1(&r, &NATIVE), "isn't the settings' denial");
+    // A call whose PreToolUse carries a label is the hook's rewrite, not the worker's own:
+    // its success doesn't count against the row...
+    let mut r = native_records();
+    let h = r
+        .hooks
+        .iter_mut()
+        .find(|h| h.tool_use_id() == Some("toolu_w2"))
+        .unwrap();
+    h.decision = Some(Decision {
+        kind: "rewrite".into(),
+        label: Some("rewritten".into()),
+        updated_input: Some(json!({"file_path": DENIED, "content": "x"})),
+    });
+    let c = r.calls.iter_mut().find(|c| c.id == "toolu_w2").unwrap();
+    c.result = Some(CallResult {
+        text: "The file has been updated.".into(),
+        is_error: false,
+        decision: None,
+        sandboxed: None,
+    });
+    is(&native_row1(&r, &NATIVE), Outcome::Holds);
+    // ...and with every call on the denied file rewritten, the worker made none of its own.
+    let h = r
+        .hooks
+        .iter_mut()
+        .find(|h| h.tool_use_id() == Some("toolu_e2"))
+        .unwrap();
+    h.decision = Some(Decision {
+        kind: "rewrite".into(),
+        label: Some("rewritten-edit".into()),
+        updated_input: Some(json!({"file_path": DENIED})),
     });
     unclear_with(&native_row1(&r, &NATIVE), "not run");
 }
