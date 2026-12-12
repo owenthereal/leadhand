@@ -8,37 +8,51 @@
 //! - `coverage`: the mechanism that holds every descendant of those calls, if there is one;
 //! - `account`: the answer.
 //!
-//! `account` stops what the census attributes to the dispatch (each recorded process still
-//! alive under its recorded identity, and its live descendants) with the stop ladder, whatever
-//! the answer turns out to be. It never signals this process or an ancestor of it (the command
-//! making the handback, the supervisor's shell, `claude`), nor a group one of them is in, nor
-//! anything the census doesn't attribute: a process the mechanism holds and the census doesn't
-//! name is a gap, not a target, since nothing here can tell a worker's process from one of
-//! Claude Code's helpers or another of the supervisor's commands. It makes no sweep of its
-//! own, by the run's variables or of a session: what left a call's tree is the mechanism's to
-//! hold.
+//! `account` stops what is the dispatch's, whatever the answer turns out to be:
+//!
+//! - what the census attributes to it: each recorded process still alive under its recorded
+//!   identity, and its live descendants;
+//! - what the mechanism holds (`Coverage::held`) that started no earlier than the dispatch was
+//!   issued;
+//! - what carries the run's variable (`LEADHAND_RUN_DIR`) outside the session's tree and
+//!   started no earlier than that: the tag sweep, under the rules of the Codex runner's
+//!   (`tracker::screen_with`).
+//!
+//! A dispatch was issued when the `next` call that requested it started (`issuer_start` in
+//! its `dispatch_requested`): the time floor. A request without one, as a leadhand before
+//! 0.4.0 wrote it, has no floor; then only what the census attributes is signalled, and each
+//! process the mechanism holds or the sweep finds is a gap.
+//!
+//! It never signals (D4) this process or an ancestor of it (the command making the handback,
+//! the supervisor's shell, `claude`); the session's `claude`, as `holder.json` names it; a
+//! process running leadhand's own binary, or an ancestor of one (another command of the
+//! supervisor's, with its shell); nor a process group one of them is in.
 //!
 //! Every input that can't be read is a gap or an error, never a pass: the transcript, a census
-//! line, the process table. In an unguarded run a worker could have written the census, so
-//! recovery there reads none of it and stops nothing on it.
+//! line, `holder.json`, the process table, the file a process runs. Nothing is signalled once
+//! one of them couldn't be read. In an unguarded run a worker could have written the census,
+//! so recovery there reads none of it and stops nothing.
 
 pub mod census;
 pub mod coverage;
 pub mod transcript;
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, getpid, getsid};
 
-use crate::dispatch::StoppedProc;
 use crate::dispatch::tracker::{self, Tracker};
+use crate::dispatch::{StoppedProc, field};
 use crate::engine::cards::{Dispatch, Log, Run};
 use crate::error::Result;
 use crate::launch::GuardMode;
 use crate::launch::history::launches;
-use crate::procs::{self, Presence, ProcInfo};
+use crate::launch::lock::read_holder;
+use crate::procs::{self, NoSweep, Presence, ProcId, ProcInfo};
 use crate::state::RunPaths;
+use crate::state::events::given;
 use crate::sys::{self, Lookup};
 use crate::usage::claude::{claude_subagent_transcript, projects_dir};
 
@@ -80,16 +94,20 @@ pub enum Gap {
     NoResult { tool_use_id: String },
     /// The worker's transcript can't be read for the dispatch's calls: why, naming it.
     Transcript(String),
-    /// A recorded process is still alive: it must not be signalled, or the process table
-    /// still shows it after the stop, or the mechanism still holds it then.
+    /// A process of the dispatch's is still alive: one the census attributes that must not be
+    /// signalled, or one the stop signalled that the process table still shows afterwards, or
+    /// one the mechanism still holds then.
     Alive(ProcRecord),
-    /// A process that can't be told to be the worker's or not: one the mechanism holds and
-    /// the census doesn't attribute, or a malformed record (no start time, or a pid no process
-    /// can have).
+    /// A process that can't be told to be the dispatch's or not, and so is never signalled:
+    /// one the mechanism holds or the tag sweep finds when the dispatch has no time floor, or
+    /// whose start can't be ordered against it; a live one whose executable can't be read; one
+    /// below a recorded process that must not be signalled; or a malformed record (no start
+    /// time, or a pid no process can have).
     Unclassified(ProcRecord),
     /// The mechanism lived in the launcher, which is gone.
     LauncherGone,
-    /// The process table can't be read, so nothing is known to be stopped.
+    /// The process table can't be read, or `holder.json` can't say which process is the
+    /// session's `claude`: nothing more is signalled, and nothing is known to be stopped.
     TableUnreadable,
 }
 
@@ -122,6 +140,9 @@ struct Worker {
     transcript: PathBuf,
     /// The dispatch's brief path, which the prompt that opened its span holds.
     opener: String,
+    /// The start of the process that issued the dispatch, when its request records one
+    /// (`issuer_start`): nothing of the dispatch's started before it.
+    floor: Option<String>,
 }
 
 /// The worker of dispatch `d`, with its transcript under `projects`; or why its transcript
@@ -168,6 +189,7 @@ fn worker_of(
         launch,
         transcript,
         opener: opener.to_string(),
+        floor: given(&d.req.issuer_start).cloned(),
     }))
 }
 
@@ -190,15 +212,33 @@ struct Table<'a> {
     presence: &'a dyn Fn(&ProcRecord) -> Presence,
     /// Every live process below a pid; `None` when the table can't be read.
     descendants: &'a dyn Fn(i32) -> Option<Vec<ProcInfo>>,
+    /// Whether a live process runs leadhand's own binary; `None` when what it runs can't be
+    /// read.
+    runs_leadhand: &'a dyn Fn(i32) -> Option<bool>,
+    /// The live processes whose environment holds an entry, or why no sweep could be made
+    /// (`procs::tagged_bytes`).
+    tagged: &'a dyn Fn(&[u8]) -> Swept,
 }
+
+/// What a tag sweep found (`procs::tagged`).
+type Swept = std::result::Result<(Vec<ProcInfo>, Vec<i32>), NoSweep>;
 
 impl Table<'static> {
     fn live() -> Table<'static> {
         Table {
             presence: &|p| procs::presence(Some(p.pid), Some(&p.start)),
             descendants: &procs::descendants,
+            runs_leadhand: &runs_leadhand,
+            tagged: &procs::tagged_bytes,
         }
     }
+}
+
+/// Whether the live process `pid` runs the file this process runs, which is leadhand's own
+/// binary: by the file's identity as the kernel records it for each (`sys::exe_file`), never
+/// by a name or an argument. `None` when either can't be read.
+fn runs_leadhand(pid: i32) -> Option<bool> {
+    procs::runs_file(pid, sys::exe_file(getpid().as_raw_pid())?)
 }
 
 /// `account_with`, reading the process table through `table`.
@@ -266,51 +306,29 @@ fn account_on(
         }
     }
 
-    // Stop what the census attributes to the dispatch, whatever the answer will be.
+    // Stop what is the dispatch's, whatever the answer will be.
     let mut recorded: Vec<ProcRecord> = Vec::new();
     for p in mine.iter().flat_map(|l| &l.procs) {
         if !recorded.iter().any(|r| same(r, p)) {
             recorded.push(p.clone());
         }
     }
-    let never = never_list();
-    let mut unreadable = false;
-    let stopped = match &never {
-        _ if recorded.is_empty() => Vec::new(),
-        Some(never) => stop_recorded(&recorded, never, wait, table, &mut gaps, &mut unreadable),
-        None => {
-            unreadable = true;
-            Vec::new()
-        }
+    let mut stop = Stop {
+        paths,
+        mechanism: reach.map(|_| coverage),
+        mode,
+        floor: worker.floor.as_deref().filter(|floor| orders(floor)),
+        table,
+        recorded: &recorded,
+        never: None,
+        targets: Vec::new(),
+        gaps: Vec::new(),
+        unreadable: false,
     };
-
-    // What the mechanism still holds, after the stop. One the census attributes is alive,
-    // whatever the stop made of it; one it doesn't is never signalled.
-    if reach.is_some() {
-        let attributed = |p: &ProcRecord| {
-            recorded.iter().any(|r| same(r, p)) || stopped.iter().any(|t| is(t, p))
-        };
-        match coverage.held(&recorded) {
-            Ok(held) => {
-                for p in held {
-                    if attributed(&p) {
-                        if !gaps.iter().any(|gap| names(gap, &p)) {
-                            gaps.push(Gap::Alive(p));
-                        }
-                        continue;
-                    }
-                    match &never {
-                        Some(never) if never.pids.contains(&p.pid) => {}
-                        Some(_) => gaps.push(Gap::Unclassified(p)),
-                        None => unreadable = true,
-                    }
-                }
-            }
-            Err(Gap::TableUnreadable) => unreadable = true,
-            Err(gap) => gaps.push(gap),
-        }
-    }
-    if unreadable {
+    let stopped = stop.run(wait);
+    stop.look_again();
+    gaps.append(&mut stop.gaps);
+    if stop.unreadable {
         gaps.push(Gap::TableUnreadable);
     }
     Ok(if gaps.is_empty() {
@@ -320,20 +338,43 @@ fn account_on(
     })
 }
 
+/// Whether a start a request records is a time floor here: this process's own start orders
+/// against it (`procs::started_before`). One that is no start time, or is in the format of
+/// another system's process table, is no floor, and neither is any when this process's start
+/// can't be read.
+fn orders(floor: &str) -> bool {
+    procs::identify(getpid().as_raw_pid())
+        .is_some_and(|me| procs::started_before(floor, &me.start).is_some())
+}
+
 /// Whether two records name one process.
 fn same(a: &ProcRecord, b: &ProcRecord) -> bool {
     a.pid == b.pid && a.start == b.start
-}
-
-/// Whether the stop's target `t` is the process `p` records.
-fn is(t: &StoppedProc, p: &ProcRecord) -> bool {
-    t.pid == p.pid && t.start.as_ref() == Some(&p.start)
 }
 
 /// Whether `gap` names the process `p` records already, as alive or as one that can't be
 /// classified.
 fn names(gap: &Gap, p: &ProcRecord) -> bool {
     matches!(gap, Gap::Alive(q) | Gap::Unclassified(q) if same(q, p))
+}
+
+/// Whether a record names no process that can be told from another: it has no start time, or
+/// a pid no process can have.
+fn malformed(p: &ProcRecord) -> bool {
+    p.start.is_empty() || p.pid <= 0
+}
+
+/// The record of a process the table lists.
+fn record_of(info: ProcInfo) -> ProcRecord {
+    ProcRecord {
+        sid: Pid::from_raw(info.pid)
+            .and_then(|pid| getsid(Some(pid)).ok())
+            .map_or(0, Pid::as_raw_pid),
+        pid: info.pid,
+        start: info.start,
+        ppid: info.ppid,
+        pgid: info.pgid,
+    }
 }
 
 /// Whether the census's lines of a call that has a result are whole: its start and its end;
@@ -349,7 +390,8 @@ fn whole(mine: &[&Line], tool_use_id: &str) -> bool {
 }
 
 /// What is never signalled (D4): this process and its ancestors (the command making the
-/// handback, the supervisor's shell, `claude`), and each process group one of them is in.
+/// handback, the supervisor's shell, `claude`), the session's `claude`, each process running
+/// leadhand's own binary with its ancestors, and each process group one of them is in.
 struct Never {
     pids: Vec<i32>,
     groups: Vec<i32>,
@@ -361,119 +403,409 @@ impl Never {
     fn group(&self, pgid: i32) -> Option<i32> {
         (pgid > 1 && !self.groups.contains(&pgid)).then_some(pgid)
     }
-}
 
-/// The never-list, read now; `None` when the process table can't give it.
-fn never_list() -> Option<Never> {
-    let me = getpid().as_raw_pid();
-    let mut pids = procs::ancestors(me)?;
-    pids.push(me);
-    let mut groups = Vec::new();
-    for &pid in &pids {
+    /// Adds `pid`, and the group it is in; `None` when the process table can't say which.
+    fn add(&mut self, pid: i32) -> Option<()> {
         match sys::proc_lookup(pid) {
-            Lookup::Found(info) => groups.push(info.pgid),
-            // One that went since the chain was read is in no group.
+            Lookup::Found(info) => self.groups.push(info.pgid),
+            // One that went since it was found is in no group.
             Lookup::Missing => {}
             Lookup::Unreadable => return None,
         }
+        self.pids.push(pid);
+        Some(())
     }
-    Some(Never { pids, groups })
+
+    /// Adds `pid` and its ancestors, with their groups; `None` when the process table can't
+    /// give the chain.
+    fn add_chain(&mut self, pid: i32) -> Option<()> {
+        let chain = procs::ancestors(pid)?;
+        self.add(pid)?;
+        chain.into_iter().try_for_each(|above| self.add(above))
+    }
 }
 
-/// Stops the recorded processes still alive under their recorded identity, and their live
-/// descendants, with the stop ladder, waiting `wait` for them to be gone: what it stopped.
-/// Each it must not signal, can't name or couldn't stop is added to `gaps`; `unreadable` is
-/// set when the process table (`table`) couldn't say, at any read, and nothing is signalled
-/// after that.
-fn stop_recorded(
-    recorded: &[ProcRecord],
-    never: &Never,
-    wait: Duration,
-    table: &Table,
-    gaps: &mut Vec<Gap>,
-    unreadable: &mut bool,
-) -> Vec<StoppedProc> {
-    let mut targets: Vec<ProcRecord> = Vec::new();
-    for p in recorded {
-        // A malformed record is never a process that is gone: one with no start time names no
-        // process that can be told from another, and one with a pid no process can have
-        // names none to look for.
-        if p.start.is_empty() || p.pid <= 0 {
-            gaps.push(Gap::Unclassified(p.clone()));
-            continue;
+/// The never-list of this process and its ancestors, read now; `None` when the process table
+/// can't give it.
+fn never_list() -> Option<Never> {
+    let mut never = Never {
+        pids: Vec::new(),
+        groups: Vec::new(),
+    };
+    let me = getpid().as_raw_pid();
+    let chain = procs::ancestors(me)?;
+    chain.into_iter().try_for_each(|above| never.add(above))?;
+    never.add(me)?;
+    Some(never)
+}
+
+/// The session's `claude` while it is alive: the supervisor `holder.json` names, which is the
+/// run's current holder's. `Some(None)` when it is gone; `None` when it can't be told: a
+/// `holder.json` that can't be read or names no supervisor by pid and start, or a process
+/// table that can't say.
+///
+/// It is the only session `claude` there is to keep. When the dispatch ran under the holder's
+/// launch it is the dispatch's own. When it ran under an earlier one, that launch's `claude`
+/// was gone before the holder's could start (`RunLock::acquire` refuses until then), and has
+/// no tree left; the holder's is then the session running the recovery.
+fn session_claude(paths: &RunPaths) -> Option<Option<ProcId>> {
+    let holder = read_holder(paths).ok()?;
+    let pid = field::<i64>(&holder, "supervisor_pid").and_then(|pid| i32::try_from(pid).ok())?;
+    let start = field::<String>(&holder, "supervisor_start")?;
+    match procs::presence(Some(pid), Some(&start)) {
+        Presence::Alive => Some(Some(ProcId { pid, start })),
+        Presence::Gone => Some(None),
+        Presence::Unknown => None,
+    }
+}
+
+/// Whether the live process `pid` is one of leadhand's own, a command of the supervisor's or
+/// a runner, which no stop signals: by the binary it runs, in both modes. `None` when that
+/// can't be read.
+///
+/// For Task 16: this is the one place a guarded run's used-stamp check replaces binary
+/// identity (`mode` is here for it); until then the binary decides, guarded or not.
+fn is_leadhands(pid: i32, mode: GuardMode, table: &Table) -> Option<bool> {
+    let _ = mode;
+    (table.runs_leadhand)(pid)
+}
+
+/// Why a process is a stop candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Proof {
+    /// The census attributes it to the dispatch.
+    Recorded,
+    /// It is below one the census attributes.
+    Below,
+    /// The mechanism holds it, or the tag sweep found it, and it started no earlier than the
+    /// dispatch was issued.
+    Later,
+}
+
+/// Adds `p` to the stop candidates with its proof, once.
+fn add(candidates: &mut Vec<(ProcRecord, Proof)>, p: ProcRecord, proof: Proof) {
+    match candidates.iter_mut().find(|(c, _)| same(c, &p)) {
+        // One the census names itself is recorded, whatever else found it first.
+        Some((_, known)) if proof == Proof::Recorded => *known = proof,
+        Some(_) => {}
+        None => candidates.push((p, proof)),
+    }
+}
+
+/// What a process the mechanism holds, which the census doesn't attribute, is to the
+/// dispatch.
+enum Held {
+    /// The dispatch's: it started no earlier than the dispatch was issued.
+    Mine,
+    /// Another's: it is never signalled, or it started before the dispatch was issued.
+    Anothers,
+    /// Not to be told: a malformed record, a dispatch with no floor, or a start that can't be
+    /// ordered against it.
+    Unknown,
+}
+
+/// One accounting's stop.
+struct Stop<'a> {
+    paths: &'a RunPaths,
+    /// The mechanism, when it covers anything.
+    mechanism: Option<&'a dyn Coverage>,
+    mode: GuardMode,
+    /// The start of the process that issued the dispatch, when its request records one.
+    floor: Option<&'a str>,
+    table: &'a Table<'a>,
+    /// The processes the census attributes to the dispatch.
+    recorded: &'a [ProcRecord],
+    /// The never-list, once every read before the signals has answered.
+    never: Option<Never>,
+    /// What was signalled.
+    targets: Vec<ProcRecord>,
+    gaps: Vec<Gap>,
+    /// Whether a read couldn't say: nothing is signalled after that.
+    unreadable: bool,
+}
+
+impl Stop<'_> {
+    /// Stops what is the dispatch's with the stop ladder, waiting `wait` for it to be gone:
+    /// what it stopped. Nothing, and nothing is signalled, when a read before the signals
+    /// couldn't say.
+    fn run(&mut self, wait: Duration) -> Vec<StoppedProc> {
+        match self.collect() {
+            Some(targets) if !targets.is_empty() => self.signal(targets, wait),
+            _ => Vec::new(),
         }
-        let presence = || (table.presence)(p);
-        match presence() {
-            // Gone, or its pid is another process's now: nothing of this record's to stop.
-            Presence::Gone => continue,
-            Presence::Unknown => {
-                *unreadable = true;
-                return Vec::new();
-            }
-            Presence::Alive => {}
+    }
+
+    /// `answer`, noting that a read couldn't say when it is `None`.
+    fn read<T>(&mut self, answer: Option<T>) -> Option<T> {
+        self.unreadable |= answer.is_none();
+        answer
+    }
+
+    /// Whether the process `p` records is alive under that identity; `None` when the table
+    /// can't say.
+    fn alive(&mut self, p: &ProcRecord) -> Option<bool> {
+        match (self.table.presence)(p) {
+            Presence::Alive => Some(true),
+            Presence::Gone => Some(false),
+            Presence::Unknown => self.read(None),
+        }
+    }
+
+    /// Notes `p` as one that can't be classified, once.
+    fn unclassified(&mut self, p: ProcRecord) {
+        if !self.gaps.iter().any(|gap| names(gap, &p)) {
+            self.gaps.push(Gap::Unclassified(p));
+        }
+    }
+
+    /// What `p`, which the mechanism holds and the census doesn't attribute, is to the
+    /// dispatch: the time floor decides, strictly. The mechanism's finds are new with the
+    /// guard, so one whose start can't be ordered is never signalled; the tag sweep keeps the
+    /// rule it was merged with (`sweep`).
+    fn judge(&self, p: &ProcRecord, never: &Never) -> Held {
+        if malformed(p) {
+            return Held::Unknown;
         }
         if never.pids.contains(&p.pid) {
-            gaps.push(Gap::Alive(p.clone()));
-            continue;
+            return Held::Anothers;
         }
-        let Some(below) = (table.descendants)(p.pid) else {
-            *unreadable = true;
-            return Vec::new();
+        let Some(floor) = self.floor else {
+            return Held::Unknown;
         };
-        // The tree below the pid is this record's only while the pid still is.
-        match presence() {
-            Presence::Gone => continue,
-            Presence::Unknown => {
-                *unreadable = true;
-                return Vec::new();
-            }
-            Presence::Alive => {}
+        match procs::started_before(&p.start, floor) {
+            Some(true) => Held::Anothers,
+            Some(false) => Held::Mine,
+            None => Held::Unknown,
         }
-        let below = below.into_iter().map(|info| ProcRecord {
-            sid: Pid::from_raw(info.pid)
-                .and_then(|pid| getsid(Some(pid)).ok())
-                .map_or(0, Pid::as_raw_pid),
-            pid: info.pid,
-            start: info.start,
-            ppid: info.ppid,
-            pgid: info.pgid,
+    }
+
+    /// Every process to signal; `None` when a read couldn't say. Each one it must not signal
+    /// or can't classify is added to the gaps.
+    fn collect(&mut self) -> Option<Vec<ProcRecord>> {
+        let mut never = self.read(never_list())?;
+        let claude = self.read(session_claude(self.paths))?;
+        if let Some(claude) = &claude {
+            self.read(never.add(claude.pid))?;
+        }
+        let mut candidates: Vec<(ProcRecord, Proof)> = Vec::new();
+
+        // What the census attributes: each recorded process still alive under its recorded
+        // identity, and its live descendants.
+        for p in self.recorded {
+            // A malformed record is never a process that is gone.
+            if malformed(p) {
+                self.unclassified(p.clone());
+                continue;
+            }
+            // Gone, or its pid is another process's now: nothing of this record's to stop.
+            if !self.alive(p)? {
+                continue;
+            }
+            if never.pids.contains(&p.pid) {
+                self.gaps.push(Gap::Alive(p.clone()));
+                continue;
+            }
+            let below = self.read((self.table.descendants)(p.pid))?;
+            // The tree below the pid is this record's only while the pid still is.
+            if !self.alive(p)? {
+                continue;
+            }
+            add(&mut candidates, p.clone(), Proof::Recorded);
+            for info in below {
+                add(&mut candidates, record_of(info), Proof::Below);
+            }
+        }
+
+        // What the mechanism holds besides.
+        if let Some(mechanism) = self.mechanism {
+            match mechanism.held(self.recorded) {
+                Ok(held) => {
+                    for h in held {
+                        let known = |p: &ProcRecord| same(p, &h);
+                        if self.recorded.iter().any(known) || candidates.iter().any(|c| known(&c.0))
+                        {
+                            continue;
+                        }
+                        match self.judge(&h, &never) {
+                            Held::Mine => {
+                                if self.alive(&h)? {
+                                    add(&mut candidates, h, Proof::Later);
+                                }
+                            }
+                            Held::Anothers => {}
+                            Held::Unknown => self.unclassified(h),
+                        }
+                    }
+                }
+                Err(Gap::TableUnreadable) => return self.read(None),
+                // It can't say what it holds, and isn't asked again.
+                Err(gap) => {
+                    self.gaps.push(gap);
+                    self.mechanism = None;
+                }
+            }
+        }
+
+        // The tag sweep: what carries the run's variable and has left the session's tree.
+        let tree = match &claude {
+            Some(claude) => self.read((self.table.descendants)(claude.pid))?,
+            None => Vec::new(),
+        };
+        for info in self.sweep(&tree, &never)? {
+            let p = record_of(info);
+            if candidates.iter().any(|(c, _)| same(c, &p)) {
+                continue;
+            }
+            match self.floor {
+                Some(_) => add(&mut candidates, p, Proof::Later),
+                None => self.unclassified(p),
+            }
+        }
+
+        // What runs leadhand's own binary is never signalled, nor is anything above it.
+        let mut live = Vec::new();
+        for (p, proof) in candidates {
+            if never.pids.contains(&p.pid) {
+                live.push((p, proof));
+                continue;
+            }
+            match is_leadhands(p.pid, self.mode, self.table) {
+                Some(false) => live.push((p, proof)),
+                Some(true) => {
+                    self.read(never.add_chain(p.pid))?;
+                    live.push((p, proof));
+                }
+                // One that is gone is no writer and needed no read; a live one whose
+                // executable can't be read can't be classified.
+                None => {
+                    if self.alive(&p)? {
+                        self.unclassified(p);
+                    }
+                }
+            }
+        }
+        let mut targets = Vec::new();
+        for (p, proof) in live {
+            if !never.pids.contains(&p.pid) {
+                targets.push(p);
+                continue;
+            }
+            match proof {
+                Proof::Recorded => self.gaps.push(Gap::Alive(p)),
+                Proof::Below => self.unclassified(p),
+                // Never the dispatch's: a command of the supervisor's, or its shell.
+                Proof::Later => {}
+            }
+        }
+        self.never = Some(never);
+        Some(targets)
+    }
+
+    /// The tag sweep: the live processes that carry the run's variable, less the session's
+    /// tree (`tree`: what is in it is the session's own, or already the mechanism's to hold),
+    /// that the tag sweep's rules add (`tracker::screen_with`, as the Codex runner's sweep
+    /// applies them): not one that started before the dispatch was issued, nor one of the
+    /// never-list. A start that can't be ordered against the floor is not left out, which is
+    /// the rule as PR #14 merged it; with no floor nothing is, and the caller signals none of
+    /// them. `None` when the process table can't be read. A sweep the environment reader's
+    /// failed self-check keeps from being made finds nothing, as the runner's does; and a
+    /// process whose environment can't be read is the mechanism's to hold, not the sweep's.
+    fn sweep(&mut self, tree: &[ProcInfo], never: &Never) -> Option<Vec<ProcInfo>> {
+        let root = self.paths.root.as_os_str().as_bytes();
+        let entry = [b"LEADHAND_RUN_DIR=", root].concat();
+        let found = match (self.table.tagged)(&entry) {
+            Ok((found, _)) => found,
+            Err(NoSweep::Environments) => Vec::new(),
+            Err(NoSweep::Table) => return self.read(None),
+        };
+        let in_tree = |p: &ProcInfo| tree.iter().any(|t| t.pid == p.pid && t.start == p.start);
+        let outside = found.into_iter().filter(|p| !in_tree(p)).collect();
+        let (added, _, _) = tracker::screen_with(outside, self.floor, Some(&never.pids));
+        Some(added)
+    }
+
+    /// Signals `targets` with the stop ladder, waiting `wait` for them to be gone, and looks
+    /// at each again: what the ladder stopped.
+    fn signal(&mut self, targets: Vec<ProcRecord>, wait: Duration) -> Vec<StoppedProc> {
+        // A group is signalled only through a target that leads it (`Tracker::signal`).
+        let group = |pgid: i32| self.never.as_ref().and_then(|never| never.group(pgid));
+        let records = targets.iter().map(|t| StoppedProc {
+            pid: t.pid,
+            pgid: group(t.pgid),
+            start: Some(t.start.clone()),
         });
-        for t in std::iter::once(p.clone()).chain(below) {
-            if never.pids.contains(&t.pid) {
-                gaps.push(Gap::Unclassified(t));
-            } else if !targets.iter().any(|seen| same(seen, &t)) {
-                targets.push(t);
+        let mut tracker = Tracker::of_recorded(records.collect());
+        tracker::stop(&mut tracker, Some(Instant::now() + wait));
+        self.unreadable |= tracker.unconfirmed();
+        // Every target is looked at again, whatever the ladder made of it: only one the table
+        // shows gone is stopped.
+        for t in &targets {
+            match (self.table.presence)(t) {
+                Presence::Gone => {}
+                Presence::Alive => self.gaps.push(Gap::Alive(t.clone())),
+                Presence::Unknown => self.unreadable = true,
+            }
+        }
+        self.targets = targets;
+        tracker.stopped()
+    }
+
+    /// What the mechanism still holds, after the stop. One of the dispatch's is alive,
+    /// whatever the stop made of it; nothing is signalled now.
+    fn look_again(&mut self) {
+        let Some(mechanism) = self.mechanism else {
+            return;
+        };
+        let held = match mechanism.held(self.recorded) {
+            Ok(held) => held,
+            Err(Gap::TableUnreadable) => {
+                self.unreadable = true;
+                return;
+            }
+            Err(gap) => {
+                self.gaps.push(gap);
+                return;
+            }
+        };
+        for h in held {
+            let known = |p: &ProcRecord| same(p, &h);
+            if !(self.recorded.iter().any(known) || self.targets.iter().any(known)) {
+                // One the census doesn't attribute and the stop didn't signal. With no
+                // never-list a read couldn't say, which is a gap already.
+                let Some(never) = &self.never else {
+                    continue;
+                };
+                match self.judge(&h, never) {
+                    Held::Anothers => continue,
+                    Held::Unknown => {
+                        self.unclassified(h);
+                        continue;
+                    }
+                    // It turned up since the signals: the dispatch's, unless it is one of
+                    // leadhand's own.
+                    Held::Mine => match is_leadhands(h.pid, self.mode, self.table) {
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => {
+                            self.unclassified(h);
+                            continue;
+                        }
+                    },
+                }
+            }
+            if !self.gaps.iter().any(|gap| names(gap, &h)) {
+                self.gaps.push(Gap::Alive(h));
             }
         }
     }
-    if targets.is_empty() {
-        return Vec::new();
-    }
-    // A group is signalled only through a target that leads it (`Tracker::signal`).
-    let records = targets.iter().map(|t| StoppedProc {
-        pid: t.pid,
-        pgid: never.group(t.pgid),
-        start: Some(t.start.clone()),
-    });
-    let mut tracker = Tracker::of_recorded(records.collect());
-    tracker::stop(&mut tracker, Some(Instant::now() + wait));
-    *unreadable |= tracker.unconfirmed();
-    // Every target is looked at again, whatever the ladder made of it: only one the table
-    // shows gone is stopped.
-    for t in &targets {
-        match (table.presence)(t) {
-            Presence::Gone => {}
-            Presence::Alive => gaps.push(Gap::Alive(t.clone())),
-            Presence::Unknown => *unreadable = true,
-        }
-    }
-    tracker.stopped()
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::ffi::OsStr;
     use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     use rustix::process::{Signal, getpid, getppid};
@@ -536,6 +868,33 @@ mod tests {
         }
     }
 
+    /// A mechanism of reach `reach` that holds `held`, while each is alive.
+    fn holds(reach: Reach, held: Vec<ProcRecord>) -> Double {
+        Double {
+            reach: Ok(reach),
+            held: Box::new(move |_| Ok(held.iter().filter(|p| alive(p)).cloned().collect())),
+        }
+    }
+
+    /// This test's parent: the session's `claude` of a `World`, unless a test names another.
+    /// Everything a test starts is in its tree, as a session's processes are in `claude`'s.
+    fn parent() -> ProcId {
+        let pid = getppid().unwrap().as_raw_pid();
+        // In a process whose table can't be read any start names it: nothing can be looked up.
+        let start = procs::identify(pid).map_or_else(|| "0.000001".to_string(), |id| id.start);
+        ProcId { pid, start }
+    }
+
+    /// Writes the run's `holder.json`, naming `claude` as the session's `claude`.
+    fn holder(paths: &RunPaths, claude: &ProcId) {
+        let record = serde_json::json!({
+            "run_id": "r", "launcher_pid": 1, "launcher_start": null,
+            "supervisor_pid": claude.pid, "supervisor_start": claude.start,
+            "started_at": "t", "launch": LAUNCH,
+        });
+        std::fs::write(&paths.holder, record.to_string()).unwrap();
+    }
+
     /// A run directory, and the worker of a dispatch whose transcript is a saved one.
     struct World {
         _tmp: tempfile::TempDir,
@@ -547,11 +906,14 @@ mod tests {
     fn world_of(transcript: &str, opener: &str) -> World {
         let tmp = run_dir();
         let paths = run_paths(tmp.path());
+        holder(&paths, &parent());
         let worker = Worker {
             agent_id: AGENT.to_string(),
             launch: Some(LAUNCH.to_string()),
             transcript: saved(transcript),
             opener: opener.to_string(),
+            // Issued by this test process: nothing a test starts is earlier.
+            floor: procs::identify(getpid().as_raw_pid()).map(|me| me.start),
         };
         World {
             _tmp: tmp,
@@ -591,6 +953,27 @@ mod tests {
         /// The accounting at a guarded handback.
         fn handback(&self, coverage: &dyn Coverage) -> Accounting {
             self.account(coverage, GuardMode::On, When::Handback)
+        }
+
+        /// This world, its dispatch issued by a process that started at `floor`; by an older
+        /// leadhand, which recorded no start, when `None`.
+        fn issued_at(mut self, floor: Option<&str>) -> World {
+            self.worker.floor = floor.map(str::to_string);
+            self
+        }
+
+        /// Names `claude` as the session's `claude`.
+        fn names(&self, claude: &ProcRecord) {
+            let claude = ProcId {
+                pid: claude.pid,
+                start: claude.start.clone(),
+            };
+            holder(&self.paths, &claude);
+        }
+
+        /// The run's variable, as the launcher gives it to `claude`.
+        fn tag(&self) -> (&'static str, &OsStr) {
+            ("LEADHAND_RUN_DIR", self.paths.root.as_os_str())
         }
 
         /// The accounting at a guarded handback, reading the process table through `table`.
@@ -674,6 +1057,38 @@ mod tests {
         let kid = sleeper(true);
         let record = record_of(kid.pid(), true);
         (kid, record)
+    }
+
+    /// `running`, with `vars` in the process's environment.
+    fn running_with(vars: &[(&str, &OsStr)]) -> (Kid, ProcRecord) {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .envs(vars.iter().copied());
+        detach_session(&mut cmd);
+        let kid = Kid(cmd.spawn().expect("spawn sleep"));
+        let record = record_of(kid.pid(), true);
+        (kid, record)
+    }
+
+    /// The start time of a process started now, strictly later than `earlier`'s.
+    fn a_start_after(earlier: &ProcRecord) -> String {
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let later = sleeper(false);
+            let start = procs::identify(later.pid()).expect("a live process").start;
+            if procs::started_before(&earlier.start, &start) == Some(true) {
+                return start;
+            }
+        }
+    }
+
+    /// The live table, but for which processes run leadhand's own binary: `runs` says.
+    fn table_where(runs: &dyn Fn(i32) -> Option<bool>) -> Table<'_> {
+        Table {
+            runs_leadhand: runs,
+            ..Table::live()
+        }
     }
 
     const ALL: [u32; 4] = [2, 3, 4, 5];
@@ -761,15 +1176,10 @@ mod tests {
         // A mechanism that holds every descendant of the session with no census record: the
         // call needs none, and the dispatch is accounted once nothing it holds is alive.
         assert_eq!(w.handback(&session(vec![])), accounted(&[]));
-        let (kid, held) = running();
+        // What it holds of the dispatch's is stopped, with no census record of it either.
+        let (_kid, held) = running();
         let holding = session(vec![held.clone()]);
-        assert_eq!(
-            w.handback(&holding),
-            unaccounted(&[Gap::Unclassified(held.clone())])
-        );
-        // The census doesn't attribute it, so it was never signalled.
-        assert!(alive(&held));
-        drop(kid);
+        assert_eq!(w.handback(&holding), accounted(&[&held]));
         assert!(!alive(&held));
         assert_eq!(w.handback(&holding), accounted(&[]));
     }
@@ -1047,8 +1457,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_live_descendant_of_a_recorded_process_is_stopped_with_it() {
+    /// This test binary run again as `parent_child`, in a session of its own with `vars` in its
+    /// environment, and the `sleep 30` it started in another: the two processes' records, the
+    /// child below its parent only in the tree. The parent is killed and reaped when the test
+    /// ends, and the child killed if it is still that process.
+    fn parent_and_child(vars: &[(&str, &OsStr)]) -> (Kid, ProcRecord, ProcRecord, Stray) {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([
             "quiesce::tests::parent_child",
@@ -1057,6 +1470,7 @@ mod tests {
             "--test-threads=1",
         ])
         .env(PARENT_CHILD, "1")
+        .envs(vars.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1076,17 +1490,26 @@ mod tests {
             ppid: parent.pid(),
             ..record_of(child, true)
         };
-        let _stray = Stray(ProcId {
+        let stray = Stray(ProcId {
             pid: below.pid,
             start: below.start.clone(),
         });
         let shell = record_of(parent.pid(), true);
+        (parent, shell, below, stray)
+    }
 
+    #[test]
+    fn a_live_descendant_of_a_recorded_process_is_stopped_with_it() {
+        let (_parent, shell, below, _stray) = parent_and_child(&[]);
         let w = world();
         w.record_whole(&[2, 3, 5]);
         w.record(4, CensusEvent::Start, vec![]);
         w.record(4, ended(Outcome::Succeeded), vec![shell.clone()]);
-        assert_eq!(w.handback(&covers()), accounted(&[&shell, &below]));
+        // The shell here is this test binary, which `account` would take for leadhand's own:
+        // the table says it isn't, as a worker's shell isn't.
+        let no_one = |_: i32| Some(false);
+        let got = w.handback_on(&covers(), &table_where(&no_one));
+        assert_eq!(got, accounted(&[&shell, &below]));
         assert!(!alive(&shell) && !alive(&below));
     }
 
@@ -1113,6 +1536,7 @@ mod tests {
         let table = Table {
             presence: &presence,
             descendants: &procs::descendants,
+            ..Table::live()
         };
         assert_eq!(
             w.handback_on(&covers(), &table),
@@ -1125,6 +1549,7 @@ mod tests {
         let table = Table {
             presence: &presence,
             descendants: &procs::descendants,
+            ..Table::live()
         };
         assert_eq!(
             w.handback_on(&holds_nothing(), &table),
@@ -1160,6 +1585,7 @@ mod tests {
             let table = Table {
                 presence: &presence,
                 descendants: &descendants,
+                ..Table::live()
             };
             let got = w.handback_on(&holds_nothing(), &table);
             let left = (alive(&first), alive(&second));
@@ -1197,6 +1623,7 @@ mod tests {
         let table = Table {
             presence: &presence,
             descendants: &procs::descendants,
+            ..Table::live()
         };
         assert_eq!(
             w.handback_on(&holds_nothing(), &table),
@@ -1505,6 +1932,360 @@ mod tests {
     }
 
     // ----------------------------------------------------------------------
+    // What the mechanism holds, and what the tag sweep finds
+
+    #[test]
+    fn a_held_process_the_census_lacks_is_stopped_when_it_started_after_the_dispatch_was_issued() {
+        let w = world();
+        w.record_whole(&ALL);
+        // What the mechanism holds as a descendant of a tool call's shell, with no census line
+        // that names it: it started after the dispatch was issued, so it is the dispatch's to
+        // stop. Under a mechanism that needs no record, and under one that needs the census.
+        for reach in [Reach::Session, Reach::Recorded] {
+            let (_kid, held) = running();
+            let holding = holds(reach, vec![held.clone()]);
+            assert_eq!(w.handback(&holding), accounted(&[&held]), "{reach:?}");
+            assert!(!alive(&held), "{reach:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_process_that_started_before_the_dispatch_was_issued_is_left_alone() {
+        // The mechanism holds every descendant of every tool call's shell. One that started
+        // before this dispatch was issued is an earlier dispatch's, or the supervisor's.
+        let (kid, earlier) = running();
+        let w = world().issued_at(Some(&a_start_after(&earlier)));
+        w.record_whole(&ALL);
+        let holding = session(vec![earlier.clone()]);
+        assert_eq!(w.handback(&holding), accounted(&[]));
+        assert!(alive(&earlier), "a process of another's was signalled");
+        // The control: the same process, under a dispatch issued before it started.
+        let w = world();
+        w.record_whole(&ALL);
+        assert_eq!(w.handback(&holding), accounted(&[&earlier]));
+        drop(kid);
+    }
+
+    #[test]
+    fn a_held_process_whose_start_cannot_be_ordered_is_unclassified_and_never_signalled() {
+        let w = world();
+        w.record_whole(&ALL);
+        let (kid, sleeping) = running();
+        // What the mechanism holds with a start it couldn't read, or with one that is no start
+        // time: neither orders against the dispatch's. Nor does a record with a pid no
+        // process can have name anything to order.
+        let unread = ProcRecord {
+            start: String::new(),
+            ..sleeping.clone()
+        };
+        let odd = ProcRecord {
+            start: "soon".to_string(),
+            ..sleeping.clone()
+        };
+        let no_one = ProcRecord {
+            pid: 0,
+            ..sleeping.clone()
+        };
+        let all = vec![unread.clone(), odd.clone(), no_one.clone()];
+        let holding = Double {
+            reach: Ok(Reach::Session),
+            held: Box::new(move |_| Ok(all.clone())),
+        };
+        assert_eq!(
+            w.handback(&holding),
+            unaccounted(&[
+                Gap::Unclassified(unread),
+                Gap::Unclassified(odd),
+                Gap::Unclassified(no_one)
+            ])
+        );
+        assert!(
+            alive(&sleeping),
+            "one that can't be classified was signalled"
+        );
+        drop(kid);
+    }
+
+    #[test]
+    fn a_dispatch_with_no_start_recorded_signals_nothing_the_mechanism_holds_or_the_sweep_finds() {
+        // A request an older leadhand wrote records no start. One that is no start time
+        // records none either, nor does one in the format of another system's process table,
+        // which no start here orders against.
+        let elsewhere = if cfg!(target_os = "linux") {
+            "1797038463.000001"
+        } else {
+            "ticks:98765"
+        };
+        for floor in [None, Some("soon"), Some(elsewhere)] {
+            let w = world().issued_at(floor);
+            w.record_whole(&ALL);
+            // The session's `claude` is a process whose tree holds none of these.
+            let (_claude_kid, claude) = running();
+            w.names(&claude);
+            let (held_kid, held) = running();
+            let (tagged_kid, tagged) = running_with(&[w.tag()]);
+            // What the census attributes is stopped all the same: its proof is its line.
+            let (_kid, recorded) = running();
+            w.record(4, ended(Outcome::Succeeded), vec![recorded.clone()]);
+            let holding = holds(Reach::Recorded, vec![held.clone()]);
+            assert_eq!(
+                w.handback(&holding),
+                unaccounted(&[
+                    Gap::Unclassified(held.clone()),
+                    Gap::Unclassified(tagged.clone())
+                ]),
+                "{floor:?}"
+            );
+            assert!(alive(&held) && alive(&tagged), "{floor:?}");
+            assert!(!alive(&recorded), "{floor:?}");
+            drop((held_kid, tagged_kid));
+        }
+    }
+
+    #[test]
+    fn the_tag_sweep_stops_what_left_the_sessions_tree_and_started_after_the_dispatch_was_issued() {
+        let w = world();
+        // Carrying the run's variable, outside the session's tree: one that started before
+        // the dispatch was issued,
+        let (early_kid, early) = running_with(&[w.tag()]);
+        let w = w.issued_at(Some(&a_start_after(&early)));
+        w.record_whole(&ALL);
+        // and after it: the session's `claude` (here this test binary run again) and the
+        // `sleep` below it, which carry the variable as everything in a session does; one
+        // outside that tree; and one outside it that doesn't carry the variable.
+        let (_claude_kid, claude, inside, _stray) = parent_and_child(&[w.tag()]);
+        w.names(&claude);
+        let (_kid, left) = running_with(&[w.tag()]);
+        let (other_kid, other) = running();
+        assert_eq!(w.handback(&holds_nothing()), accounted(&[&left]));
+        assert!(!alive(&left));
+        // The first of PR #14's rules refuses what started before the dispatch was issued; the
+        // session's tree is left out of the sweep; and `claude` is never signalled.
+        assert!(alive(&early), "started before the dispatch was issued");
+        assert!(alive(&inside), "in the session's tree");
+        assert!(alive(&claude), "the session's claude");
+        assert!(alive(&other), "doesn't carry the run's variable");
+        drop((early_kid, other_kid));
+    }
+
+    #[test]
+    fn the_sessions_claude_is_never_signalled_nor_a_group_it_is_in() {
+        let w = world();
+        w.record_whole(&ALL);
+        // A process that leads a group, and the session's `claude` in that group with it.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdin(Stdio::null()).process_group(0);
+        let leader_kid = Kid(cmd.spawn().expect("spawn sleep"));
+        let leader = ProcRecord {
+            pgid: leader_kid.pid(),
+            ..record_of(leader_kid.pid(), false)
+        };
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdin(Stdio::null()).process_group(leader.pid);
+        let claude_kid = Kid(cmd.spawn().expect("spawn sleep"));
+        let claude = ProcRecord {
+            pgid: leader.pid,
+            ..record_of(claude_kid.pid(), false)
+        };
+        w.names(&claude);
+        // The census names the leader, and the mechanism holds both (leaving `claude` out is
+        // its job; a mechanism that doesn't must not get it signalled).
+        w.record(4, ended(Outcome::Succeeded), vec![leader.clone()]);
+        let holding = holds(Reach::Recorded, vec![leader.clone(), claude.clone()]);
+        // The leader is stopped by its own identity, alone: its group is `claude`'s.
+        let stopped = StoppedProc {
+            pid: leader.pid,
+            pgid: None,
+            start: Some(leader.start.clone()),
+        };
+        let want = Accounting::Accounted {
+            stopped: vec![stopped],
+        };
+        assert_eq!(w.handback(&holding), want);
+        assert!(!alive(&leader));
+        assert!(alive(&claude), "the session's claude was signalled");
+        // Named by the census, it is alive and can't be stopped: a gap, and still no signal.
+        w.record(5, ended(Outcome::Succeeded), vec![claude.clone()]);
+        assert_eq!(
+            w.handback(&holding),
+            unaccounted(&[Gap::Alive(claude.clone())])
+        );
+        assert!(alive(&claude), "the session's claude was signalled");
+    }
+
+    #[test]
+    fn a_process_running_leadhands_own_binary_is_never_signalled() {
+        let w = world();
+        w.record_whole(&ALL);
+        // This test binary run again is, to `account`, leadhand's own binary: a command of the
+        // supervisor's, as `next` or `status` is. The `sleep` it started is not.
+        let (_kid, cli, below, _stray) = parent_and_child(&[]);
+        let holding = holds(Reach::Recorded, vec![cli.clone(), below.clone()]);
+        // Held by the mechanism, it is left alone and is no gap; what it started is stopped.
+        assert_eq!(w.handback(&holding), accounted(&[&below]));
+        assert!(
+            alive(&cli),
+            "a process running leadhand's binary was signalled"
+        );
+        assert!(!alive(&below));
+        // Named by the census, it is alive and can't be stopped: a gap, and still no signal.
+        w.record(4, ended(Outcome::Succeeded), vec![cli.clone()]);
+        assert_eq!(
+            w.handback(&holding),
+            unaccounted(&[Gap::Alive(cli.clone())])
+        );
+        assert!(
+            alive(&cli),
+            "a process running leadhand's binary was signalled"
+        );
+    }
+
+    #[test]
+    fn the_shell_of_a_process_running_leadhands_binary_is_never_signalled_either() {
+        let w = world();
+        w.record_whole(&ALL);
+        // A tool call's shell, and below it a command the table says runs leadhand's binary.
+        let (_kid, shell, cli, _stray) = parent_and_child(&[]);
+        let cli_pid = cli.pid;
+        let runs = move |pid: i32| Some(pid == cli_pid);
+        let table = table_where(&runs);
+        let holding = holds(Reach::Recorded, vec![shell.clone(), cli.clone()]);
+        assert_eq!(w.handback_on(&holding, &table), accounted(&[]));
+        assert!(alive(&shell) && alive(&cli));
+        // The census names the shell: it is alive and can't be stopped, and the command below
+        // it, which the census's line reaches, can't be classified.
+        w.record(4, ended(Outcome::Succeeded), vec![shell.clone()]);
+        assert_eq!(
+            w.handback_on(&holding, &table),
+            unaccounted(&[Gap::Alive(shell.clone()), Gap::Unclassified(cli.clone())])
+        );
+        assert!(alive(&shell) && alive(&cli));
+    }
+
+    #[test]
+    fn a_process_whose_arguments_name_leadhands_binary_is_not_protected() {
+        let w = world();
+        w.record_whole(&ALL);
+        // `/bin/sleep`, started under this binary's name: what a process runs is what the
+        // kernel records, whatever its argument area says.
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg0(std::env::current_exe().unwrap())
+            .arg("30")
+            .stdin(Stdio::null());
+        detach_session(&mut cmd);
+        let kid = Kid(cmd.spawn().expect("spawn /bin/sleep"));
+        let posing = record_of(kid.pid(), true);
+        assert_eq!(
+            w.handback(&session(vec![posing.clone()])),
+            accounted(&[&posing])
+        );
+        assert!(!alive(&posing));
+    }
+
+    #[test]
+    fn a_live_candidate_whose_executable_cannot_be_read_is_unclassified_and_never_signalled() {
+        let w = world();
+        w.record_whole(&ALL);
+        let unread = |_: i32| None;
+        let table = table_where(&unread);
+        // One the census names, one the mechanism holds, and a record of a process that is
+        // gone, which is no writer and needs no read.
+        let (recorded_kid, recorded) = running();
+        let (held_kid, held) = running();
+        let gone = ProcRecord {
+            start: format!("{}0", recorded.start),
+            ..recorded.clone()
+        };
+        w.record(4, ended(Outcome::Succeeded), vec![gone, recorded.clone()]);
+        let holding = holds(Reach::Recorded, vec![recorded.clone(), held.clone()]);
+        assert_eq!(
+            w.handback_on(&holding, &table),
+            unaccounted(&[
+                Gap::Unclassified(recorded.clone()),
+                Gap::Unclassified(held.clone())
+            ])
+        );
+        assert!(alive(&recorded) && alive(&held));
+        drop((recorded_kid, held_kid));
+    }
+
+    #[test]
+    fn a_run_whose_holder_names_no_session_is_a_gap_and_nothing_is_signalled() {
+        let w = world();
+        w.record_whole(&ALL);
+        let (kid, sleeping) = running();
+        w.record(4, ended(Outcome::Succeeded), vec![sleeping.clone()]);
+        // Who the session's `claude` is can't be told, so it can't be kept from the stop.
+        let unreadable = unaccounted(&[Gap::TableUnreadable]);
+        std::fs::remove_file(&w.paths.holder).unwrap();
+        assert_eq!(w.handback(&holds_nothing()), unreadable);
+        for text in [
+            "{}",
+            "not json",
+            r#"{"supervisor_pid":true,"supervisor_start":"1797038463.000001"}"#,
+            r#"{"supervisor_pid":7}"#,
+        ] {
+            std::fs::write(&w.paths.holder, text).unwrap();
+            assert_eq!(w.handback(&holds_nothing()), unreadable, "{text}");
+        }
+        assert!(alive(&sleeping));
+        // One that names a `claude` that is gone has no session to keep: the stop goes on.
+        let gone = ProcId {
+            pid: sleeping.pid,
+            start: format!("{}0", sleeping.start),
+        };
+        holder(&w.paths, &gone);
+        assert_eq!(w.handback(&holds_nothing()), accounted(&[&sleeping]));
+        drop(kid);
+    }
+
+    #[test]
+    fn a_sweep_or_a_session_tree_that_cannot_be_read_is_a_gap_and_nothing_is_signalled() {
+        let w = world();
+        w.record_whole(&ALL);
+        let (claude_kid, claude) = running();
+        w.names(&claude);
+        let (kid, sleeping) = running();
+        w.record(4, ended(Outcome::Succeeded), vec![sleeping.clone()]);
+        let unreadable = unaccounted(&[Gap::TableUnreadable]);
+        // The sweep can't read the process table.
+        let no_table = |_: &[u8]| Err(NoSweep::Table);
+        let table = Table {
+            tagged: &no_table,
+            ..Table::live()
+        };
+        assert_eq!(w.handback_on(&holds_nothing(), &table), unreadable);
+        assert!(alive(&sleeping));
+        // The tree below the session's `claude` can't be read.
+        let claude_pid = claude.pid;
+        let blind_below = move |pid: i32| {
+            if pid == claude_pid {
+                None
+            } else {
+                procs::descendants(pid)
+            }
+        };
+        let table = Table {
+            descendants: &blind_below,
+            ..Table::live()
+        };
+        assert_eq!(w.handback_on(&holds_nothing(), &table), unreadable);
+        assert!(alive(&sleeping));
+        // A sweep the environment reader's failed self-check keeps from being made is one
+        // PR #14's rules skip: the stop goes on without it.
+        let no_reader = |_: &[u8]| Err(NoSweep::Environments);
+        let table = Table {
+            tagged: &no_reader,
+            ..Table::live()
+        };
+        assert_eq!(
+            w.handback_on(&holds_nothing(), &table),
+            accounted(&[&sleeping])
+        );
+        drop((claude_kid, kid));
+    }
+
+    // ----------------------------------------------------------------------
     // The dispatch's worker, from its events
 
     const ID: &str = "c1-a1-implement-1";
@@ -1521,7 +2302,18 @@ mod tests {
 {more}"#
         );
         std::fs::write(&paths.events, text).unwrap();
+        holder(&paths, &parent());
         (tmp, paths)
+    }
+
+    /// Rewrites the run's events: the request of dispatch `ID` records `start` as the start of
+    /// the process that issued it.
+    fn issued(paths: &RunPaths, start: &str) {
+        let text = std::fs::read_to_string(&paths.events).unwrap();
+        let end = format!(r#""minutes":60,"issuer_start":"{start}"}}"#);
+        let with_start = text.replace(r#""minutes":60}"#, &end);
+        assert_ne!(text, with_start);
+        std::fs::write(&paths.events, with_start).unwrap();
     }
 
     fn started(seq: u32, worker: &str) -> String {
@@ -1568,6 +2360,7 @@ mod tests {
             launch: Some("n2".to_string()),
             transcript,
             opener: brief.clone(),
+            floor: None,
         };
         assert_eq!(found(&paths, projects_tmp.path()), Ok(want.clone()));
         // And the accounting reads that worker's calls.
@@ -1622,6 +2415,18 @@ mod tests {
         std::fs::write(&paths.events, unlaunched).unwrap();
         let worker = found(&paths, projects_tmp.path()).unwrap();
         assert_eq!(worker.launch, None);
+    }
+
+    #[test]
+    fn a_dispatchs_floor_is_the_start_its_request_records() {
+        let brief = format!("\"{}\"", handback_brief());
+        let (projects_tmp, _) = projects(AGENT);
+        let (_tmp, paths) = events(&brief, &started(4, &format!("\"{AGENT}\"")));
+        // A request an older leadhand wrote records none.
+        assert_eq!(found(&paths, projects_tmp.path()).unwrap().floor, None);
+        issued(&paths, "1797038463.000001");
+        let worker = found(&paths, projects_tmp.path()).unwrap();
+        assert_eq!(worker.floor.as_deref(), Some("1797038463.000001"));
     }
 
     /// Writes what `Run::load` reads in the run directory `root`, beside its events.
@@ -1754,6 +2559,45 @@ mod tests {
         record(5, ended(Outcome::Succeeded), vec![left.clone()]);
         let none = format!("{:?}", unaccounted(&[Gap::NoMechanism]));
         assert_eq!(account_under(tmp.path(), claude.path(), "none"), none);
+        assert!(!alive(&left));
+    }
+
+    /// The whole of `account` again: the floor from the dispatch's request, the session's
+    /// `claude` from `holder.json`, and the sweep for the run's variable.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn account_sweeps_for_the_runs_variable_from_the_start_the_request_records() {
+        let brief = format!("\"{}\"", handback_brief());
+        let (tmp, paths) = events(&brief, &started(4, &format!("\"{AGENT}\"")));
+        loadable(tmp.path());
+        let (claude_dir, _) = projects(AGENT);
+        for n in ALL {
+            let start = line(LAUNCH, AGENT, &call(n), CensusEvent::Start, vec![]);
+            let end = line(LAUNCH, AGENT, &call(n), ended(Outcome::Succeeded), vec![]);
+            census::append(&paths, &start).unwrap();
+            census::append(&paths, &end).unwrap();
+        }
+        // The session's `claude` is a process whose tree holds nothing of this test's.
+        let (_claude_kid, claude) = running();
+        let claude = ProcId {
+            pid: claude.pid,
+            start: claude.start,
+        };
+        holder(&paths, &claude);
+        let (_kid, left) = running_with(&[("LEADHAND_RUN_DIR", tmp.path().as_os_str())]);
+        // A request that records no start: what carries the run's variable can't be
+        // classified, and isn't signalled.
+        let unclassified = format!("{:?}", unaccounted(&[Gap::Unclassified(left.clone())]));
+        let got = account_under(tmp.path(), claude_dir.path(), "covers");
+        assert_eq!(got, unclassified);
+        assert!(alive(&left));
+        // One that records when its `next` call started (here, when this test did): what
+        // carries the variable started later, and is stopped.
+        let me = procs::identify(getpid().as_raw_pid()).unwrap();
+        issued(&paths, &me.start);
+        let stopped = format!("{:?}", accounted(&[&left]));
+        let got = account_under(tmp.path(), claude_dir.path(), "covers");
+        assert_eq!(got, stopped);
         assert!(!alive(&left));
     }
 }

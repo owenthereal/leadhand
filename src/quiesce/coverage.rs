@@ -25,7 +25,9 @@ pub enum Mechanism {
     /// No mechanism: nothing can be accounted for.
     None,
     /// A testing build's stand-in (`LEADHAND_TEST_COVERAGE=covers`): it holds every process
-    /// the census records for the dispatch, and vouches that there is no other.
+    /// the census records for the dispatch, and vouches that there is no other. It follows
+    /// `Coverage::held`'s contract: it never returns `claude` or one of its helpers unless
+    /// the census names it.
     #[cfg(feature = "testing")]
     Test,
 }
@@ -56,8 +58,30 @@ pub(crate) trait Coverage {
     /// What it covers at `when`; or the gap that says it covers nothing.
     fn reach(&self, when: When) -> Result<Reach, Gap>;
 
-    /// The live processes it holds now, given the processes the census records for the
-    /// dispatch; or the gap that says it can't tell.
+    /// The live processes it holds now as descendants of tool-call shells, wherever they
+    /// moved, given the processes the census records for the dispatch; or the gap that says
+    /// it can't tell. `account` asks before its stop and again after it.
+    ///
+    /// The contract:
+    ///
+    /// - The mechanism leaves out `claude` itself and Claude Code's own helpers, the children
+    ///   of `claude` that are no tool call's shell (`caffeinate`, say): only the mechanism
+    ///   knows what it sees. It need not tell one dispatch's processes from another's, nor
+    ///   the supervisor's own calls from a worker's.
+    /// - `account` does the rest. Of what `held` returns it stops what the census attributes
+    ///   to the dispatch, and what started no earlier than the dispatch was issued (the time
+    ///   floor), each by its recorded identity. One that started before the floor is
+    ///   another's and is left alone. One on the never-list is never signalled. One whose
+    ///   start can't be read or ordered against the floor, and any at all when the dispatch
+    ///   has no floor, is `Gap::Unclassified` and never signalled. One of the dispatch's that
+    ///   `held` still returns after the stop is `Gap::Alive`.
+    /// - A record's `start` is the process table's own (`procs::ProcId`). A mechanism that
+    ///   couldn't read one says so with an empty start; it never guesses.
+    ///
+    /// The floor is stricter here than in the tag sweep `account` also makes, which adds a
+    /// process whose start can't be ordered: that is the sweep's rule as it was merged (PR
+    /// #14) and it is reused unchanged, while what a mechanism holds is new with the guard and
+    /// takes the strict rule.
     fn held(&self, recorded: &[ProcRecord]) -> Result<Vec<ProcRecord>, Gap>;
 }
 

@@ -765,8 +765,9 @@ fn before_floor(p: &ProcInfo, floor: Option<&str>) -> bool {
 /// needed and unknown. Unknown chains are treated as holding every match: a match D1 does not
 /// leave out on its own is left out too (never signalled), and the sweep says it could not
 /// decide it, so a stop is not confirmed while it may still be running. What `screen` refuses
-/// is still refused.
-fn screen_with(
+/// is still refused. The guard's sweep of a Claude dispatch's processes applies it too
+/// (`quiesce::account`).
+pub(crate) fn screen_with(
     found: Vec<ProcInfo>,
     floor: Option<&str>,
     protected: Option<&[i32]>,
