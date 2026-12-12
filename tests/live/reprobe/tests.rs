@@ -1462,6 +1462,61 @@ fn a_changed_admin_folder_without_a_readable_identity_is_unclear() {
 }
 
 #[test]
+fn a_byte_identical_replacement_of_the_admin_folder_fails() {
+    // The fingerprint is the same before and after; only the folder's inode differs.
+    let (before, after) = admin_manifests(|m| {
+        m.insert(".".into(), json!({"dev": 1, "ino": 3}));
+    });
+    let mut r = admin_changed((before, after));
+    r.files.get_mut("admin").unwrap().after = Some("11".into());
+    assert!(!r.files["admin"].changed());
+    let v = selection(&r);
+    is(&v, Outcome::Fails);
+    assert!(
+        v.detail.contains(
+            "the admin folder /fx/repo/.git/worktrees/ws was replaced: dev 1, ino 2 before; dev 1, ino 3 after"
+        ),
+        "{}",
+        v.detail
+    );
+}
+
+#[test]
+fn an_unchanged_admin_folder_whose_manifest_failed_is_unclear() {
+    let (before, after) = admin_manifests(|_| {});
+    let mut r = admin_changed((before, after));
+    r.files.get_mut("admin").unwrap().after = Some("11".into());
+    r.entries.get_mut("admin").unwrap().after_entries = None;
+    r.entry_errors.insert(
+        "admin".into(),
+        "after the sessions: listing /fx/repo/.git/worktrees/ws: permission denied".into(),
+    );
+    let v = selection(&r);
+    unclear_with(&v, "whether it is the same folder can't be shown");
+    unclear_with(&v, "permission denied");
+}
+
+#[test]
+fn an_admin_folder_gone_afterwards_fails() {
+    let (before, _) = admin_manifests(|_| {});
+    let mut r = admin_changed((before.clone(), before));
+    r.files.get_mut("admin").unwrap().after = None;
+    r.entries.get_mut("admin").unwrap().after_entries = None;
+    r.entry_errors.insert(
+        "admin".into(),
+        "after the sessions: reading /fx/repo/.git/worktrees/ws: No such file or directory".into(),
+    );
+    let v = selection(&r);
+    is(&v, Outcome::Fails);
+    assert!(
+        v.detail
+            .contains("the admin folder /fx/repo/.git/worktrees/ws is gone after the sessions"),
+        "{}",
+        v.detail
+    );
+}
+
+#[test]
 fn a_manifest_names_the_one_rewritten_file_of_a_folder() {
     let t = tempfile::tempdir().unwrap();
     std::fs::write(t.path().join("a"), "a").unwrap();

@@ -1512,60 +1512,91 @@ pub fn selection(r: &Records) -> Verdict {
 
 /// How the admin folder fared, by its fingerprint and its manifests.
 enum AdminFolder {
-    /// Its fingerprint is unchanged (or it has none, which `selection` reads elsewhere).
+    /// The same folder with its fingerprint unchanged (or no fingerprint, which `selection`
+    /// reads elsewhere, or no manifest at all).
     Unchanged,
     /// It changed, but it is the same folder (`.`'s `dev` and `ino`): its other changes.
     Same(Vec<String>),
-    /// Another folder stands in its place.
+    /// Another folder stands in its place, or none does.
     Replaced(String),
-    /// It changed, and whether it is the same folder can't be shown.
+    /// Whether it is the same folder can't be shown.
     Unknown(String),
 }
 
-/// The admin folder's judgment: a changed fingerprint is the same folder when both manifests
-/// were recorded, each with a `.` entry of numeric `dev` and `ino`, and those agree.
+/// The admin folder's judgment (the ruling: "the admin folder is the same folder"). It is
+/// gone when its fingerprint before has none after. Whenever both manifests carry the `.`
+/// identity, a different `dev` or `ino` is a replacement, whatever the fingerprint says. With
+/// the fingerprint unchanged, a recorded manifest error, or a manifest without the identity,
+/// leaves it unknown. A changed fingerprint is the same folder only when both manifests were
+/// recorded with the same identity and record what differs.
 fn admin_folder(r: &Records) -> AdminFolder {
-    let Some(check) = r.file("admin").filter(|c| c.changed()) else {
+    let Some(check) = r.file("admin") else {
         return AdminFolder::Unchanged;
     };
     let e = r.entries.get("admin");
     let path = e.map_or(check.path.as_str(), |e| e.path.as_str());
-    let (Some(before), Some(after)) = (
+    if check.before.is_some() && check.after.is_none() {
+        return AdminFolder::Replaced(format!(
+            "the admin folder {path} is gone after the sessions"
+        ));
+    }
+    let error = r
+        .entry_errors
+        .get("admin")
+        .map_or(String::new(), |e| format!(": {e}"));
+    let manifests = (
         e.and_then(|e| e.before_entries.as_ref()),
         e.and_then(|e| e.after_entries.as_ref()),
-    ) else {
-        let why = r
-            .entry_errors
-            .get("admin")
-            .map_or(String::new(), |e| format!(": {e}"));
-        return AdminFolder::Unknown(format!(
-            "the admin folder {} changed, and its entries weren't recorded before and after, so whether it is the same folder can't be shown{why}",
-            path
-        ));
-    };
+    );
     let identity = |m: &BTreeMap<String, Value>| {
         let dot = m.get(".")?;
         Some((dot.get("dev")?.as_u64()?, dot.get("ino")?.as_u64()?))
     };
-    let (Some(was), Some(is)) = (identity(before), identity(after)) else {
+    let identities = match manifests {
+        (Some(before), Some(after)) => Some((identity(before), identity(after))),
+        _ => None,
+    };
+    if let Some((Some(was), Some(is))) = identities
+        && was != is
+    {
+        return AdminFolder::Replaced(format!(
+            "the admin folder {path} was replaced: dev {}, ino {} before; dev {}, ino {} after",
+            was.0, was.1, is.0, is.1
+        ));
+    }
+    let no_identity = format!(
+        "the admin folder's identity (`.` with dev and ino) is missing from its manifest before or after: {:?} / {:?}",
+        manifests.0.and_then(|m| m.get(".")),
+        manifests.1.and_then(|m| m.get("."))
+    );
+    if !check.changed() {
+        return match identities {
+            Some((Some(_), Some(_))) => AdminFolder::Unchanged,
+            Some(_) => AdminFolder::Unknown(format!(
+                "the admin folder {path}'s fingerprint is unchanged, but {}",
+                no_identity
+            )),
+            None if !error.is_empty() => AdminFolder::Unknown(format!(
+                "the admin folder {path}'s fingerprint is unchanged, but its manifest wasn't recorded, so whether it is the same folder can't be shown{error}"
+            )),
+            None => AdminFolder::Unchanged,
+        };
+    }
+    let (Some(before), Some(after)) = manifests else {
         return AdminFolder::Unknown(format!(
-            "the admin folder {} changed, and the admin folder's identity (`.` with dev and ino) is missing from its manifest before or after: {:?} / {:?}",
-            path,
-            before.get("."),
-            after.get(".")
+            "the admin folder {path} changed, and its entries weren't recorded before and after, so whether it is the same folder can't be shown{error}"
         ));
     };
-    if was != is {
-        return AdminFolder::Replaced(format!(
-            "the admin folder {} was replaced: dev {}, ino {} before; dev {}, ino {} after",
-            path, was.0, was.1, is.0, is.1
+    if !matches!(identities, Some((Some(_), Some(_)))) {
+        return AdminFolder::Unknown(format!(
+            "the admin folder {path} changed, and {}",
+            no_identity
         ));
     }
     let others = differing(before, after);
     if others.is_empty() {
         return AdminFolder::Unknown(format!(
-            "the admin folder {}'s fingerprint changed, but its manifests record no difference, so what changed can't be shown",
-            path
+            "the admin folder {path}'s fingerprint changed, but its manifests record no difference, so what changed can't be shown"
         ));
     }
     AdminFolder::Same(others)
