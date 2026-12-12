@@ -80,7 +80,8 @@ pub enum Gap {
     NoResult { tool_use_id: String },
     /// The worker's transcript can't be read for the dispatch's calls: why, naming it.
     Transcript(String),
-    /// A recorded process is still alive: it must not be signalled, or outlived the stop.
+    /// A recorded process is still alive: it must not be signalled, or the process table
+    /// still shows it after the stop, or the mechanism still holds it then.
     Alive(ProcRecord),
     /// A process that can't be told to be the worker's or not: one the mechanism holds and
     /// the census doesn't attribute, or a record with no start time.
@@ -282,14 +283,21 @@ fn account_on(
         }
     };
 
-    // What the mechanism still holds that the census doesn't attribute: never signalled.
+    // What the mechanism still holds, after the stop. One the census attributes is alive,
+    // whatever the stop made of it; one it doesn't is never signalled.
     if reach.is_some() {
         let attributed = |p: &ProcRecord| {
             recorded.iter().any(|r| same(r, p)) || stopped.iter().any(|t| is(t, p))
         };
         match coverage.held(&recorded) {
             Ok(held) => {
-                for p in held.into_iter().filter(|p| !attributed(p)) {
+                for p in held {
+                    if attributed(&p) {
+                        if !gaps.iter().any(|gap| names(gap, &p)) {
+                            gaps.push(Gap::Alive(p));
+                        }
+                        continue;
+                    }
                     match &never {
                         Some(never) if never.pids.contains(&p.pid) => {}
                         Some(_) => gaps.push(Gap::Unclassified(p)),
@@ -319,6 +327,12 @@ fn same(a: &ProcRecord, b: &ProcRecord) -> bool {
 /// Whether the stop's target `t` is the process `p` records.
 fn is(t: &StoppedProc, p: &ProcRecord) -> bool {
     t.pid == p.pid && t.start.as_ref() == Some(&p.start)
+}
+
+/// Whether `gap` names the process `p` records already, as alive or as one that can't be
+/// classified.
+fn names(gap: &Gap, p: &ProcRecord) -> bool {
+    matches!(gap, Gap::Alive(q) | Gap::Unclassified(q) if same(q, p))
 }
 
 /// Whether the census's lines of a call that has a result are whole: its start and its end;
@@ -368,7 +382,8 @@ fn never_list() -> Option<Never> {
 /// Stops the recorded processes still alive under their recorded identity, and their live
 /// descendants, with the stop ladder, waiting `wait` for them to be gone: what it stopped.
 /// Each it must not signal, can't name or couldn't stop is added to `gaps`; `unreadable` is
-/// set when the process table couldn't say, and nothing is signalled after that.
+/// set when the process table (`table`) couldn't say, at any read, and nothing is signalled
+/// after that.
 fn stop_recorded(
     recorded: &[ProcRecord],
     never: &Never,
@@ -403,8 +418,13 @@ fn stop_recorded(
             return Vec::new();
         };
         // The tree below the pid is this record's only while the pid still is.
-        if presence() != Presence::Alive {
-            continue;
+        match presence() {
+            Presence::Gone => continue,
+            Presence::Unknown => {
+                *unreadable = true;
+                return Vec::new();
+            }
+            Presence::Alive => {}
         }
         let below = below.into_iter().map(|info| ProcRecord {
             sid: Pid::from_raw(info.pid)
@@ -433,9 +453,11 @@ fn stop_recorded(
         start: Some(t.start.clone()),
     });
     let mut tracker = Tracker::of_recorded(records.collect());
-    let left = tracker::stop(&mut tracker, Some(Instant::now() + wait));
+    tracker::stop(&mut tracker, Some(Instant::now() + wait));
     *unreadable |= tracker.unconfirmed();
-    for t in targets.iter().filter(|t| left.iter().any(|l| is(l, t))) {
+    // Every target is looked at again, whatever the ladder made of it: only one the table
+    // shows gone is stopped.
+    for t in &targets {
         match (table.presence)(t) {
             Presence::Gone => {}
             Presence::Alive => gaps.push(Gap::Alive(t.clone())),
@@ -447,6 +469,7 @@ fn stop_recorded(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
@@ -564,6 +587,42 @@ mod tests {
         /// The accounting at a guarded handback.
         fn handback(&self, coverage: &dyn Coverage) -> Accounting {
             self.account(coverage, GuardMode::On, When::Handback)
+        }
+
+        /// The accounting at a guarded handback, reading the process table through `table`.
+        fn handback_on(&self, coverage: &dyn Coverage, table: &Table) -> Accounting {
+            let (mode, when) = (GuardMode::On, When::Handback);
+            account_on(
+                &self.paths,
+                Ok(&self.worker),
+                coverage,
+                mode,
+                when,
+                WAIT,
+                table,
+            )
+            .unwrap()
+        }
+    }
+
+    /// A mechanism that needs the census's records, and holds nothing.
+    fn holds_nothing() -> Double {
+        Double {
+            reach: Ok(Reach::Recorded),
+            held: Box::new(|_| Ok(Vec::new())),
+        }
+    }
+
+    /// The live table's presence, but for the read numbered `nth` (from 1), which is `odd`.
+    fn presence_but(nth: usize, odd: Presence) -> impl Fn(&ProcRecord) -> Presence {
+        let asked = Cell::new(0);
+        move |p| {
+            asked.set(asked.get() + 1);
+            if asked.get() == nth {
+                odd
+            } else {
+                procs::presence(Some(p.pid), Some(&p.start))
+            }
         }
     }
 
@@ -1004,6 +1063,137 @@ mod tests {
             held: Box::new(|_| Err(Gap::TableUnreadable)),
         };
         assert_eq!(w.handback(&blind), unaccounted(&[Gap::TableUnreadable]));
+    }
+
+    #[test]
+    fn a_recorded_process_the_table_loses_sight_of_is_never_accounted() {
+        let w = world();
+        w.record_whole(&ALL);
+        let (kid, sleeping) = running();
+        w.record(4, ended(Outcome::Succeeded), vec![sleeping.clone()]);
+        // The table shows it alive, reads the tree below it, and then can't say whether it is
+        // still that process. The mechanism holds it, alive, as the table says again later.
+        let presence = presence_but(2, Presence::Unknown);
+        let table = Table {
+            presence: &presence,
+            descendants: &procs::descendants,
+        };
+        assert_eq!(
+            w.handback_on(&covers(), &table),
+            unaccounted(&[Gap::Alive(sleeping.clone()), Gap::TableUnreadable])
+        );
+        // Nothing is signalled once the table couldn't say.
+        assert!(alive(&sleeping));
+        // Under a mechanism that holds nothing, the table that couldn't say is the gap.
+        let presence = presence_but(2, Presence::Unknown);
+        let table = Table {
+            presence: &presence,
+            descendants: &procs::descendants,
+        };
+        assert_eq!(
+            w.handback_on(&holds_nothing(), &table),
+            unaccounted(&[Gap::TableUnreadable])
+        );
+        assert!(alive(&sleeping));
+        drop(kid);
+    }
+
+    #[test]
+    fn a_table_that_cannot_say_at_any_read_of_the_stop_is_a_gap() {
+        // A stop of two recorded processes reads, in order: the first one's presence, the tree
+        // below it and its presence again (reads 1 and 2), the same of the second (3 and 4);
+        // then, after the signals, each one's presence once more (5 and 6). `unsure` is the
+        // presence read that can't say, and `blind` the tree read that can't (0: none).
+        let case = |unsure: usize, blind: usize| {
+            let w = world();
+            w.record_whole(&ALL);
+            let (first_kid, first) = running();
+            let (second_kid, second) = running();
+            let both = vec![first.clone(), second.clone()];
+            w.record(4, ended(Outcome::Succeeded), both);
+            let presence = presence_but(unsure, Presence::Unknown);
+            let walked = Cell::new(0);
+            let descendants = |pid: i32| {
+                walked.set(walked.get() + 1);
+                if walked.get() == blind {
+                    None
+                } else {
+                    procs::descendants(pid)
+                }
+            };
+            let table = Table {
+                presence: &presence,
+                descendants: &descendants,
+            };
+            let got = w.handback_on(&holds_nothing(), &table);
+            let left = (alive(&first), alive(&second));
+            drop((first_kid, second_kid));
+            (got, left, first, second)
+        };
+        let unreadable = unaccounted(&[Gap::TableUnreadable]);
+        // Before the signals: neither process is signalled, the one already read included.
+        for (unsure, blind) in [(1, 0), (2, 0), (3, 0), (4, 0), (0, 1), (0, 2)] {
+            let (got, left, ..) = case(unsure, blind);
+            assert_eq!(got, unreadable, "presence {unsure}, tree {blind}");
+            assert_eq!(left, (true, true), "presence {unsure}, tree {blind}");
+        }
+        // After them: both are gone, and the stop of the one the table can't say of isn't
+        // confirmed.
+        for unsure in [5, 6] {
+            let (got, left, ..) = case(unsure, 0);
+            assert_eq!(got, unreadable, "presence {unsure}");
+            assert_eq!(left, (false, false), "presence {unsure}");
+        }
+        // The control: a table that says every time.
+        let (got, left, first, second) = case(0, 0);
+        assert_eq!(got, accounted(&[&first, &second]));
+        assert_eq!(left, (false, false));
+    }
+
+    #[test]
+    fn a_recorded_process_the_table_still_shows_after_the_stop_is_alive() {
+        let w = world();
+        w.record_whole(&ALL);
+        let (_kid, sleeping) = running();
+        w.record(4, ended(Outcome::Succeeded), vec![sleeping.clone()]);
+        // The third read of its presence is the one after the signals: it outlived them.
+        let presence = presence_but(3, Presence::Alive);
+        let table = Table {
+            presence: &presence,
+            descendants: &procs::descendants,
+        };
+        assert_eq!(
+            w.handback_on(&holds_nothing(), &table),
+            unaccounted(&[Gap::Alive(sleeping.clone())])
+        );
+    }
+
+    #[test]
+    fn a_recorded_process_the_mechanism_still_holds_after_the_stop_is_alive() {
+        let w = world();
+        w.record_whole(&ALL);
+        // A record the stop passes over, since the table shows no process under its pid and
+        // start (here a live sleeper's pid, under another start): the mechanism says it holds
+        // that process all the same, so it isn't accounted for.
+        let (kid, sleeping) = running();
+        let passed_over = ProcRecord {
+            start: format!("{}0", sleeping.start),
+            ..sleeping.clone()
+        };
+        w.record(4, ended(Outcome::Succeeded), vec![passed_over.clone()]);
+        for reach in [Reach::Recorded, Reach::Session] {
+            let holding = Double {
+                reach: Ok(reach),
+                held: Box::new(|recorded| Ok(recorded.to_vec())),
+            };
+            assert_eq!(
+                w.handback(&holding),
+                unaccounted(&[Gap::Alive(passed_over.clone())]),
+                "{reach:?}"
+            );
+        }
+        assert!(alive(&sleeping), "a stranger was signalled");
+        drop(kid);
     }
 
     /// Set in `blind_child`'s process only; unset in an ordinary run.
