@@ -2774,11 +2774,7 @@ mod crash_protocol {
             let want = if code == 97 { ja![] } else { ja![did.as_str()] };
             assert_json_eq!(recorded, want, "env={overrides:?}");
             if code == 0 {
-                // With the hooks off the coverage stand-in is off too: no mechanism holds the
-                // worker's processes, and its handback is blocked (D19).
-                let hooked = overrides.contains(&("LEADHAND_TESTING", "1"));
-                let status = if hooked { "READY" } else { "BLOCKED" };
-                assert_eq!(r.json()["status"], status, "env={overrides:?}");
+                assert_eq!(r.json()["status"], "READY", "env={overrides:?}");
             }
         }
     }

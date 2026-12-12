@@ -30,8 +30,9 @@
 //!
 //! Claude routes: the world records `started` with a fake agent ID and leaves what a launch
 //! would have left for the handback's accounting (`as_launched`: the holder, the prompt that
-//! opened the dispatch in the transcript; the shared environment stands the test coverage
-//! mechanism in, `LEADHAND_TEST_COVERAGE=covers`), does the work, appends a usage record to
+//! opened the dispatch in the transcript; a guarded world stands the test coverage mechanism
+//! in, `LEADHAND_TEST_COVERAGE=covers`, and an unguarded one has none, by rule, as an
+//! unguarded launch has none), does the work, appends a usage record to
 //! that agent's fake transcript, writes the reply to the dispatch's reply file and records the
 //! result. Codex routes run the dispatch action's own command line (the
 //! `dispatch` line the proxy would run) with the fake `codex` (`Env::fakes`) on PATH.
@@ -691,9 +692,12 @@ impl FakeSupervisor {
     }
 
     /// Makes the run a guarded one: appends a `launched` event with `guard: "on"`, as a
-    /// guarded launch would (D2). A world without it is unguarded, as 0.3.0's are.
+    /// guarded launch would (D2), and stands the test coverage mechanism in for the sandbox's,
+    /// which a guarded launch has and this world doesn't (`LEADHAND_TEST_COVERAGE=covers`). A
+    /// world without it is unguarded, as 0.3.0's are, with no mechanism by rule.
     #[track_caller]
-    pub fn guarded(&self) -> Json {
+    pub fn guarded(&mut self) -> Json {
+        self.env.set("LEADHAND_TEST_COVERAGE", "covers");
         let run_id = self.meta()["run_id"].clone();
         super::rundir::append_event(
             &self.paths().root,

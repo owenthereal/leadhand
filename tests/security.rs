@@ -5717,16 +5717,22 @@ mod git_safety {
 // and 2 (a transcript that is missing, cut short or names a call twice) through the binary,
 // and an error making the accounting (constraint 8). The census is written here as the hooks
 // will write it; no hook writes it yet.
+//
+// An unguarded run has no mechanism by rule (the owner's ruling of 2026-12-12): its handback
+// stops what the census attributes and commits, and every other gap blocks it as before. A
+// guarded launch on macOS whose mechanism is missing blocks.
 
 mod e2_unaccounted_handback {
     use super::*;
     use crate::common::engine::{CARD1, requested, result, status_lines};
     use crate::common::launch_world::snapshot;
     use crate::common::pick;
+    use crate::common::rundir::append_event;
+    use crate::common::supervisor::GUARDED_LAUNCH;
 
     /// Card 1's implement handed back but not recorded: its worker has written its file,
-    /// staged a new one and edited a tracked one, in a run guarded or not, with
-    /// LEADHAND_TEST_COVERAGE set to `coverage`.
+    /// staged a new one and edited a tracked one, in a run guarded or not. An unguarded run's
+    /// launch is recorded as one with no mechanism by rule, with no stand-in for one.
     struct HandedBack {
         w: FakeSupervisor,
         a: Json,
@@ -5736,13 +5742,24 @@ mod e2_unaccounted_handback {
     }
 
     #[track_caller]
-    fn handed_back(guarded: bool, coverage: &str) -> HandedBack {
+    fn handed_back(guarded: bool) -> HandedBack {
         let mut w = FakeSupervisor::new(&[card(1)]);
-        w.start();
+        let run_dir = w.start();
         if guarded {
             w.guarded();
+        } else {
+            let run_id = w.meta()["run_id"].clone();
+            append_event(
+                &run_dir,
+                "launched",
+                [
+                    ("run_id", run_id),
+                    ("launch", Json::from(GUARDED_LAUNCH)),
+                    ("guard", Json::from("off")),
+                    ("passed", Json::from(&["guard_not_built"][..])),
+                ],
+            );
         }
-        w.env.set("LEADHAND_TEST_COVERAGE", coverage);
         w.script(
             1,
             "implement",
@@ -5849,21 +5866,109 @@ mod e2_unaccounted_handback {
     }
 
     #[test]
-    fn test_an_unguarded_run_with_no_mechanism_blocks_the_handback() {
-        let h = handed_back(false, "none");
+    fn test_an_unguarded_run_with_no_mechanism_commits_the_handbacks_eligible_edits() {
+        let h = handed_back(false);
+        assert_committed(&h);
+    }
+
+    /// Records `h`'s result and asserts it is READY with one leadhand commit of the worker's
+    /// eligible edits on top of the dispatch's start tip, with its trailer, and the checkout
+    /// clean.
+    #[track_caller]
+    fn assert_committed(h: &HandedBack) {
+        let w = &h.w;
+        let start_tip = text(&requested(w, &h.did)["start_tip"]).to_string();
+        let event = result(w, &h.a, &h.worker, &h.reply, &[]);
+        assert_eq!(event["status"], "READY", "{event}");
+        assert!(!event.get("commit_error").is_some_and(truthy), "{event}");
+        let tip = w.branch_tip(CARD1);
+        assert_eq!(event["committed"], tip.as_str(), "{event}");
+        assert_eq!(event["tip"], tip.as_str(), "{event}");
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            start_tip
+        );
+        let body = run_git(&w.repo, &["log", "-1", "--format=%B", &tip]);
+        let trailer = format!("Leadhand-Dispatch: {}", h.did);
+        assert!(lines(&body).contains(&trailer), "{body}");
+        let mut changed = lines(&run_git(
+            &w.repo,
+            &["show", "--name-only", "--format=", "--no-renames", &tip],
+        ));
+        changed.sort();
+        let mut want = vec![
+            "README.md".to_string(),
+            w.default_file(&h.a),
+            "src/card1/staged.txt".to_string(),
+        ];
+        want.sort();
+        assert_eq!(changed, want);
+        let ws = w.workspace();
+        assert_eq!(run_git(&ws, &["status", "--porcelain"]), "");
+    }
+
+    /// A guarded launch on macOS has the sandbox's profile, which holds nothing until the
+    /// launch records its folders: the mechanism is promised there and missing, and the
+    /// handback is blocked. (On Linux a guarded launch has none by rule, as an unguarded one.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_a_guarded_launch_with_no_folders_recorded_blocks_the_handback() {
+        let mut h = handed_back(true);
+        h.w.env.remove("LEADHAND_TEST_COVERAGE");
         assert_blocked(
             &h,
-            &["the run is unguarded: no coverage mechanism holds its workers' processes"],
+            &[
+                "no coverage mechanism holds the worker's processes: the launch's sandbox \
+               folders are not recorded",
+            ],
         );
     }
 
+    /// A census line of `h`'s worker's call `id`, numbered `seq`: `event` as the hook records
+    /// it, with `procs` its live processes.
+    fn census_line(h: &HandedBack, seq: i64, id: &str, event: Json, procs: &[Json]) -> String {
+        let line = Json::object([
+            ("seq", Json::from(seq)),
+            ("at", Json::from(1.0)),
+            ("launch", Json::from(GUARDED_LAUNCH)),
+            ("agent_id", Json::from(h.worker.as_str())),
+            ("tool_use_id", Json::from(id)),
+            ("tool", Json::from("Bash")),
+            ("event", event),
+            ("procs", Json::Arr(procs.to_vec())),
+        ]);
+        format!("{}\n", json::dumps(&line))
+    }
+
+    /// The census records a process of a call's that the stop must never signal (this test's
+    /// own, an ancestor of the command making the handback): it is alive afterwards, and the
+    /// handback of an unguarded run is blocked naming it.
     #[test]
-    fn test_a_guarded_run_with_no_mechanism_blocks_the_handback() {
-        let h = handed_back(true, "none");
-        assert_blocked(
+    fn test_an_unguarded_handback_with_a_recorded_process_still_alive_blocks_naming_it() {
+        let h = handed_back(false);
+        append_to_transcript(
             &h,
-            &["no coverage mechanism holds the worker's processes on this platform"],
+            &format!("{}{}", bash_call("toolu_alive"), bash_result("toolu_alive")),
         );
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let start = common::start_time(pid).expect("this process's start");
+        let me = Json::object([
+            ("pid", Json::from(pid)),
+            ("start", Json::from(start.as_str())),
+            ("ppid", Json::from(1)),
+            ("pgid", Json::from(pid)),
+            ("sid", Json::from(pid)),
+        ]);
+        let census = run_dir(&h.w).join("guard").join("census.jsonl");
+        fs::create_dir_all(census.parent().unwrap()).unwrap();
+        let started = jv(r#"{"kind": "start"}"#);
+        let ended = jv(r#"{"kind": "ended", "outcome": {"kind": "succeeded"}}"#);
+        let text = census_line(&h, 1, "toolu_alive", started, &[])
+            + &census_line(&h, 2, "toolu_alive", ended, &[me]);
+        fs::write(&census, text).unwrap();
+        let alive =
+            format!("a process of the worker's is still alive: pid {pid} (started {start})");
+        assert_blocked(&h, &[&alive]);
     }
 
     /// Appends `text` to the worker's transcript.
@@ -5896,7 +6001,7 @@ mod e2_unaccounted_handback {
 
     #[test]
     fn test_a_missing_transcript_blocks_the_handback_naming_it() {
-        let h = handed_back(false, "covers");
+        let h = handed_back(false);
         fs::remove_file(h.w.subagent_transcript(&h.worker)).unwrap();
         let missing = format!("no transcript of worker {} (dispatch {})", h.worker, h.did);
         assert_blocked(&h, &["the worker's transcript can't be read", &missing]);
@@ -5904,7 +6009,7 @@ mod e2_unaccounted_handback {
 
     #[test]
     fn test_a_transcript_cut_short_blocks_the_handback_naming_it() {
-        let h = handed_back(false, "covers");
+        let h = handed_back(false);
         let path = append_to_transcript(&h, "{\"type\":\"assistant\",\"message\":{\"con");
         assert_blocked(
             &h,
@@ -5918,7 +6023,7 @@ mod e2_unaccounted_handback {
 
     #[test]
     fn test_a_transcript_naming_a_call_twice_blocks_the_handback_naming_it() {
-        let h = handed_back(false, "covers");
+        let h = handed_back(false);
         let path = append_to_transcript(
             &h,
             &format!(
@@ -5940,9 +6045,11 @@ mod e2_unaccounted_handback {
 
     // Review focus 1.
 
+    /// A mechanism needs the census's record of every call that ran, which a guarded run's
+    /// hook keeps.
     #[test]
-    fn test_a_call_the_census_has_no_record_of_blocks_the_handback() {
-        let h = handed_back(false, "covers");
+    fn test_a_call_the_census_has_no_record_of_blocks_a_guarded_handback() {
+        let h = handed_back(true);
         append_to_transcript(
             &h,
             &format!("{}{}", bash_call("toolu_lost"), bash_result("toolu_lost")),
@@ -5953,12 +6060,45 @@ mod e2_unaccounted_handback {
         );
     }
 
+    /// An unguarded launch carries no hook, so it keeps no census: a call that returned is
+    /// owed no record, and the handback is committed.
     #[test]
-    fn test_a_census_line_that_cant_be_read_blocks_the_handback() {
-        let h = handed_back(false, "covers");
+    fn test_a_call_that_returned_with_no_census_record_is_committed_in_an_unguarded_run() {
+        let h = handed_back(false);
+        append_to_transcript(
+            &h,
+            &format!("{}{}", bash_call("toolu_lost"), bash_result("toolu_lost")),
+        );
+        assert_committed(&h);
+    }
+
+    /// A call with no result may still be running, and nothing names its processes: an
+    /// unguarded run's handback is blocked too.
+    #[test]
+    fn test_a_call_with_no_result_blocks_an_unguarded_handback() {
+        let h = handed_back(false);
+        append_to_transcript(&h, &bash_call("toolu_running"));
+        assert_blocked(
+            &h,
+            &[
+                "the worker's call toolu_running has no result in its transcript, so it may \
+                 still run",
+            ],
+        );
+    }
+
+    /// Writes a census whose first line can't be read.
+    fn tear_census(h: &HandedBack) {
         let census = run_dir(&h.w).join("guard").join("census.jsonl");
         fs::create_dir_all(census.parent().unwrap()).unwrap();
         fs::write(&census, "{\"seq\": 1, \"tool_use_id\": \n").unwrap();
+    }
+
+    /// Anything unreadable blocks, in an unguarded run as in a guarded one.
+    #[test]
+    fn test_a_census_line_that_cant_be_read_blocks_the_handback() {
+        let h = handed_back(false);
+        tear_census(&h);
         assert_blocked(&h, &["the census's line 1 can't be read: a record is lost"]);
     }
 
@@ -5966,7 +6106,7 @@ mod e2_unaccounted_handback {
 
     #[test]
     fn test_an_error_making_the_accounting_blocks_the_handback_naming_it() {
-        let h = handed_back(false, "covers");
+        let h = handed_back(false);
         let census = run_dir(&h.w).join("guard").join("census.jsonl");
         fs::create_dir_all(&census).unwrap(); // a folder: it can't be read
         assert_blocked(&h, &["the accounting failed: ", path_str(&census)]);

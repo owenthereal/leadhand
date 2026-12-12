@@ -2953,8 +2953,8 @@ mod runner_side {
 
 // --------------------------------------------------------------------------
 // E1, D18: leadhand commits a Claude worker's work at its handback, once every process the
-// worker could have left writing is accounted for (the harness's stand-in mechanism,
-// LEADHAND_TEST_COVERAGE=covers), whatever the result's status; a read-only kind's never.
+// worker could have left writing is accounted for (these worlds are unguarded: no mechanism by
+// rule, so what the census attributes), whatever the result's status; a read-only kind's never.
 
 mod leadhand_commits {
     use super::*;
@@ -3138,10 +3138,10 @@ mod leadhand_commits {
         panic!("no {kind} dispatch");
     }
 
-    /// A read-only kind's worker that changed a tracked file, with no coverage mechanism
-    /// (LEADHAND_TEST_COVERAGE=none from its dispatch on): its result is blocked before its
-    /// workspace is compared, so no violation is recorded and the change stays where the
-    /// worker left it; nothing is committed, and the run ends blocked naming the dispatch.
+    /// A read-only kind's worker that changed a tracked file and left no transcript, so its
+    /// processes can't be accounted for: its result is blocked before its workspace is
+    /// compared, so no violation is recorded and the change stays where the worker left it;
+    /// nothing is committed, and the run ends blocked naming the dispatch.
     #[track_caller]
     fn read_only_unaccounted(kind: &str, gates: bool) {
         let mut w = FakeSupervisor::with_options(
@@ -3161,12 +3161,12 @@ mod leadhand_commits {
                 tamper: Some(Box::new(|_w: &FakeSupervisor, ws: &Path, _a: &Json| {
                     git::write(ws, &[("README.md", "a check's edit\n")]);
                 })),
+                transcript: Some(None),
                 ..Step::default()
             }],
         );
         let refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
         let tips = run_git(&w.repo, &refs);
-        w.env.set("LEADHAND_TEST_COVERAGE", "none");
         w.act(&a);
         assert_eq!(run_git(&w.repo, &refs), tips);
         let event = common::one(

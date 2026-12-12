@@ -1665,7 +1665,7 @@ mod launch_history {
 
     #[test]
     fn test_a_guarded_launch_refuses_a_holder_naming_a_launch_no_event_records() {
-        let w = World::new();
+        let mut w = World::new();
         w.sup.guarded();
         let nonce = "f".repeat(32);
         w.write_holder(&Json::object([
@@ -1684,7 +1684,7 @@ mod launch_history {
 
     #[test]
     fn test_a_guarded_run_relaunched_unguarded_is_unguarded_from_then_on() {
-        let w = World::new();
+        let mut w = World::new();
         w.sup.guarded();
         // Admitted: its whole history is guarded.
         let was = before(&w);
