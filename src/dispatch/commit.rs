@@ -184,7 +184,9 @@ fn commit_work_with(
 
 /// The commit of `req`'s work, staged as `staging` says, with its records where `records`
 /// says: the runner's (`commit_work_with`) and leadhand's for a Claude worker
-/// (`commit_dispatch`) alike.
+/// (`commit_dispatch`) alike. Of `req` it reads only `cwd`, `run_dir`, `branch`,
+/// `dispatch_id`, `card`, `kind`, `brief` and `report`: the rest of `dispatch_request`'s are
+/// defaults.
 fn commit_with(
     req: &DispatchRequest,
     records: &Records<'_>,
