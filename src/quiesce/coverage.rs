@@ -222,8 +222,9 @@ struct FoldersRecord {
 /// launch whose settings don't grant `granted` as the rule asks about it, or grant a folder
 /// above both, would have every process of its own taken for another's, and its handbacks
 /// accounted for with nothing held. `prove` asks the rule's own question of a live call of
-/// the launch. The launch probe makes two checks by effect as well, which nothing here can
-/// see: a sandboxed call of the launch writes into `granted`, and one is refused `control`.
+/// the launch. The launch probe is to make two checks by effect as well, which nothing here
+/// can see: a sandboxed call of the launch writes into `granted`, and one is refused
+/// `control`.
 pub fn record_folders(paths: &RunPaths, launch: &str, proven: &Proven) -> crate::error::Result<()> {
     let Proven(folders) = proven;
     if !is_launch_nonce(launch) {
