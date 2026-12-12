@@ -1,7 +1,10 @@
 //! Writer accounting (design E2; D4, D19): whether every process a Claude worker's Bash calls
 //! started is accounted for, asked at its handback and again in recovery, before leadhand
 //! stages or commits anything of the worker's. No commit happens beside a writer it can't
-//! account for.
+//! account for, but in a launch with no mechanism by rule (unguarded on macOS; Linux): there a
+//! handback is accounted by what the census attributes alone (`coverage::Reach::Attributed`),
+//! and a process that left its call's tree can still be writing after the commit. That is the
+//! limit such a launch is named with; D19's guarantee holds for guarded runs only.
 //!
 //! - `census`: what the guard's hook recorded of each call, and of the processes it had;
 //! - `transcript`: the calls the worker's transcript shows for the dispatch;
@@ -89,15 +92,19 @@ pub enum Accounting {
 /// Why a dispatch's writers aren't accounted for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Gap {
-    /// No coverage mechanism holds the worker's processes: none is established for the launch
-    /// mode on this platform; or the launch the worker ran under recorded nothing its
-    /// mechanism could be asked by, or isn't known (`coverage::of_launch`); or the run is
-    /// unguarded and this is recovery, where its census is no evidence.
+    /// No coverage mechanism holds the worker's processes: in recovery, none is established
+    /// for the launch mode on this platform (at a handback that launch is accounted by what
+    /// the census attributes, `coverage::Reach::Attributed`); or the launch the worker ran
+    /// under recorded nothing its mechanism could be asked by, or isn't known
+    /// (`coverage::of_launch`); or the run is unguarded and this is recovery, where its census
+    /// is no evidence.
     NoMechanism,
     /// The transcript shows a call ran and the census lacks its start or its end, which the
-    /// mechanism needed. For a census line that can't be read or is out of sequence, whose
-    /// call isn't known, `tool_use_id` is `census line <n>`.
+    /// mechanism needed.
     LostRecord { tool_use_id: String },
+    /// The census's line `n` (from 1) can't be read or is out of sequence: a record is lost,
+    /// whose call isn't known.
+    CensusLine(usize),
     /// The transcript shows a call with no result: it may have run, and nothing recorded its
     /// end.
     NoResult { tool_use_id: String },
@@ -311,17 +318,20 @@ fn account_on(
         })
         .collect();
 
-    // What the mechanism needs of the census: every line, and each call that ran whole.
-    if reach == Some(Reach::Recorded) {
-        gaps.extend(census.losses.iter().map(|loss| Gap::LostRecord {
-            tool_use_id: format!("census line {}", loss.line),
-        }));
+    // What the census must hold: every line, and each call that ran whole, which a mechanism
+    // that holds the recorded calls' descendants needs. With none by rule, a line that can't
+    // be read and a call with no result still block (either may name a writer), but a call
+    // that returned is owed no record: an unguarded launch carries no hook, so it keeps no
+    // census.
+    if matches!(reach, Some(Reach::Recorded | Reach::Attributed)) {
+        gaps.extend(census.losses.iter().map(|loss| Gap::CensusLine(loss.line)));
         for call in calls.iter().filter(|c| c.tool == "Bash") {
             let tool_use_id = call.call.tool_use_id.clone();
             match call.call.end {
                 CallEnd::Denied => {}
                 CallEnd::NoResult => gaps.push(Gap::NoResult { tool_use_id }),
                 CallEnd::Result if whole(&mine, &tool_use_id) => {}
+                CallEnd::Result if reach == Some(Reach::Attributed) => {}
                 CallEnd::Result => gaps.push(Gap::LostRecord { tool_use_id }),
             }
         }
@@ -334,9 +344,10 @@ fn account_on(
             recorded.push(p.clone());
         }
     }
+    let held = matches!(reach, Some(Reach::Recorded | Reach::Session));
     let mut stop = Stop {
         paths,
-        mechanism: reach.map(|_| coverage),
+        mechanism: held.then_some(coverage),
         mode,
         floor: worker.floor.as_deref().filter(|floor| orders(floor)),
         table,
@@ -1186,7 +1197,7 @@ mod tests {
     ];
 
     #[test]
-    fn no_mechanism_is_unaccounted_in_both_modes() {
+    fn no_mechanism_is_unaccounted_in_both_modes_but_none_by_rule_at_a_handback() {
         let w = world();
         w.record_whole(&ALL);
         let none = unaccounted(&[Gap::NoMechanism]);
@@ -1196,9 +1207,15 @@ mod tests {
                 Mechanism::CensusOnly,
                 Mechanism::SandboxProfile,
             ] {
+                // None by rule, at a handback: every call is whole, and nothing is alive.
+                let want = if mechanism == Mechanism::None && when == When::Handback {
+                    accounted(&[])
+                } else {
+                    none.clone()
+                };
                 assert_eq!(
                     w.account(&mechanism, mode, when),
-                    none,
+                    want,
                     "{mechanism:?} {mode:?} {when:?}"
                 );
             }
@@ -1375,11 +1392,111 @@ mod tests {
         w.record_whole(&[2, 4, 5]);
         w.record(3, CensusEvent::Start, vec![]);
         w.record(3, ended(Outcome::Succeeded), vec![left.clone()]);
+        // A guarded launch's mechanism, missing: its folders were never recorded.
         assert_eq!(
-            w.handback(&Mechanism::None),
+            w.handback(&Mechanism::SandboxProfile),
             unaccounted(&[Gap::NoMechanism])
         );
         assert!(!alive(&left));
+    }
+
+    /// A launch with no mechanism by rule (`Mechanism::None`: unguarded on macOS; Linux) is
+    /// accounted at a handback by what the census attributes, in either mode: what that is is
+    /// stopped, and then the handback is accounted. In recovery it accounts for nothing.
+    #[test]
+    fn a_launch_with_none_by_rule_is_accounted_at_a_handback_by_what_the_census_attributes() {
+        for mode in [GuardMode::On, GuardMode::Off] {
+            let w = world();
+            let (_kid, left) = running();
+            w.record_whole(&[2, 4, 5]);
+            w.record(3, CensusEvent::Start, vec![]);
+            w.record(3, ended(Outcome::Succeeded), vec![left.clone()]);
+            assert_eq!(
+                w.account(&Mechanism::None, mode, When::Handback),
+                accounted(&[&left]),
+                "{mode:?}"
+            );
+            assert!(!alive(&left), "{mode:?}");
+            assert_eq!(
+                w.account(&Mechanism::None, mode, When::Recovery),
+                unaccounted(&[Gap::NoMechanism]),
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// With none by rule a handback still blocks on what can't be read and on what may still
+    /// run: a census line that can't be read, a call with no result, a recorded process the
+    /// stop leaves alive, a transcript that can't be read. A call that returned is owed no
+    /// census record: an unguarded launch keeps none.
+    #[test]
+    fn with_none_by_rule_a_handback_still_blocks_on_what_cant_be_read_or_may_still_run() {
+        let none = Mechanism::None;
+        let handback = |w: &World| w.account(&none, GuardMode::Off, When::Handback);
+        // `_3` with an end and no start, `_4` with a start and no end, `_5` with no line: no
+        // gap, though a mechanism that needs the census would have three.
+        let w = world();
+        w.record_whole(&[2]);
+        w.record(3, ended(Outcome::Succeeded), vec![]);
+        w.record(4, CensusEvent::Start, vec![]);
+        assert_eq!(handback(&w), accounted(&[]));
+        assert_eq!(
+            w.handback(&covers()),
+            unaccounted(&[lost(3), lost(4), lost(5)])
+        );
+        // A census line that can't be read.
+        let w = world();
+        w.record_whole(&ALL);
+        let mut text = std::fs::read(&w.paths.guard_census).unwrap();
+        text.extend_from_slice(b"{\"seq\":9,\"at\":");
+        std::fs::write(&w.paths.guard_census, &text).unwrap();
+        assert_eq!(handback(&w), unaccounted(&[Gap::CensusLine(9)]));
+        // The saved transcript of a killed session: `toolu_fixture_3` has no result.
+        let w = world_of("worker-killed", &handback_brief());
+        w.record_whole(&[2]);
+        w.record(3, CensusEvent::Start, vec![]);
+        let no_result = Gap::NoResult {
+            tool_use_id: call(3),
+        };
+        assert_eq!(handback(&w), unaccounted(&[no_result]));
+        // A recorded process the table still shows after the signals: it outlived them.
+        let w = world();
+        w.record_whole(&ALL);
+        let (_kid, sleeping) = running();
+        w.record(4, ended(Outcome::Succeeded), vec![sleeping.clone()]);
+        let presence = presence_but(3, Presence::Alive);
+        let table = Table {
+            presence: &presence,
+            descendants: &procs::descendants,
+            ..Table::live()
+        };
+        assert_eq!(
+            w.handback_in(GuardMode::Off, &none, &table),
+            unaccounted(&[Gap::Alive(sleeping.clone())])
+        );
+        // A transcript that is missing.
+        let w = world();
+        w.record_whole(&ALL);
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = Worker {
+            transcript: tmp.path().join("agent-gone.jsonl"),
+            ..w.worker.clone()
+        };
+        let got = account_with(
+            &w.paths,
+            Ok(&missing),
+            &none,
+            GuardMode::Off,
+            When::Handback,
+            WAIT,
+        );
+        match got.unwrap() {
+            Accounting::Unaccounted { gaps } => match gaps.as_slice() {
+                [Gap::Transcript(why)] => assert!(why.contains("agent-gone.jsonl"), "{why}"),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -1872,9 +1989,9 @@ mod tests {
             &covers(),
         ));
         assert_eq!(why, "dispatch c1-a1-fix-1 has no worker");
-        // With no mechanism either, both are named.
+        // With a guarded launch's mechanism missing as well, both are named.
         assert_eq!(
-            handback(Ok(&missing), &Mechanism::None).unwrap(),
+            handback(Ok(&missing), &Mechanism::SandboxProfile).unwrap(),
             unaccounted(&[
                 Gap::NoMechanism,
                 Gap::Transcript(transcript_gap(handback(Ok(&missing), &covers()))),
@@ -1890,9 +2007,7 @@ mod tests {
         let mut text = std::fs::read(&w.paths.guard_census).unwrap();
         text.extend_from_slice(b"{\"seq\":9,\"at\":");
         std::fs::write(&w.paths.guard_census, &text).unwrap();
-        let torn = Gap::LostRecord {
-            tool_use_id: "census line 9".to_string(),
-        };
+        let torn = Gap::CensusLine(9);
         assert_eq!(
             w.handback(&covers()),
             unaccounted(std::slice::from_ref(&torn))
@@ -1908,9 +2023,7 @@ mod tests {
             .map(|l| format!("{l}\n"))
             .collect();
         std::fs::write(&w.paths.guard_census, without_third).unwrap();
-        let skipped = Gap::LostRecord {
-            tool_use_id: "census line 3".to_string(),
-        };
+        let skipped = Gap::CensusLine(3);
         assert_eq!(w.handback(&covers()), unaccounted(&[skipped, lost(3)]));
 
         // A census that can't be read at all is an error.
@@ -2679,9 +2792,11 @@ mod tests {
     /// The whole of `account`, on a run as `Run::load` reads one: the mechanism is the one
     /// `coverage::for_mode` establishes, as the launch the worker ran under has it
     /// (`coverage::of_launch`). That is none in either mode: where `for_mode` names the
-    /// sandbox's profile, no launch of this run has its folders recorded.
+    /// sandbox's profile, no launch of this run has its folders recorded; where it names none,
+    /// by rule (unguarded; Linux), a handback is accounted by the census alone, and only
+    /// recovery has no mechanism.
     #[test]
-    fn account_finds_no_mechanism_for_a_run_in_either_mode() {
+    fn account_finds_no_mechanism_for_a_run_in_either_mode_but_none_by_rule_at_a_handback() {
         let brief = format!("\"{}\"", handback_brief());
         let (tmp, paths) = events(&brief, "");
         let root = tmp.path();
@@ -2694,8 +2809,14 @@ mod tests {
             let Accounting::Unaccounted { gaps } = account(&run, &d, mode, when).unwrap() else {
                 panic!("accounted: {mode:?} {when:?}");
             };
-            assert_eq!(gaps[0], Gap::NoMechanism, "{mode:?} {when:?}");
-            match &gaps[1..] {
+            let by_rule = mode == GuardMode::Off || !cfg!(target_os = "macos");
+            let rest = if by_rule && when == When::Handback {
+                &gaps[..]
+            } else {
+                assert_eq!(gaps[0], Gap::NoMechanism, "{mode:?} {when:?}");
+                &gaps[1..]
+            };
+            match rest {
                 [] => assert_eq!((mode, when), (GuardMode::Off, When::Recovery)),
                 [Gap::Transcript(why)] => assert!(why.contains(ID), "{why}"),
                 more => panic!("{more:?}"),
@@ -2782,11 +2903,12 @@ mod tests {
         let stopped = format!("{:?}", accounted(&[&left]));
         assert_eq!(account_under(tmp.path(), claude.path(), "covers"), stopped);
         assert!(!alive(&left));
-        // With no mechanism stood in, what the census attributes is stopped all the same.
+        // With no mechanism stood in, as for a launch with none by rule, what the census
+        // attributes is stopped, and that alone accounts for the handback.
         let (_kid, left) = running();
         record(5, ended(Outcome::Succeeded), vec![left.clone()]);
-        let none = format!("{:?}", unaccounted(&[Gap::NoMechanism]));
-        assert_eq!(account_under(tmp.path(), claude.path(), "none"), none);
+        let stopped = format!("{:?}", accounted(&[&left]));
+        assert_eq!(account_under(tmp.path(), claude.path(), "none"), stopped);
         assert!(!alive(&left));
     }
 
@@ -2834,7 +2956,8 @@ mod tests {
     /// recorded. No test can put a process of its own under a launch's profile, so this one
     /// sees what `account` answers when the launch has none running, where the test runs: in
     /// no sandbox, accounted with nothing to stop; in a sandbox (Claude Code's, say), nothing
-    /// vouched for; on Linux, no mechanism.
+    /// vouched for; on Linux, none by rule, so what the census attributes, which is nothing
+    /// here: accounted with nothing to stop.
     #[cfg(feature = "testing")]
     #[test]
     fn account_asks_the_sandbox_of_the_launch_the_dispatchs_worker_ran_under() {
@@ -2855,8 +2978,15 @@ mod tests {
         // A process of the operator's, started since the dispatch was issued: never stopped.
         let (_kid, operators) = running();
         let answer = || account_under(tmp.path(), claude.path(), "");
-        let none = format!("{:?}", unaccounted(&[Gap::NoMechanism]));
-        // No folders are recorded for the launch: no mechanism, on either platform.
+        // On Linux a guarded launch has no mechanism by rule: what the census attributes,
+        // which is nothing (its calls returned, and are owed no record).
+        let none = if cfg!(target_os = "macos") {
+            format!("{:?}", unaccounted(&[Gap::NoMechanism]))
+        } else {
+            format!("{:?}", accounted(&[]))
+        };
+        // No folders are recorded for the launch: no mechanism on macOS, the census alone on
+        // Linux.
         assert_eq!(answer(), none);
         // Nor do those of another launch of the run make one.
         let made = a_launch();

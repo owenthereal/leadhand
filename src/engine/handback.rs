@@ -283,15 +283,23 @@ fn describe(gap: &Gap, mode: GuardMode) -> String {
                 "the run is unguarded: no coverage mechanism holds its workers' processes"
                     .to_string()
             }
+            // A guarded launch on macOS has the sandbox's profile, which holds nothing until
+            // the launch's sandbox folders are recorded; elsewhere there is none to have.
+            GuardMode::On if cfg!(target_os = "macos") => {
+                "no coverage mechanism holds the worker's processes: the launch's sandbox \
+                 folders are not recorded"
+                    .to_string()
+            }
             GuardMode::On => {
                 "no coverage mechanism holds the worker's processes on this platform".to_string()
             }
         },
-        // A census line that can't be read is named by its place (`quiesce::account`).
-        Gap::LostRecord { tool_use_id } => match tool_use_id.strip_prefix("census line ") {
-            Some(line) => format!("the census's line {line} can't be read: a record is lost"),
-            None => format!("the census lost the record of the worker's call {tool_use_id}"),
-        },
+        Gap::LostRecord { tool_use_id } => {
+            format!("the census lost the record of the worker's call {tool_use_id}")
+        }
+        Gap::CensusLine(line) => {
+            format!("the census's line {line} can't be read: a record is lost")
+        }
         Gap::NoResult { tool_use_id } => format!(
             "the worker's call {tool_use_id} has no result in its transcript, so it may still run"
         ),

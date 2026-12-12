@@ -3,9 +3,12 @@
 //! session the descendant moved to. Without one, `account` accounts for nothing.
 //!
 //! `for_mode` says which mechanism a launch has: the sandbox's profile for a guarded launch on
-//! macOS, and none for an unguarded launch there or for any launch on Linux, so every Claude
-//! worker's handback in those is unaccounted. The census alone never will do: a process can
-//! leave a recorded call's tree after its last record.
+//! macOS, and none for an unguarded launch there or for any launch on Linux. The census alone
+//! never accounts for every writer: a process can leave a recorded call's tree after its last
+//! record. A launch with none by rule is accounted at a handback by what the census attributes
+//! alone (`Reach::Attributed`), which is the limit such a launch is named with; in recovery it
+//! accounts for nothing. A guarded launch on macOS whose mechanism is missing accounts for
+//! nothing at either.
 //!
 //! The sandbox's profile is the one mechanism built (`Sandbox`). On macOS a process keeps for
 //! life the sandbox it started in, so a launch's processes are those the sandbox answers for
@@ -49,7 +52,8 @@ pub enum Mechanism {
     SandboxProfile,
     /// The census with nothing behind it: never enough on its own.
     CensusOnly,
-    /// No mechanism: nothing can be accounted for.
+    /// No mechanism, by rule (`established`): at a handback, what the census attributes is
+    /// all that is stopped (`Reach::Attributed`); in recovery nothing can be accounted for.
     None,
     /// A testing build's stand-in (`LEADHAND_TEST_COVERAGE=covers`): it holds every process
     /// the census records for the dispatch, and vouches that there is no other. It follows
@@ -281,6 +285,14 @@ pub(crate) enum Reach {
     /// Every descendant of the session's calls, with no census record needed: the sandbox's
     /// profile reaches so far (`Sandbox`).
     Session,
+    /// Nothing held, by rule: a launch with no mechanism established for it (`for_mode`'s
+    /// `None`), at a handback. What the census attributes to the dispatch, with its live
+    /// descendants, and what the tag sweep finds are all that is stopped. A census line that
+    /// can't be read and a call with no result still block, but a call that returned is owed
+    /// no record: an unguarded launch carries no hook. A process that left its call's tree, or
+    /// that no record names, can still be writing after the commit: the limit such a launch
+    /// is named with.
+    Attributed,
 }
 
 /// What `account` asks of a mechanism.
@@ -325,6 +337,7 @@ pub(crate) trait Coverage {
 impl Coverage for Mechanism {
     fn reach(&self, when: When) -> Result<Reach, Gap> {
         match (self, when) {
+            (Mechanism::None, When::Handback) => Ok(Reach::Attributed),
             (Mechanism::LauncherSubreaper, When::Recovery) => Err(Gap::LauncherGone),
             #[cfg(feature = "testing")]
             (Mechanism::Test, _) => Ok(Reach::Recorded),
@@ -1715,8 +1728,12 @@ pub(crate) mod tests {
         for launch in [Some(later), Some("n2"), None] {
             assert_eq!(reach(profile, launch), nothing, "{launch:?}");
         }
-        // A launch in a mode with another mechanism, or none, asks no sandbox.
-        assert_eq!(reach(Mechanism::None, Some(NONCE)), nothing);
+        // A launch in a mode with another mechanism, or none, asks no sandbox. With none by
+        // rule a handback is accounted by what the census attributes alone.
+        assert_eq!(
+            reach(Mechanism::None, Some(NONCE)),
+            (Ok(Reach::Attributed), Some(Gap::NoMechanism))
+        );
         assert_eq!(reach(Mechanism::CensusOnly, Some(NONCE)), nothing);
         #[cfg(feature = "testing")]
         assert_eq!(
@@ -1914,11 +1931,12 @@ pub(crate) mod tests {
             Mechanism::None,
         ];
         for mechanism in unbuilt {
-            assert_eq!(
-                mechanism.reach(When::Handback),
-                Err(Gap::NoMechanism),
-                "{mechanism:?}"
-            );
+            // None by rule: a handback is accounted by what the census attributes alone.
+            let want = match mechanism {
+                Mechanism::None => Ok(Reach::Attributed),
+                _ => Err(Gap::NoMechanism),
+            };
+            assert_eq!(mechanism.reach(When::Handback), want, "{mechanism:?}");
             assert_eq!(mechanism.held(&[]), Err(Gap::NoMechanism), "{mechanism:?}");
         }
         // In recovery the launcher is gone, and its subreaper with it.
