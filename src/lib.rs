@@ -17,6 +17,7 @@ pub mod launch;
 mod paths;
 pub mod procs;
 pub mod pytext;
+pub mod quiesce;
 pub mod report;
 pub mod route;
 pub mod runsel;
