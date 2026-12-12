@@ -10,9 +10,10 @@
 //! The sandbox's profile is the one mechanism built (`Sandbox`). On macOS a process keeps for
 //! life the sandbox it started in, so a launch's processes are those the sandbox answers for
 //! as only that launch's settings have it (`is_launchs`), about two folders the launcher
-//! makes for the launch and records (`SandboxFolders`, `record_folders`). `of_launch` gives a
-//! dispatch the sandbox of the launch its worker ran under. A launch with no folders recorded
-//! has the mechanism's name alone, which holds nothing.
+//! makes for the launch (`SandboxFolders`) and records once the rule is seen to hold a live
+//! call of the launch (`prove`, `record_folders`). `of_launch` gives a dispatch the sandbox of
+//! the launch its worker ran under. A launch with no folders recorded has the mechanism's
+//! name alone, which holds nothing.
 //!
 //! A testing build can stand a test mechanism in, or none (`LEADHAND_TEST_COVERAGE`), which a
 //! release build never reads.
@@ -31,6 +32,7 @@ use super::{Gap, When};
 use crate::error::Error;
 use crate::launch::GuardMode;
 use crate::launch::lock::is_launch_nonce;
+use crate::procs::ProcId;
 use crate::pytext::py_repr;
 use crate::state::RunPaths;
 use crate::store::{fsync_dir, parent, write_json_atomic};
@@ -131,9 +133,10 @@ pub(crate) fn is_launchs(answers: Answers) -> bool {
 /// The launcher makes them (`create`), outside every write grant of the launch but that of
 /// `granted` itself, outside Claude Code's own writable roots and outside every explicit
 /// denial; it puts `granted` among the write grants of the launch's settings; and it records
-/// them for the launch (`record_folders`). They stay as they were made until every dispatch
-/// of the launch is accounted for, and so for the run's life: one that is gone or changed
-/// accounts for nothing (`Sandbox::vouch`), and never for less than there is.
+/// them for the launch (`record_folders`), which takes the proof that the rule holds a live
+/// call of the launch (`prove`). They stay as they were made until every dispatch of the
+/// launch is accounted for, and so for the run's life: one that is gone or changed accounts
+/// for nothing (`Sandbox::vouch`), and never for less than there is.
 ///
 /// A worker must not be able to change what the sandbox says of them. It can't write the
 /// folder they are in: the sandbox grants it nothing there but `granted`, and the folder's
@@ -211,20 +214,18 @@ struct FoldersRecord {
     root: PyStr,
 }
 
-/// Records `folders` as those of the run's launch `launch` (its nonce), in the run's guard
-/// folder, which no worker can write. Refused for folders that are not as `create` made
-/// them. A launch whose folders are not recorded has no mechanism (`of_launch`).
+/// Records the proven folders as those of the run's launch `launch` (its nonce), in the
+/// run's guard folder, which no worker can write. Refused for folders that are no longer as
+/// `create` made them. A launch whose folders are not recorded has no mechanism (`of_launch`).
 ///
-/// The record is the launcher's word that the launch's sandbox was seen to do both: let a
-/// call write `granted`, and refuse it `control` (the launch probe). Nothing here can see
-/// that. A launch whose settings failed to grant the one, or granted a folder above both,
-/// would have every process of its own taken for another's, and its handbacks accounted for
-/// with nothing held.
-pub fn record_folders(
-    paths: &RunPaths,
-    launch: &str,
-    folders: &SandboxFolders,
-) -> crate::error::Result<()> {
+/// It takes the proof, and nothing else, because a record made without one fails open. A
+/// launch whose settings don't grant `granted` as the rule asks about it, or grant a folder
+/// above both, would have every process of its own taken for another's, and its handbacks
+/// accounted for with nothing held. `prove` asks the rule's own question of a live call of
+/// the launch. The launch probe makes two checks by effect as well, which nothing here can
+/// see: a sandboxed call of the launch writes into `granted`, and one is refused `control`.
+pub fn record_folders(paths: &RunPaths, launch: &str, proven: &Proven) -> crate::error::Result<()> {
+    let Proven(folders) = proven;
     if !is_launch_nonce(launch) {
         return Err(Error::msg(format!(
             "{} is no launch's nonce",
@@ -568,6 +569,67 @@ impl Coverage for Sandbox<'_> {
     }
 }
 
+/// A launch's folders with the proof that the rule holds the launch's own processes by
+/// them: asked about a live sandboxed call of the launch, the sandbox answered as the rule
+/// takes a launch's process to be answered for. Only `prove` makes one, and `record_folders`
+/// takes nothing else.
+#[derive(Debug)]
+pub struct Proven(SandboxFolders);
+
+/// Why a launch's folders are not proven by a process (`prove`): the answer that was wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unproven {
+    /// Nothing the sandbox says can be vouched for (`Sandbox::vouch`): the folders are not as
+    /// they were made, or this process runs in a sandbox itself.
+    Unvouched,
+    /// The process doesn't run as the one named (it is gone, or has begun to exit, or its
+    /// pid is another's now), or the sandbox gave no clear answer about it.
+    Unanswered,
+    /// The process is in no sandbox.
+    NotSandboxed,
+    /// Its sandbox doesn't let it write the granted folder, asked as the rule asks.
+    GrantedRefused,
+    /// Its sandbox lets it write the control as well.
+    ControlGranted,
+}
+
+/// Proves a launch's `folders` by `call`, a process that runs now and that the caller knows
+/// to be a sandboxed call of the launch (the launch probe's): the live sandbox is asked
+/// about that process what the rule asks about every process, and the proof is given only
+/// when the rule holds it as the launch's (`is_launchs`), with what the sandbox says vouched
+/// for before and after (`Sandbox::vouch`). Otherwise the answer that was wrong.
+///
+/// That a call wrote into `granted` and was refused `control` doesn't show as much. The rule
+/// asks about the folder itself, and a sandbox can grant what is in a folder without the
+/// folder: every process of such a launch would be taken for another's.
+pub fn prove(folders: &SandboxFolders, call: &ProcId) -> Result<Proven, Unproven> {
+    prove_with(folders, Asks::live(), call)
+}
+
+/// `prove`, of the table and sandbox `asks` asks. The one place a proof is made.
+fn prove_with(folders: &SandboxFolders, asks: Asks<'_>, call: &ProcId) -> Result<Proven, Unproven> {
+    let sandbox = Sandbox::new(folders.clone(), asks);
+    let vouched = || sandbox.vouch().map_err(|_| Unproven::Unvouched);
+    vouched()?;
+    // That very process, by its pid and its start: as `scan` asks about each one it lists.
+    let answers = match (sandbox.asks.life)(call.pid) {
+        Life::Running(info) if info.start == call.start => sandbox.answers(&info),
+        _ => None,
+    };
+    vouched()?;
+    let answers = answers.ok_or(Unproven::Unanswered)?;
+    if is_launchs(answers) {
+        return Ok(Proven(sandbox.folders));
+    }
+    Err(if !answers.sandboxed {
+        Unproven::NotSandboxed
+    } else if !answers.granted {
+        Unproven::GrantedRefused
+    } else {
+        Unproven::ControlGranted
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
@@ -876,7 +938,7 @@ pub(crate) mod tests {
         let made = a_launch();
         // Nothing recorded yet, and no guard folder.
         assert_eq!(folders_of(&paths, NONCE).unwrap(), None);
-        record_folders(&paths, NONCE, &made.folders).unwrap();
+        record_folders(&paths, NONCE, &proven(&made.folders)).unwrap();
         assert_eq!(
             folders_of(&paths, NONCE).unwrap(),
             Some(made.folders.clone())
@@ -892,7 +954,7 @@ pub(crate) mod tests {
         let later = "fedcba9876543210fedcba9876543210";
         assert_eq!(folders_of(&paths, later).unwrap(), None);
         let more = a_launch();
-        record_folders(&paths, later, &more.folders).unwrap();
+        record_folders(&paths, later, &proven(&more.folders)).unwrap();
         assert_eq!(
             folders_of(&paths, later).unwrap(),
             Some(more.folders.clone())
@@ -908,16 +970,17 @@ pub(crate) mod tests {
         let run = run_dir();
         let paths = run_paths(run.path());
         let made = a_launch();
+        let proof = proven(&made.folders);
         // What is no nonce of a launch names no record, and no file.
         let upper = NONCE.to_uppercase();
         for bad in ["", "n2", "../../x", &NONCE[1..], upper.as_str()] {
-            let e = record_folders(&paths, bad, &made.folders).unwrap_err();
+            let e = record_folders(&paths, bad, &proof).unwrap_err();
             assert!(e.message.contains("is no launch's nonce"), "{bad:?}: {e}");
             assert_eq!(folders_of(&paths, bad).unwrap(), None, "{bad:?}");
         }
-        // Folders that could be replaced are not recorded.
+        // Folders that could be replaced since they were proven are not recorded.
         made.chmod(0o700);
-        let e = record_folders(&paths, NONCE, &made.folders).unwrap_err();
+        let e = record_folders(&paths, NONCE, &proof).unwrap_err();
         assert!(e.message.contains("can be written"), "{e}");
         assert_eq!(folders_of(&paths, NONCE).unwrap(), None);
         assert!(!run.path().join("guard").exists());
@@ -1023,6 +1086,14 @@ pub(crate) mod tests {
             self
         }
 
+        /// Its identity, as the table gives it.
+        fn id(&self) -> ProcId {
+            ProcId {
+                pid: self.info.pid,
+                start: self.info.start.clone(),
+            }
+        }
+
         /// Its record as the mechanism gives it: no process has its pid, so it is in no
         /// session.
         fn record(&self) -> ProcRecord {
@@ -1118,25 +1189,248 @@ pub(crate) mod tests {
             })
         }
 
+        /// What `ask` makes of this world's table and sandbox.
+        fn asked_by<T>(&self, ask: impl FnOnce(Asks<'_>) -> T) -> T {
+            let pids = || self.pids();
+            let life = |pid| self.life(pid);
+            let sandboxed = |pid| self.sandboxed(pid);
+            let may_write = |pid, path: &Path| self.may_write(pid, path);
+            ask(Asks {
+                me: ME,
+                pids: &pids,
+                life: &life,
+                sandboxed: &sandboxed,
+                may_write: &may_write,
+            })
+        }
+
         /// What the mechanism of the launch with `folders` holds in this world.
         fn held(
             &self,
             folders: &SandboxFolders,
             recorded: &[ProcRecord],
         ) -> Result<Vec<ProcRecord>, Gap> {
-            let pids = || self.pids();
-            let life = |pid| self.life(pid);
-            let sandboxed = |pid| self.sandboxed(pid);
-            let may_write = |pid, path: &Path| self.may_write(pid, path);
-            let asks = Asks {
-                me: ME,
-                pids: &pids,
-                life: &life,
-                sandboxed: &sandboxed,
-                may_write: &may_write,
-            };
-            Sandbox::new(folders.clone(), asks).held(recorded)
+            self.asked_by(|asks| Sandbox::new(folders.clone(), asks).held(recorded))
         }
+
+        /// Whether the process `call` proves the launch's `folders` in this world.
+        fn prove(&self, folders: &SandboxFolders, call: &Fake) -> Result<Proven, Unproven> {
+            self.asked_by(|asks| prove_with(folders, asks, &call.id()))
+        }
+    }
+
+    /// The proof of `folders` that a launch probe would have: by a call of the launch's, in
+    /// a made-up table and sandbox.
+    pub(crate) fn proven(folders: &SandboxFolders) -> Proven {
+        let call = of_the_launch(10, 2, folders);
+        let world = World::of(vec![me(), call.clone()]);
+        world
+            .prove(folders, &call)
+            .expect("the rule holds the call")
+    }
+
+    /// The proof a launch probe gets, by a live call of the launch's.
+    #[test]
+    fn a_launchs_folders_are_proven_by_a_live_call_that_the_rule_holds_as_the_launchs() {
+        let run = run_dir();
+        let paths = run_paths(run.path());
+        let made = a_launch();
+        let folders = &made.folders;
+        let call = of_the_launch(10, 2, folders);
+        let world = World::of(vec![me(), fake(2, 0), call.clone()]);
+        let proof = world
+            .prove(folders, &call)
+            .expect("the rule holds the call");
+        // That one process is asked about, and the table is not listed. It is what the
+        // launch's mechanism holds.
+        assert_eq!(world.listings.get(), 0);
+        assert_eq!(world.held(folders, &[]), Ok(vec![call.record()]));
+        // The proof is of these folders, and records them.
+        record_folders(&paths, NONCE, &proof).unwrap();
+        assert_eq!(folders_of(&paths, NONCE).unwrap(), Some(folders.clone()));
+    }
+
+    /// The identity the process table gives a real process (`procs::identify`) is the one a
+    /// proof is asked by: over the live table, with the sandbox's answers made up.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_process_proves_folders_by_the_identity_the_table_gives_it() {
+        use crate::procs;
+        use crate::sys::tests::sleeper;
+
+        let made = a_launch();
+        let folders = &made.folders;
+        let me = getpid().as_raw_pid();
+        let kid = sleeper(true);
+        let call = procs::identify(kid.pid()).expect("the child runs");
+        // Every process but this one is in the launch's sandbox, for all this sandbox says.
+        let granted = folders.granted();
+        let sandboxed = |pid: i32| Ok(pid != me);
+        let may_write = |pid: i32, path: &Path| Ok(pid == me || path == granted);
+        let asks = || Asks {
+            me,
+            pids: &sys::all_pids,
+            life: &sys::proc_life,
+            sandboxed: &sandboxed,
+            may_write: &may_write,
+        };
+        assert!(prove_with(folders, asks(), &call).is_ok());
+        // The same pid under another start time is another process, and this one gone. So
+        // it is once it has exited.
+        let reused = ProcId {
+            start: format!("{}0", call.start),
+            ..call.clone()
+        };
+        let gone = Some(Unproven::Unanswered);
+        assert_eq!(prove_with(folders, asks(), &reused).err(), gone);
+        drop(kid);
+        assert_eq!(prove_with(folders, asks(), &call).err(), gone);
+    }
+
+    /// A process the rule doesn't hold as the launch's proves nothing, whatever it may
+    /// write: each answer that refuses the proof, by its name.
+    #[test]
+    fn a_process_the_rule_does_not_hold_proves_nothing_and_the_wrong_answer_is_named() {
+        let made = a_launch();
+        let folders = &made.folders;
+        let other = a_launch();
+        let home = made.root().parent().unwrap();
+        let (repo, tmp) = (Path::new(REPO), Path::new(TMP));
+        let refused = [
+            // The operator's own, in no sandbox.
+            (fake(20, 0), Unproven::NotSandboxed),
+            // A session's that was started in the same repository, and another launch's.
+            (fake(20, 0).granted(&[repo, tmp]), Unproven::GrantedRefused),
+            (
+                of_the_launch(20, 0, &other.folders),
+                Unproven::GrantedRefused,
+            ),
+            // One whose sandbox grants a folder above both: a session's that was started in
+            // the operator's home folder, and a call of a launch whose settings granted the
+            // launch's whole folder.
+            (fake(20, 0).granted(&[home, repo]), Unproven::ControlGranted),
+            (
+                fake(20, 2).granted(&[made.root(), tmp]),
+                Unproven::ControlGranted,
+            ),
+        ];
+        for (call, why) in refused {
+            let (world, ours) = beside(folders, &call);
+            assert_eq!(world.prove(folders, &call).err(), Some(why), "{call:?}");
+            assert_eq!(world.listings.get(), 0);
+            // The launch's mechanism holds its own process, and not that one.
+            assert_eq!(world.held(folders, &[]), Ok(vec![ours]), "{call:?}");
+        }
+    }
+
+    /// What the checks by effect alone would let through: a launch whose sandbox grants what
+    /// is in the folder, and not the folder. A call of it writes there and is refused the
+    /// control, and the rule holds none of that launch's processes.
+    #[test]
+    fn a_call_that_may_write_what_is_in_the_folder_and_not_the_folder_proves_nothing() {
+        let made = a_launch();
+        let folders = &made.folders;
+        let inside = folders.granted().join("inside");
+        let grants = [&inside, Path::new(WORKSPACE), Path::new(TMP)];
+        let call = fake(10, 2).granted(&grants);
+        let world = World::of(vec![me(), call.clone()]);
+        let may = |path: &Path| world.may_write(call.info.pid, path).ok();
+        assert_eq!(may(&inside.join("file")), Some(true));
+        assert_eq!(may(&folders.control()), Some(false));
+        let why = Some(Unproven::GrantedRefused);
+        assert_eq!(world.prove(folders, &call).err(), why);
+        assert_eq!(world.held(folders, &[]), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_process_that_is_gone_or_gives_no_answer_proves_nothing() {
+        let made = a_launch();
+        let folders = &made.folders;
+        let call = of_the_launch(10, 2, folders);
+        let unanswered = |world: &World, what: &str| {
+            let why = Some(Unproven::Unanswered);
+            assert_eq!(world.prove(folders, &call).err(), why, "{what}");
+        };
+        unanswered(&World::of(vec![me()]), "no process has its pid");
+        let ending = call.clone().ending();
+        unanswered(&World::of(vec![me(), ending]), "it has begun to exit");
+        // Of the launch's too, and still not the process named.
+        let mut reused = call.clone();
+        reused.info.start = "1797038999.000000".to_string();
+        unanswered(&World::of(vec![me(), reused]), "its pid is another's now");
+        let silent = call.clone().silent();
+        unanswered(&World::of(vec![me(), silent]), "the sandbox says nothing");
+        let world = World::of(vec![me(), call.clone()]);
+        world.unreadable.set(Some(call.info.pid));
+        unanswered(&world, "the table can't say what it is");
+        let world = World::of(vec![me(), call.clone()]);
+        let exits: Change = Box::new(|procs| procs.retain(|p| p.info.pid != pid(10)));
+        world.when_asked.borrow_mut().push((pid(10), exits));
+        unanswered(&world, "it exits as the sandbox is asked about it");
+    }
+
+    #[test]
+    fn nothing_is_proven_when_what_the_sandbox_says_cannot_be_vouched_for() {
+        let made = a_launch();
+        let folders = &made.folders;
+        let home = made.root().parent().unwrap();
+        let call = of_the_launch(10, 2, folders);
+        let unvouched = |world: &World, what: &str| {
+            let why = Some(Unproven::Unvouched);
+            assert_eq!(world.prove(folders, &call).err(), why, "{what}");
+        };
+        // Leadhand itself runs in a sandbox: the launch's own, another session's, or one
+        // that grants both folders.
+        let sandboxed = [
+            of_the_launch(1, 2, folders),
+            fake(1, 2).granted(&[Path::new(TMP)]),
+            fake(1, 2).granted(&[home]),
+        ];
+        for mine in sandboxed {
+            let what = format!("{mine:?}");
+            unvouched(&World::of(vec![mine, call.clone()]), &what);
+        }
+        let world = World::of(vec![me(), call.clone()]);
+        world.unreadable.set(Some(ME));
+        unvouched(&world, "the table can't say what this process is");
+        // The folders are not as they were made: all along, or until the call is asked
+        // about, or from then on. What the sandbox says meanwhile is of no use.
+        let root = made.root().to_path_buf();
+        let changed_at_the_question = |mode: u32| {
+            let root = root.clone();
+            let change: Change = Box::new(move |_| {
+                fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+            });
+            let world = World::of(vec![me(), call.clone()]);
+            world.when_asked.borrow_mut().push((pid(10), change));
+            world
+        };
+        made.chmod(0o700);
+        let world = World::of(vec![me(), call.clone()]);
+        unvouched(&world, "the folder is writable");
+        unvouched(&changed_at_the_question(0o500), "writable until then");
+        made.chmod(0o500);
+        unvouched(&changed_at_the_question(0o700), "writable from then on");
+    }
+
+    /// The live proof, where the test runs. Only macOS has a sandbox to ask, and only out of
+    /// one does what it says of this process vouch for what it says of another: there a
+    /// child of this test's is in no sandbox either.
+    #[test]
+    fn the_live_proof_is_refused_to_a_process_in_no_sandbox_and_to_leadhand_in_one() {
+        use crate::procs;
+        use crate::sys::tests::sleeper;
+
+        let made = a_launch();
+        let kid = sleeper(true);
+        let call = procs::identify(kid.pid()).expect("the child runs");
+        let free = matches!(sys::sandboxed(getpid().as_raw_pid()), Ok(false));
+        let why = if free {
+            Unproven::NotSandboxed
+        } else {
+            Unproven::Unvouched
+        };
+        assert_eq!(prove(&made.folders, &call).err(), Some(why));
     }
 
     #[test]
@@ -1428,7 +1722,7 @@ pub(crate) mod tests {
         let nothing = (Err(Gap::NoMechanism), Some(Gap::NoMechanism));
         // No folders recorded for the launch: the mechanism's name alone, which holds nothing.
         assert_eq!(reach(profile, Some(NONCE)), nothing);
-        record_folders(&paths, NONCE, &made.folders).unwrap();
+        record_folders(&paths, NONCE, &proven(&made.folders)).unwrap();
         assert_eq!(reach(profile, Some(NONCE)).0, Ok(Reach::Session));
         // Another launch of the run recorded none, and neither did a dispatch with no launch
         // or one whose launch is no nonce.
@@ -1614,6 +1908,16 @@ pub(crate) mod tests {
         };
         assert_eq!(held(&made.folders), [launchs.pid()]);
         assert_eq!(held(&other.folders), [another.pid()]);
+        // And only the launch's own process proves its folders.
+        let proof = |kid: &Kid| {
+            let call = crate::procs::identify(kid.pid()).expect("it runs");
+            prove(&made.folders, &call).err()
+        };
+        assert_eq!(proof(&launchs), None);
+        assert_eq!(proof(&same_repo), Some(Unproven::GrantedRefused));
+        assert_eq!(proof(&from_above), Some(Unproven::ControlGranted));
+        assert_eq!(proof(&another), Some(Unproven::GrantedRefused));
+        assert_eq!(proof(&operators), Some(Unproven::NotSandboxed));
     }
 
     #[test]

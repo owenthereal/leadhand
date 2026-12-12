@@ -2833,7 +2833,7 @@ mod tests {
     #[test]
     fn account_asks_the_sandbox_of_the_launch_the_dispatchs_worker_ran_under() {
         use super::coverage::record_folders;
-        use super::coverage::tests::{NONCE, a_launch};
+        use super::coverage::tests::{NONCE, a_launch, proven};
 
         let brief = format!("\"{}\"", handback_brief());
         let (tmp, paths) = events(&brief, &started(4, &format!("\"{AGENT}\"")));
@@ -2854,9 +2854,10 @@ mod tests {
         assert_eq!(answer(), none);
         // Nor do those of another launch of the run make one.
         let made = a_launch();
-        record_folders(&paths, "fedcba9876543210fedcba9876543210", &made.folders).unwrap();
+        let proof = proven(&made.folders);
+        record_folders(&paths, "fedcba9876543210fedcba9876543210", &proof).unwrap();
         assert_eq!(answer(), none);
-        record_folders(&paths, NONCE, &made.folders).unwrap();
+        record_folders(&paths, NONCE, &proof).unwrap();
         let want = if !cfg!(target_os = "macos") {
             none
         } else if matches!(sys::sandboxed(getpid().as_raw_pid()), Ok(false)) {
