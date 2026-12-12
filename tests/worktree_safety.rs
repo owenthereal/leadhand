@@ -87,6 +87,11 @@ fn odd_name(world: &FakeSupervisor, ws: &Path, _a: &Json) {
     git_checked(&world.env, ws, &args);
 }
 
+/// A Codex worker's Git command, the arguments after `git` (`Step::git`).
+fn git_command(args: &[&OsStr]) -> Vec<OsString> {
+    args.iter().map(|a| a.to_os_string()).collect()
+}
+
 /// The paths of the tree at `rev`.
 #[track_caller]
 fn tree_paths(repo: &Path, rev: &str) -> Vec<String> {
@@ -869,22 +874,29 @@ mod worktree_rewrites {
     #[test]
     fn test_accept_moves_a_run_branch_checked_out_in_the_worktree() {
         // A low-risk card under by-risk review is accepted straight from its implementer's
-        // result, with no workspace check between. An implementer that commits on its card
-        // branch and then leaves the run's worktree on the run branch has the acceptance
-        // fast-forward a branch checked out there: the branch moves, and the worktree with it,
-        // clean and holding the card's work.
-        let to_run_branch = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
-            run_git(ws, &["checkout", "--quiet", RUN]);
+        // result, with no workspace check between. A Codex implementer that commits on its
+        // card branch and then leaves the run's worktree on the run branch (a Claude one has
+        // its attempt voided for that, G5) has the acceptance fast-forward a branch checked out
+        // there: the branch moves, and the worktree with it, clean and holding the card's work.
+        let to_run_branch = Step {
+            git: vec![git_command(&os_args!["checkout", "--quiet", RUN])],
+            ..Step::default()
         };
-        let mut w = FakeSupervisor::with_options(
-            &[card(1)],
+        let mut w = codex_world(
+            &[card_with(
+                1,
+                CardOpts {
+                    route: Some(CODEX_CARD),
+                    ..CardOpts::default()
+                },
+            )],
             Options {
                 config: BY_RISK,
                 ..Options::default()
             },
         );
         w.start();
-        w.script(1, "implement", [tampering(to_run_branch)]);
+        w.script(1, "implement", [to_run_branch]);
         assert_eq!(run_to_end(&mut w)["action"], "done");
         assert_eq!(w.dispatch_ids(), ["c1-a1-implement-1"]);
         let accepted = one(w.events("accepted"));
