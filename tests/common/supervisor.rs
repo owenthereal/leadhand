@@ -7,8 +7,9 @@
 //! dispatch's `reply_file`).
 //!
 //! - implement-type kinds (implement, fix, answer, continue, final_fix) write files in the
-//!   workspace, commit them on the checked-out branch (a card branch, or the final fix
-//!   branch) and write a report whose first line is the scripted `Status:`;
+//!   workspace and write a report whose first line is the scripted `Status:`; leadhand
+//!   commits the work at the handback (design E1). One that rebases (an integration's) still
+//!   commits its files on the checked-out branch itself;
 //! - review kinds (review, rereview, final_review, security) write `Verdict: ...` with
 //!   findings;
 //! - verify kinds (verify, evidence) write `Result: ...`;
@@ -35,7 +36,9 @@
 //! result. Codex routes run the dispatch action's own command line (the
 //! `dispatch` line the proxy would run) with the fake `codex` (`Env::fakes`) on PATH.
 //!
-//! A step's `crash` of "before_commit" or "after_commit" makes the worker die at that point.
+//! A step's `crash` of "before_commit" or "after_commit" makes the worker die at that point;
+//! one that dies after its commit has committed its files itself, as an unguarded worker still
+//! can (G5).
 //! The same two points are the harness's own crash points (`crash_point`), which follow the
 //! CLI's LEADHAND_CRASH_* protocol, read from `env`: with LEADHAND_CRASH_AT naming one, the
 //! drive dies there with exit 97, as a crash of the session a Claude worker runs in would.
@@ -195,9 +198,9 @@ pub struct Step {
     pub result: Option<String>,
     /// Rebase onto the run tip first (default: only for integrate).
     pub rebase: Option<bool>,
-    /// (path, text) to write and commit (None or empty: one default file).
+    /// (path, text) to write (None or empty: one default file).
     pub files: Option<Vec<(String, String)>>,
-    /// "before_commit" or "after_commit": the worker dies there.
+    /// "before_commit" or "after_commit": the worker dies there (after its own commit).
     pub crash: Option<String>,
     pub tamper: Option<Tamper>,
     /// Write the report (default true).
@@ -1124,7 +1127,8 @@ impl FakeSupervisor {
         let step = self.take(a);
         let ws = self.workspace();
         let kind = text(&a["kind"]).to_string();
-        if step.rebase.unwrap_or(kind == "integrate") {
+        let rebases = step.rebase.unwrap_or(kind == "integrate");
+        if rebases {
             let branch = text(&self.meta()["branch"]).to_string();
             let run_tip = self.git(&ws, &["rev-parse", &format!("refs/heads/{branch}")]);
             let mut args: Vec<&str> = NO_HOOKS.to_vec();
@@ -1150,17 +1154,22 @@ impl FakeSupervisor {
             if step.crash.as_deref() == Some("before_commit") {
                 return None;
             }
-            let mut add = vec!["add", "--"];
-            add.extend(pairs.iter().map(|(p, _)| *p));
-            self.git(&ws, &add);
-            if !self
-                .git(&ws, &["diff", "--cached", "--name-only"])
-                .is_empty()
-            {
-                let message = format!("work for {}", self.work_label(a));
-                let mut args: Vec<&str> = NO_HOOKS.to_vec();
-                args.extend(["commit", "--quiet", "-m", &message]);
-                self.git(&ws, &args);
+            // A worker leaves its edits for leadhand to commit (E1). One that rebases (an
+            // integration's) still commits its own, and so does one scripted to die after its
+            // commit: a worker using Git itself, as an unguarded one still can (G5).
+            if rebases || step.crash.as_deref() == Some("after_commit") {
+                let mut add = vec!["add", "--"];
+                add.extend(pairs.iter().map(|(p, _)| *p));
+                self.git(&ws, &add);
+                if !self
+                    .git(&ws, &["diff", "--cached", "--name-only"])
+                    .is_empty()
+                {
+                    let message = format!("work for {}", self.work_label(a));
+                    let mut args: Vec<&str> = NO_HOOKS.to_vec();
+                    args.extend(["commit", "--quiet", "-m", &message]);
+                    self.git(&ws, &args);
+                }
             }
             self.crash_point("after_commit");
             if step.crash.as_deref() == Some("after_commit") {

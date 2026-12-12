@@ -1909,8 +1909,8 @@ mod by_risk {
         w.start();
         let a = w.next();
         let worker = w.launch(&a);
-        // The implementer writes a file but never commits it, and says READY.
-        git::write(&w.workspace(), &[("src/uncommitted.txt", "x\n")]);
+        // The implementer changes nothing and says READY (leadhand would commit a file it
+        // wrote, E1).
         result(&w, &a, &worker, "Status: READY\nReport: none", &[]);
         let nxt = w.next();
         let accepted = w.events("accepted");
