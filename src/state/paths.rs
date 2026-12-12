@@ -47,6 +47,20 @@ impl RunPaths {
         }
     }
 
+    /// `dispatches/<dispatch id>/commit.json`: the intent of leadhand's commit of a Claude
+    /// worker's work (design E1), written before anything is staged, as the runner's
+    /// `commit.json` is for a Codex worker's.
+    pub fn dispatch_commit(&self, dispatch_id: &str) -> PathBuf {
+        let rel = Path::new("dispatches")
+            .join(dispatch_id)
+            .join("commit.json");
+        if self.root == Path::new(".") {
+            rel
+        } else {
+            self.root.join(rel)
+        }
+    }
+
     /// `guard/sandbox/<launch>.json`: the folders a guarded launch on macOS is told apart by,
     /// by the launch's nonce (`quiesce::coverage`). In the folder no worker can write.
     pub fn guard_sandbox(&self, launch: &str) -> PathBuf {

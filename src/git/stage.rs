@@ -140,7 +140,47 @@ pub fn stage_work(
             &pathspecs(&files)?,
         )?;
     }
-    let raw = at(&top)?.run(&[
+    staged_but_gitlinks(&top, &at)
+}
+
+/// Stages exactly `paths` (named from the checkout's top; those outside the workspace, when it
+/// is a subdirectory of its checkout, are left out), each as the worktree has it, a deletion
+/// included, and nothing else: an integration's resolution (design E4), whose paths leadhand
+/// chose. Never a gitlink, as `stage_work`. `deadline` bounds every Git call but the last.
+/// Whether anything is staged, and the gitlinks left out (sorted).
+pub fn stage_exactly(
+    ws: &Git,
+    paths: &[PyStr],
+    deadline: Option<Instant>,
+) -> Result<(bool, Vec<PyStr>)> {
+    let at = |git: &Git| -> Result<Git> { Ok(git.with_deadline(call_deadline(deadline)?)) };
+    let (top, prefix) = top_and_prefix(&at(ws)?)?;
+    let top = ws.in_dir(&top)?.with_deadline(GIT_TIMEOUT);
+    let files: Vec<PyStr> = paths
+        .iter()
+        .filter(|p| !p.as_wtf8().ends_with(b"/") && p.as_wtf8().starts_with(prefix.as_wtf8()))
+        .cloned()
+        .collect();
+    if !files.is_empty() {
+        at(&top)?.run_input(
+            &[
+                os("--literal-pathspecs"),
+                os("add"),
+                os("--all"),
+                os("--pathspec-from-file=-"),
+                os("--pathspec-file-nul"),
+            ],
+            &pathspecs(&files)?,
+        )?;
+    }
+    staged_but_gitlinks(&top, &at)
+}
+
+/// The end of a staging in the checkout's `top`, each call but the last bounded by `at`: every
+/// gitlink staged is unstaged again (R45). Whether anything is staged, and those gitlinks
+/// (sorted).
+fn staged_but_gitlinks(top: &Git, at: &dyn Fn(&Git) -> Result<Git>) -> Result<(bool, Vec<PyStr>)> {
+    let raw = at(top)?.run(&[
         os("diff"),
         os("--cached"),
         os("--raw"),
@@ -166,7 +206,7 @@ pub fn stage_work(
     gitlinks.sort_by(|a, b| a.as_wtf8().cmp(b.as_wtf8()));
     gitlinks.dedup();
     if !gitlinks.is_empty() {
-        at(&top)?.run_input(
+        at(top)?.run_input(
             &[
                 os("--literal-pathspecs"),
                 os("reset"),

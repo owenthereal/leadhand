@@ -124,6 +124,10 @@ pub enum Gap {
     /// says (`coverage::Sandbox`): nothing more is signalled, and nothing is known to be
     /// stopped.
     TableUnreadable,
+    /// The accounting itself failed (`account`'s error: a census file or a record of a launch's
+    /// sandbox folders that can't be read, say): the error, naming what. Nothing is known to be
+    /// stopped. `account` never answers it; a caller that blocks on the error does.
+    Error(String),
 }
 
 /// How long a stop waits for what it signalled to be gone: a cancel's wait.

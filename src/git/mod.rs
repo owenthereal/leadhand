@@ -27,7 +27,7 @@ pub use repo::{
     LinkedWorktree, RepoIdentity, git_common_dir, linked_worktree, repo_identity, sparse_problem,
 };
 pub use runner::{FETCH_TIMEOUT, GIT_TIMEOUT, Git, REPO_VARS, SAFE_CONFIG, SAFE_ENV, split_nul};
-pub use stage::{stage_work, status_entries, top_and_prefix, untracked_files};
+pub use stage::{stage_exactly, stage_work, status_entries, top_and_prefix, untracked_files};
 pub use tree::Tree;
 pub use tree::admission::Registration;
 pub use workspace::{default_base, prepare_worktree};

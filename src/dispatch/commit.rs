@@ -24,9 +24,11 @@ use super::finalize::{CommitOutcome, Commits};
 use super::own::COMMIT_INTENT;
 use super::{DispatchRequest, UNTRACKED, field, read_json_object};
 use crate::briefs::{SCRATCH, scratch_dir};
+use crate::engine::cards::{Dispatch, Log, Run, work_branch};
 use crate::error::{Error, Result};
 use crate::git::{
-    Git, Tree, stage_work, status_entries, top_and_prefix, unhide_index_entries, workspace,
+    Git, Tree, stage_exactly, stage_work, status_entries, top_and_prefix, unhide_index_entries,
+    workspace,
 };
 use crate::pytext::{pure_path, py_isspace, py_splitlines, py_strip, real_path};
 use crate::safedir::SafeDir;
@@ -65,6 +67,88 @@ impl Commits for RunnerCommits {
     }
 }
 
+/// What a commit stages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Staging {
+    /// The worker's eligible changes, by the runner's rules (R39): every tracked change and
+    /// each untracked file that appeared during the dispatch; never a file the workspace had
+    /// when it was dispatched, a nested repository, a gitlink or anything under the run's
+    /// folders.
+    Eligible,
+    /// Exactly these paths, named from the checkout's top, and nothing else (never a gitlink):
+    /// an integration's resolution, whose paths leadhand chose (design E4).
+    Exactly(Vec<PyStr>),
+}
+
+/// Commits a Claude worker's work for dispatch `d` of `run`, by the runner's rules, trailer
+/// and intent (design E1, D6): on the dispatch's branch in the run's own workspace, never off
+/// it or during a Git operation, after `dispatches/<id>/commit.json` records the intent and
+/// HEAD before; a retry that finds HEAD moved to a commit carrying the dispatch's trailer does
+/// not commit again. The untracked files the workspace had when the dispatch was issued are
+/// its request's (`untracked`). The caller has accounted for every process of the worker's.
+pub fn commit_dispatch(run: &Run, d: &Dispatch, staging: Staging) -> CommitOutcome {
+    let failed = |e: Error| CommitOutcome {
+        changes: true,
+        commit_error: Some(PyStr::from(e.message)),
+        ..CommitOutcome::default()
+    };
+    let req = match dispatch_request(run, d) {
+        Ok(req) => req,
+        Err(e) => return failed(e),
+    };
+    let intent = run.paths.dispatch_commit(d.id());
+    if let Some(dir) = intent.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        return failed(Error::io(dir, e));
+    }
+    let untracked = d.req.untracked.clone();
+    let records = Records {
+        untracked: &|| Ok(untracked.clone()),
+        intent,
+    };
+    commit_with(&req, &records, &staging, None, &|git, args| {
+        git.output_or_timeout(args)
+    })
+}
+
+/// Dispatch `d` of `run` as the runner's commit reads a request: its workspace, run, kind,
+/// card, brief, report and branch.
+fn dispatch_request(run: &Run, d: &Dispatch) -> Result<DispatchRequest> {
+    let path = |p: &Option<PyStr>| -> Result<PathBuf> {
+        Ok(pure_path(&p.clone().unwrap_or_default().to_os()?))
+    };
+    let card = d.req.card.as_ref().and_then(|c| c.number());
+    let log = Log::read(&run.paths)?;
+    let branch = work_branch(run, &log.cards(&run.numbers()), d)?;
+    Ok(DispatchRequest {
+        model: PyStr::default(),
+        effort: PyStr::default(),
+        role: d.role().to_string(),
+        brief: path(&d.req.brief)?,
+        report: path(&d.req.report)?,
+        cwd: run.ws.clone(),
+        run_dir: run.root.clone(),
+        card,
+        attempt: d.attempt(),
+        dispatch_id: d.id().to_string(),
+        steps: 0,
+        minutes: 0,
+        network: false,
+        writable_dirs: Vec::new(),
+        resume: None,
+        kind: Some(d.kind().to_string()),
+        branch: Some(branch),
+    })
+}
+
+/// Where a commit's records are: the untracked files the workspace had when the dispatch was
+/// issued (`untracked_record`'s answer, read when the commit needs it), and the intent's file.
+struct Records<'a> {
+    untracked: &'a dyn Fn() -> Result<Option<Option<Vec<PyStr>>>>,
+    intent: PathBuf,
+}
+
 /// `commit.json`: the intent, in the Python's key order.
 #[derive(Serialize)]
 struct Intent<'a> {
@@ -87,6 +171,23 @@ pub fn commit_work(wd: &Path, req: &DispatchRequest, deadline: Option<Instant>) 
 fn commit_work_with(
     wd: &Path,
     req: &DispatchRequest,
+    deadline: Option<Instant>,
+    git: RunGit<'_>,
+) -> CommitOutcome {
+    let records = Records {
+        untracked: &|| untracked_record(wd),
+        intent: wd.join(COMMIT_INTENT),
+    };
+    commit_with(req, &records, &Staging::Eligible, deadline, git)
+}
+
+/// The commit of `req`'s work, staged as `staging` says, with its records where `records`
+/// says: the runner's (`commit_work_with`) and leadhand's for a Claude worker
+/// (`commit_dispatch`) alike.
+fn commit_with(
+    req: &DispatchRequest,
+    records: &Records<'_>,
+    staging: &Staging,
     deadline: Option<Instant>,
     git: RunGit<'_>,
 ) -> CommitOutcome {
@@ -115,7 +216,7 @@ fn commit_work_with(
         deadline,
         git,
     };
-    match commit_steps(wd, req, &calls, &mut changes) {
+    match commit_steps(req, records, staging, &calls, &mut changes) {
         Ok(outcome) => outcome,
         Err(e) => CommitOutcome {
             changes,
@@ -289,13 +390,14 @@ fn skipped_without_mutation(
 }
 
 fn commit_steps(
-    wd: &Path,
     req: &DispatchRequest,
+    records: &Records<'_>,
+    staging: &Staging,
     calls: &Calls<'_>,
     changes: &mut bool,
 ) -> Result<CommitOutcome> {
-    // Tracked changes, and the untracked files that were not there when Codex launched.
-    let snap = untracked_record(wd)?;
+    // Tracked changes, and the untracked files that were not there when the worker launched.
+    let snap = (records.untracked)()?;
     // Establish branch and operation state before any index flags can be cleared. If a
     // validation fails, the edits are unknown and must not pass for committed work.
     *changes = true;
@@ -357,7 +459,7 @@ fn commit_steps(
     };
     *changes = tracked || !new.is_empty();
     let head_now = stripped(&calls.run(&["rev-parse", "--verify", "HEAD"], false)?.stdout);
-    let intent = read_json_object(&wd.join(COMMIT_INTENT))?;
+    let intent = read_json_object(&records.intent)?;
     if let Some(intent) = &intent {
         let before = field::<PyStr>(intent, "head_before");
         if !head_now.is_empty() && before != Some(PyStr::from(head_now.as_str())) {
@@ -383,9 +485,12 @@ fn commit_steps(
             branch: &req.branch,
             head_before: &head_now,
         };
-        write_json_atomic(&wd.join(COMMIT_INTENT), &record)?;
+        write_json_atomic(&records.intent, &record)?;
     }
-    let (staged, gitlinks) = stage_work(&calls.at()?, &new, calls.deadline)?;
+    let (staged, gitlinks) = match staging {
+        Staging::Eligible => stage_work(&calls.at()?, &new, calls.deadline)?,
+        Staging::Exactly(paths) => stage_exactly(&calls.at()?, paths, calls.deadline)?,
+    };
     let gitlinks_skipped = (!gitlinks.is_empty()).then(|| gitlinks.clone());
     if !staged {
         let why = if gitlinks.is_empty() {
@@ -758,6 +863,36 @@ mod tests {
             &["rev-list", "--count", &format!("{}..HEAD", w.base)],
         );
         assert_eq!(count, "1");
+    }
+
+    #[test]
+    fn staging_exactly_commits_the_paths_named_and_nothing_else() {
+        let w = World::new();
+        let req = w.request();
+        w.f.write(
+            &w.ws,
+            &[
+                ("src/chosen.py", "CHOSEN = 1\n"),
+                ("src/other.py", "OTHER = 1\n"),
+            ],
+        );
+        let records = Records {
+            untracked: &|| Ok(Some(Some(Vec::new()))),
+            intent: w.wd().join(COMMIT_INTENT),
+        };
+        let staging = Staging::Exactly(vec!["src/chosen.py".into()]);
+        let out = commit_with(&req, &records, &staging, None, &|git, args| {
+            git.output_or_timeout(args)
+        });
+        assert_eq!(out.committed.as_deref(), Some(w.head().as_str()), "{out:?}");
+        assert_eq!(
+            w.f.git(&w.ws, &["show", "--name-only", "--format=", "HEAD"]),
+            "src/chosen.py"
+        );
+        assert_eq!(
+            w.f.git(&w.ws, &["status", "--porcelain"]),
+            "?? src/other.py"
+        );
     }
 
     #[test]

@@ -367,6 +367,35 @@ pub fn preserve_and_restore(
     Ok(saved)
 }
 
+/// Keeps the workspace's state on `ref_name` and changes nothing else (G5): a saved commit
+/// (`git stash create`: its first parent HEAD, holding the index and the tracked working tree)
+/// when either differs from HEAD, else HEAD itself, so commits on HEAD's branch are kept with
+/// it. A ref already holding a commit there is left as it is and its commit returned (a retry
+/// after a crash); nothing is written through a symbolic ref. The commit kept.
+pub fn keep_state(git: &Git, ref_name: &PyStr) -> Result<String> {
+    let ref_os = ref_name.to_os()?;
+    refuse_symbolic_at(git, &ref_os, None)?;
+    if let Some(held) = direct_value(git, &ref_os)? {
+        return Ok(held);
+    }
+    let mut stash: Vec<&OsStr> = NO_SIGN.iter().map(|a| os(a)).collect();
+    stash.extend([os("stash"), os("create"), os("leadhand: kept workspace")]);
+    let saved = match git.run(&stash)?.trim_ascii() {
+        b"" => head(git, os("HEAD"))?,
+        sha => String::from_utf8_lossy(sha).into_owned(),
+    };
+    git.run(&[
+        os("update-ref"),
+        os("-m"),
+        os("leadhand: keep a worker's own Git changes"),
+        os("--no-deref"),
+        &ref_os,
+        os(&saved),
+        os(""),
+    ])?;
+    Ok(saved)
+}
+
 /// `<ref><suffix>`, as Git takes it.
 fn sibling(ref_name: &PyStr, suffix: &str) -> Result<OsString> {
     let mut name = ref_name.to_os()?;
