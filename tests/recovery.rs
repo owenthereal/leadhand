@@ -1070,10 +1070,12 @@ mod pause_cancel {
         w.cli(&os_args!["cancel", run_dir(&w)]).ok();
         assert_eq!(w.next()["action"], "stop_worker"); // the session died before stopping it
         resume(&mut w);
-        let done = w.next(); // the dead session's worker needs no stop
+        // the dead session's worker needs no stop; the relaunched run is unguarded, so
+        // its recovery blocks the worker found dead instead of committing its work
+        let done = w.next();
         assert_json_eq!(
             pick(&done, &["outcome", "qualifier"]),
-            jv(r#"["incomplete", "cancelled"]"#)
+            jv(r#"["blocked", "environment"]"#)
         );
         assert_eq!(w.events("dispatch_requested").len(), 1);
     }
