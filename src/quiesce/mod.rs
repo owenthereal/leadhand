@@ -2673,7 +2673,8 @@ mod tests {
     }
 
     /// The whole of `account`, on a run as `Run::load` reads one: the mechanism is the one
-    /// `coverage::for_mode` establishes, which is none.
+    /// `coverage::for_mode` establishes, as the launch the worker ran under has it
+    /// (`coverage::of_launch`). That is none: no launch of this run has its folders recorded.
     #[test]
     fn account_finds_no_mechanism_for_a_run_in_either_mode() {
         let brief = format!("\"{}\"", handback_brief());
