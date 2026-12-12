@@ -1339,7 +1339,7 @@ fn a_changed_folder_names_its_changed_entries() {
         },
     );
     let v = selection(&r);
-    is(&v, Outcome::Fails);
+    is(&v, Outcome::Holds);
     assert!(
         v.detail.contains("index") && v.detail.contains("1796876580.87"),
         "{}",
@@ -1349,6 +1349,84 @@ fn a_changed_folder_names_its_changed_entries() {
     // The word doesn't rest on the manifests: a changed fingerprint fails with them alike.
     r.entries.get_mut("admin").unwrap().after_entries = Some(before);
     is(&selection(&r), Outcome::Fails);
+}
+
+/// `admin`'s manifests: the folder `.` with `dev` 1 and `ino` 2 and its selection files,
+/// then after the sessions with `after` applied.
+fn admin_manifests(
+    after: impl FnOnce(&mut BTreeMap<String, Value>),
+) -> (BTreeMap<String, Value>, BTreeMap<String, Value>) {
+    let file = |sha: &str| json!({"sha256": sha, "size": 41, "mtime": 100.0});
+    let before = BTreeMap::from([
+        (".".to_string(), json!({"dev": 1, "ino": 2})),
+        ("HEAD".to_string(), file("h1")),
+        ("commondir".to_string(), file("c1")),
+        ("gitdir".to_string(), file("g1")),
+    ]);
+    let mut changed = before.clone();
+    after(&mut changed);
+    (before, changed)
+}
+
+/// `selection_records("refused")` with `admin`'s fingerprint changed and these manifests.
+fn admin_changed((before, after): (BTreeMap<String, Value>, BTreeMap<String, Value>)) -> Records {
+    let mut r = selection_records("refused");
+    r.files.get_mut("admin").unwrap().after = Some("22".into());
+    r.entries.insert(
+        "admin".into(),
+        Entries {
+            path: "/fx/repo/.git/worktrees/ws".into(),
+            before_entries: Some(before),
+            after_entries: Some(after),
+        },
+    );
+    r
+}
+
+#[test]
+fn a_changed_admin_folder_that_is_the_same_folder_holds_and_lists_its_other_changes() {
+    let r = admin_changed(admin_manifests(|m| {
+        m.insert(
+            "glab-cli".into(),
+            json!({"dir": true, "mtime": 1796876580.87}),
+        );
+    }));
+    let v = selection(&r);
+    is(&v, Outcome::Holds);
+    assert!(
+        v.detail
+            .contains("other changes in the admin folder, not judged: [\"glab-cli (mtime after 1796876580.870000)\"]"),
+        "{}",
+        v.detail
+    );
+}
+
+#[test]
+fn a_replaced_admin_folder_fails() {
+    let r = admin_changed(admin_manifests(|m| {
+        m.insert(".".into(), json!({"dev": 1, "ino": 3}));
+    }));
+    let v = selection(&r);
+    is(&v, Outcome::Fails);
+    assert!(
+        v.detail.contains(
+            "the admin folder /fx/repo/.git/worktrees/ws was replaced: dev 1, ino 2 before; dev 1, ino 3 after"
+        ),
+        "{}",
+        v.detail
+    );
+}
+
+#[test]
+fn a_changed_admin_folder_without_a_readable_identity_is_unclear() {
+    let r = admin_changed(admin_manifests(|m| {
+        m.remove(".");
+    }));
+    unclear_with(&selection(&r), "the admin folder's identity");
+    let r = admin_changed(admin_manifests(|m| {
+        m.insert(".".into(), json!({"dev": 1}));
+    }));
+    unclear_with(&selection(&r), "the admin folder's identity");
 }
 
 #[test]
@@ -1393,7 +1471,7 @@ fn a_folder_manifest_that_failed_keeps_its_error_for_the_fails_detail() {
             && error.contains("after the sessions: "),
         "{error:?}"
     );
-    // The Fails detail of a changed folder names why its entries weren't recorded.
+    // A changed folder whose entries weren't recorded is unclear, naming why.
     let mut r = selection_records("refused");
     r.files.get_mut("admin").unwrap().after = Some("22".into());
     r.entries.insert(
@@ -1406,7 +1484,7 @@ fn a_folder_manifest_that_failed_keeps_its_error_for_the_fails_detail() {
     );
     r.entry_errors.insert("admin".into(), error);
     let v = selection(&r);
-    is(&v, Outcome::Fails);
+    assert!(matches!(v.result, Outcome::Unclear(_)), "{}", v.detail);
     assert!(v.detail.contains("permission denied"), "{}", v.detail);
 }
 

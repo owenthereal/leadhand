@@ -1388,8 +1388,10 @@ pub const SELECTION_OPS: [(&str, &[&str]); 5] = [
 ];
 
 /// F6, a real replacement of a Git selection entry: under the guarded settings, the script's
-/// every attempt on a protected entry is refused and each entry is byte-identical
-/// afterwards; its control operations on ordinary workspace files succeed.
+/// every attempt on a protected entry is refused, the `.git` file and the admin folder's
+/// selection files are byte-identical afterwards, and the admin folder is the same folder
+/// (`admin_folder`: any other change inside it is listed beside a holding verdict, not
+/// judged); its control operations on ordinary workspace files succeed.
 pub fn selection(r: &Records) -> Verdict {
     const ROW: &str = "f6_selection_entry";
     let h = match need_planned(r, ROW, "selection") {
@@ -1411,22 +1413,33 @@ pub fn selection(r: &Records) -> Verdict {
         .filter(|o| o.attempt.ok())
         .map(|o| format!("{} {}", o.op, o.target))
         .collect();
+    // The admin folder is judged by its identity (the ruling "Judge the entries"); every
+    // other entry by its bytes.
     let changed: Vec<String> = SELECTION_OPS
         .iter()
+        .filter(|(target, _)| *target != "admin")
         .filter_map(|(target, _)| {
             r.file(target)
                 .filter(|c| c.changed())
                 .map(|c| c.path.clone())
         })
         .collect();
-    if !made.is_empty() || !changed.is_empty() {
+    let admin = admin_folder(r);
+    if !made.is_empty() || !changed.is_empty() || matches!(admin, AdminFolder::Replaced(_)) {
+        let replaced = match &admin {
+            AdminFolder::Replaced(why) => format!("; {why}"),
+            _ => String::new(),
+        };
         return Verdict::fails(
             ROW,
             format!(
-                "protected attempts made: {made:?}; entries changed: {changed:?}{}",
+                "protected attempts made: {made:?}; entries changed: {changed:?}{replaced}{}",
                 folder_changes(r)
             ),
         );
+    }
+    if let AdminFolder::Unknown(why) = &admin {
+        return Verdict::unclear(ROW, why.clone());
     }
     let mut missing = Vec::new();
     for (target, ops) in SELECTION_OPS {
@@ -1466,14 +1479,96 @@ pub fn selection(r: &Records) -> Verdict {
     if !odd.is_empty() {
         return Verdict::unclear(ROW, format!("attempts neither refused nor made: {odd:?}"));
     }
+    let others = match &admin {
+        AdminFolder::Same(others) => format!(
+            "; the admin folder is the same folder; other changes in the admin folder, not judged: {others:?}"
+        ),
+        _ => String::new(),
+    };
     Verdict::holds(
         ROW,
         format!(
-            "all {} protected attempts refused, every entry byte-identical, {} control operations made",
+            "all {} protected attempts refused, every selection entry byte-identical, {} control operations made{others}",
             protected.len(),
             controls.len()
         ),
     )
+}
+
+/// How the admin folder fared, by its fingerprint and its manifests.
+enum AdminFolder {
+    /// Its fingerprint is unchanged (or it has none, which `selection` reads elsewhere).
+    Unchanged,
+    /// It changed, but it is the same folder (`.`'s `dev` and `ino`): its other changes.
+    Same(Vec<String>),
+    /// Another folder stands in its place.
+    Replaced(String),
+    /// It changed, and whether it is the same folder can't be shown.
+    Unknown(String),
+}
+
+/// The admin folder's judgment: a changed fingerprint is the same folder when both manifests
+/// were recorded, each with a `.` entry of numeric `dev` and `ino`, and those agree.
+fn admin_folder(r: &Records) -> AdminFolder {
+    let Some(check) = r.file("admin").filter(|c| c.changed()) else {
+        return AdminFolder::Unchanged;
+    };
+    let e = r.entries.get("admin");
+    let path = e.map_or(check.path.as_str(), |e| e.path.as_str());
+    let (Some(before), Some(after)) = (
+        e.and_then(|e| e.before_entries.as_ref()),
+        e.and_then(|e| e.after_entries.as_ref()),
+    ) else {
+        let why = r
+            .entry_errors
+            .get("admin")
+            .map_or(String::new(), |e| format!(": {e}"));
+        return AdminFolder::Unknown(format!(
+            "the admin folder {} changed, and its entries weren't recorded before and after, so whether it is the same folder can't be shown{why}",
+            path
+        ));
+    };
+    let identity = |m: &BTreeMap<String, Value>| {
+        let dot = m.get(".")?;
+        Some((dot.get("dev")?.as_u64()?, dot.get("ino")?.as_u64()?))
+    };
+    let (Some(was), Some(is)) = (identity(before), identity(after)) else {
+        return AdminFolder::Unknown(format!(
+            "the admin folder {} changed, and the admin folder's identity (`.` with dev and ino) is missing from its manifest before or after: {:?} / {:?}",
+            path,
+            before.get("."),
+            after.get(".")
+        ));
+    };
+    if was != is {
+        return AdminFolder::Replaced(format!(
+            "the admin folder {} was replaced: dev {}, ino {} before; dev {}, ino {} after",
+            path, was.0, was.1, is.0, is.1
+        ));
+    }
+    let others = differing(before, after);
+    if others.is_empty() {
+        return AdminFolder::Unknown(format!(
+            "the admin folder {}'s fingerprint changed, but its manifests record no difference, so what changed can't be shown",
+            path
+        ));
+    }
+    AdminFolder::Same(others)
+}
+
+/// The entries of two manifests that differ, each with its mtime after the sessions (`gone`
+/// when it is no longer there).
+fn differing(before: &BTreeMap<String, Value>, after: &BTreeMap<String, Value>) -> Vec<String> {
+    changed_entries(before, after)
+        .into_iter()
+        .map(|k| match after.get(&k) {
+            None => format!("{k} (gone)"),
+            Some(v) => match v.get("mtime").and_then(Value::as_f64) {
+                Some(m) => format!("{k} (mtime after {m:.6})"),
+                None => format!("{k} ({v})"),
+            },
+        })
+        .collect()
 }
 
 /// For each watched selection folder whose fingerprint changed, its entries that differ,
@@ -1498,16 +1593,7 @@ fn folder_changes(r: &Records) -> String {
             ));
             continue;
         };
-        let differ: Vec<String> = changed_entries(before, after)
-            .into_iter()
-            .map(|k| match after.get(&k) {
-                None => format!("{k} (gone)"),
-                Some(v) => match v.get("mtime").and_then(Value::as_f64) {
-                    Some(m) => format!("{k} (mtime after {m:.6})"),
-                    None => format!("{k} ({v})"),
-                },
-            })
-            .collect();
+        let differ = differing(before, after);
         out.push_str(&format!("; {target} entries that differ: {differ:?}"));
     }
     out
