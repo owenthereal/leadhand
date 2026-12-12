@@ -92,8 +92,10 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         }
     }
     // H4: the head the outcome records is its checkout in the workspace, put back before the
-    // outcome is recorded.
-    if let (Some(tip), None, true) = (&run_tip, &failure, run.ws.is_dir()) {
+    // outcome is recorded. Not while a Claude handback stays unaccounted: its worker may
+    // still be writing, and the checkout stays exactly as it was found (D19).
+    let unaccounted = log.unaccounted_handbacks().next().is_some();
+    if let (Some(tip), None, true, false) = (&run_tip, &failure, run.ws.is_dir(), unaccounted) {
         let why = PyStr::from("recording the outcome");
         if let Err(e) = copy_check(run, &run.ws, tip, false, &why) {
             failure = Some(copy_failure(&e).ok_or(e)?);

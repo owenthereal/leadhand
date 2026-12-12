@@ -6102,6 +6102,28 @@ mod e2_unaccounted_handback {
         assert_blocked(&h, &["the census's line 1 can't be read: a record is lost"]);
     }
 
+    /// A worker's edit hidden behind an index flag (README.md, edited and marked
+    /// assume-unchanged), its handback blocked: the run's ending puts nothing back in the
+    /// checkout, and records no `unattributed` violation for it.
+    #[test]
+    fn test_the_runs_ending_leaves_a_blocked_handbacks_hidden_edit_as_found() {
+        let h = handed_back(false);
+        let ws = h.w.workspace();
+        run_git(&ws, &["update-index", "--assume-unchanged", "README.md"]);
+        tear_census(&h);
+        assert_blocked(&h, &["the census's line 1 can't be read: a record is lost"]);
+        assert_eq!(
+            fs::read_to_string(ws.join("README.md")).unwrap(),
+            "edited by the worker\n"
+        );
+        let unattributed: Vec<Json> =
+            h.w.events("violation")
+                .into_iter()
+                .filter(|v| v["by"] == "unattributed")
+                .collect();
+        assert!(unattributed.is_empty(), "{unattributed:?}");
+    }
+
     // Constraint 8: an error making the accounting blocks as a gap does.
 
     #[test]
