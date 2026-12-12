@@ -6,21 +6,27 @@
 //!   each asked `getsid(2)` (rustix; macOS has no `kern.proc.session`).
 //! - `KERN_PROCARGS2` gives a process's initial argv and environment.
 //! - `proc_pidpath` gives the path of the file a process runs.
+//! - `sandbox_check` says whether a process is sandboxed, and whether its sandbox lets it
+//!   write a path (Claude Code's sandbox allows asking it of any process).
 //!
 //! The `unsafe` blocks are the `sysctl(3)` call, whose output is parsed from bytes, the
-//! `proc_pidpath` call, which fills a byte buffer, and, in test builds only, the
+//! `proc_pidpath` call, which fills a byte buffer, the two `sandbox_check` calls, which
+//! pass integers and strings and get an integer back, and, in test builds only, the
 //! `proc_pidinfo` thread count.
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io;
 #[cfg(test)]
 use std::mem::{self, MaybeUninit};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::ptr;
 
-use libc::{CTL_KERN, KERN_ARGMAX, KERN_PROC, KERN_PROC_ALL, KERN_PROC_PID, KERN_PROCARGS2, c_int};
+use libc::{
+    CTL_KERN, KERN_ARGMAX, KERN_PROC, KERN_PROC_ALL, KERN_PROC_PID, KERN_PROCARGS2, c_char, c_int,
+};
 
 use super::{Lookup, ProcInfo};
 
@@ -260,6 +266,61 @@ fn exe_path(pid: i32) -> Option<Vec<u8>> {
         .filter(|&n| 0 < n && n <= buf.len())?;
     buf.truncate(len);
     Some(buf)
+}
+
+unsafe extern "C" {
+    /// libSystem's query of one process's sandbox (Seatbelt), which no public header
+    /// declares: 0 when the process may do `operation`, 1 when it may not, -1 with `errno`
+    /// when the question can't be asked. `filter` says what follows it: nothing
+    /// (`SANDBOX_FILTER_NONE`, 0), or one path (`SANDBOX_FILTER_PATH`) the operation is asked
+    /// about. With a null `operation` the question is whether the process is sandboxed at
+    /// all: 0 when it isn't, 1 when it is.
+    fn sandbox_check(pid: libc::pid_t, operation: *const c_char, filter: c_int, ...) -> c_int;
+}
+
+/// `SANDBOX_FILTER_PATH`: one `const char *` follows, the path the operation is asked about.
+const SANDBOX_FILTER_PATH: c_int = 1;
+/// `SANDBOX_CHECK_NO_REPORT`: a refusal is an answer only, and is not logged as a violation.
+const SANDBOX_CHECK_NO_REPORT: c_int = 0x4000_0000;
+
+/// `sandbox_check`'s answer as yes or no (1 or 0); anything else is an error, `errno`'s for
+/// -1.
+fn yes_or_no(answer: c_int) -> io::Result<bool> {
+    match answer {
+        0 => Ok(false),
+        1 => Ok(true),
+        -1 => Err(io::Error::last_os_error()),
+        other => Err(io::Error::other(format!("sandbox_check answered {other}"))),
+    }
+}
+
+/// Whether the process `pid` is sandboxed, as `sandbox_check` says. The system answers yes
+/// for a pid no process has: `sys::sandboxed` checks the process afterwards.
+pub(super) fn sandboxed(pid: i32) -> io::Result<bool> {
+    // SAFETY: a null operation with no filter takes no further argument, so nothing is read
+    // through a pointer: the call passes two integers and a null pointer by value, and
+    // returns an integer.
+    yes_or_no(unsafe { sandbox_check(pid, ptr::null(), 0) })
+}
+
+/// Whether the sandbox of the process `pid` lets it write `path` (`file-write-data`), as
+/// `sandbox_check` says: no for a path that isn't there, and for a pid no process has.
+pub(super) fn sandbox_may_write(pid: i32, path: &Path) -> io::Result<bool> {
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: the operation is a NUL-terminated literal and `path` an owned NUL-terminated
+    // string, both alive through the call. The path filter takes exactly one more argument,
+    // a `const char *`, which is what is passed. The call only reads the two strings, and
+    // keeps neither pointer.
+    let denied = yes_or_no(unsafe {
+        sandbox_check(
+            pid,
+            c"file-write-data".as_ptr(),
+            SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT,
+            path.as_ptr(),
+        )
+    })?;
+    Ok(!denied)
 }
 
 /// The number of threads in this process, from `proc_pidinfo(PROC_PIDTASKINFO)`

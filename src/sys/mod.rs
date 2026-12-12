@@ -3,6 +3,8 @@
 //! The only module with `unsafe` code (spec, decision 5). It holds:
 //! - the macOS process table and session listing (`sysctl`, `getsid`), and the file a
 //!   process runs (`proc_pidpath`); Linux reads `/proc` without `unsafe`; neither runs `ps`;
+//! - the macOS sandbox's answers about one process (`sandbox_check`): whether it is
+//!   sandboxed, and whether its sandbox lets it write a path; Linux has no such query;
 //! - signal dispositions and forwarding: SIGHUP ignored, and SIGINT/SIGTERM handlers
 //!   installed and restored with `sigaction`, preserving the interrupted code's errno;
 //! - close-on-exec flags that keep inherited descriptors from children;
@@ -20,6 +22,7 @@ use std::os::fd::RawFd;
 #[cfg(test)]
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
@@ -154,6 +157,70 @@ pub fn exe_file(pid: i32) -> Option<(u64, u64)> {
     } else {
         platform::exe_file(pid)
     }
+}
+
+/// Whether the process `pid` runs in a sandbox (macOS's Seatbelt), as the system's query of
+/// one process says (`sandbox_check`). An error for anything but a clear yes or no: an answer
+/// that is neither, a pid of 0 or less, a pid that names no live process once it was asked
+/// about (the system answers for one as for a sandboxed process), a process table that can't
+/// say whether it does, and every system but macOS, which has no such query.
+///
+/// The pid is all the check after the question has: a caller that needs the answer to be of
+/// one process, and not of another that took its pid, compares the start time too.
+pub fn sandboxed(pid: i32) -> io::Result<bool> {
+    asked_of_a_live_process(pid, || in_sandbox(pid))
+}
+
+/// Whether the sandbox of the process `pid` lets it write the file or folder at `path`
+/// (`file-write-data`), as the same query says. A process in no sandbox may write every path
+/// that is there, as far as this goes, but for those the system keeps from every process
+/// (`/System`, say). An error as for `sandboxed`, and for a path that isn't absolute or holds
+/// a NUL byte.
+///
+/// A path that isn't there is one no process may write, sandboxed or not: the answer is of
+/// the sandbox only for a path that the caller knows is there.
+pub fn sandbox_may_write(pid: i32, path: &Path) -> io::Result<bool> {
+    if !path.is_absolute() {
+        let why = "the sandbox is asked about an absolute path";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    asked_of_a_live_process(pid, || may_write_in_sandbox(pid, path))
+}
+
+/// The answer `ask` gets about the process `pid`, once the process table shows that the pid
+/// still names a live process: one that has exited answers as a sandboxed process that may
+/// write nothing, which is no answer about it.
+fn asked_of_a_live_process(pid: i32, ask: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
+    if pid <= 0 {
+        let why = "no process has a pid of 0 or less";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    let answer = ask()?;
+    match proc_lookup(pid) {
+        Lookup::Found(info) if !info.zombie => Ok(answer),
+        Lookup::Found(_) | Lookup::Missing => {
+            let why = format!("process {pid} is gone");
+            Err(io::Error::new(io::ErrorKind::NotFound, why))
+        }
+        Lookup::Unreadable => Err(io::Error::other(format!(
+            "the process table can't say whether process {pid} is there"
+        ))),
+    }
+}
+
+// The sandbox's query of one process is macOS's. No other system has one, and there every
+// question is an error.
+#[cfg(target_os = "macos")]
+use macos::{sandbox_may_write as may_write_in_sandbox, sandboxed as in_sandbox};
+
+#[cfg(not(target_os = "macos"))]
+fn in_sandbox(_pid: i32) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn may_write_in_sandbox(_pid: i32, _path: &Path) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// One process's record as the platform gives it (a `/proc/<pid>/stat` line on Linux, a
@@ -642,6 +709,114 @@ pub(crate) mod tests {
     fn env_has_is_none_for_a_missing_process() {
         assert_eq!(env_has(0, b"A=1"), None);
         assert_eq!(env_has((1 << 22) + 12345, b"A=1"), None);
+    }
+
+    /// Whether a sandbox can be put on a new process from here, by the system's own tool,
+    /// which fails inside a sandbox before it runs anything. It is what `sandboxed`'s answer
+    /// about this process is checked against, and takes no part in that answer.
+    #[cfg(target_os = "macos")]
+    fn a_sandbox_can_be_started_here() -> bool {
+        let out = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run sandbox-exec");
+        out.status.success()
+    }
+
+    /// These tests run in a sandbox when Claude Code runs them and in none on CI, and mean
+    /// something in both: each expected answer is written for either.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_is_sandboxed_as_the_system_says_and_its_children_are_as_it_is() {
+        let me = getpid().as_raw_pid();
+        let inside = sandboxed(me).expect("an answer about this process");
+        assert_eq!(inside, !a_sandbox_can_be_started_here());
+        // A child is in its parent's sandbox, or in none as its parent is, and stays so in a
+        // session of its own.
+        for detach in [false, true] {
+            let kid = sleeper(detach);
+            assert_eq!(
+                sandboxed(kid.pid()).ok(),
+                Some(inside),
+                "detached: {detach}"
+            );
+        }
+        // `launchd` is in none.
+        assert_eq!(sandboxed(1).ok(), Some(false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sandbox_says_which_paths_a_process_may_write() {
+        let me = getpid().as_raw_pid();
+        let inside = sandboxed(me).expect("an answer about this process");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        File::create(&file).unwrap();
+        // The temporary folder is this test's to write: its sandbox grants it, or it has none.
+        // `/Users` is no sandbox's to write, and a process in none may write whatever is
+        // there, as far as a sandbox goes.
+        let users = Path::new("/Users");
+        let kid = sleeper(true);
+        for pid in [me, kid.pid()] {
+            assert_eq!(sandbox_may_write(pid, dir.path()).ok(), Some(true));
+            assert_eq!(sandbox_may_write(pid, &file).ok(), Some(true));
+            assert_eq!(sandbox_may_write(pid, users).ok(), Some(!inside));
+        }
+        assert_eq!(sandbox_may_write(1, dir.path()).ok(), Some(true));
+        assert_eq!(sandbox_may_write(1, users).ok(), Some(true));
+        // A path that isn't there is never one a process may write, in a sandbox or in none.
+        let missing = dir.path().join("missing");
+        for pid in [me, 1] {
+            assert_ne!(sandbox_may_write(pid, &missing).ok(), Some(true), "{pid}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sandbox_gives_no_answer_about_what_is_no_live_process_or_no_whole_path() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let me = getpid().as_raw_pid();
+        let dir = tempfile::tempdir().unwrap();
+        for pid in [0, -1, (1 << 22) + 12345] {
+            assert!(sandboxed(pid).is_err(), "pid {pid}");
+            assert!(sandbox_may_write(pid, dir.path()).is_err(), "pid {pid}");
+        }
+        // A process that has exited, before it is reaped and after.
+        let mut kid = sleeper(false);
+        let pid = kid.pid();
+        kid.0.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !matches!(proc_lookup(pid), Lookup::Found(info) if info.zombie) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(sandboxed(pid).is_err(), "a zombie");
+        assert!(sandbox_may_write(pid, dir.path()).is_err(), "a zombie");
+        kid.0.wait().unwrap();
+        assert!(sandboxed(pid).is_err(), "reaped");
+        assert!(sandbox_may_write(pid, dir.path()).is_err(), "reaped");
+        // A path that isn't absolute, and one that holds a NUL byte.
+        assert!(sandbox_may_write(me, Path::new("relative")).is_err());
+        let cut = std::ffi::OsStr::from_bytes(b"/tmp/cut\0short");
+        assert!(sandbox_may_write(me, Path::new(cut)).is_err());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_macos_has_a_sandbox_to_ask() {
+        let me = getpid().as_raw_pid();
+        let kind = |answer: io::Result<bool>| answer.map_err(|e| e.kind());
+        assert_eq!(kind(sandboxed(me)), Err(io::ErrorKind::Unsupported));
+        assert_eq!(
+            kind(sandbox_may_write(me, Path::new("/"))),
+            Err(io::ErrorKind::Unsupported)
+        );
     }
 
     /// The check `start_child` makes, when its variable names one: `sighup` or `descriptors`.
