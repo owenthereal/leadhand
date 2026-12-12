@@ -528,8 +528,13 @@ pub(crate) fn store_result(
         match commit_partial_accounted(run, d)? {
             Ok(made) => partial = made,
             Err(gaps) => {
+                // Blocked, and still the interruption it was: reconciliation goes on to
+                // compare the branch with where the dispatch started, so a rewritten branch
+                // still fails the run.
+                let interrupted = head.interrupted;
                 let mode = run_mode(&Log::read(&run.paths)?.events);
                 head.block(UNACCOUNTED_SOURCE);
+                head.interrupted = interrupted;
                 commit.commit_error = Some(unaccounted(&gaps, mode));
             }
         }
