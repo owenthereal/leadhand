@@ -28,7 +28,7 @@ use common::json::{self, Json};
 use common::supervisor::{
     CardOpts, CliOpts, FakeSupervisor, Options, Step, card_with, run_dir, truthy,
 };
-use common::{Env, cli, jv, n_of, one, read_json};
+use common::{Env, cli, jv, n_of, one, pick, read_json};
 use serde_json::{Value, json};
 
 const OPUS: &str = "claude-opus-4-1";
@@ -693,15 +693,33 @@ mod claude_charges {
     #[test]
     fn test_charge_missing_file_is_unknown_and_moves_no_checkpoint() {
         let mut w = claude_run(None, "");
-        let later = text(&[claude_line("m1", 10, Tok { inp: 2, ..NONE })]);
-        let [c1, c2] = n_of(charge_worker(&mut w, &[None, Some(&later)]));
+        let [c1] = n_of(charge_worker(&mut w, &[None]));
         assert!(!truthy(&c1["usage"]["known"]), "{c1}");
         assert_json_eq!(c1["checkpoint"], jv(r#"{"messages": {}}"#));
         let did1 = c1["dispatch_id"].as_str().unwrap();
         assert!(!truthy(&attempt_of(w.attempts(), did1)["usage_known"]));
-        // the file appears later: everything is still chargeable
-        assert!(truthy(&c2["usage"]["known"]), "{c2}");
-        assert_eq!(tokens(&c2, &["input", "output"]), [2, 10]);
+        // The handback reads the same missing transcript first, so it is blocked, and the run
+        // ends before a later charge: that the file appearing later is still all chargeable
+        // from the checkpoint this charge left is pinned on the charge itself
+        // (`usage::charges::tests::charge_missing_file_is_unknown_and_moves_no_checkpoint`).
+        let res = one(w.events("result_recorded"));
+        assert_json_eq!(
+            pick(&res, &["status", "blocked_by", "source"]),
+            jv(r#"["BLOCKED", "environment", "unaccounted"]"#),
+            "{res}"
+        );
+        let worker = res["worker_id"].as_str().unwrap();
+        assert_eq!(
+            res["commit_error"],
+            format!(
+                "leadhand could not account for every process its worker could have left \
+                 writing: the worker's transcript can't be read: no transcript of worker \
+                 {worker} (dispatch {did1}) under {}; nothing was staged or committed",
+                w.claude_home.join("projects").display()
+            )
+            .as_str(),
+            "{res}"
+        );
         // the totals say the run has an unknown charge
         let usage = sup_usage(&w);
         assert_eq!(usage["unknown_attempts"], 1);
