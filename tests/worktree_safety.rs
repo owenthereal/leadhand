@@ -1025,8 +1025,27 @@ mod worktree_rewrites {
         // is not UTF-8 (odd_name), so the diff check's `paths` carries it. The diff check's
         // note, non-ASCII text, goes the other way: `record` prints it, and writes it to
         // events.jsonl, as ASCII JSON escapes that parse back to the same text.
-        let mut w = FakeSupervisor::new(&[card(1)]);
+        let mut w = codex_world(
+            &[card_with(
+                1,
+                CardOpts {
+                    route: Some(CODEX_CARD),
+                    ..CardOpts::default()
+                },
+            )],
+            Options::default(),
+        );
         w.start();
+        // The fix is a Codex worker's (a Claude one has its own commit kept and undone, G5).
+        // It commits ODD_NAME through Git's index alone (the file system here may refuse such
+        // a name) and marks it skip-worktree, as a sparse checkout leaves a file out, so
+        // leadhand's commit leaves the name's absence from the worktree out and the name
+        // stays in the card's commit.
+        let notes = w.tmp.join("notes blob.txt");
+        write_text(&notes, "notes\n");
+        let blob = run_git(&w.repo, &["hash-object", "-w", path_str(&notes)]);
+        let mut cacheinfo = format!("100644,{blob},").into_bytes();
+        cacheinfo.extend_from_slice(ODD_NAME);
         w.script(
             1,
             "review",
@@ -1039,7 +1058,21 @@ mod worktree_rewrites {
             1,
             "fix",
             [Step {
-                tamper: Some(Box::new(odd_name)),
+                git: vec![
+                    git_command(&os_args![
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        os(&cacheinfo)
+                    ]),
+                    git_command(&os_args!["commit", "--quiet", "-m", "odd name"]),
+                    git_command(&os_args![
+                        "update-index",
+                        "--skip-worktree",
+                        "--",
+                        os(ODD_NAME)
+                    ]),
+                ],
                 ..files(&[("tests/test_widget.py", "assert more\n")])
             }],
         );
