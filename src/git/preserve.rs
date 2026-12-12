@@ -7,7 +7,8 @@
 //! Every call here runs in the run's own worktree, never in the operator's checkout (bug class
 //! 1), and writes only:
 //! - the index flags that hide an edit (assume-unchanged, skip-worktree), cleared, and a sparse
-//!   checkout a worker turned on there, turned off again (R64);
+//!   checkout a worker turned on there, turned off again (R64); and skip-worktree marked again
+//!   on a path that sparse checkout took out of the worktree, for a commit to leave out;
 //! - the ref a violation or a leftover is kept on (`refs/leadhand/<run id>/…`) and its siblings
 //!   `<ref>-branch` and `<ref>-autostash`; never `refs/stash`, and never through a symbolic
 //!   ref (S1-R94);
@@ -86,6 +87,59 @@ pub fn unhide_index_entries(git: &Git) -> Result<Vec<PyStr>> {
         }
     }
     Ok(hidden.iter().map(|p| text(p)).collect())
+}
+
+/// The tracked paths a sparse checkout took out of the worktree: marked skip-worktree (`S`, or
+/// `s` when assume-unchanged as well, in `git ls-files -v`) and absent from it. Named from the
+/// checkout's top. A path whose presence can't be read is an error, never absent.
+pub fn sparse_removed_entries(git: &Git) -> Result<Vec<Vec<u8>>> {
+    let out = git.run(&[
+        os("ls-files"),
+        os("-v"),
+        os("-z"),
+        os("--full-name"),
+        os("--"),
+        os(":/"),
+    ])?;
+    let (top, _) = top_and_prefix(git)?;
+    let mut removed = Vec::new();
+    for entry in split_nul(trim_newlines(&out)) {
+        let (Some(b'S' | b's'), Some(path)) = (entry.first(), entry.get(2..)) else {
+            continue;
+        };
+        let at = top.join(OsStr::from_bytes(path));
+        match std::fs::symlink_metadata(&at) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => removed.push(path.to_vec()),
+            Err(e) => return Err(Error::io(&at, e)),
+        }
+    }
+    Ok(removed)
+}
+
+/// Marks `paths` (named from the checkout's top) skip-worktree again: what a sparse checkout
+/// took out of the worktree, once `unhide_index_entries` has cleared it, so that no commit
+/// takes the absence for a deletion, and it is found as the worker left it.
+pub fn hide_again(git: &Git, paths: &[Vec<u8>]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let (top, _) = top_and_prefix(git)?;
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p);
+        input.push(0);
+    }
+    git.in_dir(&top)?.run_input(
+        &[
+            os("update-index"),
+            os("--skip-worktree"),
+            os("-z"),
+            os("--stdin"),
+        ],
+        &input,
+    )?;
+    Ok(())
 }
 
 /// `is_sparse`: whether the checkout is sparse (`core.sparseCheckout`, as that worktree sees

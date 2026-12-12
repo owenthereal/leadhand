@@ -26,6 +26,7 @@ use super::{DispatchRequest, UNTRACKED, field, read_json_object};
 use crate::briefs::{SCRATCH, scratch_dir};
 use crate::engine::cards::{Dispatch, Log, Run, work_branch};
 use crate::error::{Error, Result};
+use crate::git::preserve::{hide_again, sparse_removed_entries};
 use crate::git::{
     Git, Tree, stage_exactly, stage_work, status_entries, top_and_prefix, unhide_index_entries,
     workspace,
@@ -445,6 +446,14 @@ fn commit_steps(
         }
     }
     let earlier: Vec<PyStr> = snap.clone().flatten().unwrap_or_default();
+    // A path the worker's sparse checkout took out of the worktree is no deletion of its: the
+    // eligible changes leave it out, it is marked skip-worktree again once staged (Git stages
+    // nothing while any entry is so marked), and the engine's leftovers rule (R30) sets it
+    // aside and puts the file back, as anything else they leave out.
+    let removed = match staging {
+        Staging::Eligible => sparse_removed_entries(&calls.at()?)?,
+        Staging::Exactly(_) => Vec::new(),
+    };
     // An edit the worker hid behind assume-unchanged or skip-worktree is its work too.
     unhide_index_entries(&calls.at()?)?;
     let (tracked, loose) = status_entries(&calls.at()?)?;
@@ -468,6 +477,7 @@ fn commit_steps(
             let trailer = format!("{TRAILER}: {}", req.dispatch_id);
             if py_splitlines(&body).contains(&trailer.as_str()) {
                 // Committed before a restart.
+                hide_again(&calls.at()?, &removed)?;
                 return Ok(CommitOutcome {
                     committed: Some(head_now),
                     changes: *changes,
@@ -488,9 +498,10 @@ fn commit_steps(
         write_json_atomic(&records.intent, &record)?;
     }
     let (staged, gitlinks) = match staging {
-        Staging::Eligible => stage_work(&calls.at()?, &new, calls.deadline)?,
+        Staging::Eligible => stage_work(&calls.at()?, &new, &removed, calls.deadline)?,
         Staging::Exactly(paths) => stage_exactly(&calls.at()?, paths, calls.deadline)?,
     };
+    hide_again(&calls.at()?, &removed)?;
     let gitlinks_skipped = (!gitlinks.is_empty()).then(|| gitlinks.clone());
     if !staged {
         let why = if gitlinks.is_empty() {
@@ -893,6 +904,37 @@ mod tests {
             w.f.git(&w.ws, &["status", "--porcelain"]),
             "?? src/other.py"
         );
+    }
+
+    /// R64 with the ruling of 2026-12-12: a worker's sparse checkout takes README.md out of
+    /// the worktree (skip-worktree, the file removed). The runner's commit takes the worker's
+    /// own file and not that deletion: README.md stays on the branch, and is left marked and
+    /// absent, for the engine's leftovers rule (R30) to set aside and put back. The sparse
+    /// checkout is off again.
+    #[test]
+    fn a_workers_sparse_checkout_deletes_nothing_it_hid_from_the_branch() {
+        let w = World::new();
+        let req = w.request();
+        w.f.git(&w.ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        assert!(!w.ws.join("README.md").exists());
+        w.f.write(&w.ws, &[("src/widget.py", "WIDGET = 1\n")]);
+        let out = commit_work(&w.wd(), &req, None);
+        assert_eq!(out.committed.as_deref(), Some(w.head().as_str()), "{out:?}");
+        assert_eq!(
+            w.f.git(&w.ws, &["show", "--name-status", "--format=", "HEAD"]),
+            "A\tsrc/widget.py"
+        );
+        assert_eq!(
+            w.f.git(&w.ws, &["ls-tree", "--name-only", "HEAD", "README.md"]),
+            "README.md"
+        );
+        assert_eq!(
+            w.f.git(&w.ws, &["ls-files", "-v", "--", "README.md"]),
+            "S README.md"
+        );
+        assert!(!w.ws.join("README.md").exists());
+        let sparse = w.f.git(&w.ws, &["config", "--bool", "core.sparseCheckout"]);
+        assert_eq!(sparse, "false");
     }
 
     #[test]

@@ -111,12 +111,15 @@ pub(super) fn pathspecs(paths: &[PyStr]) -> Result<Vec<u8>> {
 /// `stage_work`: stages a worker's changes for leadhand's own commit: every tracked change
 /// (`add -u`) and the untracked files in `new_paths` (those that appeared during the dispatch),
 /// never any other untracked file, never a gitlink (a nested repository or submodule pointer:
-/// one that got staged is unstaged again, R45), and never a new file outside the workspace
-/// when it is a subdirectory of its checkout. `deadline` bounds every Git call but the last,
-/// as in the Python. Whether anything is staged, and the gitlinks left out (sorted).
+/// one that got staged is unstaged again, R45), never a new file outside the workspace when it
+/// is a subdirectory of its checkout, and never the paths in `left_out` (named from the top:
+/// what a sparse checkout took out of the worktree, `preserve::sparse_removed_entries`, which
+/// is no deletion of the worker's). `deadline` bounds every Git call but the last, as in the
+/// Python. Whether anything is staged, and the gitlinks left out (sorted).
 pub fn stage_work(
     ws: &Git,
     new_paths: &[PyStr],
+    left_out: &[Vec<u8>],
     deadline: Option<Instant>,
 ) -> Result<(bool, Vec<PyStr>)> {
     let at = |git: &Git| -> Result<Git> { Ok(git.with_deadline(call_deadline(deadline)?)) };
@@ -138,6 +141,24 @@ pub fn stage_work(
                 os("--pathspec-file-nul"),
             ],
             &pathspecs(&files)?,
+        )?;
+    }
+    if !left_out.is_empty() {
+        let mut input = Vec::new();
+        for p in left_out {
+            input.extend_from_slice(p);
+            input.push(0);
+        }
+        at(&top)?.run_input(
+            &[
+                os("--literal-pathspecs"),
+                os("reset"),
+                os("--quiet"),
+                os("--pathspec-from-file=-"),
+                os("--pathspec-file-nul"),
+                os("HEAD"),
+            ],
+            &input,
         )?;
     }
     staged_but_gitlinks(&top, &at)
@@ -307,8 +328,13 @@ mod tests {
                 ("src/inner.py", "x\n"),
             ],
         );
-        let (staged, gitlinks) =
-            stage_work(&git_at(&repo).unwrap(), &texts(&["new.py", "src/"]), None).unwrap();
+        let (staged, gitlinks) = stage_work(
+            &git_at(&repo).unwrap(),
+            &texts(&["new.py", "src/"]),
+            &[],
+            None,
+        )
+        .unwrap();
         assert!(staged);
         assert_eq!(gitlinks, Vec::<PyStr>::new());
         assert_eq!(
@@ -323,7 +349,8 @@ mod tests {
         let repo = f.make_repo("my repo");
         f.write(&repo, &[("src/new.py", "x\n"), ("other/notes.txt", "y\n")]);
         let paths = texts(&["src/new.py", "other/notes.txt"]);
-        let (staged, _) = stage_work(&git_at(&repo.join("src")).unwrap(), &paths, None).unwrap();
+        let (staged, _) =
+            stage_work(&git_at(&repo.join("src")).unwrap(), &paths, &[], None).unwrap();
         assert!(staged);
         assert_eq!(
             f.git(&repo, &["diff", "--cached", "--name-only"]),
@@ -339,7 +366,7 @@ mod tests {
         f.commit(&nested, &[("n.txt", "n\n")], "n");
         // `git add -A` would stage it as a gitlink: the worker's own `add`.
         f.git(&repo, &["add", "nested"]);
-        let (staged, gitlinks) = stage_work(&git_at(&repo).unwrap(), &[], None).unwrap();
+        let (staged, gitlinks) = stage_work(&git_at(&repo).unwrap(), &[], &[], None).unwrap();
         assert!(!staged);
         assert_eq!(gitlinks, texts(&["nested"]));
         assert_eq!(f.git(&repo, &["diff", "--cached", "--name-only"]), "");
@@ -351,7 +378,7 @@ mod tests {
         let repo = f.make_repo("my repo");
         f.write(&repo, &[("README.md", "changed\n")]);
         let past = Instant::now() - Duration::from_secs(1);
-        let e = stage_work(&git_at(&repo).unwrap(), &[], Some(past)).unwrap_err();
+        let e = stage_work(&git_at(&repo).unwrap(), &[], &[], Some(past)).unwrap_err();
         assert_eq!(e.message, "no time left before the deadline");
         assert_eq!(f.git(&repo, &["diff", "--cached", "--name-only"]), "");
     }

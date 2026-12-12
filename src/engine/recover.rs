@@ -49,6 +49,7 @@ use crate::dispatch::{
 };
 use crate::error::{Error, Result};
 use crate::git::cards::{current_branch, is_ancestor, operation, ref_sha};
+use crate::git::preserve::{hide_again, sparse_removed_entries};
 use crate::git::workspace::head;
 use crate::git::{GIT_TIMEOUT, stage_work, status_entries, unhide_index_entries};
 use crate::launch::history::run_mode;
@@ -562,6 +563,9 @@ fn partial_steps(
     if current_branch(&git)?.as_ref() != Some(branch) || operation(&git)?.is_some() {
         return Ok(Partial::default());
     }
+    // What the worker's sparse checkout took out of the worktree is no deletion of its: left
+    // out, as the shared commit leaves it (`dispatch::commit`).
+    let removed = sparse_removed_entries(&git)?;
     // An edit a worker hid behind an index flag is its work too.
     unhide_index_entries(&git)?;
     let (tracked, loose) = status_entries(&git)?;
@@ -578,7 +582,8 @@ fn partial_steps(
     intent(&before)?;
     // Tracked changes and the files that appeared during the dispatch; never another worker's
     // untracked leftovers (I3).
-    let (staged, gitlinks) = stage_work(&git, &new, None)?;
+    let (staged, gitlinks) = stage_work(&git, &new, &removed, None)?;
+    hide_again(&git, &removed)?;
     if !staged {
         return Ok(Partial {
             gitlinks,
@@ -775,6 +780,30 @@ mod tests {
         f.git(&ws, &["checkout", "-q", "--detach"]);
         assert_eq!(commit_partial(&run, &d).unwrap(), Partial::default());
         assert_eq!(intents(&run).len(), 1);
+    }
+
+    // R64: what a stopped worker's sparse checkout took out of the worktree is no deletion of
+    // its: the partial commit leaves it out, as the shared commit does, and it stays marked
+    // skip-worktree for the leftovers rule (R30) to find.
+    #[test]
+    fn a_partial_commit_deletes_nothing_a_sparse_checkout_hid() {
+        let f = Fixture::new();
+        let (root, ws, _) = cut_run(&f);
+        f.git(&ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        assert!(!ws.join("README.md").exists());
+        f.write(&ws, &[("src/new.txt", "the worker's\n")]);
+        let run = Run::load(&root).unwrap();
+        let log = Log::read(&run.paths).unwrap();
+        let d = log.dispatch(Some(ID)).unwrap();
+        let partial = commit_partial(&run, &d).unwrap();
+        let tip = f.git(&ws, &["rev-parse", "refs/heads/leadhand/demo--card-1"]);
+        assert_eq!(partial.commit, Some(tip.clone()), "{partial:?}");
+        assert_eq!(
+            f.git(&ws, &["show", "--name-status", "--format=", &tip]),
+            "A\tsrc/new.txt"
+        );
+        assert_eq!(f.git(&ws, &["ls-files", "-v", "README.md"]), "S README.md");
+        assert!(!ws.join("README.md").exists());
     }
 
     // S2-R54, bug classes 1 and 4: recovery runs Git in the run worktree only once it has
