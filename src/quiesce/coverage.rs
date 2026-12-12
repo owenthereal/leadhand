@@ -2,11 +2,12 @@
 //! call a worker made, from the call's start through the handback, whatever process group or
 //! session the descendant moved to. Without one, `account` accounts for nothing.
 //!
-//! None is built here: `for_mode` answers `Mechanism::None` on every platform and in both
-//! modes, and the three mechanisms that have a name hold nothing yet. The census alone never
-//! will: a process can leave a recorded call's tree after its last record. A testing build
-//! can stand a test mechanism in (`LEADHAND_TEST_COVERAGE`), which a release build never
-//! reads.
+//! `for_mode` says which mechanism a launch has: the sandbox's profile for a guarded launch on
+//! macOS, and none for an unguarded launch there or for any launch on Linux, so every Claude
+//! worker's handback in those is unaccounted. A mechanism's name alone holds nothing. The
+//! census alone never will: a process can leave a recorded call's tree after its last record.
+//! A testing build can stand a test mechanism in, or none (`LEADHAND_TEST_COVERAGE`), which a
+//! release build never reads.
 
 use super::census::ProcRecord;
 use super::{Gap, When};
@@ -32,14 +33,33 @@ pub enum Mechanism {
     Test,
 }
 
-/// The mechanism established for a launch in `mode`: none yet, on any platform.
+/// The mechanism established for a launch in `mode` on this platform (`established`). In a
+/// testing build with the hooks on, `LEADHAND_TEST_COVERAGE` stands another in: `covers` the
+/// test mechanism, `none` no mechanism, on every platform.
 pub fn for_mode(mode: GuardMode) -> Mechanism {
-    let _ = mode;
     #[cfg(feature = "testing")]
-    if crate::testing::test_coverage() == Some(true) {
-        return Mechanism::Test;
+    match crate::testing::test_coverage() {
+        Some(true) => return Mechanism::Test,
+        Some(false) => return Mechanism::None,
+        None => {}
     }
-    Mechanism::None
+    established(cfg!(target_os = "macos"), mode)
+}
+
+/// The mechanism established for a launch in `mode`, on macOS (`macos`) or on Linux: what the
+/// live probes of the worker's lifetime showed to hold every writer (design D, F6).
+///
+/// - A guarded launch on macOS: the sandbox's profile, which the guard puts every worker's
+///   call under.
+/// - An unguarded launch on macOS: none. A call there can run outside the sandbox (the
+///   sandbox off, a command the operator excludes from it, a call that asks to), and leave a
+///   writer no sandbox marks; nothing records which calls did.
+/// - Linux, in either mode: none yet. No live probe has run there.
+fn established(macos: bool, mode: GuardMode) -> Mechanism {
+    match (macos, mode) {
+        (true, GuardMode::On) => Mechanism::SandboxProfile,
+        (true, GuardMode::Off) | (false, _) => Mechanism::None,
+    }
 }
 
 /// What a mechanism vouches for.
@@ -221,6 +241,66 @@ mod tests {
                 "{value:?}: {err}"
             );
         }
+    }
+
+    /// Each platform and mode, whatever the host: a guarded launch on macOS has the sandbox's
+    /// profile, and nothing else has a mechanism.
+    #[test]
+    fn only_a_guarded_launch_on_macos_has_a_mechanism() {
+        let (macos, linux) = (true, false);
+        assert_eq!(established(macos, GuardMode::On), Mechanism::SandboxProfile);
+        // Unguarded, a call can run outside the sandbox, and leave a writer it can't see.
+        assert_eq!(established(macos, GuardMode::Off), Mechanism::None);
+        // None yet on Linux, in either mode.
+        assert_eq!(established(linux, GuardMode::On), Mechanism::None);
+        assert_eq!(established(linux, GuardMode::Off), Mechanism::None);
+    }
+
+    /// `for_mode`'s answers on the platform this test runs on, for a guarded and an unguarded
+    /// launch.
+    fn here() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "SandboxProfile None"
+        } else {
+            "None None"
+        }
+    }
+
+    #[test]
+    fn for_mode_answers_for_the_platform_it_runs_on() {
+        assert_eq!(for_mode_under(&[]).as_deref(), Ok(here()));
+        // The hook variable alone changes nothing, in any build, whatever it says.
+        for value in ["covers", "none"] {
+            let alone = for_mode_under(&[("LEADHAND_TEST_COVERAGE", value)]);
+            assert_eq!(alone.as_deref(), Ok(here()), "{value}");
+            let off = [("LEADHAND_TESTING", "0"), ("LEADHAND_TEST_COVERAGE", value)];
+            assert_eq!(for_mode_under(&off).as_deref(), Ok(here()), "{value}");
+        }
+    }
+
+    /// A build without the `testing` feature, as a release build is, never reads the variable.
+    #[cfg(not(feature = "testing"))]
+    #[test]
+    fn a_build_without_the_testing_feature_answers_for_its_platform_whatever_the_variable() {
+        for value in ["covers", "none", "maybe", ""] {
+            let got = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", value)]);
+            assert_eq!(got.as_deref(), Ok(here()), "{value:?}");
+        }
+    }
+
+    /// The engine's tests have no sandbox to ask: with the hooks on, `none` stands in no
+    /// mechanism where the platform has one, and `covers` the test mechanism.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_testing_build_stands_a_mechanism_or_none_in_for_the_platforms_own() {
+        let covers = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", "covers")]);
+        assert_eq!(covers.as_deref(), Ok("Test Test"));
+        let none = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", "none")]);
+        assert_eq!(none.as_deref(), Ok("None None"));
+        // Unset, or empty: the platform's own.
+        assert_eq!(for_mode_under(&[TESTING]).as_deref(), Ok(here()));
+        let empty = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", "")]);
+        assert_eq!(empty.as_deref(), Ok(here()));
     }
 
     #[test]

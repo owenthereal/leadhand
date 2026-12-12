@@ -86,8 +86,9 @@ pub fn subreaper_fails() -> bool {
 }
 
 /// `LEADHAND_TEST_COVERAGE`: `covers` stands a writer-coverage mechanism in that holds every
-/// process the census records (`quiesce::coverage`), and `none` says there is none, as when
-/// the variable is unset. `None` when the hook is off or the variable is unset.
+/// process the census records (`quiesce::coverage`), and `none` says there is none, where
+/// the platform has one of its own too. `None` when the hook is off or the variable is unset:
+/// the platform's own answer stands.
 pub fn test_coverage() -> Option<bool> {
     test_coverage_in(&process_env).unwrap_or_else(|e| fail_loudly(e))
 }
