@@ -30,7 +30,7 @@ use std::time::{Duration, SystemTime};
 use common::engine::{
     BY_RISK, CARD1, CODEX_CARD, NOTE, RUN, base_wt, codex_world, commit_on, drive_until_refused,
     files, found, found_by, gate_names, gated, marker, parked_world, relaunch_env, requested,
-    run_id, seq, tampering, unpark,
+    result, run_id, seq, tampering, unpark,
 };
 use common::git::{
     IDENTITY, commit, current_branch, make_repo_named, run_git, run_git_unchecked, write,
@@ -372,6 +372,68 @@ mod sparse_checkouts {
         // Leftovers void nothing: the review ran once and the card was accepted with README.md.
         assert_empty!(found(&w));
         assert_eq!(w.dispatch_ids(), ["c1-a1-implement-1", "c1-a1-review-1"]);
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{RUN}:README.md")]),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn test_a_crash_before_the_sparse_marks_are_set_again_deletes_nothing_on_the_retry() {
+        // R64, with a crash in leadhand's commit of the implementer's work after the index
+        // flags are cleared and before README.md, which the sparse checkout removed, is marked
+        // skip-worktree again: the retry still leaves README.md out of the commit, as the
+        // record kept beside the dispatch's intent says, and the run goes on as R64's.
+        let sparse_on = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
+            run_git(ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        };
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [tampering(sparse_on)]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        let reply = w.perform(&a, &worker).expect("a reply");
+        let r = w.cli_with(
+            &os_args![
+                "record",
+                run_dir(&w),
+                "result",
+                "--dispatch",
+                &did,
+                "--worker",
+                worker,
+                "--reply",
+                "-"
+            ],
+            CliOpts {
+                crash: Some("after_sparse_marks_cleared"),
+                stdin: Some(&reply),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        let ws = w.workspace();
+        // The crash left README.md unmarked and out of the worktree: to Git, a deletion.
+        assert!(!ws.join("README.md").exists());
+        assert_empty!(flagged(&ws));
+        let kept = read_json(&run_dir(&w).join(format!("dispatches/{did}/sparse-removed.json")));
+        assert_json_eq!(kept, jv(r#"{"paths": ["README.md"]}"#));
+        let event = result(&w, &a, &worker, &reply, &[]);
+        let tip = text(&event["committed"]).to_string();
+        assert_eq!(w.branch_tip(CARD1), tip);
+        assert_eq!(
+            run_git(&ws, &["show", "--name-status", "--format=", &tip]),
+            format!("A\t{CARD1_FILE}")
+        );
+        assert!(tree_paths(&w.repo, &tip).contains(&"README.md".to_string()));
+        assert!(tags(&ws).contains(&"S README.md".to_string()));
+        // Then as R64: set aside before the review, put back, and the card accepted with it.
+        assert_eq!(run_to_end(&mut w)["action"], "done");
+        let v = one(found_by(&w, "implementer"));
+        assert!(strs(&v["hidden"]).contains(&"README.md".to_string()), "{v}");
+        assert_eq!(read_text(&w.workspace().join("README.md")), "hello\n");
         assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
         assert_eq!(
             run_git(&w.repo, &["show", &format!("{RUN}:README.md")]),

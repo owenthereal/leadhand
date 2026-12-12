@@ -1378,6 +1378,63 @@ mod fix_round1 {
         );
     }
 
+    // R42 in a guarded run, with a crash in the partial commit of a worker the cancel found
+    // dead, after the index flags are cleared and before README.md, which the worker's sparse
+    // checkout removed, is marked skip-worktree again: the retry still leaves README.md out of
+    // the commit, as the record kept beside the dispatch's records says.
+    #[test]
+    fn test_a_partial_commit_retried_after_a_crash_deletes_nothing_a_sparse_checkout_hid() {
+        let mut w = session_world(&[card(1)]);
+        w.guarded();
+        w.script(1, "implement", [crashing("before_commit")]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        assert!(w.perform(&a, &worker).is_none()); // its files are written, not committed
+        // Before it died, the worker turned sparse checkout on, which took README.md out.
+        let ws = w.workspace();
+        run_git(&ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        assert!(!ws.join("README.md").exists());
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        // A guarded relaunch, as `run` records one (its launch, then `resumed`).
+        w.session("supervisor-2");
+        w.guarded();
+        let run_id = w.meta()["run_id"].clone();
+        common::rundir::append_event(&run_dir(&w), "resumed", [("run_id", run_id)]);
+        let r = w.cli_with(
+            &os_args!["next", run_dir(&w)],
+            CliOpts {
+                crash: Some("after_sparse_marks_cleared"),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        // The crash left README.md unmarked and out of the worktree: to Git, a deletion.
+        assert!(!ws.join("README.md").exists());
+        assert_eq!(
+            run_git(&ws, &["ls-files", "-v", "--", "README.md"]),
+            "H README.md"
+        );
+        let kept = read_json(&run_dir(&w).join(format!("dispatches/{did}/sparse-removed.json")));
+        assert_json_eq!(kept, jv(r#"{"paths": ["README.md"]}"#));
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["outcome", "qualifier"]),
+            jv(r#"["incomplete", "cancelled"]"#)
+        );
+        let res = one(w.events("result_recorded"));
+        let tip = w.branch_tip(CARD1);
+        assert_eq!(res["partial_commit"], tip.as_str(), "{res}");
+        assert_eq!(
+            run_git(&ws, &["show", "--name-status", "--format=", &tip]),
+            format!("A\tsrc/card1/{did}.txt")
+        );
+        assert_eq!(
+            run_git(&ws, &["ls-tree", "--name-only", &tip, "README.md"]),
+            "README.md"
+        );
+    }
+
     #[test]
     fn test_stopped_check_worker_changes_are_not_committed() {
         let mut w = session_world(&[card(1)]);

@@ -35,6 +35,7 @@ use crate::pytext::{pure_path, py_isspace, py_splitlines, py_strip, real_path};
 use crate::safedir::SafeDir;
 use crate::state::{run_paths, utc_now};
 use crate::store::write_json_atomic;
+use crate::testing::crash_point;
 use crate::wire::{PyMap, PyStr};
 
 /// The trailer naming the dispatch whose work a commit holds.
@@ -107,6 +108,7 @@ pub fn commit_dispatch(run: &Run, d: &Dispatch, staging: Staging) -> CommitOutco
     let records = Records {
         untracked: &|| Ok(untracked.clone()),
         intent,
+        sparse_removed: run.paths.dispatch_sparse_removed(d.id()),
     };
     commit_with(&req, &records, &staging, None, &|git, args| {
         git.output_or_timeout(args)
@@ -144,10 +146,58 @@ fn dispatch_request(run: &Run, d: &Dispatch) -> Result<DispatchRequest> {
 }
 
 /// Where a commit's records are: the untracked files the workspace had when the dispatch was
-/// issued (`untracked_record`'s answer, read when the commit needs it), and the intent's file.
+/// issued (`untracked_record`'s answer, read when the commit needs it), the intent's file, and
+/// the file beside it that keeps what the worker's sparse checkout removed
+/// (`sparse_removed_kept`).
 struct Records<'a> {
     untracked: &'a dyn Fn() -> Result<Option<Option<Vec<PyStr>>>>,
     intent: PathBuf,
+    sparse_removed: PathBuf,
+}
+
+/// Beside a commit's intent: what the worker's sparse checkout took out of the worktree,
+/// `{"paths": [...]}` named from the checkout's top.
+pub const SPARSE_REMOVED: &str = "sparse-removed.json";
+
+/// `{"paths": [...]}`.
+#[derive(Serialize)]
+struct Paths<'a> {
+    paths: &'a [PyStr],
+}
+
+/// What the worker's sparse checkout took out of the worktree (`sparse_removed_entries`), kept
+/// in `record` before anything clears the marks, so that a retry after a crash between
+/// clearing them and marking them again (`hide_again`), which finds them unmarked, still leaves
+/// them out of the commit: those found now, and those `record` keeps that are still absent from
+/// the worktree. `record` (and its folder) is written only when there are any.
+pub(crate) fn sparse_removed_kept(git: &Git, record: &Path) -> Result<Vec<Vec<u8>>> {
+    let mut removed = sparse_removed_entries(git)?;
+    if let Some(kept) = read_json_object(record)? {
+        let (top, _) = top_and_prefix(git)?;
+        for path in paths_field(&kept, record)?.unwrap_or_default() {
+            let bytes = path.to_os()?.as_bytes().to_vec();
+            if removed.contains(&bytes) {
+                continue;
+            }
+            let at = top.join(OsStr::from_bytes(&bytes));
+            match std::fs::symlink_metadata(&at) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => removed.push(bytes),
+                Err(e) => return Err(Error::io(&at, e)),
+            }
+        }
+    }
+    if !removed.is_empty() {
+        if let Some(dir) = record.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        }
+        let paths: Vec<PyStr> = removed
+            .iter()
+            .map(|p| PyStr::from_os(OsStr::from_bytes(p)))
+            .collect();
+        write_json_atomic(record, &Paths { paths: &paths })?;
+    }
+    Ok(removed)
 }
 
 /// `commit.json`: the intent, in the Python's key order.
@@ -178,6 +228,7 @@ fn commit_work_with(
     let records = Records {
         untracked: &|| untracked_record(wd),
         intent: wd.join(COMMIT_INTENT),
+        sparse_removed: wd.join(SPARSE_REMOVED),
     };
     commit_with(req, &records, &Staging::Eligible, deadline, git)
 }
@@ -451,13 +502,17 @@ fn commit_steps(
     // A path the worker's sparse checkout took out of the worktree is no deletion of its: the
     // eligible changes leave it out, it is marked skip-worktree again once staged (Git stages
     // nothing while any entry is so marked), and the engine's leftovers rule (R30) sets it
-    // aside and puts the file back, as anything else they leave out.
+    // aside and puts the file back, as anything else they leave out. Kept beside the intent
+    // first, for a retry after a crash before it is marked again.
     let removed = match staging {
-        Staging::Eligible => sparse_removed_entries(&calls.at()?)?,
+        Staging::Eligible => sparse_removed_kept(&calls.at()?, &records.sparse_removed)?,
         Staging::Exactly(_) => Vec::new(),
     };
     // An edit the worker hid behind assume-unchanged or skip-worktree is its work too.
     unhide_index_entries(&calls.at()?)?;
+    if !removed.is_empty() {
+        crash_point("after_sparse_marks_cleared");
+    }
     let (tracked, loose) = status_entries(&calls.at()?)?;
     let new: Vec<PyStr> = match &snap {
         None | Some(Some(_)) => {
@@ -892,6 +947,7 @@ mod tests {
         let records = Records {
             untracked: &|| Ok(Some(Some(Vec::new()))),
             intent: w.wd().join(COMMIT_INTENT),
+            sparse_removed: w.wd().join(SPARSE_REMOVED),
         };
         let staging = Staging::Exactly(vec!["src/chosen.py".into()]);
         let out = commit_with(&req, &records, &staging, None, &|git, args| {

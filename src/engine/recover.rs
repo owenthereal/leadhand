@@ -42,14 +42,14 @@ use super::shell::{charge_session, finish_accept};
 use crate::deck::dependency_order;
 use crate::dispatch::cancel::CANCEL_TIMEOUT;
 use crate::dispatch::cmd::reply_lines;
-use crate::dispatch::commit::TRAILER;
+use crate::dispatch::commit::{TRAILER, sparse_removed_kept};
 use crate::dispatch::{
     ExitReason, RunnerState, StoppedProc, load_result, read_json_object, runner_state, stop_strays,
     untracked_to_take,
 };
 use crate::error::{Error, Result};
 use crate::git::cards::{current_branch, is_ancestor, operation, ref_sha};
-use crate::git::preserve::{hide_again, sparse_removed_entries};
+use crate::git::preserve::hide_again;
 use crate::git::workspace::head;
 use crate::git::{GIT_TIMEOUT, stage_work, status_entries, unhide_index_entries};
 use crate::launch::history::run_mode;
@@ -57,6 +57,7 @@ use crate::quiesce::{Accounting, Gap, When, account};
 use crate::state::events::{self, given};
 use crate::state::{CardRef, CardStage, Event, append_event};
 use crate::store::state_lock;
+use crate::testing::crash_point;
 use crate::wire::PyStr;
 
 /// Reconciles the run in `run_dir` after a relaunch: the summary `reconciled` event appended,
@@ -564,10 +565,14 @@ fn partial_steps(
         return Ok(Partial::default());
     }
     // What the worker's sparse checkout took out of the worktree is no deletion of its: left
-    // out, as the shared commit leaves it (`dispatch::commit`).
-    let removed = sparse_removed_entries(&git)?;
+    // out, as the shared commit leaves it (`dispatch::commit`), and kept first beside the
+    // dispatch's records, for a retry after a crash before it is marked again.
+    let removed = sparse_removed_kept(&git, &run.paths.dispatch_sparse_removed(d.id()))?;
     // An edit a worker hid behind an index flag is its work too.
     unhide_index_entries(&git)?;
+    if !removed.is_empty() {
+        crash_point("after_sparse_marks_cleared");
+    }
     let (tracked, loose) = status_entries(&git)?;
     let earlier: Vec<PyStr> = given(&d.req.untracked).cloned().unwrap_or_default();
     let new: Vec<PyStr> = untracked_to_take(&run.root, &git, &loose, GIT_TIMEOUT)?

@@ -637,6 +637,7 @@ A testing build exits 97 at a crash point when `LEADHAND_CRASH_AT` names it:
 | `after_copy_create` | `start`, after the run's copy is made, before the run's worktree |
 | `after_run_worktree_add` | `start`, the run's worktree, after its `git worktree add`, before its registration |
 | `after_requires_leadhand_0_4` | `start`, after `requires_leadhand_0_4`, before `run.json` records the workspace |
+| `after_sparse_marks_cleared` | a commit of a worker's work (the runner's, leadhand's at a Claude handback, a recovery's partial commit) when the worker's sparse checkout took paths out of the worktree: after the index flags are cleared, before those paths are marked skip-worktree again |
 
 The contract tests' harness (`tests/common`) adds two of its own, `before_commit` and `after_commit`, in the
 fake workers. They follow the same protocol.

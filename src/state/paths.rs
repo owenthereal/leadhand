@@ -61,6 +61,14 @@ impl RunPaths {
         }
     }
 
+    /// `dispatches/<dispatch id>/sparse-removed.json`: beside the commit's intent, what a
+    /// Claude worker's sparse checkout took out of the worktree, kept before a commit of its
+    /// work (leadhand's at the handback, or a recovery's partial commit) clears the marks.
+    pub fn dispatch_sparse_removed(&self, dispatch_id: &str) -> PathBuf {
+        self.dispatch_commit(dispatch_id)
+            .with_file_name(crate::dispatch::commit::SPARSE_REMOVED)
+    }
+
     /// `guard/sandbox/<launch>.json`: the folders a guarded launch on macOS is told apart by,
     /// by the launch's nonce (`quiesce::coverage`). In the folder no worker can write.
     pub fn guard_sandbox(&self, launch: &str) -> PathBuf {
