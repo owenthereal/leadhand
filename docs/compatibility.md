@@ -376,6 +376,115 @@ Codex workers and the runner:
     the role's Claude route; without Claude installed the card is parked with "integration
     needs a Claude worker".
 
+## Writer coverage for Claude workers (0.4.0)
+
+From the live re-probes with Claude Code 2.1.341 and 2.1.346 on macOS, and from asking the
+sandbox of macOS 27.2.1 about processes directly.
+
+Before leadhand commits a Claude worker's work it accounts for every process the worker's Bash
+calls started, wherever each one moved (`quiesce::account`). That takes a mechanism that holds
+them all, which a launch has or lacks by its mode and platform (`quiesce::coverage::for_mode`):
+
+| Launch | Mechanism |
+|---|---|
+| macOS, guarded | The sandbox's profile, once the launcher has made the launch's two folders and recorded them (`guard/sandbox/<launch>.json`) |
+| macOS, unguarded | None |
+| Linux, guarded or unguarded | None yet |
+
+- Decision: where a launch has no mechanism, no worker's processes are accounted for. Every
+  Claude worker's handback in it is blocked, with nothing staged or committed, until the
+  operator acknowledges the dispatch. That is so for every unguarded launch, for every launch
+  on Linux, and for a guarded launch on macOS whose folders are not recorded.
+- macOS, unguarded: a call there can run outside the sandbox (the sandbox off, a command the
+  operator's settings exclude from it, a call that asks to) and leave a process no sandbox
+  marks, and nothing records which calls did. The tag sweep can't stand in: it can't read the
+  environment of a platform shell.
+- Linux: no live run has been observed there (below). The launcher as a child subreaper is
+  the candidate, and is not built.
+
+What was observed of the sandbox on macOS:
+
+- Under the guarded settings, asking the sandbox about each process found every process a
+  worker's calls left: at the handback, and after a SIGKILL of `claude` between calls, during
+  a foreground call and during a background call. Among them were ones that had started a
+  session of their own, had been orphaned, or had left their call's tree after the call's last
+  record, which the census alone missed. No process of anything else on the machine was taken.
+  The re-probe asked whether a process may write the run's workspace and is refused a control
+  folder; its workspace was in a folder no other session could write.
+- A process Claude Code starts for a Bash call is in the session's sandbox before the call's
+  command runs. Every process started from there is in it from its start, and stays in it
+  whatever process group, session or parent it moves to. `claude` itself, its helpers and a
+  plain leadhand CLI call, which the launcher's settings exclude, are in no sandbox.
+- libSystem's `sandbox_check(pid, operation, filter, …)` answers about any process, another
+  user's included, and from inside a sandbox too: with no operation, whether the process is
+  in a sandbox; with `file-write-data`, a path filter and the no-report flag, whether its
+  sandbox lets it write that path. It follows a symbolic link in the path. Where a sandbox
+  grants a folder, the folder itself reads as one the process may write, and the folder it is
+  in as one it may not.
+- A process that has begun to exit is still listed as running (`sysctl` `kern.proc.pid`) for
+  up to some milliseconds, while `sandbox_check` already answers for it as for a process that
+  is gone: in a sandbox, and refused every path. The table's `p_flag` has `P_WEXIT` set from
+  the start of the exit. Over 5,000 exits no wrong answer came about a process whose
+  `P_WEXIT` was clear when read after the question; over 3,000 calls of `exec` none came about
+  a process that ran, and its start time stayed as it was; and over 4,000 starts the sandbox
+  answered rightly whenever the table already showed the process.
+- `proc_listallpids` lists every pid as of one moment, inside a sandbox too: the kernel copies
+  them while it holds the lock on its list of processes. A read of the whole table (`sysctl`
+  `kern.proc.all`) takes the pids at one moment and reads each process afterwards, and leaves
+  out, with no error, one that has exited and been reaped in between. So a process that starts
+  another and exits could keep what it started out of such a read, which would not show that
+  anything was missing. (The listing was observed; why it is of one moment, and the omission,
+  are from the kernel's source.)
+
+Decisions (`quiesce::coverage`):
+
+- Which processes are a launch's. The launcher makes two folders for each guarded launch,
+  side by side in a folder of the launch's own that no one may write: one that the launch's
+  settings grant to the sandbox, and a control that nothing grants or denies. A process is
+  the launch's when the sandbox says that it is in a sandbox, may write the first and may not
+  write the second. So:
+  - a process in no sandbox, the operator's own included, is never a launch's;
+  - a process of another Claude Code session, wherever it was started, or of another guarded
+    launch, is not granted the first folder, which only this launch's settings name. A session
+    started in the same repository may write the run's workspace, so the workspace is not
+    what is asked about;
+  - a process whose sandbox grants a folder above both, as a session started in the operator's
+    home folder does, may write the control too.
+- An answer counts only when the table shows the process running afterwards, with the same
+  start time and `P_WEXIT` clear (`sys::proc_life`). Anything else is no answer.
+- Finding them. The pids are listed as of one moment, and the sandbox is asked about each
+  one's process. A pid that names no process any more, a process first seen exiting, and one
+  that gave no answer may each have started a process that the list doesn't show, so the pids
+  are listed again, up to 256 times. A listing in which nothing of the kind turned up shows
+  every process of the launch's that ran when it was made.
+- Never a pass. The handback is blocked, and nothing is signalled, when the launch's folders
+  are not as they were made, when leadhand itself runs in a sandbox (it can then vouch for
+  nothing the sandbox says), when the table can't be read, and when no listing held still. It
+  is blocked naming the process when a running process gets no answer from two listings
+  running, and when the census records a running process that the sandbox puts outside the
+  launch.
+- What the mechanism holds, leadhand stops when it started no earlier than the dispatch was
+  issued, and leaves alone when it started before. A Bash call of the supervisor's that runs
+  in the sandbox has the launch's profile as a worker's has, and is held alike; its plain
+  leadhand CLI calls are not.
+
+Not covered by any mechanism:
+
+- A process another service starts on the worker's behalf (`launchd`, `systemd`, a daemon it
+  asks to): it is no descendant of any call, and is in no sandbox of the launch's (Plan 2's
+  1.14).
+- A call that starts while a handback is being accounted for, or afterwards. Only one worker
+  runs at a time, and it has ended by its handback.
+- A call of a worker's that runs outside the launch's sandbox. The sandbox's profile is a
+  mechanism only where every such call runs in it, which is why an unguarded launch has none.
+- A session whose own settings grant a launch's first folder by name: its processes would be
+  taken for the launch's. Nothing but the launcher names that folder.
+
+Not established: the rule under a real guarded launch, and against real processes of another
+session's profile side by side with a launch's. The tests make those answers up; what they ask
+of the live sandbox is about processes in no sandbox, or in the one sandbox the test itself
+runs in.
+
 ## Limits
 
 Tested with Claude Code 2.1.322 and codex-cli 0.167.0 on macOS.
@@ -904,5 +1013,8 @@ These behaviours have not been observed in a live run on Linux:
   real Codex.
 - The runner as a child subreaper, and the walk below it and the session sweep, under the
   real Codex (Plan 2's 1.11; CI's tests run them with the fake).
+- A mechanism that holds a Claude worker's processes (Writer coverage for Claude workers,
+  above): none is built for Linux, so every Claude worker's handback there is blocked until
+  the operator acknowledges it.
 
 A live Linux run is a prerequisite for Plan 2's unattended mode.
