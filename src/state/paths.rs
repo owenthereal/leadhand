@@ -29,6 +29,10 @@ pub struct RunPaths {
     /// the run started (spec 1.8, "External ref changes"). A run started before leadhand wrote
     /// it has none.
     pub refs_at_start: PathBuf,
+    /// `guard/census.jsonl`: one line for each event of a worker's tool call, with the
+    /// processes the call had then (design E2, D19; `quiesce::census`). Written by the guard's
+    /// hook, in a folder no worker can write.
+    pub guard_census: PathBuf,
 }
 
 impl RunPaths {
@@ -84,6 +88,7 @@ pub fn run_paths(root: &Path) -> RunPaths {
         cards_dir: join("cards"),
         workers_dir: join("workers"),
         refs_at_start: join("refs-at-start.json"),
+        guard_census: join("guard/census.jsonl"),
         root,
     }
 }
@@ -170,6 +175,19 @@ mod tests {
         assert_eq!(
             run_paths(Path::new(".")).refs_at_start,
             Path::new("refs-at-start.json")
+        );
+    }
+
+    #[test]
+    fn the_census_is_in_the_run_directorys_guard_folder() {
+        let root = Path::new("/tmp/run with spaces");
+        assert_eq!(
+            run_paths(root).guard_census,
+            root.join("guard/census.jsonl")
+        );
+        assert_eq!(
+            run_paths(Path::new(".")).guard_census,
+            Path::new("guard/census.jsonl")
         );
     }
 
