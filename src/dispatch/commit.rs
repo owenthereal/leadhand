@@ -230,9 +230,11 @@ fn sparse_removed_record(record: &Path) -> Result<Option<Vec<PyStr>>> {
 }
 
 /// Ends the span `sparse_removed_kept` guards: removes `record`, once the marks are set again
-/// (`hide_again`) and the commit's outcome is made, so that no later commit in the same folder
-/// leaves out a deletion its own worker made. A crash before the removal leaves a record whose
-/// paths are marked and absent again, which a retry finds the same either way.
+/// (`hide_again`) and before the commit is made, so that no later commit in the same folder
+/// leaves out a deletion its own worker made, a removal that fails commits nothing, and a
+/// commit that fails leaves no record behind. A crash on either side of the removal leaves the
+/// paths marked and absent, which a retry finds by their marks and keeps again before it clears
+/// them.
 pub(crate) fn sparse_removed_done(record: &Path) -> Result<()> {
     match std::fs::remove_file(record) {
         Ok(()) => crate::store::fsync_dir(crate::store::parent(record)),
@@ -601,6 +603,7 @@ fn commit_steps(
         Staging::Exactly(paths) => stage_exactly(&calls.at()?, paths, calls.deadline)?,
     };
     hide_again(&calls.at()?, &removed)?;
+    sparse_removed_done(&records.sparse_removed)?;
     let gitlinks_skipped = (!gitlinks.is_empty()).then(|| gitlinks.clone());
     if !staged {
         let why = if gitlinks.is_empty() {
@@ -616,7 +619,6 @@ fn commit_steps(
             }
             why
         };
-        sparse_removed_done(&records.sparse_removed)?;
         return Ok(CommitOutcome {
             changes: false,
             commit_skipped: Some(why),
@@ -644,7 +646,6 @@ fn commit_steps(
         true,
     )?;
     let committed = stripped(&calls.run(&["rev-parse", "--verify", "HEAD"], true)?.stdout);
-    sparse_removed_done(&records.sparse_removed)?;
     Ok(CommitOutcome {
         committed: Some(committed),
         changes: true,
@@ -1117,6 +1118,49 @@ mod tests {
             "D\tREADME.md\nA\tsrc/other.py"
         );
         assert!(!w.wd().join(SPARSE_REMOVED).exists());
+    }
+
+    /// The record is removed once the marks are set again, before the commit is made. A removal
+    /// that fails (a folder takes the record's place here when Git is asked for HEAD, which is
+    /// after the record is written) fails the commit: nothing is committed and nothing is
+    /// reported committed. With the folder gone, a retry finds README.md by its mark and
+    /// commits the worker's file once, without that deletion.
+    #[test]
+    fn a_sparse_removed_record_that_cant_be_removed_commits_nothing_and_a_retry_commits_once() {
+        let w = World::new();
+        let req = w.request();
+        w.f.git(&w.ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        w.f.write(&w.ws, &[("src/widget.py", "WIDGET = 1\n")]);
+        let record = w.wd().join(SPARSE_REMOVED);
+        let in_the_way = |git: &Git, args: &[&OsStr]| -> Result<Option<Output>> {
+            if args.contains(&OsStr::new("--verify")) && record.is_file() {
+                fs::remove_file(&record).unwrap();
+                fs::create_dir(&record).unwrap();
+            }
+            git.output_or_timeout(args)
+        };
+        let out = commit_work_with(&w.wd(), &req, None, &in_the_way);
+        assert_eq!(out.committed, None, "{out:?}");
+        let error = out.commit_error.expect("an error");
+        assert!(error.contains(SPARSE_REMOVED), "{error:?}");
+        assert_eq!(w.head(), w.base);
+        fs::remove_dir(&record).unwrap();
+        let again = commit_work(&w.wd(), &req, None);
+        assert_eq!(
+            again.committed.as_deref(),
+            Some(w.head().as_str()),
+            "{again:?}"
+        );
+        assert_eq!(w.f.git(&w.ws, &["rev-parse", "HEAD^"]), w.base);
+        assert_eq!(
+            w.f.git(&w.ws, &["show", "--name-status", "--format=", "HEAD"]),
+            "A\tsrc/widget.py"
+        );
+        assert_eq!(
+            w.f.git(&w.ws, &["ls-files", "-v", "--", "README.md"]),
+            "S README.md"
+        );
+        assert!(!record.exists());
     }
 
     #[test]

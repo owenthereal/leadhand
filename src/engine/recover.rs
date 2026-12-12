@@ -590,8 +590,8 @@ fn partial_steps(
     // untracked leftovers (I3).
     let (staged, gitlinks) = stage_work(&git, &new, &removed, None)?;
     hide_again(&git, &removed)?;
+    sparse_removed_done(&record)?;
     if !staged {
-        sparse_removed_done(&record)?;
         return Ok(Partial {
             gitlinks,
             ..Partial::default()
@@ -615,7 +615,6 @@ fn partial_steps(
     .map(OsStr::new);
     git.run(&args)?;
     let commit = head(&git, &branch_ref)?;
-    sparse_removed_done(&record)?;
     Ok(Partial {
         commit: Some(commit),
         gitlinks,
@@ -813,6 +812,43 @@ mod tests {
         );
         assert_eq!(f.git(&ws, &["ls-files", "-v", "README.md"]), "S README.md");
         assert!(!ws.join("README.md").exists());
+    }
+
+    // The record of what the sparse checkout removed is removed once the marks are set again,
+    // before the commit is made. A removal that fails (a folder takes the record's place here
+    // when the intent is recorded, which is after the record is written) fails the partial
+    // commit with nothing committed. With the folder gone, a retry finds README.md by its mark
+    // and commits the worker's file once, without that deletion.
+    #[test]
+    fn a_sparse_removed_record_that_cant_be_removed_commits_nothing_and_a_retry_commits_once() {
+        let f = Fixture::new();
+        let (root, ws, base) = cut_run(&f);
+        f.git(&ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        f.write(&ws, &[("src/new.txt", "the worker's\n")]);
+        let run = Run::load(&root).unwrap();
+        let log = Log::read(&run.paths).unwrap();
+        let d = log.dispatch(Some(ID)).unwrap();
+        let record = run.paths.dispatch_sparse_removed(ID);
+        let branch = PyStr::from("leadhand/demo--card-1");
+        let e = partial_steps(&run, &d, &branch, &mut |_| {
+            std::fs::remove_file(&record).unwrap();
+            std::fs::create_dir(&record).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(e.message.contains("sparse-removed.json"), "{e}");
+        let tip = || f.git(&ws, &["rev-parse", "refs/heads/leadhand/demo--card-1"]);
+        assert_eq!(tip(), base);
+        std::fs::remove_dir(&record).unwrap();
+        let partial = commit_partial(&run, &d).unwrap();
+        assert_eq!(partial.commit, Some(tip()), "{partial:?}");
+        assert_eq!(f.git(&ws, &["rev-parse", "HEAD^"]), base);
+        assert_eq!(
+            f.git(&ws, &["show", "--name-status", "--format=", "HEAD"]),
+            "A\tsrc/new.txt"
+        );
+        assert_eq!(f.git(&ws, &["ls-files", "-v", "README.md"]), "S README.md");
+        assert!(!record.exists());
     }
 
     // S2-R54, bug classes 1 and 4: recovery runs Git in the run worktree only once it has
