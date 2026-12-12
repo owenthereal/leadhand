@@ -387,7 +387,7 @@ them all, which a launch has or lacks by its mode and platform (`quiesce::covera
 
 | Launch | Mechanism |
 |---|---|
-| macOS, guarded | The sandbox's profile, once the launcher has made the launch's two folders and recorded them (`guard/sandbox/<launch>.json`) |
+| macOS, guarded | The sandbox's profile, once the launch's two folders are recorded (`guard/sandbox/<launch>.json`). Nothing records them yet: the launcher will, when the launch probe is built |
 | macOS, unguarded | None |
 | Linux, guarded or unguarded | None yet |
 
@@ -438,11 +438,11 @@ What was observed of the sandbox on macOS:
 
 Decisions (`quiesce::coverage`):
 
-- Which processes are a launch's. The launcher makes two folders for each guarded launch,
-  side by side in a folder of the launch's own that no one may write: one that the launch's
-  settings grant to the sandbox, and a control that nothing grants or denies. A process is
-  the launch's when the sandbox says that it is in a sandbox, may write the first and may not
-  write the second. So:
+- Which processes are a launch's. Each guarded launch is to have two folders, side by side
+  in a folder of the launch's own that no one may write: one that the launch's settings grant
+  to the sandbox, and a control that nothing grants or denies. The launcher will make them
+  when the launch probe is built. A process is the launch's when the sandbox says that it is
+  in a sandbox, may write the first and may not write the second. So:
   - a process in no sandbox, the operator's own included, is never a launch's;
   - a process of another Claude Code session, wherever it was started, or of another guarded
     launch, is not granted the first folder, which only this launch's settings name. A session
@@ -450,6 +450,14 @@ Decisions (`quiesce::coverage`):
     what is asked about;
   - a process whose sandbox grants a folder above both, as a session started in the operator's
     home folder does, may write the control too.
+- Recording them. A launch's folders are recorded only with a proof
+  (`quiesce::coverage::prove`): the live sandbox is asked about a running process that the
+  launcher names as a sandboxed call of the launch, and the rule holds that very process as
+  the launch's. Seeing such a call write into the first folder and be refused the second does
+  not show as much. The rule asks about the folder itself, and a sandbox could grant what is
+  in a folder without the folder: every process of such a launch would be taken for
+  another's, and a handback could pass with processes of the worker's still running. The
+  launch probe will ask for the proof, and make those two checks by effect as well.
 - An answer counts only when the table shows the process running afterwards, with the same
   start time and `P_WEXIT` clear (`sys::proc_life`). Anything else is no answer.
 - Finding them. The pids are listed as of one moment, and the sandbox is asked about each
