@@ -997,24 +997,24 @@ mod worktree_rewrites {
     #[test]
     fn test_events_jsonl_keeps_undecodable_names_as_escapes() {
         // Spec contract item 13, on disk: an implementer that commits a name that is not UTF-8
-        // (odd_name) leaves the run's worktree with that file missing, so the check before the
-        // review finds a violation. Its `paths` is written to events.jsonl as \udcff in an
-        // ASCII line, and a later reader (`status`) reads it back. Whether the worktree can
-        // then be restored depends on the file system (APFS refuses the name; ext4 accepts it
-        // and a second violation line, stage restored, follows), so that `next`'s outcome is
-        // not asserted and the found line is selected by its stage.
+        // (odd_name) has that commit kept at its handback and undone (G5), on a `kept`
+        // violation's ref. Its `paths` is written to events.jsonl as \udcff in an ASCII line,
+        // and a later reader (`status`) reads it back. The found line is selected by its
+        // stage.
         let mut w = FakeSupervisor::new(&[card(1)]);
         w.start();
         w.script(1, "implement", [tampering(odd_name)]);
         let a = w.next();
         w.act(&a);
         w.cli(&os_args!["next", run_dir(&w)]); // the check before the review
-        let v = one(found_by(&w, "implementer"));
+        let v = one(found_by(&w, "kept"));
         assert_json_eq!(
             v["paths"],
             Json::Arr(vec![Json::Str(json::from_os(ODD_NAME))])
         );
-        assert_eq!(v["why"], "before review c1-a1-review-1");
+        assert_eq!(v["dispatch_id"], "c1-a1-implement-1");
+        // The ref keeps the worktree as a stash-style commit (the name, never in the worktree,
+        // is missing there) whose first parent is the worker's commit.
         assert!(
             run_git_bytes(
                 &w.env,
@@ -1024,7 +1024,7 @@ mod worktree_rewrites {
                     "-r",
                     "--name-only",
                     "-z",
-                    &format!("refs/heads/{CARD1}")
+                    &format!("{}^1", ref_of(&v))
                 ]
             )
             .contains(&ODD_NAME.to_vec())
@@ -1050,8 +1050,9 @@ mod worktree_rewrites {
         assert_eq!(st.code, 0, "{st}");
         let vref = ref_of(&v);
         let want = format!(
-            "Violation by a implementer worker (dispatch unknown): its changes were preserved \
-             at {vref} — next: inspect {vref}"
+            "Violation by a implement worker on card 1 (dispatch c1-a1-implement-1): its own \
+             commits and staged changes were kept at {vref} and undone; the attempt went on, its \
+             work re-committed by leadhand — next: inspect {vref}"
         );
         assert!(lines(&st.stdout_text()).contains(&want), "{st}");
     }
