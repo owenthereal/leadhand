@@ -6,13 +6,15 @@
 //!   each asked `getsid(2)` (rustix; macOS has no `kern.proc.session`).
 //! - `KERN_PROCARGS2` gives a process's initial argv and environment.
 //! - `proc_pidpath` gives the path of the file a process runs.
+//! - `proc_listallpids` gives every pid there is as of one moment, which no read of the
+//!   table does.
 //! - `sandbox_check` says whether a process is sandboxed, and whether its sandbox lets it
 //!   write a path (Claude Code's sandbox allows asking it of any process).
 //!
 //! The `unsafe` blocks are the `sysctl(3)` call, whose output is parsed from bytes, the
-//! `proc_pidpath` call, which fills a byte buffer, the two `sandbox_check` calls, which
-//! pass integers and strings and get an integer back, and, in test builds only, the
-//! `proc_pidinfo` thread count.
+//! `proc_pidpath` call, which fills a byte buffer, the two `proc_listallpids` calls, which
+//! fill a buffer of pids, the two `sandbox_check` calls, which pass integers and strings and
+//! get an integer back, and, in test builds only, the `proc_pidinfo` thread count.
 
 use std::ffi::{CString, OsStr};
 use std::fs;
@@ -28,7 +30,7 @@ use libc::{
     CTL_KERN, KERN_ARGMAX, KERN_PROC, KERN_PROC_ALL, KERN_PROC_PID, KERN_PROCARGS2, c_char, c_int,
 };
 
-use super::{Lookup, ProcInfo};
+use super::{Life, Lookup, ProcInfo};
 
 // `struct kinfo_proc` (<sys/sysctl.h>: `struct extern_proc kp_proc` from <sys/proc.h>, then
 // `struct eproc kp_eproc`). The size and offsets are the Python `procs` module's, and match
@@ -38,6 +40,8 @@ use super::{Lookup, ProcInfo};
 const KINFO_SIZE: usize = 648;
 /// `kp_proc.p_un.__p_starttime`: `struct timeval { int64 tv_sec; int32 tv_usec }`.
 const OFF_START: usize = 0;
+/// `kp_proc.p_flag` (`int`).
+const OFF_FLAG: usize = 32;
 /// `kp_proc.p_stat` (`char`).
 const OFF_STAT: usize = 36;
 /// `kp_proc.p_pid` (`pid_t`).
@@ -50,6 +54,10 @@ const OFF_PPID: usize = 560;
 const OFF_PGID: usize = 564;
 /// `p_stat` of a zombie (<sys/proc.h>).
 const SZOMB: i8 = 5;
+/// `P_WEXIT` in `p_flag` (<sys/proc.h>): the process is working on exiting.
+const P_WEXIT: i32 = 0x2000;
+/// Room for the processes that start between asking how many pids there are and listing them.
+const PIDS_SPARE: usize = 64;
 /// Fetches of the whole table, when it grows between the size query and the fetch (ENOMEM).
 const ATTEMPTS: usize = 5;
 /// `KERN_PROCARGS2`'s buffer when `kern.argmax` cannot be read.
@@ -148,6 +156,52 @@ pub(super) fn proc_lookup(pid: i32) -> Lookup {
         return Lookup::Missing;
     }
     parse_record(pid, &raw).map_or(Lookup::Unreadable, Lookup::Found)
+}
+
+/// How far through its life the process `pid` is, from one `KERN_PROC_PID` record: ending when
+/// it is a zombie or its flags hold `P_WEXIT`, which the kernel sets as the exit begins and
+/// never clears.
+pub(super) fn proc_life(pid: i32) -> Life {
+    let Some(raw) = fetch(
+        &mut [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid],
+        Some(KINFO_SIZE),
+    ) else {
+        return Life::Unreadable;
+    };
+    if raw.is_empty() {
+        return Life::Missing;
+    }
+    match parse_record(pid, &raw) {
+        Some(info) if info.zombie || i32_at(&raw, OFF_FLAG) & P_WEXIT != 0 => Life::Ending(info),
+        Some(info) => Life::Running(info),
+        None => Life::Unreadable,
+    }
+}
+
+/// The pid of every process there is, zombies included, as of one moment: `proc_listallpids`
+/// copies them out of the kernel's process lists under the lock that every fork and every
+/// exit takes. `None` when the call fails, or the list keeps outgrowing the room given it.
+pub(super) fn all_pids() -> Option<Vec<i32>> {
+    // SAFETY: a null buffer of no bytes asks only how many pids there are: nothing is
+    // written.
+    let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+    let mut room = usize::try_from(count).ok()? + PIDS_SPARE;
+    for _ in 0..ATTEMPTS {
+        let mut pids: Vec<libc::pid_t> = vec![0; room];
+        let bytes = c_int::try_from(room * size_of::<libc::pid_t>()).ok()?;
+        // SAFETY: `pids` is `room` initialised `pid_t`s, `bytes` bytes in all, borrowed
+        // mutably for the call; the kernel writes whole `pid_t`s there, `bytes` bytes at
+        // most, and returns how many it wrote. Nothing is retained after the call returns.
+        let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        let listed = usize::try_from(listed).ok().filter(|&n| n > 0)?;
+        // A list that fills the room may have been cut short.
+        if listed < room {
+            pids.truncate(listed);
+            return Some(pids);
+        }
+        room *= 2;
+    }
+    None
 }
 
 /// The `KERN_PROC_PID` answer `raw` for `pid`, read as `procs._darwin_pid` reads it: `None`
