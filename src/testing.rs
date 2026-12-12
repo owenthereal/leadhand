@@ -85,6 +85,13 @@ pub fn subreaper_fails() -> bool {
     subreaper_fails_in(&process_env)
 }
 
+/// `LEADHAND_TEST_COVERAGE`: `covers` stands a writer-coverage mechanism in that holds every
+/// process the census records (`quiesce::coverage`), and `none` says there is none, as when
+/// the variable is unset. `None` when the hook is off or the variable is unset.
+pub fn test_coverage() -> Option<bool> {
+    test_coverage_in(&process_env).unwrap_or_else(|e| fail_loudly(e))
+}
+
 /// Fault injection, with `state.crash_point`'s protocol: exits at once with code 97 when
 /// `LEADHAND_CRASH_AT` names this point.
 /// - `LEADHAND_CRASH_LOG=<file>`: every point passed appends its name there, crash or not.
@@ -270,6 +277,20 @@ fn proc_table_unreadable_in(env: Env) -> bool {
 
 fn subreaper_fails_in(env: Env) -> bool {
     hook(env, "LEADHAND_TEST_SUBREAPER").as_deref() == Some(OsStr::new("fails"))
+}
+
+fn test_coverage_in(env: Env) -> Result<Option<bool>> {
+    let Some(value) = hook_set(env, "LEADHAND_TEST_COVERAGE") else {
+        return Ok(None);
+    };
+    match value.to_str() {
+        Some("covers") => Ok(Some(true)),
+        Some("none") => Ok(Some(false)),
+        _ => Err(Error::msg(format!(
+            "LEADHAND_TEST_COVERAGE must be covers or none, not {:?}",
+            value.to_string_lossy()
+        ))),
+    }
 }
 
 /// Logs the pass and counts it; true when the point should crash now.
@@ -673,5 +694,38 @@ mod tests {
             ("LEADHAND_CRASH_COUNTER", counter.to_str().unwrap()),
         ]);
         assert!(crash_due(&lookup(&env), "x").is_err());
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn the_coverage_hook_reads_covers_or_none_and_refuses_anything_else() {
+        let coverage =
+            |value: &str| test_coverage_in(&lookup(&hooked(&[("LEADHAND_TEST_COVERAGE", value)])));
+        assert_eq!(coverage("covers").unwrap(), Some(true));
+        assert_eq!(coverage("none").unwrap(), Some(false));
+        // Set but empty is unset, as for every hook that names a value.
+        assert_eq!(coverage("").unwrap(), None);
+        assert_eq!(test_coverage_in(&lookup(&hooked(&[]))).unwrap(), None);
+        for bad in ["maybe", "Covers", " covers", "none\n", "1"] {
+            let err = coverage(bad).expect_err(bad).to_string();
+            assert!(
+                err.starts_with("LEADHAND_TEST_COVERAGE must be covers or none"),
+                "{bad:?}: {err}"
+            );
+        }
+        // Not read at all while the hooks are off.
+        for value in ["covers", "maybe"] {
+            let off = hooked(&[("LEADHAND_TEST_COVERAGE", value), ("LEADHAND_TESTING", "0")]);
+            assert_eq!(test_coverage_in(&lookup(&off)).unwrap(), None);
+        }
+    }
+
+    #[cfg(not(feature = "testing"))]
+    #[test]
+    fn the_coverage_hook_is_compiled_out_without_the_feature() {
+        for value in ["covers", "none", "maybe"] {
+            let env = hooked(&[("LEADHAND_TEST_COVERAGE", value)]);
+            assert_eq!(test_coverage_in(&lookup(&env)).unwrap(), None, "{value}");
+        }
     }
 }
