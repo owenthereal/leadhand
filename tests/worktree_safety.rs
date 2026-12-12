@@ -557,6 +557,8 @@ mod leftovers {
         w.start();
         w.script(1, "implement", [tampering(leave)]);
         assert_eq!(run_to_end(&mut w)["action"], "done");
+        // Leadhand's commit took every edit, so nothing was left over before the review.
+        assert_empty!(found_by(&w, "implementer"));
         let v = one(found_by(&w, "kept"));
         let saved = format!("refs/leadhand/{}/violations/kept-1", run_id(&w));
         assert_eq!(v["ref"], saved.as_str());
@@ -867,11 +869,14 @@ mod worktree_rewrites {
         w.script(3, "implement", [tampering(look)]);
         w.parks
             .insert(2, "decision needed: settings format".to_string());
+        // As `run_to_end`, which gives up after 80 actions.
         let mut left_behind = false;
-        let done = loop {
+        let mut done = None;
+        for _ in 0..80 {
             let a = w.next();
             if a["action"] == "done" {
-                break a;
+                done = Some(a);
+                break;
             }
             w.act(&a);
             if a["action"] == "dispatch" && a["dispatch_id"] == "c2-a1-implement-1" {
@@ -883,7 +888,8 @@ mod worktree_rewrites {
                 );
                 left_behind = true;
             }
-        };
+        }
+        let done = done.expect("the run did not finish in 80 actions");
         assert!(left_behind);
         assert_eq!(done["action"], "done");
         assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1, 3]"));
@@ -1022,7 +1028,7 @@ mod worktree_rewrites {
         // Covers bug class 2 (path frames).
         // Spec contract item 13: an undecodable byte 0xXX of a name Git lists appears in the
         // JSON the CLI prints as \udcXX, in ASCII JSON. The fix commits a test file whose name
-        // is not UTF-8 (odd_name), so the diff check's `paths` carries it. The diff check's
+        // is not UTF-8 (ODD_NAME), so the diff check's `paths` carries it. The diff check's
         // note, non-ASCII text, goes the other way: `record` prints it, and writes it to
         // events.jsonl, as ASCII JSON escapes that parse back to the same text.
         let mut w = codex_world(
@@ -1038,9 +1044,9 @@ mod worktree_rewrites {
         w.start();
         // The fix is a Codex worker's (a Claude one has its own commit kept and undone, G5).
         // It commits ODD_NAME through Git's index alone (the file system here may refuse such
-        // a name) and marks it skip-worktree, as a sparse checkout leaves a file out, so
-        // leadhand's commit leaves the name's absence from the worktree out and the name
-        // stays in the card's commit.
+        // a name) and marks it skip-worktree, as a sparse checkout leaves a file out, so the
+        // runner's commit leaves the name's absence from the worktree out and the name stays
+        // in the card's commit.
         let notes = w.tmp.join("notes blob.txt");
         write_text(&notes, "notes\n");
         let blob = run_git(&w.repo, &["hash-object", "-w", path_str(&notes)]);
