@@ -482,7 +482,8 @@ mod tests {
     use super::census::{CensusEvent, Outcome};
     use super::coverage::{Mechanism, Reach};
     use super::transcript::tests::{
-        built, denied_bash_lines, denied_brief, handback_brief, resumed_brief, saved, with_decision,
+        built, denied_bash_lines, denied_brief, handback_brief, resumed_brief, saved, sent,
+        with_decision,
     };
     use super::*;
     use crate::engine::cards::Log;
@@ -1471,6 +1472,36 @@ mod tests {
         w.record(3, ended(Outcome::Succeeded), vec![implements.clone()]);
         assert_eq!(w.handback(&covers()), accounted(&[]));
         assert!(alive(&implements));
+    }
+
+    #[test]
+    fn a_supervisors_message_in_the_middle_of_a_dispatch_drops_none_of_its_calls() {
+        // Built: the saved handback transcript, with a message the supervisor sent after the
+        // worker's first Bash call, which opens no other dispatch.
+        let w = world();
+        let whole = std::fs::read_to_string(saved("worker-handback")).unwrap();
+        let mut lines: Vec<String> = whole.lines().map(str::to_string).collect();
+        assert!(lines[7].contains("\"id\":\"toolu_fixture_3\""));
+        lines.insert(7, sent("Run the tests again before you report."));
+        let (_tmp, transcript) = built(&lines, "");
+        let worker = Worker {
+            transcript,
+            ..w.worker.clone()
+        };
+        let handback = || {
+            let (mode, when) = (GuardMode::On, When::Handback);
+            account_with(&w.paths, Ok(&worker), &covers(), mode, when, WAIT).unwrap()
+        };
+        // The calls after the message are the dispatch's still: a record one lacks is lost,
+        w.record_whole(&[2, 3]);
+        assert_eq!(handback(), unaccounted(&[lost(4), lost(5)]));
+        // and a process the census attributes to one is stopped.
+        let (_kid, shell) = running();
+        w.record_whole(&[5]);
+        w.record(4, CensusEvent::Start, vec![]);
+        w.record(4, ended(Outcome::Succeeded), vec![shell.clone()]);
+        assert_eq!(handback(), accounted(&[&shell]));
+        assert!(!alive(&shell));
     }
 
     // ----------------------------------------------------------------------

@@ -5,9 +5,11 @@
 //! Claude Code keeps one transcript for a worker, however often it is resumed
 //! (`docs/compatibility.md`, "Worker lifecycle"), so a dispatch's calls are those of the span
 //! its prompt opened: from the prompt of the supervisor's that holds the dispatch's opener
-//! (its brief's path) to the supervisor's next prompt that doesn't, or the end. The
-//! supervisor's prompts are the one that started the worker and each message it sent since
-//! (`supervisors`).
+//! (its brief's path) to the supervisor's next prompt that opens another dispatch
+//! (`opens_a_dispatch`), or the end. The span is there only to keep an earlier or a later
+//! dispatch's calls out: a message of the supervisor's that opens no dispatch, or that names
+//! the opener again, is inside it, and so are the calls after it. The supervisor's prompts
+//! are the one that started the worker and each message it sent since (`supervisors`).
 //!
 //! The reader takes the transcript whole or not at all: a missing file, a line that isn't a
 //! JSON object, an end with no newline, a tool call named twice or a result with no call is an
@@ -130,8 +132,12 @@ pub(crate) fn calls(path: &Path, opener: &str) -> Result<Vec<Call>> {
                 if let Some(prompt) = content.as_str() {
                     if supervisors(&line, started) {
                         started = true;
-                        in_span = prompt.contains(opener);
-                        opened |= in_span;
+                        if prompt.contains(opener) {
+                            in_span = true;
+                            opened = true;
+                        } else if opens_a_dispatch(prompt) {
+                            in_span = false;
+                        }
                     }
                     continue;
                 }
@@ -181,11 +187,32 @@ fn blocks(content: &Value) -> &[Value] {
 /// Whether a `user` line whose content is text is a prompt of the supervisor's: a message it
 /// sent the worker, which says where it came from (`origin`), or the prompt that started the
 /// worker, the first such line (`started`: one was seen) that is no note of Claude Code's
-/// (`isMeta`) and no summary a compaction left (`isCompactSummary`). Any other text line ends
-/// no span: a span that runs on too far holds more calls to account for, never fewer.
+/// (`isMeta`) and no summary a compaction left (`isCompactSummary`). Any other text line
+/// neither opens nor ends a span: a span that runs on too far holds more calls to account
+/// for, never fewer.
 fn supervisors(line: &Value, started: bool) -> bool {
     line["origin"]["kind"] == "coordinator"
         || !started && line["isMeta"] != true && line["isCompactSummary"] != true
+}
+
+/// Whether a prompt of the supervisor's opens a dispatch: it holds the message the engine
+/// composes for a Claude worker (`briefs_write::dispatch_message`), which the run skill
+/// passes on as it is and which always starts with a `Brief: ` line and then a
+/// `Report file: ` line. Claude Code may put lines of its own around a message sent to a
+/// running worker, so the two are looked for anywhere in the prompt, one right after the
+/// other. Anything else the supervisor says opens none: a wider test would end a span early
+/// and drop calls from it. (The Codex proxy's message, one command line, is not looked for:
+/// the proxy is never resumed, so its transcript holds one dispatch.)
+fn opens_a_dispatch(prompt: &str) -> bool {
+    let mut lines = prompt.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("Brief: ")
+            && lines.peek().is_some_and(|l| l.starts_with("Report file: "))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a result line's `permissionDecision` says a deny rule refused the call.
@@ -200,6 +227,7 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::wire::PyStr;
 
     /// A worker's transcript saved under `tests/fixtures/quiesce/`: what Claude Code wrote,
     /// cut down to the lines these tests read, with every ID, time and path replaced by a
@@ -285,6 +313,33 @@ pub(crate) mod tests {
                 line.to_string()
             })
             .collect()
+    }
+
+    /// Built: the line of a message the supervisor sent a running worker, with the lines
+    /// Claude Code 2.1.329 put before and after one (`worker-resumed`'s resume prompt).
+    pub(crate) fn sent(text: &str) -> String {
+        let content = format!(
+            "The coordinator sent a message while you were working:\n{text}\n\n\
+             Address this before completing your current task."
+        );
+        json!({
+            "type": "user", "isMeta": true, "origin": {"kind": "coordinator"},
+            "message": {"role": "user", "content": content},
+        })
+        .to_string()
+    }
+
+    /// The message the engine composes for a Claude worker's dispatch whose brief is `brief`
+    /// (`briefs_write::dispatch_message`), its report beside it.
+    fn engine_message(brief: &str) -> String {
+        let report = brief.replace("brief.md", "report.md");
+        let message = crate::briefs_write::dispatch_message(
+            "leadhand:implementer",
+            &PyStr::from(brief),
+            &PyStr::from(report.as_str()),
+            None,
+        );
+        message.unwrap().lossy().into_owned()
     }
 
     fn ends(calls: &[TranscriptCall]) -> Vec<(&str, CallEnd)> {
@@ -434,7 +489,7 @@ pub(crate) mod tests {
             ("toolu_fixture_6", CallEnd::Result),
         ];
         assert_eq!(ends(&fix), want);
-        // The implement dispatch: its span ends at the supervisor's next prompt.
+        // The implement dispatch: its span ends at the prompt that opens the fix dispatch.
         let implement = bash_calls(&path, &resumed_brief("c1-a1-implement-1")).unwrap();
         let want = [
             ("toolu_fixture_1", CallEnd::Result),
@@ -463,9 +518,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// Built: lines that are a `user` line and no prompt of the supervisor's end no span.
+    /// The brief of another dispatch than the saved transcripts'.
+    const OTHER: &str = "/ws/.leadhand/1/c1-a1-fix-1/brief.md";
+
+    /// Built: of the `user` lines put in the middle of a dispatch, only a prompt of the
+    /// supervisor's that opens another dispatch ends its span.
     #[test]
-    fn only_a_prompt_of_the_supervisors_ends_a_span() {
+    fn only_a_supervisors_prompt_that_opens_another_dispatch_ends_a_span() {
         let mut lines = lines_of("worker-handback");
         let whole = bash_calls(&saved("worker-handback"), &handback_brief()).unwrap();
         let interrupted = json!({
@@ -480,7 +539,7 @@ pub(crate) mod tests {
         });
         // The summary a compaction leaves, with the keys Claude Code 2.1.346 gives one in a
         // worker's transcript (seen in a live one; the probes saved none), and a text line
-        // that says nothing of where it came from.
+        // that says nothing of where it came from, though it reads as the engine's message.
         let summary = json!({
             "type": "user", "isCompactSummary": true, "isVisibleInTranscriptOnly": true,
             "message": {"role": "user", "content": "This session is being continued from a \
@@ -488,7 +547,7 @@ pub(crate) mod tests {
         });
         let unsigned = json!({
             "type": "user",
-            "message": {"role": "user", "content": "Brief: /ws/.leadhand/1/c1-a1-fix-1/brief.md"},
+            "message": {"role": "user", "content": engine_message(OTHER)},
         });
         lines.insert(8, interrupted.to_string());
         lines.insert(8, reminder.to_string());
@@ -497,27 +556,85 @@ pub(crate) mod tests {
         let (_tmp, path) = built(&lines, "");
         assert_eq!(bash_calls(&path, &handback_brief()).unwrap(), whole);
         // Nor does one open a span: no prompt of the supervisor's names that brief.
-        assert!(bash_calls(&path, "/ws/.leadhand/1/c1-a1-fix-1/brief.md").is_err());
-        // A message the supervisor sent does: the calls after it are not this span's.
-        let message = json!({
-            "type": "user", "isMeta": true, "origin": {"kind": "coordinator"},
-            "message": {"role": "user", "content": "The coordinator sent a message while you \
-                were working:\nBrief: /ws/.leadhand/1/c1-a1-fix-1/brief.md"},
-        });
+        assert!(bash_calls(&path, OTHER).is_err());
+        // Nor does a message the supervisor sent that opens no dispatch: the calls after it
+        // are still this span's. One that only quotes a line of the engine's message, or its
+        // two lines the other way round, opens none.
         assert!(lines[7].contains("\"id\":\"toolu_fixture_3\""));
-        lines.insert(7, message.to_string());
+        for text in [
+            "Run the tests again before you report.".to_string(),
+            format!("Brief: {OTHER}"),
+            format!("Report file: /ws/report.md\nBrief: {OTHER}"),
+        ] {
+            let mut nudged = lines.clone();
+            nudged.insert(7, sent(&text));
+            let (_tmp, path) = built(&nudged, "");
+            assert_eq!(
+                bash_calls(&path, &handback_brief()).unwrap(),
+                whole,
+                "{text}"
+            );
+        }
+        // The engine's message for another dispatch does: the calls after it are that one's.
+        lines.insert(7, sent(&engine_message(OTHER)));
         let (_tmp, path) = built(&lines, "");
         let got = bash_calls(&path, &handback_brief()).unwrap();
         assert_eq!(ends(&got), [("toolu_fixture_2", CallEnd::Result)]);
-        let later = bash_calls(&path, "/ws/.leadhand/1/c1-a1-fix-1/brief.md").unwrap();
+        let later = bash_calls(&path, OTHER).unwrap();
         assert_eq!(later, whole[1..]);
-        // A prompt that names the opener again goes on with its span.
-        let again = message
-            .to_string()
-            .replace("/ws/.leadhand/1/c1-a1-fix-1/brief.md", &handback_brief());
-        lines[7] = again;
+        // The engine's message for this dispatch, sent again, goes on with its span.
+        lines[7] = sent(&engine_message(&handback_brief()));
         let (_tmp, path) = built(&lines, "");
         assert_eq!(bash_calls(&path, &handback_brief()).unwrap(), whole);
+    }
+
+    /// Built: a message of the supervisor's that opens no dispatch, before the call a
+    /// session was killed in.
+    #[test]
+    fn a_call_after_a_supervisors_message_that_opens_no_dispatch_is_still_the_spans() {
+        let mut lines = lines_of("worker-killed");
+        assert!(lines[6].contains("\"id\":\"toolu_fixture_3\",\"name\":\"Bash\""));
+        lines.insert(6, sent("Keep going, and run the tests before you report."));
+        let (_tmp, path) = built(&lines, "");
+        let got = bash_calls(&path, &handback_brief()).unwrap();
+        // The call after the message may have run: it is the dispatch's, with no result.
+        let want = [
+            ("toolu_fixture_2", CallEnd::Result),
+            ("toolu_fixture_3", CallEnd::NoResult),
+        ];
+        assert_eq!(ends(&got), want);
+    }
+
+    #[test]
+    fn the_engines_message_for_a_claude_worker_is_what_opens_a_dispatch() {
+        // What `briefs_write::dispatch_message` composes, as the supervisor passes it on.
+        let message = engine_message(OTHER);
+        assert!(opens_a_dispatch(&message), "{message}");
+        // And as Claude Code records one sent to a running worker: the saved resume prompt
+        // is the engine's message for its brief, in the lines `sent` builds around one.
+        let resumed = lines_of("worker-resumed");
+        let saved: Value = serde_json::from_str(&resumed[10]).unwrap();
+        let saved = saved["message"]["content"].as_str().unwrap();
+        let built: Value =
+            serde_json::from_str(&sent(&engine_message(&resumed_brief("c1-a1-fix-1")))).unwrap();
+        assert_eq!(built["message"]["content"].as_str().unwrap(), saved);
+        assert!(opens_a_dispatch(saved));
+        // What opens none: anything that isn't the engine's first two lines, one after the
+        // other. The Codex proxy's message, one command line, is not a Claude worker's.
+        for text in [
+            "",
+            "Keep going.",
+            "Brief: /b",
+            "Report file: /r",
+            "Report file: /r\nBrief: /b",
+            "Brief: /b\n\nReport file: /r",
+            " Brief: /b\nReport file: /r",
+            "brief: /b\nreport file: /r",
+            "The brief: /b\nReport file: /r",
+            "/bin/leadhand dispatch --run /run --dispatch-id c1-a1-fix-1 --brief /b --report /r",
+        ] {
+            assert!(!opens_a_dispatch(text), "{text:?}");
+        }
     }
 
     /// Review Focus 2: a transcript that is missing, cut short or names a call twice is an
