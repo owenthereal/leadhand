@@ -489,10 +489,18 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
             .flatten()
             .find(|d| !d.is_empty())
             .map_or("unknown", String::as_str);
-        line.push_str(&format!(
-            " (dispatch {dispatch}): its changes were preserved at "
-        ));
+        // A Claude worker's own Git changes, kept at its handback (G5), void nothing.
+        let kept = v.by.as_deref() == Some(crate::engine::violations::KEPT);
+        line.push_str(&format!(" (dispatch {dispatch}): "));
+        line.push_str(if kept {
+            "its own commits and staged changes were kept at "
+        } else {
+            "its changes were preserved at "
+        });
         line.push(&place);
+        if kept {
+            line.push_str(" and undone; the attempt went on, its work re-committed by leadhand");
+        }
         line.push_str(" — next: inspect ");
         line.push(&place);
         out.push(line);
@@ -1260,6 +1268,34 @@ mod tests {
                 "Violation by a implementer worker (dispatch c2-a1-implement-1): its changes \
                  were preserved at refs/leadhand/r/leftovers/1 — next: inspect \
                  refs/leadhand/r/leftovers/1",
+            ]
+        );
+    }
+
+    // G5: a worker's own Git changes, kept and undone at its handback, void nothing: the line
+    // says the attempt went on, its work committed again by leadhand.
+    #[test]
+    fn a_kept_line_says_the_attempt_went_on_with_its_work_re_committed() {
+        let dir = run_dir();
+        let root = dir.path();
+        write_events(
+            root,
+            &[
+                r#""kind":"violation","stage":"found","by":"kept","dispatch_id":"c1-a1-implement-1","card":1,"dispatch_kind":"implement","n":1,"ref":"refs/leadhand/r/violations/kept-1""#,
+                r#""kind":"violation","stage":"restored","by":"kept","dispatch_id":"c1-a1-implement-1","card":1,"n":1,"ref":"refs/leadhand/r/violations/kept-1""#,
+            ],
+        );
+        let lines: Vec<String> = violation_lines(&load(root).events)
+            .iter()
+            .map(|l| l.lossy().into_owned())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Violation by a implement worker on card 1 (dispatch c1-a1-implement-1): its own \
+                 commits and staged changes were kept at refs/leadhand/r/violations/kept-1 and \
+                 undone; the attempt went on, its work re-committed by leadhand — next: inspect \
+                 refs/leadhand/r/violations/kept-1",
             ]
         );
     }

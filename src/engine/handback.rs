@@ -200,17 +200,20 @@ fn keep_own_commits(
     let found = match mine("found") {
         Some(found) => found.clone(),
         None => {
-            let staged = !yes_or_no(
-                git,
-                &[
-                    os("diff"),
-                    os("--cached"),
-                    os("--quiet"),
-                    os("--no-ext-diff"),
-                    os("HEAD"),
-                    os("--"),
-                ],
-            )?;
+            // What a crash between leadhand's staging and its commit left staged is not the
+            // worker's.
+            let staged = !staged_by_leadhand(run, d, at)?
+                && !yes_or_no(
+                    git,
+                    &[
+                        os("diff"),
+                        os("--cached"),
+                        os("--quiet"),
+                        os("--no-ext-diff"),
+                        os("HEAD"),
+                        os("--"),
+                    ],
+                )?;
             if at == tip && !staged {
                 return Ok(());
             }
@@ -261,6 +264,15 @@ fn keep_own_commits(
         }),
     )?;
     Ok(())
+}
+
+/// Whether what is staged is leadhand's own staging for the dispatch's commit: its intent is
+/// recorded (`dispatch::commit` writes it just before it stages) and the branch is still at
+/// `at`, the HEAD the intent records.
+fn staged_by_leadhand(run: &Run, d: &Dispatch, at: &str) -> Result<bool> {
+    let intent = crate::dispatch::read_json_object(&run.paths.dispatch_commit(d.id()))?;
+    let before = intent.and_then(|i| crate::dispatch::field::<String>(&i, "head_before"));
+    Ok(before.as_deref() == Some(at))
 }
 
 /// `git` answers yes (exit 0) or no (exit 1); anything else is an error naming the command.

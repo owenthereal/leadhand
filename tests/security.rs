@@ -6350,6 +6350,134 @@ mod g5_worker_git_changes {
         assert_eq!(w.next()["kind"], "review");
     }
 
+    // What was kept is named under "Needs your attention", saying the attempt went on.
+    #[test]
+    fn test_a_kept_change_is_named_under_needs_your_attention() {
+        let (w, did, _, _) = handed_back(|_w, ws, a| {
+            let did = text(&a["dispatch_id"]);
+            run_git(ws, &["add", "--", &format!("src/card1/{did}.txt")]);
+        });
+        let kept_at = text(&kept(&w, &did)["ref"]).to_string();
+        w.cli(&os_args!["report", run_dir(&w)]).ok();
+        let report = read_text(&w.paths().report);
+        let attention = report
+            .split("## Needs your attention")
+            .nth(1)
+            .expect("a Needs your attention section");
+        let attention = attention.split("## Result").next().unwrap();
+        let want = format!(
+            "- Violation by a implement worker on card 1 (dispatch {did}): its own commits and \
+             staged changes were kept at {kept_at} and undone; the attempt went on, its work \
+             re-committed by leadhand — next: inspect {kept_at}"
+        );
+        assert!(lines(attention).contains(&want), "{attention}");
+    }
+
+    /// The ref the first `kept` record of `w`'s run keeps a worker's own changes on.
+    fn kept_ref(w: &FakeSupervisor) -> String {
+        format!("refs/leadhand/{}/violations/kept-1", run_id(w))
+    }
+
+    /// Appends the `found` record a handback appends for `did`'s staged `file` before it keeps
+    /// anything, `ws` at the tip it started from: what a crash right after it leaves.
+    fn kept_found(w: &FakeSupervisor, ws: &Path, did: &str, file: &str) {
+        let tip = run_git(ws, &["rev-parse", "HEAD"]);
+        common::rundir::append_event(
+            &run_dir(w),
+            "violation",
+            [
+                ("stage", Json::from("found")),
+                ("by", Json::from("kept")),
+                ("dispatch_id", Json::from(did)),
+                ("card", Json::from(1_i64)),
+                ("dispatch_kind", Json::from("implement")),
+                ("n", Json::from(1_i64)),
+                ("ref", Json::from(kept_ref(w).as_str())),
+                ("paths", Json::from(&[file.to_string()][..])),
+                ("head_moved", Json::from(false)),
+                ("index_dirty", Json::from(true)),
+                ("expected_head", Json::from(tip.as_str())),
+                ("expected_branch", Json::from(CARD1)),
+                ("refs", jv("{}")),
+                ("preserved", jv("{}")),
+            ],
+        );
+    }
+
+    // Repeat-safe: a retry after a crash between the `found` record and the reset keeps the
+    // staged index on that record's ref, resets it and commits, as a first try does.
+    #[test]
+    fn test_a_staged_index_found_before_a_crash_is_kept_and_reset_by_the_retry() {
+        let (w, did, start_tip, event) = handed_back(|w, ws, a| {
+            let did = text(&a["dispatch_id"]);
+            let file = format!("src/card1/{did}.txt");
+            run_git(ws, &["add", "--", &file]);
+            kept_found(w, ws, did, &file);
+        });
+        let v = kept(&w, &did);
+        let file = format!("src/card1/{did}.txt");
+        run_git(
+            &w.repo,
+            &["cat-file", "-e", &format!("{}:{file}", text(&v["ref"]))],
+        );
+        assert_committed(&w, &did, &start_tip, &event, &[file.as_str()]);
+        assert_eq!(w.next()["kind"], "review");
+    }
+
+    // Repeat-safe: a retry after a crash between the reset and the `restored` record leaves
+    // what the first try kept on the ref as it is, records it restored and commits.
+    #[test]
+    fn test_a_staged_index_kept_and_reset_before_a_crash_is_recorded_restored_by_the_retry() {
+        let (w, did, start_tip, event) = handed_back(|w, ws, a| {
+            let did = text(&a["dispatch_id"]);
+            let file = format!("src/card1/{did}.txt");
+            run_git(ws, &["add", "--", &file]);
+            kept_found(w, ws, did, &file);
+            let saved = run_git(ws, &["stash", "create", "leadhand: kept workspace"]);
+            run_git(ws, &["update-ref", &kept_ref(w), &saved]);
+            run_git(ws, &["reset", "--quiet", "--mixed", "HEAD", "--"]);
+        });
+        let v = kept(&w, &did);
+        let held = run_git(&w.repo, &["rev-parse", text(&v["ref"])]);
+        assert_ne!(held, start_tip);
+        let file = format!("src/card1/{did}.txt");
+        run_git(&w.repo, &["cat-file", "-e", &format!("{held}:{file}")]);
+        let restored = one(w
+            .events("violation")
+            .into_iter()
+            .filter(|e| e["by"] == "kept" && e["stage"] == "restored")
+            .collect::<Vec<Json>>());
+        assert_eq!(restored["saved"], held.as_str(), "{restored}");
+        assert_committed(&w, &did, &start_tip, &event, &[file.as_str()]);
+        assert_eq!(w.next()["kind"], "review");
+    }
+
+    // M1: leadhand's own staging, found by a retry after a crash between it and leadhand's
+    // commit (the dispatch's intent recorded, HEAD still where it says), is not the worker's
+    // staged index: nothing is kept, and the commit is made.
+    #[test]
+    fn test_leadhands_own_staging_found_after_a_crash_before_its_commit_is_not_kept() {
+        let (w, did, start_tip, event) = handed_back(|w, ws, a| {
+            let did = text(&a["dispatch_id"]);
+            let tip = run_git(ws, &["rev-parse", "HEAD"]);
+            let intent = run_dir(w).join("dispatches").join(did).join("commit.json");
+            fs::create_dir_all(intent.parent().unwrap()).unwrap();
+            fs::write(
+                &intent,
+                format!(
+                    r#"{{"at": "2026-12-12T00:00:00.000Z", "branch": "{CARD1}", "head_before": "{tip}"}}"#
+                ),
+            )
+            .unwrap();
+            run_git(ws, &["add", "--", &format!("src/card1/{did}.txt")]);
+        });
+        assert_empty!(found_by(&w, "kept"));
+        assert!(found(&w).is_empty(), "nothing voids");
+        let file = format!("src/card1/{did}.txt");
+        assert_committed(&w, &did, &start_tip, &event, &[file.as_str()]);
+        assert_eq!(w.next()["kind"], "review");
+    }
+
     /// Asserts `did`'s attempt is void: nothing committed, the check's violation found and
     /// restored, the workspace back on card 1's branch at `start_tip` with no operation in
     /// progress, what the worker left kept on the violation's ref, and the same kind
@@ -6416,6 +6544,30 @@ mod g5_worker_git_changes {
         });
         let v = assert_void(&w, &did, &start_tip, &event);
         assert_eq!(v["operation"], "merge", "{v}");
+    }
+
+    // An operation in progress that changes nothing (HEAD at the tip, the index clean) voids
+    // the attempt too, and the restore clears it.
+    #[test]
+    fn test_an_operation_in_progress_with_a_clean_index_voids_the_attempt_and_is_cleared() {
+        let (w, did, start_tip, event) = handed_back(|_w, ws, _a| {
+            let back = current_branch(ws).expect("a checked-out branch");
+            run_git(ws, &["checkout", "--quiet", "-b", "side"]);
+            worker_commit(ws, "an empty side commit");
+            run_git(ws, &["checkout", "--quiet", &back]);
+            run_git(ws, &["merge", "--quiet", "--no-ff", "--no-commit", "side"]);
+            run_git(ws, &["branch", "-D", "side"]);
+            assert_eq!(
+                run_git(ws, &["diff", "--cached", "--name-only", "HEAD"]),
+                ""
+            );
+        });
+        let v = assert_void(&w, &did, &start_tip, &event);
+        assert_json_eq!(
+            pick(&v, &["operation", "head_moved", "index_dirty"]),
+            jv(r#"["merge", false, false]"#),
+            "{v}"
+        );
     }
 
     #[test]
