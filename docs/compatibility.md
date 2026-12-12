@@ -480,10 +480,15 @@ Not covered by any mechanism:
 - A session whose own settings grant a launch's first folder by name: its processes would be
   taken for the launch's. Nothing but the launcher names that folder.
 
-Not established: the rule under a real guarded launch, and against real processes of another
-session's profile side by side with a launch's. The tests make those answers up; what they ask
-of the live sandbox is about processes in no sandbox, or in the one sandbox the test itself
-runs in.
+Not established: the rule under a real guarded launch. One test asks the live sandbox about
+real processes under real profiles side by side: with the system's `sandbox-exec` it puts a
+process under a profile it writes for a launch, for another launch, for a session started in
+the same repository and for one that may write a folder above the launch's, beside a process
+in no sandbox. Its profiles are its own, not Claude Code's. The other tests make the sandbox's
+answers up, or ask about processes in no sandbox or in the one sandbox the test itself runs
+in. No sandbox lets another be started inside it, so an ordinary run leaves that one test
+ignored, and CI's macOS job runs it by name. By hand, outside any sandbox:
+`cargo test --locked --features testing --lib -- --ignored --exact quiesce::coverage::tests::the_real_sandbox_tells_a_launchs_processes_from_every_other_sessions`
 
 ## Limits
 
