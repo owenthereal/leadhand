@@ -144,7 +144,7 @@ fn recorded_in(
 }
 
 /// A launch nonce as `RunLock::acquire` makes one: 32 lowercase hex digits.
-fn is_launch_nonce(text: &str) -> bool {
+pub(crate) fn is_launch_nonce(text: &str) -> bool {
     text.len() == 2 * LAUNCH_BYTES
         && text
             .bytes()

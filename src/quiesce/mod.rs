@@ -90,7 +90,9 @@ pub enum Accounting {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Gap {
     /// No coverage mechanism holds the worker's processes: none is established for the launch
-    /// mode, or the run is unguarded and this is recovery, where its census is no evidence.
+    /// mode on this platform; or the launch the worker ran under recorded nothing its
+    /// mechanism could be asked by, or isn't known (`coverage::of_launch`); or the run is
+    /// unguarded and this is recovery, where its census is no evidence.
     NoMechanism,
     /// The transcript shows a call ran and the census lacks its start or its end, which the
     /// mechanism needed. For a census line that can't be read or is out of sequence, whose
@@ -110,13 +112,17 @@ pub enum Gap {
     /// one the mechanism holds or the tag sweep finds when the dispatch has no time floor, or
     /// whose start can't be ordered against it; one of theirs that runs leadhand's own binary
     /// in a guarded run, where that shows nothing; a live one whose executable can't be read;
-    /// one below a recorded process that must not be signalled; or a malformed record (no
-    /// start time, or a pid no process can have).
+    /// one below a recorded process that must not be signalled; a malformed record (no start
+    /// time, or a pid no process can have); or, of a launch's sandbox (`coverage::Sandbox`),
+    /// a running process it gives no answer about, or a recorded one it puts outside the
+    /// launch.
     Unclassified(ProcRecord),
     /// The mechanism lived in the launcher, which is gone.
     LauncherGone,
-    /// The process table can't be read, or `holder.json` can't say which process is the
-    /// session's `claude`: nothing more is signalled, and nothing is known to be stopped.
+    /// The process table can't be read or never holds still, `holder.json` can't say which
+    /// process is the session's `claude`, or nothing vouches for what the launch's sandbox
+    /// says (`coverage::Sandbox`): nothing more is signalled, and nothing is known to be
+    /// stopped.
     TableUnreadable,
 }
 
@@ -124,15 +130,17 @@ pub enum Gap {
 const STOP_WAIT: Duration = crate::dispatch::cancel::CANCEL_TIMEOUT;
 
 /// Whether every process the worker of dispatch `d` could have left writing is accounted for,
-/// under the mechanism established for a launch in `mode` (`coverage::for_mode`). What it can
-/// attribute to the dispatch it stops first.
+/// under the mechanism established for a launch in `mode` (`coverage::for_mode`), as the
+/// launch the worker ran under has it (`coverage::of_launch`). What it can attribute to the
+/// dispatch it stops first.
 pub fn account(run: &Run, d: &Dispatch, mode: GuardMode, when: When) -> Result<Accounting> {
-    let mechanism = coverage::for_mode(mode);
     let worker = worker_of(&run.paths, d, &projects_dir())?;
+    let launch = worker.as_ref().ok().and_then(|w| w.launch.as_deref());
+    let coverage = coverage::of_launch(coverage::for_mode(mode), &run.paths, launch)?;
     account_with(
         &run.paths,
         worker.as_ref().map_err(String::as_str),
-        &mechanism,
+        coverage.as_ref(),
         mode,
         when,
         STOP_WAIT,
@@ -2463,6 +2471,42 @@ mod tests {
         drop((claude_kid, kid));
     }
 
+    /// The mechanism of a guarded launch on macOS, in `account`, over the live process
+    /// table. The sandbox is made up, since a test can put no process under a profile of its
+    /// choosing where it may itself run in one: it answers for two of this test's processes
+    /// as for a launch's, and for every other process as for one in no sandbox.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_a_launchs_sandbox_holds_is_stopped_from_the_floor_on_with_no_census_record() {
+        use super::coverage::tests::a_launch;
+        use super::coverage::{Asks, Sandbox};
+
+        let made = a_launch();
+        // A process of the launch's from before the dispatch was issued: one a call of the
+        // supervisor's left, say.
+        let (_earlier_kid, earlier) = running();
+        let w = world().issued_at(Some(&a_start_after(&earlier)));
+        // One a call of the worker's left, in a session of its own. No census line names it.
+        let (_kid, left) = running();
+        // And one of the operator's, in no sandbox.
+        let (_operators_kid, operators) = running();
+        let launchs = [earlier.pid, left.pid];
+        let granted = made.folders.granted();
+        let sandboxed = |pid: i32| Ok(launchs.contains(&pid));
+        let may_write = |pid: i32, path: &Path| Ok(!launchs.contains(&pid) || path == granted);
+        let asks = Asks {
+            me: getpid().as_raw_pid(),
+            pids: &sys::all_pids,
+            life: &sys::proc_life,
+            sandboxed: &sandboxed,
+            may_write: &may_write,
+        };
+        let sandbox = Sandbox::new(made.folders.clone(), asks);
+        assert_eq!(w.handback(&sandbox), accounted(&[&left]));
+        assert!(!alive(&left));
+        assert!(alive(&earlier) && alive(&operators));
+    }
+
     // ----------------------------------------------------------------------
     // The dispatch's worker, from its events
 
@@ -2777,5 +2821,50 @@ mod tests {
         let got = account_under(tmp.path(), claude_dir.path(), "covers");
         assert_eq!(got, stopped);
         assert!(!alive(&left));
+    }
+
+    /// The whole of `account` under the platform's own mechanism, which on macOS is the
+    /// sandbox of the launch the dispatch's worker ran under, once that launch's folders are
+    /// recorded. No test can put a process of its own under a launch's profile, so this one
+    /// sees what `account` answers when the launch has none running, where the test runs: in
+    /// no sandbox, accounted with nothing to stop; in a sandbox (Claude Code's, say), nothing
+    /// vouched for; on Linux, no mechanism.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn account_asks_the_sandbox_of_the_launch_the_dispatchs_worker_ran_under() {
+        use super::coverage::record_folders;
+        use super::coverage::tests::{NONCE, a_launch};
+
+        let brief = format!("\"{}\"", handback_brief());
+        let (tmp, paths) = events(&brief, &started(4, &format!("\"{AGENT}\"")));
+        loadable(tmp.path());
+        let (claude, _) = projects(AGENT);
+        // The worker started under the second launch: by a nonce such as a launcher makes.
+        let text = std::fs::read_to_string(&paths.events).unwrap();
+        let launched = text.replace(r#""launch":"n2""#, &format!(r#""launch":"{NONCE}""#));
+        assert_ne!(text, launched);
+        std::fs::write(&paths.events, launched).unwrap();
+        let me = procs::identify(getpid().as_raw_pid()).unwrap();
+        issued(&paths, &me.start);
+        // A process of the operator's, started since the dispatch was issued: never stopped.
+        let (_kid, operators) = running();
+        let answer = || account_under(tmp.path(), claude.path(), "");
+        let none = format!("{:?}", unaccounted(&[Gap::NoMechanism]));
+        // No folders are recorded for the launch: no mechanism, on either platform.
+        assert_eq!(answer(), none);
+        // Nor do those of another launch of the run make one.
+        let made = a_launch();
+        record_folders(&paths, "fedcba9876543210fedcba9876543210", &made.folders).unwrap();
+        assert_eq!(answer(), none);
+        record_folders(&paths, NONCE, &made.folders).unwrap();
+        let want = if !cfg!(target_os = "macos") {
+            none
+        } else if matches!(sys::sandboxed(getpid().as_raw_pid()), Ok(false)) {
+            format!("{:?}", accounted(&[]))
+        } else {
+            format!("{:?}", unaccounted(&[Gap::TableUnreadable]))
+        };
+        assert_eq!(answer(), want);
+        assert!(alive(&operators));
     }
 }

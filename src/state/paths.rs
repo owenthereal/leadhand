@@ -47,6 +47,17 @@ impl RunPaths {
         }
     }
 
+    /// `guard/sandbox/<launch>.json`: the folders a guarded launch on macOS is told apart by,
+    /// by the launch's nonce (`quiesce::coverage`). In the folder no worker can write.
+    pub fn guard_sandbox(&self, launch: &str) -> PathBuf {
+        let rel = Path::new("guard/sandbox").join(format!("{launch}.json"));
+        if self.root == Path::new(".") {
+            rel
+        } else {
+            self.root.join(rel)
+        }
+    }
+
     /// `integrations/<id>.json`: a conflicting card's integration record (design E4, D22, D23),
     /// written before its replay changes anything.
     pub fn integration(&self, id: &str) -> PathBuf {
@@ -188,6 +199,20 @@ mod tests {
         assert_eq!(
             run_paths(Path::new(".")).guard_census,
             Path::new("guard/census.jsonl")
+        );
+    }
+
+    #[test]
+    fn a_launchs_sandbox_folders_are_recorded_in_the_guard_folder_by_its_nonce() {
+        let root = Path::new("/tmp/run with spaces");
+        let nonce = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            run_paths(root).guard_sandbox(nonce),
+            root.join("guard/sandbox/0123456789abcdef0123456789abcdef.json")
+        );
+        assert_eq!(
+            run_paths(Path::new(".")).guard_sandbox(nonce),
+            Path::new("guard/sandbox/0123456789abcdef0123456789abcdef.json")
         );
     }
 

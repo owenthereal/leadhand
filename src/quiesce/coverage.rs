@@ -4,14 +4,38 @@
 //!
 //! `for_mode` says which mechanism a launch has: the sandbox's profile for a guarded launch on
 //! macOS, and none for an unguarded launch there or for any launch on Linux, so every Claude
-//! worker's handback in those is unaccounted. A mechanism's name alone holds nothing. The
-//! census alone never will: a process can leave a recorded call's tree after its last record.
+//! worker's handback in those is unaccounted. The census alone never will do: a process can
+//! leave a recorded call's tree after its last record.
+//!
+//! The sandbox's profile is the one mechanism built (`Sandbox`). On macOS a process keeps for
+//! life the sandbox it started in, so a launch's processes are those the sandbox answers for
+//! as only that launch's settings have it (`is_launchs`), about two folders the launcher
+//! makes for the launch and records (`SandboxFolders`, `record_folders`). `of_launch` gives a
+//! dispatch the sandbox of the launch its worker ran under. A launch with no folders recorded
+//! has the mechanism's name alone, which holds nothing.
+//!
 //! A testing build can stand a test mechanism in, or none (`LEADHAND_TEST_COVERAGE`), which a
 //! release build never reads.
 
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use rustix::process::getpid;
+use serde::{Deserialize, Serialize};
+
 use super::census::ProcRecord;
 use super::{Gap, When};
+use crate::error::Error;
 use crate::launch::GuardMode;
+use crate::launch::lock::is_launch_nonce;
+use crate::pytext::py_repr;
+use crate::state::RunPaths;
+use crate::store::{fsync_dir, parent, write_json_atomic};
+use crate::sys::{self, Life, ProcInfo};
+use crate::wire::PyStr;
 
 /// A coverage mechanism.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,14 +86,192 @@ fn established(macos: bool, mode: GuardMode) -> Mechanism {
     }
 }
 
+/// What the sandbox says of one process, for a launch's two folders (`SandboxFolders`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Answers {
+    /// Whether it runs in a sandbox at all.
+    pub sandboxed: bool,
+    /// Whether its sandbox lets it write the folder the launch's settings grant.
+    pub granted: bool,
+    /// Whether its sandbox lets it write the control beside that folder, which the launch's
+    /// settings don't grant.
+    pub control: bool,
+}
+
+/// Whether a process the sandbox answers so about runs under the launch's own profile: it is
+/// in a sandbox, which lets it write the folder that only this launch's settings grant, and
+/// not the control beside it.
+///
+/// Every other process fails one of the three:
+///
+/// - a process in no sandbox, the operator's own or leadhand's, fails the first;
+/// - a process of another session, wherever it was started, or of another guarded launch,
+///   fails the second: no other settings name this launch's folder, which is new with the
+///   launch and outside what any other session's sandbox grants by itself (its start folder,
+///   the temporary folders);
+/// - a process whose sandbox grants a folder above the launch's (a session started in the
+///   operator's home folder, say) may write the control as well, and fails the third.
+///
+/// The workspace is not asked about. The same settings that grant it grant the folder, so it
+/// would add nothing; and a worker can take its own workspace away for a moment, when the
+/// sandbox says that no process may write it, which a worker must not be able to make the
+/// sandbox say of its own processes.
+pub(crate) fn is_launchs(answers: Answers) -> bool {
+    answers.sandboxed && answers.granted && !answers.control
+}
+
+/// The two folders a guarded launch on macOS is told apart by (`is_launchs`), side by side in
+/// a folder of the launch's own:
+///
+/// - `granted`, which the launch's settings grant to the sandbox of every call, and no other
+///   settings do;
+/// - `control`, the sandbox-only control (design C): granted by nothing, and denied by
+///   nothing but the sandbox's default.
+///
+/// The launcher makes them (`create`), outside every write grant of the launch but that of
+/// `granted` itself, outside Claude Code's own writable roots and outside every explicit
+/// denial; it puts `granted` among the write grants of the launch's settings; and it records
+/// them for the launch (`record_folders`). They stay as they were made until every dispatch
+/// of the launch is accounted for, and so for the run's life: one that is gone or changed
+/// accounts for nothing (`Sandbox::vouch`), and never for less than there is.
+///
+/// A worker must not be able to change what the sandbox says of them. It can't write the
+/// folder they are in: the sandbox grants it nothing there but `granted`, and the folder's
+/// permissions let no one make, remove or rename anything in it. The sandbox alone would let
+/// a process remove the very folder it grants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxFolders {
+    /// The launch's own folder, by its real path.
+    root: PathBuf,
+}
+
+impl SandboxFolders {
+    /// Makes the launch's folder `root`, which must be new and named by an absolute path, and
+    /// the two folders in it; then takes every write permission from `root`.
+    pub fn create(root: &Path) -> crate::error::Result<SandboxFolders> {
+        if !root.is_absolute() {
+            return Err(Error::msg(format!(
+                "a launch's folder is named by an absolute path, not {}",
+                root.display()
+            )));
+        }
+        let made = |folder: &Path| {
+            fs::create_dir(folder).map_err(|e| Error::io(folder, e))?;
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
+                .map_err(|e| Error::io(folder, e))
+        };
+        made(root)?;
+        // By its real path: what a sandbox is asked about, and what its settings must name.
+        let real = fs::canonicalize(root).map_err(|e| Error::io(root, e))?;
+        let folders = SandboxFolders { root: real };
+        for folder in [folders.granted(), folders.control()] {
+            made(&folder)?;
+        }
+        let root = &folders.root;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o500))
+            .map_err(|e| Error::io(root, e))?;
+        fsync_dir(root)?;
+        fsync_dir(parent(root))?;
+        Ok(folders)
+    }
+
+    /// The folder the launch's settings grant.
+    pub fn granted(&self) -> PathBuf {
+        self.root.join("granted")
+    }
+
+    /// The sandbox-only control, which the launch's settings neither grant nor deny.
+    pub fn control(&self) -> PathBuf {
+        self.root.join("control")
+    }
+
+    /// Whether the folders are as `create` made them: two real folders, in a real folder
+    /// that no one may write. Or why not.
+    fn fixed(&self) -> std::result::Result<(), String> {
+        let folder = |path: &Path| fs::symlink_metadata(path).ok().filter(|meta| meta.is_dir());
+        let no_folder = |path: &Path| format!("{} is no folder", path.display());
+        let root = folder(&self.root).ok_or_else(|| no_folder(&self.root))?;
+        if root.permissions().mode() & 0o222 != 0 {
+            return Err(format!(
+                "{} can be written, so what is in it could be replaced",
+                self.root.display()
+            ));
+        }
+        for inner in [self.granted(), self.control()] {
+            folder(&inner).ok_or_else(|| no_folder(&inner))?;
+        }
+        Ok(())
+    }
+}
+
+/// The record of a launch's folders: `guard/sandbox/<launch>.json`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FoldersRecord {
+    root: PyStr,
+}
+
+/// Records `folders` as those of the run's launch `launch` (its nonce), in the run's guard
+/// folder, which no worker can write. Refused for folders that are not as `create` made
+/// them. A launch whose folders are not recorded has no mechanism (`of_launch`).
+pub fn record_folders(
+    paths: &RunPaths,
+    launch: &str,
+    folders: &SandboxFolders,
+) -> crate::error::Result<()> {
+    if !is_launch_nonce(launch) {
+        return Err(Error::msg(format!(
+            "{} is no launch's nonce",
+            py_repr(launch)
+        )));
+    }
+    folders.fixed().map_err(Error::msg)?;
+    let record = paths.guard_sandbox(launch);
+    let dir = parent(&record);
+    for dir in [parent(dir), dir] {
+        match fs::create_dir(dir) {
+            Ok(()) => fsync_dir(parent(dir))?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(Error::io(dir, e)),
+        }
+    }
+    let root = PyStr::from_os(folders.root.as_os_str());
+    write_json_atomic(&record, &FoldersRecord { root })
+}
+
+/// The folders recorded for the run's launch `launch`; `None` when none are, and for what is
+/// no nonce of a launch. A record that can't be read is an error, never no record.
+pub(crate) fn folders_of(
+    paths: &RunPaths,
+    launch: &str,
+) -> crate::error::Result<Option<SandboxFolders>> {
+    if !is_launch_nonce(launch) {
+        return Ok(None);
+    }
+    let record = paths.guard_sandbox(launch);
+    let raw = match fs::read(&record) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io(&record, e)),
+    };
+    let read: Option<FoldersRecord> = serde_json::from_slice(&raw).ok();
+    let root = read.and_then(|r| r.root.to_os().ok()).map(PathBuf::from);
+    match root.filter(|root| root.is_absolute()) {
+        Some(root) => Ok(Some(SandboxFolders { root })),
+        None => Err(Error::msg(format!(
+            "{} is no record of a launch's folders",
+            record.display()
+        ))),
+    }
+}
+
 /// What a mechanism vouches for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reach {
     /// The descendants of the calls the census records: it needs each call's lines.
     Recorded,
-    /// Every descendant of the session's calls, with no census record needed. No mechanism
-    /// built yet answers it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Every descendant of the session's calls, with no census record needed: the sandbox's
+    /// profile reaches so far (`Sandbox`).
     Session,
 }
 
@@ -148,11 +350,228 @@ fn live(recorded: &[ProcRecord]) -> Result<Vec<ProcRecord>, Gap> {
     Ok(alive)
 }
 
+/// What covers a dispatch whose worker ran under the run's launch `launch` (its nonce), when
+/// a launch in its mode has the mechanism `mechanism` (`for_mode`): the launch's sandbox
+/// (`Sandbox`), when that is the mechanism and the launch's folders are recorded
+/// (`record_folders`); otherwise the mechanism's name alone, which holds nothing. So a launch
+/// that recorded no folders, and a dispatch whose launch isn't known, has no mechanism. A
+/// record that can't be read is an error.
+pub(crate) fn of_launch(
+    mechanism: Mechanism,
+    paths: &RunPaths,
+    launch: Option<&str>,
+) -> crate::error::Result<Box<dyn Coverage>> {
+    if mechanism == Mechanism::SandboxProfile
+        && let Some(launch) = launch
+        && let Some(folders) = folders_of(paths, launch)?
+    {
+        return Ok(Box::new(Sandbox::new(folders, Asks::live())));
+    }
+    Ok(Box::new(mechanism))
+}
+
+/// What the mechanism of a guarded launch on macOS asks of the system: the live process table
+/// and sandbox (`Asks::live`), or a test's.
+pub(crate) struct Asks<'a> {
+    /// This process's pid.
+    pub me: i32,
+    /// The pid of every process there is, as of one moment (`sys::all_pids`).
+    pub pids: &'a dyn Fn() -> Option<Vec<i32>>,
+    /// How far through its life a pid's process is (`sys::proc_life`).
+    pub life: &'a dyn Fn(i32) -> Life,
+    /// Whether a pid's process is in a sandbox (`sys::sandboxed`).
+    pub sandboxed: &'a dyn Fn(i32) -> io::Result<bool>,
+    /// Whether the sandbox of a pid's process lets it write a path (`sys::sandbox_may_write`).
+    pub may_write: &'a dyn Fn(i32, &Path) -> io::Result<bool>,
+}
+
+impl Asks<'static> {
+    pub(crate) fn live() -> Asks<'static> {
+        Asks {
+            me: getpid().as_raw_pid(),
+            pids: &sys::all_pids,
+            life: &sys::proc_life,
+            sandboxed: &sys::sandboxed,
+            may_write: &sys::sandbox_may_write,
+        }
+    }
+}
+
+/// How many times `Sandbox` lists the pids before it gives up on a table that never holds
+/// still. One listing does when nothing exits meanwhile, and each later one asks only about
+/// what is new, so that even a busy machine leaves one of them alone for long enough.
+const ROUNDS: usize = 256;
+
+/// The mechanism of a guarded launch on macOS (F6's `sandbox_profile_macos`): the launch's
+/// processes are those the sandbox puts under the launch's own profile (`is_launchs`). The
+/// wrapper Claude Code starts for a tool call enters that sandbox before the call's command
+/// runs; every process started from there is in it from its start; and none ever leaves it,
+/// whatever group, session or parent it moves to. `claude`, its helpers and every plain
+/// leadhand call run in no sandbox, so none of them is ever among them; a Bash call of the
+/// supervisor's that runs in the sandbox is, and `account` tells it from a worker's by when
+/// it started.
+///
+/// It needs no census record: it reaches the whole session, at a handback and in recovery
+/// alike, for as long as the launch's folders are as they were made.
+pub(crate) struct Sandbox<'a> {
+    folders: SandboxFolders,
+    asks: Asks<'a>,
+}
+
+impl<'a> Sandbox<'a> {
+    pub(crate) fn new(folders: SandboxFolders, asks: Asks<'a>) -> Sandbox<'a> {
+        Sandbox { folders, asks }
+    }
+
+    /// What the sandbox says of the running process `info`; `None` when it gave no clear
+    /// answer, or the process didn't run on through the questions as the one it was. A
+    /// process never stops exiting, so one that runs afterwards ran when each was asked.
+    fn answers(&self, info: &ProcInfo) -> Option<Answers> {
+        let answers = Answers {
+            sandboxed: (self.asks.sandboxed)(info.pid).ok()?,
+            granted: (self.asks.may_write)(info.pid, &self.folders.granted()).ok()?,
+            control: (self.asks.may_write)(info.pid, &self.folders.control()).ok()?,
+        };
+        let ran_on = matches!(
+            (self.asks.life)(info.pid),
+            Life::Running(after) if after.start == info.start
+        );
+        ran_on.then_some(answers)
+    }
+
+    /// Whether the sandbox's answers mean now what the rule takes them to mean: the launch's
+    /// folders are as they were made, and this process, which is in no sandbox, is told so
+    /// and that it may write both. A folder that is gone is one the sandbox says no process
+    /// may write, and one that leads elsewhere is another folder's answer: either would put a
+    /// process of the launch's outside it. And a leadhand that runs in a sandbox itself is no
+    /// judge of the folders. Without all of it the mechanism can say nothing.
+    fn vouch(&self) -> Result<(), Gap> {
+        let free = Answers {
+            sandboxed: false,
+            granted: true,
+            control: true,
+        };
+        let me = match (self.asks.life)(self.asks.me) {
+            Life::Running(me) => me,
+            _ => return Err(Gap::TableUnreadable),
+        };
+        if self.folders.fixed().is_ok() && self.answers(&me) == Some(free) {
+            Ok(())
+        } else {
+            Err(Gap::TableUnreadable)
+        }
+    }
+
+    /// Every process that runs, as of one moment, and whether each is the launch's.
+    ///
+    /// The pids are listed as of one moment (`sys::all_pids`), and each one's process is then
+    /// asked about. A listing holds still when every pid in it was accounted for: its process
+    /// runs and the sandbox answered about it, in this round or an earlier one, or it was
+    /// already seen ending before the pids were listed. Then every process of the launch's
+    /// that ran at that moment is known, and one that isn't was started since by one that is:
+    /// a process starts in its parent's sandbox, and keeps for life the one it is in.
+    ///
+    /// A process is asked about once. One in no sandbox can still enter one, as the wrapper
+    /// Claude Code starts for a tool call does before it runs the call's command. So a call
+    /// that starts while the table is read may be missed, as one that starts afterwards is,
+    /// whatever is asked. No call of the worker's does: the worker has ended (E2).
+    ///
+    /// A listing doesn't hold still when a pid in it names no process any more, or one first
+    /// seen ending, or one that didn't run on through the questions. Such a process may have
+    /// been the launch's and may have started another after the pids were listed, which no
+    /// list shows yet. So the pids are listed again, `ROUNDS` times at most; a table that
+    /// never holds still can't be read. A process that runs and can't be asked about in two
+    /// rounds running is a gap that names it, never one taken for another's.
+    fn scan(&self) -> Result<Vec<(ProcInfo, bool)>, Gap> {
+        // Whether each process asked about is the launch's, by its identity.
+        let mut known: HashMap<(i32, String), bool> = HashMap::new();
+        // The processes seen ending, and those that ran and gave no answer last round.
+        let mut ended: HashSet<(i32, String)> = HashSet::new();
+        let mut silent: Vec<(i32, String)> = Vec::new();
+        for _ in 0..ROUNDS {
+            let pids = (self.asks.pids)().ok_or(Gap::TableUnreadable)?;
+            let mut still = true;
+            let mut running = Vec::new();
+            let mut ending = Vec::new();
+            let mut unanswered = Vec::new();
+            // Pid 0 is the kernel's, and no process to ask about.
+            for pid in pids.into_iter().filter(|&pid| pid > 0) {
+                match (self.asks.life)(pid) {
+                    Life::Unreadable => return Err(Gap::TableUnreadable),
+                    Life::Missing => still = false,
+                    Life::Ending(info) => {
+                        let id = (info.pid, info.start);
+                        still &= ended.contains(&id);
+                        ending.push(id);
+                    }
+                    Life::Running(info) => {
+                        let id = (info.pid, info.start.clone());
+                        let ours = known.get(&id).copied().or_else(|| {
+                            let ours = is_launchs(self.answers(&info)?);
+                            known.insert(id.clone(), ours);
+                            Some(ours)
+                        });
+                        match ours {
+                            Some(ours) => running.push((info, ours)),
+                            None if silent.contains(&id) => {
+                                return Err(Gap::Unclassified(super::record_of(info)));
+                            }
+                            None => {
+                                still = false;
+                                unanswered.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+            if still {
+                return Ok(running);
+            }
+            ended.extend(ending);
+            silent = unanswered;
+        }
+        Err(Gap::TableUnreadable)
+    }
+}
+
+impl Coverage for Sandbox<'_> {
+    fn reach(&self, _when: When) -> Result<Reach, Gap> {
+        Ok(Reach::Session)
+    }
+
+    /// The launch's processes that run now. `Gap::TableUnreadable` when the mechanism can't
+    /// vouch for the sandbox's answers, before the table is read or after it, or the table
+    /// never holds still. `Gap::Unclassified` for a running process the sandbox gives no
+    /// answer about, and for a recorded one that the sandbox puts outside the launch: the
+    /// census says a worker's call had it, so the rule or the record is wrong about it.
+    fn held(&self, recorded: &[ProcRecord]) -> Result<Vec<ProcRecord>, Gap> {
+        self.vouch()?;
+        let running = self.scan()?;
+        self.vouch()?;
+        let outside = |p: &&ProcRecord| {
+            let found = running
+                .iter()
+                .find(|(info, _)| info.pid == p.pid && info.start == p.start);
+            found.is_some_and(|(_, ours)| !ours)
+        };
+        if let Some(odd) = recorded.iter().find(outside) {
+            return Err(Gap::Unclassified(odd.clone()));
+        }
+        let ours = running.into_iter().filter(|(_, ours)| *ours);
+        Ok(ours.map(|(info, _)| super::record_of(info)).collect())
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::{Command, Stdio};
 
     use super::*;
+    use crate::quiesce::census::tests::run_dir;
+    use crate::state::run_paths;
 
     /// Set in `for_mode_child`'s process only; unset in an ordinary run.
     const FOR_MODE_CHILD: &str = "LEADHAND_COVERAGE_TEST_FOR_MODE_CHILD";
@@ -301,6 +720,777 @@ mod tests {
         assert_eq!(for_mode_under(&[TESTING]).as_deref(), Ok(here()));
         let empty = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", "")]);
         assert_eq!(empty.as_deref(), Ok(here()));
+    }
+
+    /// The rule, over every answer the sandbox can give about a process.
+    #[test]
+    fn only_a_sandboxed_process_granted_the_folder_and_refused_the_control_is_the_launchs() {
+        let answers = |sandboxed, granted, control| Answers {
+            sandboxed,
+            granted,
+            control,
+        };
+        assert!(is_launchs(answers(true, true, false)));
+        let (yes, no) = (true, false);
+        let others = [
+            // In no sandbox: it may write both, as far as a sandbox goes.
+            (no, yes, yes),
+            (no, yes, no),
+            (no, no, yes),
+            (no, no, no),
+            // In a sandbox that doesn't grant the folder: another session's, another launch's.
+            (yes, no, no),
+            (yes, no, yes),
+            // In a sandbox that grants the control too: one that grants a folder above both.
+            (yes, yes, yes),
+        ];
+        for (sandboxed, granted, control) in others {
+            let answers = answers(sandboxed, granted, control);
+            assert!(!is_launchs(answers), "{answers:?}");
+        }
+    }
+
+    /// A launch's folders in a temporary folder of this test's, which can be removed when the
+    /// test ends: the launch's folder is made writable again first.
+    pub(crate) struct Made {
+        pub(crate) folders: SandboxFolders,
+        _tmp: tempfile::TempDir,
+    }
+
+    impl Made {
+        fn root(&self) -> &Path {
+            &self.folders.root
+        }
+
+        /// Gives the launch's folder the permission bits `mode`.
+        fn chmod(&self, mode: u32) {
+            fs::set_permissions(self.root(), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    impl Drop for Made {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.root(), fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    pub(crate) fn a_launch() -> Made {
+        let tmp = tempfile::tempdir().unwrap();
+        let folders = SandboxFolders::create(&tmp.path().join("launch")).unwrap();
+        Made { folders, _tmp: tmp }
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_launchs_folders_are_made_side_by_side_in_a_folder_nothing_else_can_be_put_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("launch");
+        let folders = SandboxFolders::create(&root).unwrap();
+        let made = Made { folders, _tmp: tmp };
+        // Named by the folder's real path, which is what a sandbox is asked about and told.
+        let real = fs::canonicalize(&root).unwrap();
+        assert_eq!(made.root(), real);
+        assert_eq!(made.folders.granted(), real.join("granted"));
+        assert_eq!(made.folders.control(), real.join("control"));
+        // Two real folders this user may write, in one this user may not: nothing can be
+        // made beside them, and neither can be removed or put elsewhere.
+        for folder in [made.folders.granted(), made.folders.control()] {
+            assert!(
+                fs::symlink_metadata(&folder).unwrap().is_dir(),
+                "{folder:?}"
+            );
+            assert_eq!(mode_of(&folder), 0o700, "{folder:?}");
+            fs::write(folder.join("file"), b"written").unwrap();
+            fs::remove_file(folder.join("file")).unwrap();
+        }
+        assert_eq!(mode_of(&real), 0o500);
+        assert!(fs::create_dir(real.join("another")).is_err());
+        assert!(fs::remove_dir(made.folders.granted()).is_err());
+        assert!(fs::rename(made.folders.control(), real.join("moved")).is_err());
+        assert_eq!(made.folders.fixed(), Ok(()));
+        // Only a new folder is a launch's, and only one named whole.
+        assert!(SandboxFolders::create(&root).is_err());
+        assert!(SandboxFolders::create(Path::new("relative/launch")).is_err());
+        assert!(!Path::new("relative").exists());
+    }
+
+    #[test]
+    fn folders_that_are_not_as_they_were_made_are_not_fixed() {
+        let made = a_launch();
+        let (granted, control) = (made.folders.granted(), made.folders.control());
+        assert_eq!(made.folders.fixed(), Ok(()));
+        // A launch's folder that someone may write: what is in it could be replaced.
+        for mode in [0o700, 0o520, 0o502] {
+            made.chmod(mode);
+            let why = made.folders.fixed().unwrap_err();
+            assert!(why.contains("can be written"), "{mode:o}: {why}");
+        }
+        // A link where the granted folder was: the sandbox would be asked about what it
+        // leads to.
+        let elsewhere = tempfile::tempdir().unwrap();
+        made.chmod(0o700);
+        fs::remove_dir(&granted).unwrap();
+        symlink(elsewhere.path(), &granted).unwrap();
+        made.chmod(0o500);
+        let why = made.folders.fixed().unwrap_err();
+        assert!(why.contains("granted is no folder"), "{why}");
+        // Put back, they are fixed again.
+        made.chmod(0o700);
+        fs::remove_file(&granted).unwrap();
+        fs::create_dir(&granted).unwrap();
+        made.chmod(0o500);
+        assert_eq!(made.folders.fixed(), Ok(()));
+        // No control, or a file in its place.
+        made.chmod(0o700);
+        fs::remove_dir(&control).unwrap();
+        made.chmod(0o500);
+        let why = made.folders.fixed().unwrap_err();
+        assert!(why.contains("control is no folder"), "{why}");
+        made.chmod(0o700);
+        fs::write(&control, b"").unwrap();
+        made.chmod(0o500);
+        let why = made.folders.fixed().unwrap_err();
+        assert!(why.contains("control is no folder"), "{why}");
+        // No launch's folder at all.
+        made.chmod(0o700);
+        fs::remove_dir_all(made.root()).unwrap();
+        let why = made.folders.fixed().unwrap_err();
+        assert!(why.contains("launch is no folder"), "{why}");
+    }
+
+    pub(crate) const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_launchs_folders_are_recorded_by_its_nonce_and_read_back() {
+        let run = run_dir();
+        let paths = run_paths(run.path());
+        let made = a_launch();
+        // Nothing recorded yet, and no guard folder.
+        assert_eq!(folders_of(&paths, NONCE).unwrap(), None);
+        record_folders(&paths, NONCE, &made.folders).unwrap();
+        assert_eq!(
+            folders_of(&paths, NONCE).unwrap(),
+            Some(made.folders.clone())
+        );
+        let record = paths.guard_sandbox(NONCE);
+        assert_eq!(
+            record,
+            run.path().join(format!("guard/sandbox/{NONCE}.json"))
+        );
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        assert_eq!(raw, serde_json::json!({"root": made.root()}));
+        // Another launch of the run has its own, or none.
+        let later = "fedcba9876543210fedcba9876543210";
+        assert_eq!(folders_of(&paths, later).unwrap(), None);
+        let more = a_launch();
+        record_folders(&paths, later, &more.folders).unwrap();
+        assert_eq!(
+            folders_of(&paths, later).unwrap(),
+            Some(more.folders.clone())
+        );
+        assert_eq!(
+            folders_of(&paths, NONCE).unwrap(),
+            Some(made.folders.clone())
+        );
+    }
+
+    #[test]
+    fn folders_are_recorded_only_under_a_launchs_nonce_and_only_as_they_were_made() {
+        let run = run_dir();
+        let paths = run_paths(run.path());
+        let made = a_launch();
+        // What is no nonce of a launch names no record, and no file.
+        let upper = NONCE.to_uppercase();
+        for bad in ["", "n2", "../../x", &NONCE[1..], upper.as_str()] {
+            let e = record_folders(&paths, bad, &made.folders).unwrap_err();
+            assert!(e.message.contains("is no launch's nonce"), "{bad:?}: {e}");
+            assert_eq!(folders_of(&paths, bad).unwrap(), None, "{bad:?}");
+        }
+        // Folders that could be replaced are not recorded.
+        made.chmod(0o700);
+        let e = record_folders(&paths, NONCE, &made.folders).unwrap_err();
+        assert!(e.message.contains("can be written"), "{e}");
+        assert_eq!(folders_of(&paths, NONCE).unwrap(), None);
+        assert!(!run.path().join("guard").exists());
+    }
+
+    #[test]
+    fn a_record_of_folders_that_cannot_be_read_is_an_error_never_no_record() {
+        let run = run_dir();
+        let paths = run_paths(run.path());
+        let record = paths.guard_sandbox(NONCE);
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let unreadable = [
+            "",
+            "{",
+            "[]",
+            r#"{"root": 7}"#,
+            r#"{"root": "relative/launch"}"#,
+            r#"{"root": "/launch", "more": 1}"#,
+            r#"{"granted": "/launch/granted"}"#,
+        ];
+        for bad in unreadable {
+            fs::write(&record, bad).unwrap();
+            let e = folders_of(&paths, NONCE).unwrap_err();
+            assert!(
+                e.message.contains("is no record of a launch's folders"),
+                "{bad:?}: {e}"
+            );
+        }
+        // A folder where the record belongs.
+        fs::remove_file(&record).unwrap();
+        fs::create_dir(&record).unwrap();
+        assert!(folders_of(&paths, NONCE).is_err());
+    }
+
+    /// A pid no process has: the processes of a made-up table have these.
+    fn pid(n: i32) -> i32 {
+        (1 << 22) + n
+    }
+
+    /// This process's pid in a made-up table.
+    const ME: i32 = (1 << 22) + 1;
+    /// A repository, and a run's workspace inside it.
+    const REPO: &str = "/Users/operator/repo";
+    const WORKSPACE: &str = "/Users/operator/repo/.worktrees/run";
+    /// A temporary folder every session's sandbox grants.
+    const TMP: &str = "/private/tmp/session";
+
+    /// A process of a made-up table.
+    #[derive(Clone, Debug)]
+    struct Fake {
+        info: ProcInfo,
+        /// Whether it has begun to exit, or has exited.
+        ending: bool,
+        /// The folders its sandbox grants it, with what is under them; `None` when it is in no
+        /// sandbox.
+        grants: Option<Vec<PathBuf>>,
+        /// Whether the sandbox gives no answer about it.
+        silent: bool,
+    }
+
+    /// A running process in no sandbox: `pid(n)`, started by `pid(parent)`, in a group of its
+    /// own.
+    fn fake(n: i32, parent: i32) -> Fake {
+        Fake {
+            info: ProcInfo {
+                pid: pid(n),
+                ppid: pid(parent),
+                pgid: pid(n),
+                start: format!("1797038463.{n:06}"),
+                zombie: false,
+                uid: 501,
+            },
+            ending: false,
+            grants: None,
+            silent: false,
+        }
+    }
+
+    /// This process, in no sandbox: a leadhand call `claude` (`pid(2)`) started outside it.
+    fn me() -> Fake {
+        fake(1, 2)
+    }
+
+    /// A process in the sandbox the launch's settings make: it grants the launch's folder,
+    /// the run's workspace and a temporary folder.
+    fn of_the_launch(n: i32, parent: i32, folders: &SandboxFolders) -> Fake {
+        fake(n, parent).granted(&[&folders.granted(), Path::new(WORKSPACE), Path::new(TMP)])
+    }
+
+    impl Fake {
+        fn granted(mut self, grants: &[&Path]) -> Fake {
+            self.grants = Some(grants.iter().map(|g| g.to_path_buf()).collect());
+            self
+        }
+
+        fn ending(mut self) -> Fake {
+            self.ending = true;
+            self
+        }
+
+        fn silent(mut self) -> Fake {
+            self.silent = true;
+            self
+        }
+
+        /// Its record as the mechanism gives it: no process has its pid, so it is in no
+        /// session.
+        fn record(&self) -> ProcRecord {
+            ProcRecord {
+                pid: self.info.pid,
+                start: self.info.start.clone(),
+                ppid: self.info.ppid,
+                pgid: self.info.pgid,
+                sid: 0,
+            }
+        }
+    }
+
+    type Change = Box<dyn Fn(&mut Vec<Fake>)>;
+
+    /// A made-up process table and sandbox.
+    #[derive(Default)]
+    struct World {
+        procs: RefCell<Vec<Fake>>,
+        /// What changes as the sandbox is first asked about a pid's process, before it
+        /// answers.
+        when_asked: RefCell<Vec<(i32, Change)>>,
+        /// Pids that are listed and name no process: in the listing numbered so, from 1, or
+        /// in every one.
+        ghosts: RefCell<Vec<(Option<usize>, i32)>>,
+        /// How many times the pids were listed.
+        listings: Cell<usize>,
+        /// Whether the pids can't be listed.
+        unlisted: Cell<bool>,
+        /// A pid whose life the table can't say.
+        unreadable: Cell<Option<i32>>,
+    }
+
+    impl World {
+        fn of(procs: Vec<Fake>) -> World {
+            World {
+                procs: RefCell::new(procs),
+                ..World::default()
+            }
+        }
+
+        fn pids(&self) -> Option<Vec<i32>> {
+            let nth = self.listings.get() + 1;
+            self.listings.set(nth);
+            if self.unlisted.get() {
+                return None;
+            }
+            let mut pids: Vec<i32> = self.procs.borrow().iter().map(|p| p.info.pid).collect();
+            let ghosts = self.ghosts.borrow();
+            let listed = ghosts
+                .iter()
+                .filter(|(when, _)| when.is_none_or(|w| w == nth));
+            pids.extend(listed.map(|(_, pid)| *pid));
+            Some(pids)
+        }
+
+        fn life(&self, pid: i32) -> Life {
+            if self.unreadable.get() == Some(pid) {
+                return Life::Unreadable;
+            }
+            match self.procs.borrow().iter().find(|p| p.info.pid == pid) {
+                Some(p) if p.ending => Life::Ending(p.info.clone()),
+                Some(p) => Life::Running(p.info.clone()),
+                None => Life::Missing,
+            }
+        }
+
+        /// The process `pid` as the sandbox is asked about it: an error for one that doesn't
+        /// run, as `sys` gives, and for one the sandbox says nothing of.
+        fn asked(&self, pid: i32) -> io::Result<Fake> {
+            let procs = self.procs.borrow();
+            match procs.iter().find(|p| p.info.pid == pid && !p.ending) {
+                Some(p) if !p.silent => Ok(p.clone()),
+                _ => Err(io::ErrorKind::NotFound.into()),
+            }
+        }
+
+        fn sandboxed(&self, pid: i32) -> io::Result<bool> {
+            let all: Vec<(i32, Change)> = self.when_asked.borrow_mut().drain(..).collect();
+            let (due, later): (Vec<_>, Vec<_>) = all.into_iter().partition(|(of, _)| *of == pid);
+            *self.when_asked.borrow_mut() = later;
+            for (_, change) in due {
+                change(&mut self.procs.borrow_mut());
+            }
+            Ok(self.asked(pid)?.grants.is_some())
+        }
+
+        /// A process in no sandbox may write whatever is there, as far as a sandbox goes.
+        fn may_write(&self, pid: i32, path: &Path) -> io::Result<bool> {
+            Ok(match self.asked(pid)?.grants {
+                None => true,
+                Some(grants) => grants.iter().any(|g| path.starts_with(g)),
+            })
+        }
+
+        /// What the mechanism of the launch with `folders` holds in this world.
+        fn held(
+            &self,
+            folders: &SandboxFolders,
+            recorded: &[ProcRecord],
+        ) -> Result<Vec<ProcRecord>, Gap> {
+            let pids = || self.pids();
+            let life = |pid| self.life(pid);
+            let sandboxed = |pid| self.sandboxed(pid);
+            let may_write = |pid, path: &Path| self.may_write(pid, path);
+            let asks = Asks {
+                me: ME,
+                pids: &pids,
+                life: &life,
+                sandboxed: &sandboxed,
+                may_write: &may_write,
+            };
+            Sandbox::new(folders.clone(), asks).held(recorded)
+        }
+    }
+
+    #[test]
+    fn the_sandbox_mechanism_reaches_the_whole_session_at_a_handback_and_in_recovery() {
+        let made = a_launch();
+        let live = Sandbox::new(made.folders.clone(), Asks::live());
+        assert_eq!(live.reach(When::Handback), Ok(Reach::Session));
+        assert_eq!(live.reach(When::Recovery), Ok(Reach::Session));
+    }
+
+    /// What the rule holds beyond the descendants of tool calls: nothing. `claude`, its
+    /// helpers and every leadhand call it starts run in no sandbox.
+    #[test]
+    fn the_launchs_processes_are_held_wherever_they_moved_and_claude_and_its_helpers_are_not() {
+        let made = a_launch();
+        let folders = &made.folders;
+        let shell = of_the_launch(10, 2, folders);
+        let child = of_the_launch(11, 10, folders);
+        // One that left its group, its session and its tree: the process that started it
+        // is gone.
+        let mut orphan = of_the_launch(12, 11, folders);
+        orphan.info.ppid = 1;
+        let world = World::of(vec![
+            me(),
+            // `claude`, a helper of its own (`caffeinate`), and another leadhand call of the
+            // supervisor's (its timer).
+            fake(2, 0),
+            fake(3, 2),
+            fake(4, 2),
+            shell.clone(),
+            child.clone(),
+            orphan.clone(),
+        ]);
+        // The kernel's own pid is listed, and is no process to ask about.
+        world.ghosts.borrow_mut().push((None, 0));
+        assert_eq!(
+            world.held(folders, &[]),
+            Ok(vec![shell.record(), child.record(), orphan.record()])
+        );
+        assert_eq!(world.listings.get(), 1);
+    }
+
+    /// The supervisor's own Bash calls run in the same sandbox as a worker's. One that is no
+    /// plain leadhand call, which alone the settings keep out of the sandbox, is held as a
+    /// worker's is: the rule can't tell them apart, and `account` does so by when each
+    /// started.
+    #[test]
+    fn a_sandboxed_call_of_the_supervisors_is_held_as_a_workers_is() {
+        let made = a_launch();
+        let folders = &made.folders;
+        let supervisors = of_the_launch(30, 2, folders);
+        let workers = of_the_launch(10, 2, folders);
+        let world = World::of(vec![me(), fake(2, 0), supervisors.clone(), workers.clone()]);
+        assert_eq!(
+            world.held(folders, &[]),
+            Ok(vec![supervisors.record(), workers.record()])
+        );
+    }
+
+    /// A world of this process, one process of the launch's (`pid(10)`) and `other`; and the
+    /// launch's process's record.
+    fn beside(folders: &SandboxFolders, other: &Fake) -> (World, ProcRecord) {
+        let ours = of_the_launch(10, 2, folders);
+        let world = World::of(vec![me(), ours.clone(), other.clone()]);
+        (world, ours.record())
+    }
+
+    #[test]
+    fn an_unsandboxed_process_of_the_operators_is_never_held() {
+        let made = a_launch();
+        let operators = fake(20, 0);
+        let (world, ours) = beside(&made.folders, &operators);
+        // It may write the workspace and both folders, as far as a sandbox goes.
+        let may = |path: &Path| world.may_write(operators.info.pid, path).ok();
+        assert_eq!(may(Path::new(WORKSPACE)), Some(true));
+        assert_eq!(may(&made.folders.granted()), Some(true));
+        assert_eq!(world.held(&made.folders, &[]), Ok(vec![ours]));
+    }
+
+    #[test]
+    fn a_process_of_a_session_started_in_the_same_repository_is_never_held() {
+        let made = a_launch();
+        // Its sandbox grants its start folder, and so the run's workspace inside it.
+        let theirs = fake(20, 0).granted(&[Path::new(REPO), Path::new(TMP)]);
+        let (world, ours) = beside(&made.folders, &theirs);
+        let may = |path: &Path| world.may_write(theirs.info.pid, path).ok();
+        assert_eq!(may(Path::new(WORKSPACE)), Some(true));
+        assert_eq!(may(&made.folders.control()), Some(false));
+        assert_eq!(world.held(&made.folders, &[]), Ok(vec![ours]));
+    }
+
+    #[test]
+    fn a_process_of_a_session_started_in_the_operators_home_folder_is_never_held() {
+        let made = a_launch();
+        // Its sandbox grants the home folder with all that is under it: here the folder
+        // the launch's own is in, and the repository.
+        let home = made.root().parent().unwrap();
+        let theirs = fake(20, 0).granted(&[home, Path::new(REPO)]);
+        let (world, ours) = beside(&made.folders, &theirs);
+        let may = |path: &Path| world.may_write(theirs.info.pid, path).ok();
+        assert_eq!(may(Path::new(WORKSPACE)), Some(true));
+        assert_eq!(may(&made.folders.granted()), Some(true));
+        assert_eq!(world.held(&made.folders, &[]), Ok(vec![ours]));
+    }
+
+    #[test]
+    fn a_process_of_another_guarded_launch_is_never_held() {
+        let made = a_launch();
+        // Another run's launch, or an earlier launch of this run: its settings grant its
+        // own folder, and here the same workspace.
+        let other = a_launch();
+        let theirs = of_the_launch(20, 0, &other.folders);
+        let (world, ours) = beside(&made.folders, &theirs);
+        assert_eq!(world.held(&made.folders, &[]), Ok(vec![ours]));
+        // And the other launch's mechanism holds its own, not this one's.
+        assert_eq!(world.held(&other.folders, &[]), Ok(vec![theirs.record()]));
+    }
+
+    #[test]
+    fn a_process_the_sandbox_gives_no_answer_about_is_unclassified_and_never_passed_over() {
+        let made = a_launch();
+        let quiet = of_the_launch(20, 0, &made.folders).silent();
+        let (world, _) = beside(&made.folders, &quiet);
+        assert_eq!(
+            world.held(&made.folders, &[]),
+            Err(Gap::Unclassified(quiet.record()))
+        );
+        // It was asked about again, from a new listing, before that was said.
+        assert_eq!(world.listings.get(), 2);
+    }
+
+    #[test]
+    fn what_a_process_started_as_it_exited_under_the_question_is_held() {
+        let made = a_launch();
+        let folders = &made.folders;
+        // The first listing shows a process of the launch's. As the sandbox is asked about
+        // it, it has started another, which that listing doesn't show, and is gone: reaped,
+        // or a zombie.
+        let leaver = of_the_launch(20, 10, folders);
+        let mut left = of_the_launch(21, 20, folders);
+        left.info.ppid = 1;
+        for zombie in [false, true] {
+            let world = World::of(vec![me(), leaver.clone()]);
+            let born = left.clone();
+            let exits: Change = Box::new(move |procs| {
+                if zombie {
+                    let leaver = procs.iter_mut().find(|p| p.info.pid == pid(20));
+                    leaver.unwrap().ending = true;
+                } else {
+                    procs.retain(|p| p.info.pid != pid(20));
+                }
+                procs.push(born.clone());
+            });
+            world.when_asked.borrow_mut().push((pid(20), exits));
+            assert_eq!(
+                world.held(folders, &[]),
+                Ok(vec![left.record()]),
+                "zombie: {zombie}"
+            );
+            // Reaped, it is in no later listing, and the second holds still. A zombie is
+            // first seen ending in the second, and the third holds still.
+            assert_eq!(world.listings.get(), if zombie { 3 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn a_process_first_seen_ending_after_the_pids_were_listed_makes_that_listing_stale() {
+        let made = a_launch();
+        // A zombie nothing reaps. For all the first listing shows, it exited after the pids
+        // were listed, having started what no list shows; by the second it was seen ending
+        // before they were.
+        let (world, ours) = beside(&made.folders, &fake(30, 0).ending());
+        assert_eq!(world.held(&made.folders, &[]), Ok(vec![ours]));
+        assert_eq!(world.listings.get(), 2);
+    }
+
+    #[test]
+    fn a_listed_pid_that_names_no_process_any_more_makes_that_listing_stale() {
+        let made = a_launch();
+        let (world, ours) = beside(&made.folders, &fake(20, 0));
+        world.ghosts.borrow_mut().push((Some(1), pid(30)));
+        assert_eq!(world.held(&made.folders, &[]), Ok(vec![ours]));
+        assert_eq!(world.listings.get(), 2);
+    }
+
+    #[test]
+    fn a_table_that_never_holds_still_is_unreadable() {
+        let made = a_launch();
+        let (world, _) = beside(&made.folders, &fake(20, 0));
+        world.ghosts.borrow_mut().push((None, pid(30)));
+        assert_eq!(world.held(&made.folders, &[]), Err(Gap::TableUnreadable));
+        assert_eq!(world.listings.get(), ROUNDS);
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_is_unreadable() {
+        let made = a_launch();
+        let other = fake(20, 0);
+        // The pids can't be listed.
+        let (world, _) = beside(&made.folders, &other);
+        world.unlisted.set(true);
+        assert_eq!(world.held(&made.folders, &[]), Err(Gap::TableUnreadable));
+        // The table can't say what one of them is: another's, or this process itself.
+        for (unreadable, listings) in [(other.info.pid, 1), (ME, 0)] {
+            let (world, _) = beside(&made.folders, &other);
+            world.unreadable.set(Some(unreadable));
+            assert_eq!(world.held(&made.folders, &[]), Err(Gap::TableUnreadable));
+            assert_eq!(world.listings.get(), listings);
+        }
+    }
+
+    #[test]
+    fn leadhand_in_a_sandbox_vouches_for_nothing() {
+        let made = a_launch();
+        let folders = &made.folders;
+        let home = made.root().parent().unwrap();
+        // The call making the handback ran in the launch's own sandbox, in another
+        // session's, or in one that grants both folders.
+        let sandboxed = [
+            of_the_launch(1, 2, folders),
+            fake(1, 2).granted(&[Path::new(TMP)]),
+            fake(1, 2).granted(&[home]),
+        ];
+        for mine in sandboxed {
+            let ours = of_the_launch(10, 2, folders);
+            let world = World::of(vec![mine.clone(), ours]);
+            assert_eq!(
+                world.held(folders, &[]),
+                Err(Gap::TableUnreadable),
+                "{mine:?}"
+            );
+            assert_eq!(world.listings.get(), 0);
+        }
+    }
+
+    #[test]
+    fn folders_that_are_not_as_they_were_made_vouch_for_nothing() {
+        let made = a_launch();
+        let (world, ours) = beside(&made.folders, &fake(20, 0));
+        made.chmod(0o700);
+        assert_eq!(world.held(&made.folders, &[]), Err(Gap::TableUnreadable));
+        assert_eq!(world.listings.get(), 0);
+        made.chmod(0o500);
+        assert_eq!(world.held(&made.folders, &[]), Ok(vec![ours.clone()]));
+        // Changed while the table was read: what the sandbox said meanwhile is of no use.
+        let root = made.root().to_path_buf();
+        let changes: Change = Box::new(move |_| {
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        });
+        let (world, _) = beside(&made.folders, &fake(20, 0));
+        world.when_asked.borrow_mut().push((ours.pid, changes));
+        assert_eq!(world.held(&made.folders, &[]), Err(Gap::TableUnreadable));
+        assert_eq!(world.listings.get(), 1);
+    }
+
+    #[test]
+    fn a_recorded_process_the_sandbox_puts_outside_the_launch_is_unclassified() {
+        let made = a_launch();
+        // The census says a worker's call had it. The sandbox says it is in none.
+        let odd = fake(20, 10);
+        let (world, ours) = beside(&made.folders, &odd);
+        assert_eq!(
+            world.held(&made.folders, &[ours.clone(), odd.record()]),
+            Err(Gap::Unclassified(odd.record()))
+        );
+        // A recorded process that is the launch's is held as any other. One that is gone,
+        // or whose pid is another process's now, is nothing to the mechanism.
+        let gone = of_the_launch(21, 10, &made.folders).record();
+        let reused = ProcRecord {
+            start: "1.000000".to_string(),
+            ..odd.record()
+        };
+        assert_eq!(
+            world.held(&made.folders, &[ours.clone(), gone, reused]),
+            Ok(vec![ours])
+        );
+    }
+
+    #[test]
+    fn a_launch_is_covered_by_its_sandbox_once_its_folders_are_recorded() {
+        let run = run_dir();
+        let paths = run_paths(run.path());
+        let made = a_launch();
+        let profile = Mechanism::SandboxProfile;
+        let reach = |mechanism, launch: Option<&str>| {
+            let coverage = of_launch(mechanism, &paths, launch).unwrap();
+            (coverage.reach(When::Handback), coverage.held(&[]).err())
+        };
+        let nothing = (Err(Gap::NoMechanism), Some(Gap::NoMechanism));
+        // No folders recorded for the launch: the mechanism's name alone, which holds nothing.
+        assert_eq!(reach(profile, Some(NONCE)), nothing);
+        record_folders(&paths, NONCE, &made.folders).unwrap();
+        assert_eq!(reach(profile, Some(NONCE)).0, Ok(Reach::Session));
+        // Another launch of the run recorded none, and neither did a dispatch with no launch
+        // or one whose launch is no nonce.
+        let later = "fedcba9876543210fedcba9876543210";
+        for launch in [Some(later), Some("n2"), None] {
+            assert_eq!(reach(profile, launch), nothing, "{launch:?}");
+        }
+        // A launch in a mode with another mechanism, or none, asks no sandbox.
+        assert_eq!(reach(Mechanism::None, Some(NONCE)), nothing);
+        assert_eq!(reach(Mechanism::CensusOnly, Some(NONCE)), nothing);
+        #[cfg(feature = "testing")]
+        assert_eq!(
+            reach(Mechanism::Test, Some(NONCE)),
+            (Ok(Reach::Recorded), None)
+        );
+        // A record that can't be read is an error, never a launch with no folders.
+        fs::write(paths.guard_sandbox(NONCE), "{").unwrap();
+        assert!(of_launch(profile, &paths, Some(NONCE)).is_err());
+        assert!(of_launch(Mechanism::None, &paths, Some(NONCE)).is_ok());
+    }
+
+    /// This test and the next run against the real table and the real sandbox: in a sandbox
+    /// when Claude Code runs them, in none on CI. Each expects what is true where it runs.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_live_sandbox_is_asked_about_a_real_process_that_left_its_session() {
+        use crate::sys::tests::sleeper;
+
+        let me = getpid().as_raw_pid();
+        let inside = sys::sandboxed(me).expect("an answer about this process");
+        // Two links stand in for a launch's folders: one to a folder this test may write, in
+        // a sandbox or in none, and one to a folder that no sandbox grants.
+        let tmp = tempfile::tempdir().unwrap();
+        let writable = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("launch");
+        fs::create_dir(&root).unwrap();
+        symlink(writable.path(), root.join("granted")).unwrap();
+        symlink("/Users", root.join("control")).unwrap();
+        let live = Sandbox::new(SandboxFolders { root }, Asks::live());
+        // In a session of its own, as a process that left its call's group and session is.
+        let kid = sleeper(true);
+        let alive = live.scan().expect("the table holds still");
+        let found = |pid: i32| -> Vec<bool> {
+            let of = alive.iter().filter(|(info, _)| info.pid == pid);
+            of.map(|(_, ours)| *ours).collect()
+        };
+        // In a sandbox, this test's processes are a launch's by these folders: sandboxed,
+        // granted the one and refused the other. In none, they are no launch's.
+        assert_eq!(found(kid.pid()), [inside]);
+        assert_eq!(found(me), [inside]);
+        // `launchd` is in no sandbox, and never a launch's.
+        assert_eq!(found(1), [false]);
+    }
+
+    #[test]
+    fn the_live_mechanism_holds_nothing_where_no_launch_runs_and_vouches_for_nothing_in_a_sandbox()
+    {
+        let made = a_launch();
+        let live = Sandbox::new(made.folders.clone(), Asks::live());
+        // Only macOS has a sandbox to ask, and only out of one does what it says of this
+        // process vouch for what it says of the rest.
+        let free = matches!(sys::sandboxed(getpid().as_raw_pid()), Ok(false));
+        let want = if free {
+            Ok(Vec::new())
+        } else {
+            Err(Gap::TableUnreadable)
+        };
+        assert_eq!(live.held(&[]), want);
     }
 
     #[test]
