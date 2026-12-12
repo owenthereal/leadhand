@@ -3,6 +3,8 @@
 //! stages or commits anything of the worker's. No commit happens beside a writer it can't
 //! account for.
 //!
-//! - `census`: what the guard's hook recorded of each call, and of the processes it had.
+//! - `census`: what the guard's hook recorded of each call, and of the processes it had;
+//! - `transcript`: the calls the worker's transcript shows for the dispatch.
 
 pub mod census;
+pub mod transcript;
