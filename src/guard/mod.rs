@@ -39,7 +39,7 @@ pub mod rule {
     /// can't be read at all.
     pub const SESSION_UNKNOWN: &str = "session.unknown";
     /// A worker's call of a tool its agent file doesn't list, or one the guard has no rule
-    /// for, and a hand-back with input the guard doesn't know.
+    /// for, a worker's Grep or Glob, and a hand-back with input the guard doesn't know.
     pub const WORKER_TOOL: &str = "worker.tool";
     /// A worker's Bash call with an input key the guard doesn't know.
     pub const WORKER_BASH_KEY: &str = "worker.bash.key";
@@ -51,7 +51,7 @@ pub mod rule {
     pub const WORKER_BASH_SPLIT: &str = "worker.bash.split";
     /// A worker's Write or Edit outside its workspace, or to the workspace's Git entry.
     pub const WORKER_WRITE_PATH: &str = "worker.write.path";
-    /// A worker's Read, Grep or Glob inside a path the session's settings deny reading.
+    /// A worker's Read inside a path the session's settings deny reading.
     pub const WORKER_READ_DENIED: &str = "worker.read.denied";
     /// The supervisor's call of a tool the run skill doesn't use.
     pub const SUPERVISOR_TOOL: &str = "supervisor.tool";

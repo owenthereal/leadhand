@@ -87,16 +87,17 @@ Tested with Claude Code 2.1.322, print mode and interactive (`--permission-mode 
 From hook inputs saved with Claude Code 2.1.334 (`tests/fixtures/guard/hook-input/`):
 
 - The guard reads four hook events: PreToolUse, PostToolUse, PostToolUseFailure (with
-  `error`, `duration_ms` and, where present, `is_interrupt`) and PermissionDenied. No input of
-  the last two is saved yet: their fields are the ones Claude Code's hooks reference names.
-  An input of any other event is refused. A PreToolUse input needs its `tool_use_id`; an end
-  event without one is read, and ends no call.
+  `error`, `duration_ms` and, where present, `is_interrupt`) and PermissionDenied. A
+  PostToolUseFailure input saved from Claude Code 2.1.346 and a PermissionDenied input saved
+  from 2.1.341 are in the same folder. An input of any other event is refused. A PreToolUse
+  input needs its `tool_use_id`; an end event without one is read, and ends no call.
 - A worker hands its reply back with a `SubagentHandback` call whose input holds `message`
   alone. Every worker may make it with that key; one with any other key is refused
   (`worker.tool`).
-- `cwd` is the session's working folder. A worker's Grep or Glob with no `path` searches it,
-  and a relative `path` is read from it, only when it is in the workspace; otherwise the call
-  is refused (`worker.read.denied`), as is a relative `path` that starts with `~`.
+- A worker's Grep or Glob is refused (`worker.tool`), whatever it names, and the worker is
+  told to search with Bash (`grep -r`, `rg` or `find`), where the sandbox applies. On Claude
+  Code 2.1.341 and 2.1.346 a worker is offered neither tool, so whether either follows a
+  link out of the workspace was never observed; both stay refused until it is.
 - A worker's command may hold a here-document. With a quoted delimiter its body is data; with
   an unquoted one, a substitution in it is a command the rules check. Either body is checked
   as a quoted word is, since `sh <<'EOF'` runs it. One with no line that ends it, `<<-` and
