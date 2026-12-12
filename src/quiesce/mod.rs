@@ -37,7 +37,7 @@ use crate::engine::cards::{Dispatch, Log, Run};
 use crate::error::Result;
 use crate::launch::GuardMode;
 use crate::launch::history::launches;
-use crate::procs::{self, Presence};
+use crate::procs::{self, Presence, ProcInfo};
 use crate::state::RunPaths;
 use crate::sys::{self, Lookup};
 use crate::usage::claude::{claude_subagent_transcript, projects_dir};
@@ -179,6 +179,36 @@ fn account_with(
     when: When,
     wait: Duration,
 ) -> Result<Accounting> {
+    account_on(paths, worker, coverage, mode, when, wait, &Table::live())
+}
+
+/// The process table as the stop reads it: the live one (`Table::live`), or a test's.
+struct Table<'a> {
+    /// Whether the process a record names is alive under that identity.
+    presence: &'a dyn Fn(&ProcRecord) -> Presence,
+    /// Every live process below a pid; `None` when the table can't be read.
+    descendants: &'a dyn Fn(i32) -> Option<Vec<ProcInfo>>,
+}
+
+impl Table<'static> {
+    fn live() -> Table<'static> {
+        Table {
+            presence: &|p| procs::presence(Some(p.pid), Some(&p.start)),
+            descendants: &procs::descendants,
+        }
+    }
+}
+
+/// `account_with`, reading the process table through `table`.
+fn account_on(
+    paths: &RunPaths,
+    worker: std::result::Result<&Worker, &str>,
+    coverage: &dyn Coverage,
+    mode: GuardMode,
+    when: When,
+    wait: Duration,
+    table: &Table,
+) -> Result<Accounting> {
     // An unguarded run's census is one its workers could write: once the session is gone it
     // is evidence of nothing, whatever mechanism there is, and nothing is stopped on it.
     if mode == GuardMode::Off && when == When::Recovery {
@@ -245,7 +275,7 @@ fn account_with(
     let mut unreadable = false;
     let stopped = match &never {
         _ if recorded.is_empty() => Vec::new(),
-        Some(never) => stop_recorded(&recorded, never, wait, &mut gaps, &mut unreadable),
+        Some(never) => stop_recorded(&recorded, never, wait, table, &mut gaps, &mut unreadable),
         None => {
             unreadable = true;
             Vec::new()
@@ -343,6 +373,7 @@ fn stop_recorded(
     recorded: &[ProcRecord],
     never: &Never,
     wait: Duration,
+    table: &Table,
     gaps: &mut Vec<Gap>,
     unreadable: &mut bool,
 ) -> Vec<StoppedProc> {
@@ -353,7 +384,7 @@ fn stop_recorded(
             gaps.push(Gap::Unclassified(p.clone()));
             continue;
         }
-        let presence = || procs::presence(Some(p.pid), Some(&p.start));
+        let presence = || (table.presence)(p);
         match presence() {
             // Gone, or its pid is another process's now: nothing of this record's to stop.
             Presence::Gone => continue,
@@ -367,7 +398,7 @@ fn stop_recorded(
             gaps.push(Gap::Alive(p.clone()));
             continue;
         }
-        let Some(below) = procs::descendants(p.pid) else {
+        let Some(below) = (table.descendants)(p.pid) else {
             *unreadable = true;
             return Vec::new();
         };
@@ -405,7 +436,7 @@ fn stop_recorded(
     let left = tracker::stop(&mut tracker, Some(Instant::now() + wait));
     *unreadable |= tracker.unconfirmed();
     for t in targets.iter().filter(|t| left.iter().any(|l| is(l, t))) {
-        match procs::presence(Some(t.pid), Some(&t.start)) {
+        match (table.presence)(t) {
             Presence::Gone => {}
             Presence::Alive => gaps.push(Gap::Alive(t.clone())),
             Presence::Unknown => *unreadable = true,
