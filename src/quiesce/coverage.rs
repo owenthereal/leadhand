@@ -1446,35 +1446,51 @@ pub(crate) mod tests {
 
     /// This test and the next run against the real table and the real sandbox: in a sandbox
     /// when Claude Code runs them, in none on CI. Each expects what is true where it runs.
+    ///
+    /// In a sandbox, this test's processes are real processes of another sandboxed session,
+    /// whose sandbox grants a temporary folder with all that is in it, and nothing of `/Users`
+    /// or `/private/etc`. Links to such folders stand in for a launch's two, so that the
+    /// sandbox's own answers put these processes where a launch's or another session's would
+    /// be: granted the folder and refused the control, as a launch's own are; granted both,
+    /// as those of a session that may write a folder above them; granted neither, as those of
+    /// a session elsewhere. In no sandbox, they are the operator's processes, and never a
+    /// launch's.
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_live_sandbox_is_asked_about_a_real_process_that_left_its_session() {
+    fn the_live_sandboxs_answers_about_real_processes_are_judged_by_where_the_folders_lead() {
         use crate::sys::tests::sleeper;
 
         let me = getpid().as_raw_pid();
         let inside = sys::sandboxed(me).expect("an answer about this process");
-        // Two links stand in for a launch's folders: one to a folder this test may write, in
-        // a sandbox or in none, and one to a folder that no sandbox grants.
-        let tmp = tempfile::tempdir().unwrap();
-        let writable = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("launch");
-        fs::create_dir(&root).unwrap();
-        symlink(writable.path(), root.join("granted")).unwrap();
-        symlink("/Users", root.join("control")).unwrap();
-        let live = Sandbox::new(SandboxFolders { root }, Asks::live());
+        let (writable, more) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (users, etc) = (Path::new("/Users"), Path::new("/private/etc"));
         // In a session of its own, as a process that left its call's group and session is.
         let kid = sleeper(true);
-        let alive = live.scan().expect("the table holds still");
-        let found = |pid: i32| -> Vec<bool> {
-            let of = alive.iter().filter(|(info, _)| info.pid == pid);
-            of.map(|(_, ours)| *ours).collect()
-        };
-        // In a sandbox, this test's processes are a launch's by these folders: sandboxed,
-        // granted the one and refused the other. In none, they are no launch's.
-        assert_eq!(found(kid.pid()), [inside]);
-        assert_eq!(found(me), [inside]);
-        // `launchd` is in no sandbox, and never a launch's.
-        assert_eq!(found(1), [false]);
+        // Where the granted folder and the control lead, and whether a process of this
+        // test's is then a launch's when the test runs in a sandbox.
+        let leads = [
+            (writable.path(), users, true),
+            (writable.path(), more.path(), false),
+            (users, etc, false),
+        ];
+        for (granted, control, launchs) in leads {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("launch");
+            fs::create_dir(&root).unwrap();
+            symlink(granted, root.join("granted")).unwrap();
+            symlink(control, root.join("control")).unwrap();
+            let live = Sandbox::new(SandboxFolders { root }, Asks::live());
+            let alive = live.scan().expect("the table holds still");
+            let found = |pid: i32| -> Vec<bool> {
+                let of = alive.iter().filter(|(info, _)| info.pid == pid);
+                of.map(|(_, ours)| *ours).collect()
+            };
+            let want = [inside && launchs];
+            assert_eq!(found(kid.pid()), want, "{granted:?} {control:?}");
+            assert_eq!(found(me), want, "{granted:?} {control:?}");
+            // `launchd` is in no sandbox, and never a launch's.
+            assert_eq!(found(1), [false]);
+        }
     }
 
     #[test]
