@@ -320,18 +320,19 @@ fn account_on(
 
     // What the census must hold: every line, and each call that ran whole, which a mechanism
     // that holds the recorded calls' descendants needs. With none by rule, a line that can't
-    // be read and a call with no result still block (either may name a writer), but a call
-    // that returned is owed no record: an unguarded launch carries no hook, so it keeps no
-    // census.
+    // be read and a call with no result still block (either may name a writer), and a call
+    // that returned is owed a record only where the launch is guarded, which carries the hook:
+    // an unguarded launch carries none, so it keeps no census.
     if reach == Some(Reach::Recorded) || reach == Some(Reach::Attributed) {
         gaps.extend(census.losses.iter().map(|loss| Gap::CensusLine(loss.line)));
+        let unguarded_attributed = reach == Some(Reach::Attributed) && mode == GuardMode::Off;
         for call in calls.iter().filter(|c| c.tool == "Bash") {
             let tool_use_id = call.call.tool_use_id.clone();
             match call.call.end {
                 CallEnd::Denied => {}
                 CallEnd::NoResult => gaps.push(Gap::NoResult { tool_use_id }),
                 CallEnd::Result if whole(&mine, &tool_use_id) => {}
-                CallEnd::Result if reach == Some(Reach::Attributed) => {}
+                CallEnd::Result if unguarded_attributed => {}
                 CallEnd::Result => gaps.push(Gap::LostRecord { tool_use_id }),
             }
         }
@@ -1423,6 +1424,26 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    /// A guarded launch with none by rule (on Linux) carries the hook, so it is owed a whole
+    /// census record of each call that returned, as a mechanism is; an unguarded one is owed
+    /// none.
+    #[test]
+    fn a_guarded_launch_with_none_by_rule_is_owed_a_census_record_of_each_call_that_returned() {
+        // `_3` with an end and no start, `_4` with a start and no end, `_5` with no line.
+        let w = world();
+        w.record_whole(&[2]);
+        w.record(3, ended(Outcome::Succeeded), vec![]);
+        w.record(4, CensusEvent::Start, vec![]);
+        assert_eq!(
+            w.account(&Mechanism::None, GuardMode::On, When::Handback),
+            unaccounted(&[lost(3), lost(4), lost(5)])
+        );
+        assert_eq!(
+            w.account(&Mechanism::None, GuardMode::Off, When::Handback),
+            accounted(&[])
+        );
     }
 
     /// With none by rule a handback still blocks on what can't be read and on what may still
@@ -2956,8 +2977,8 @@ mod tests {
     /// recorded. No test can put a process of its own under a launch's profile, so this one
     /// sees what `account` answers when the launch has none running, where the test runs: in
     /// no sandbox, accounted with nothing to stop; in a sandbox (Claude Code's, say), nothing
-    /// vouched for; on Linux, none by rule, so what the census attributes, which is nothing
-    /// here: accounted with nothing to stop.
+    /// vouched for; on Linux, none by rule in a guarded launch, which is owed a census record
+    /// of each call that returned, and has none here: each is lost.
     #[cfg(feature = "testing")]
     #[test]
     fn account_asks_the_sandbox_of_the_launch_the_dispatchs_worker_ran_under() {
@@ -2978,12 +2999,12 @@ mod tests {
         // A process of the operator's, started since the dispatch was issued: never stopped.
         let (_kid, operators) = running();
         let answer = || account_under(tmp.path(), claude.path(), "");
-        // On Linux a guarded launch has no mechanism by rule: what the census attributes,
-        // which is nothing (its calls returned, and are owed no record).
+        // On Linux a guarded launch has no mechanism by rule, and carries the hook: each of its
+        // calls that returned is owed a census record, and none was kept.
         let none = if cfg!(target_os = "macos") {
             format!("{:?}", unaccounted(&[Gap::NoMechanism]))
         } else {
-            format!("{:?}", accounted(&[]))
+            format!("{:?}", unaccounted(&[lost(2), lost(3), lost(4), lost(5)]))
         };
         // No folders are recorded for the launch: no mechanism on macOS, the census alone on
         // Linux.

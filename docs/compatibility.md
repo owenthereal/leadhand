@@ -396,8 +396,10 @@ them all, which a launch has or lacks by its mode and platform (`quiesce::covera
   a live handback leadhand stops every process it can attribute to the worker (what the
   census records, with its descendants, and what the tag sweep finds), and then commits. A
   transcript or a census line it can't read, a Bash call with no result, and a process still
-  alive after the stop block the handback as before, with nothing staged or committed; a
-  call that returned with no census record does not. The limit: a process that left its
+  alive after the stop block the handback as before, with nothing staged or committed. A
+  call that returned with no census record blocks it only where the launch is guarded (on
+  Linux), which carries the hook that keeps the census; an unguarded launch carries none, so
+  there it does not. The limit: a process that left its
   call's tree can still be writing after the commit. Recovery after a crash still blocks the
   dispatch. Leadhand's guarantee that no process of the worker's is writing when its work is
   committed holds for guarded launches only.
