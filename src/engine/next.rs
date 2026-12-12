@@ -407,6 +407,11 @@ fn decide_step(st: &RunState, obs: &Observations) -> Step<Decision> {
 
 /// One mechanical step, or an action (`engine._step`).
 fn step(st: &RunState, obs: &Observations) -> Step<Decision> {
+    if let Some(ending) = unaccounted_handbacks(st) {
+        // Nothing more is done in the workspace beside a writer leadhand could not account
+        // for: no retry, no leftovers cleared, no other card (D19).
+        return Ok(Decision::End(ending));
+    }
     if let Some(problem) = run_head_problem(st, obs)
         && !run_ref_guarded(st)
     {
@@ -1325,30 +1330,32 @@ fn after_fix(
     }))
 }
 
+/// The run's ending while a Claude handback stays blocked (`Log::unaccounted_handbacks`,
+/// design D19): blocked (environment), naming each such dispatch with what its result records
+/// was not accounted for. `None` when there is none.
+fn unaccounted_handbacks(st: &RunState) -> Option<Ending> {
+    let why: Vec<PyStr> = st
+        .log
+        .unaccounted_handbacks()
+        .map(|d| {
+            let mut line = PyStr::from(format!("dispatch {} is blocked: ", d.id()));
+            let recorded = d.result.and_then(|r| given(&r.commit_error).cloned());
+            line.push(&recorded.unwrap_or_default());
+            line.push_str("; it stays blocked until the operator acknowledges it");
+            line
+        })
+        .collect();
+    (!why.is_empty()).then(|| Ending {
+        blocked: Some(Blocked::Environment),
+        why,
+        ..Ending::default()
+    })
+}
+
 /// The integrate dispatch `d` is, or that `d` answers or continues, through any chain
-/// (`_integrate_origin`).
+/// (`_integrate_origin`, `Log::integrate_origin`).
 fn integrate_origin<'l>(st: &'l RunState, d: Option<Dispatch<'l>>) -> Option<Dispatch<'l>> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut d = d;
-    while let Some(x) = d {
-        if seen.contains(x.id()) {
-            break;
-        }
-        if x.kind() == "integrate" {
-            return Some(x);
-        }
-        if !matches!(x.kind(), "answer" | "continue") {
-            return None;
-        }
-        seen.insert(x.id().to_string());
-        let next = given(&x.req.continues)
-            .cloned()
-            .filter(|s| !s.is_empty())
-            .or_else(|| x.req.resumes.clone().filter(|s| !s.is_empty()))
-            .unwrap_or_default();
-        d = st.log.dispatch(Some(&next));
-    }
-    None
+    st.log.integrate_origin(d)
 }
 
 // -- violations ------------------------------------------------------------------

@@ -83,6 +83,12 @@ const NO_SNAPSHOT: &str =
 /// checkout where no dispatch was handing it back (H4, `copy_check`). It voids nothing.
 pub(crate) const UNATTRIBUTED: &str = "unattributed";
 
+/// `by` of a Claude worker's own Git change that leadhand kept and undid at its handback
+/// before committing the work itself (G5, `handback`): commits on top of the dispatch's start
+/// tip on its branch, or a staged index. Kept on `refs/leadhand/<run id>/violations/kept-<n>`;
+/// it voids nothing.
+pub(crate) const KEPT: &str = "kept";
+
 /// The run's ID, which every leadhand ref of the run is named under (`ctx.meta["run_id"]`).
 pub(super) fn run_id(run: &Run) -> Result<&str> {
     run.run_id
@@ -251,6 +257,74 @@ pub(super) fn find_violation(
         why: unsnapshotted.then(|| Some(PyStr::from(NO_SNAPSHOT))),
         ..events::Violation::default()
     }))
+}
+
+/// The `found` record of a Claude handback whose worker's own Git changes can't be undone
+/// safely (G5): history rewritten below `tip`, a Git operation in progress, another branch than
+/// `branch` or a detached HEAD. It is `find_violation`'s for the dispatch as though it had been
+/// given `tip` on `branch` to leave as it found them (the run's own refs and the refs outside
+/// the run compared as at any handback), and always keeps the workspace on its
+/// `violations/<n>` ref, so the restore puts the branch back at `tip` from what it saved.
+/// Nothing is recorded or moved here.
+pub(super) fn handback_found(
+    run: &Run,
+    log: &Log,
+    d: &Dispatch,
+    tip: &str,
+    branch: &PyStr,
+) -> Result<events::Violation> {
+    let mut req = d.req.clone();
+    req.expected_head = Some(Some(tip.to_string()));
+    req.expected_branch = Some(Some(branch.clone()));
+    let given_tip = Dispatch { req: &req, ..*d };
+    let found = find_violation(run, log, &given_tip)?;
+    let n = 1 + log
+        .check_violations()
+        .filter(|e| e.stage.as_deref() == Some("found"))
+        .count();
+    let saved_ref = PyStr::from(format!("refs/leadhand/{}/violations/{n}", run_id(run)?));
+    let mut found = found.unwrap_or_else(|| events::Violation {
+        stage: Some("found".into()),
+        by: Some("check".into()),
+        dispatch_id: Some(Some(d.id().to_string())),
+        card: Some(req.card.clone()),
+        dispatch_kind: Some(Some(d.kind().to_string())),
+        n: Some(i64::try_from(n).unwrap_or(i64::MAX)),
+        paths: Some(Some(Vec::new())),
+        head_moved: Some(Some(false)),
+        index_dirty: Some(Some(false)),
+        expected_head: Some(Some(tip.to_string())),
+        expected_branch: Some(Some(branch.clone())),
+        refs: Some(Some(PyMap::default())),
+        preserved: Some(Some(PyMap::default())),
+        ..events::Violation::default()
+    });
+    found.r#ref = Some(saved_ref);
+    if let Some(op) = operation(&run.git()?)? {
+        found.operation = Some(Some(op.to_string()));
+    }
+    Ok(found)
+}
+
+/// The paths the index of `git`'s workspace changes from `tip`, sorted: what a Claude worker's
+/// own commits on top of it and its staged changes hold together (G5).
+pub(super) fn staged_paths(git: &Git, tip: &str) -> Result<Vec<PyStr>> {
+    let out = git.run(&[
+        os("diff"),
+        os("--cached"),
+        os("--name-only"),
+        os("-z"),
+        os("--no-renames"),
+        os("--no-ext-diff"),
+        os(tip),
+        os("--"),
+    ])?;
+    let mut paths: Vec<PyStr> = split_nul(&out)
+        .iter()
+        .map(|p| PyStr::from_os(OsStr::from_bytes(p)))
+        .collect();
+    paths.sort();
+    Ok(paths)
 }
 
 /// Whether a ref outside the run that moved during an unguarded attempt voids nothing (D21,
@@ -564,7 +638,10 @@ fn restore_violation(
         // Before HEAD is read, which a symbolic branch naming no branch leaves naming no commit
         // (S1-R100); `preserve_and_restore` refuses it too.
         refuse_symbolic_at(&git, &branch_ref(&expected_branch)?, Some(&expected_head))?;
-        if detect_violation(&git, &expected_head, &expected_branch)?.is_some() {
+        // An operation left in progress is cleared with the rest, whatever else it shows (G5).
+        if detect_violation(&git, &expected_head, &expected_branch)?.is_some()
+            || operation(&git)?.is_some()
+        {
             saved = Some(preserve_and_restore(
                 &git,
                 saved_ref,

@@ -342,7 +342,16 @@ fn execute(st: &RunState, obs: &Observations, decision: Decision) -> Result<Opti
                 .started
                 .and_then(|s| s.worker_id.clone())
                 .unwrap_or_default();
-            store_result(run, &d, &worker, &PyStr::default(), false, true, charge)?;
+            store_result(
+                run,
+                &d,
+                &worker,
+                &PyStr::default(),
+                false,
+                true,
+                charge,
+                None,
+            )?;
             Ok(None)
         }
         Decision::Reconcile => recover::reconcile_run(st).map(|_| None),
@@ -428,6 +437,7 @@ fn store_codex(st: &RunState, d: &Dispatch, result: &DispatchResult) -> Result<(
         result.exit_reason == ExitReason::Cancelled,
         false,
         !reconciled,
+        None,
     )?;
     Ok(())
 }

@@ -69,8 +69,13 @@ pub(super) fn cancel_step(st: &RunState) -> Step<Decision> {
         break;
     }
     let then = then.unwrap_or_else(|| {
+        // A dispatch blocked because its worker's processes were not all accounted for stays
+        // blocked through the cancel, and the run ends naming it (D19).
+        let blocked = super::unaccounted_handbacks(st).unwrap_or_default();
         Decision::End(Ending {
             cancelled: true,
+            blocked: blocked.blocked,
+            why: blocked.why,
             ..Ending::default()
         })
     });

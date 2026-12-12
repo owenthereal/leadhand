@@ -51,6 +51,8 @@ use crate::error::{Error, Result};
 use crate::git::cards::{current_branch, is_ancestor, operation, ref_sha};
 use crate::git::workspace::head;
 use crate::git::{GIT_TIMEOUT, stage_work, status_entries, unhide_index_entries};
+use crate::launch::history::run_mode;
+use crate::quiesce::{Accounting, Gap, When, account};
 use crate::state::events::{self, given};
 use crate::state::{CardRef, CardStage, Event, append_event};
 use crate::store::state_lock;
@@ -311,7 +313,16 @@ fn reconcile_dispatch(
                 load_result(&wd)?.ok_or_else(|| Error::msg(format!("no result for {}", d.id())))?;
             let reply = PyStr::from(reply_lines(&result).join("\n"));
             let stopped = result.exit_reason == ExitReason::Cancelled;
-            store_result(run, d, &worker(&s), &reply, stopped, false, !reconciled(&s))?;
+            store_result(
+                run,
+                d,
+                &worker(&s),
+                &reply,
+                stopped,
+                false,
+                !reconciled(&s),
+                None,
+            )?;
             return Ok(Ok(format!(
                 "{who}'s Codex worker had finished; its result was recorded"
             )));
@@ -344,6 +355,7 @@ fn reconcile_dispatch(
         false,
         true,
         !reconciled(&s),
+        None,
     )?;
     let fresh = Log::read(&run.paths)?;
     let interrupted = fresh
@@ -500,7 +512,8 @@ pub struct Partial {
 /// dispatched (I3), unsigned and without hooks, with the `Leadhand-Dispatch` trailer, after a
 /// `reconciled{stage: partial_work}` intent. Repeat-safe: after a crash past the commit the
 /// workspace is clean and nothing more is committed. A Git failure is reported in `error`;
-/// only the intent's own failure is an error.
+/// only the intent's own failure is an error. Recovery reaches it only through
+/// `commit_partial_accounted`.
 pub(crate) fn commit_partial(run: &Run, d: &Dispatch) -> Result<Partial> {
     let branch = match &d.req.card {
         None => final_branch(run),
@@ -520,6 +533,22 @@ pub(crate) fn commit_partial(run: &Run, d: &Dispatch) -> Result<Partial> {
         error: Some(PyStr::from(e.message)),
         ..Partial::default()
     }))
+}
+
+/// `commit_partial`, only once every process its worker could have left writing is accounted
+/// for, as recovery accounts for it (`quiesce::account`, `When::Recovery`; design D19): else
+/// the gaps (an error making the accounting among them, `Gap::Error`), with nothing staged or
+/// committed. An unguarded run's recovery never accounts for it.
+pub(crate) fn commit_partial_accounted(
+    run: &Run,
+    d: &Dispatch,
+) -> Result<std::result::Result<Partial, Vec<Gap>>> {
+    let mode = run_mode(&Log::read(&run.paths)?.events);
+    match account(run, d, mode, When::Recovery) {
+        Ok(Accounting::Accounted { .. }) => commit_partial(run, d).map(Ok),
+        Ok(Accounting::Unaccounted { gaps }) => Ok(Err(gaps)),
+        Err(e) => Ok(Err(vec![Gap::Error(e.message)])),
+    }
 }
 
 /// `_commit_partial`'s Git steps; `intent` records the intent before anything is staged.

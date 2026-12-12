@@ -1,0 +1,312 @@
+//! A Claude worker's handback (design E1, D6, D18, D19, G5): what `record result` makes of a
+//! Claude dispatch's workspace before the result is recorded.
+//!
+//! - First every process the worker could have left writing is accounted for
+//!   (`quiesce::account`). Short of that nothing is staged or committed, the checkout is left
+//!   as it was found, and the dispatch is blocked (`Handback::Blocked`); an error making the
+//!   accounting blocks it too, naming the error (`Gap::Error`).
+//! - A read-only kind (review, verify, evidence, scout, the final review) gets only that, so its
+//!   workspace is compared only once its worker is quiescent, and never a commit. So does an
+//!   integration (an `integrate` dispatch, or an answer or continuation of one), whose worker
+//!   still rebases, until the integration's own branch comes before the commit kinds'.
+//! - A commit kind's eligible edits are committed by leadhand
+//!   (`dispatch::commit::commit_dispatch`), whatever the result's status (D18). Before that,
+//!   the worker's own Git changes (G5): commits on top of the dispatch's start tip, on its
+//!   branch, and a staged index are kept on a `violations/` ref and undone, with the files left
+//!   as they are; anything that can't be undone safely (history rewritten below the tip, a Git
+//!   operation in progress, another branch or a detached HEAD) voids the attempt through the
+//!   violation path (`Handback::Void`).
+//!
+//! Each step is two-phase and safe to repeat: a retry after a crash past the commit finds the
+//! commit by the dispatch's trailer and intent, and commits nothing more.
+
+use super::cards::{Dispatch, Log, Run, by, os, work_branch};
+use super::violations::{self, KEPT, run_id};
+use crate::dispatch::COMMIT_KINDS;
+use crate::dispatch::commit::{Staging, TRAILER, commit_dispatch};
+use crate::error::{Error, Result};
+use crate::git::Git;
+use crate::git::cards::{branch_ref, checked_out_branch, is_ancestor, operation, ref_sha};
+use crate::git::preserve::keep_state;
+use crate::git::workspace::head;
+use crate::launch::GuardMode;
+use crate::pytext::py_splitlines;
+use crate::quiesce::{Accounting, Gap, When, account};
+use crate::state::events::{self, given};
+use crate::state::{Event, append_event};
+use crate::wire::{PyMap, PyStr};
+
+/// The `source` of a result whose handback was blocked: not every process its worker could
+/// have left writing was accounted for (`Handback::Blocked`).
+pub const UNACCOUNTED_SOURCE: &str = "unaccounted";
+
+/// What a Claude worker's handback came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Handback {
+    /// leadhand committed the worker's eligible edits: the commit.
+    Committed(String),
+    /// Nothing was committed: a read-only kind, an integration, or a commit kind that left no
+    /// eligible change.
+    NoChange,
+    /// The worker's own Git changes can't be undone safely (G5): the attempt is void, what it
+    /// changed kept on a `violations/` ref and the run's own state put back. The `found`
+    /// record.
+    Void(Box<events::Violation>),
+    /// Not every process the worker could have left writing is accounted for: nothing was
+    /// staged or committed, and the checkout is as it was found.
+    Blocked(Vec<Gap>),
+}
+
+/// The handback of Claude dispatch `d` of `run`, launched in `mode`: see the module's doc. An
+/// error after the accounting (a Git call that failed, a commit that could not be made) is the
+/// caller's to record; the worker is quiescent by then.
+pub fn claude(run: &Run, d: &Dispatch, mode: GuardMode) -> Result<Handback> {
+    let gaps = match account(run, d, mode, When::Handback) {
+        Ok(Accounting::Accounted { .. }) => Vec::new(),
+        Ok(Accounting::Unaccounted { gaps }) => gaps,
+        Err(e) => vec![Gap::Error(e.message)],
+    };
+    if !gaps.is_empty() {
+        return Ok(Handback::Blocked(gaps));
+    }
+    if !COMMIT_KINDS.contains(&d.kind()) {
+        return Ok(Handback::NoChange);
+    }
+    let log = Log::read(&run.paths)?;
+    // An integration's worker still rebases and commits its resolution itself.
+    if log.integrate_origin(Some(*d)).is_some() {
+        return Ok(Handback::NoChange);
+    }
+    commit_kind(run, &log, d)
+}
+
+/// A commit kind's handback, its worker accounted for.
+fn commit_kind(run: &Run, log: &Log, d: &Dispatch) -> Result<Handback> {
+    let git = run.git()?;
+    let branch = work_branch(run, &log.cards(&run.numbers()), d)?;
+    // A retry after a crash past the commit: it is the dispatch's, and stands.
+    if let Some(sha) = committed_before(run, d, &git, &branch)? {
+        return Ok(Handback::Committed(sha));
+    }
+    // The tip the dispatch started from; one issued before it was recorded has none, and its
+    // branch's own commits stand.
+    let tip = match given(&d.req.start_tip).filter(|t| !t.is_empty()) {
+        Some(tip) => tip.clone(),
+        None => head(&git, &branch_ref(&branch)?)?,
+    };
+    if let Some(found) = own_changes(run, log, d, &git, &branch, &tip)? {
+        return Ok(Handback::Void(Box::new(found)));
+    }
+    let out = commit_dispatch(run, d, Staging::Eligible);
+    if let Some(why) = out.commit_error.filter(|e| !e.is_empty()) {
+        return Err(Error::msg(why.lossy().into_owned()));
+    }
+    match out.committed.filter(|c| !c.is_empty()) {
+        Some(sha) => Ok(Handback::Committed(sha)),
+        None if !out.changes => Ok(Handback::NoChange),
+        // Changes the commit passed over: they must not pass for committed work.
+        None => Err(Error::msg(out.commit_skipped.map_or_else(
+            || "the worker's changes were not committed".into(),
+            |s| s.lossy().into_owned(),
+        ))),
+    }
+}
+
+/// The dispatch's own commit, when an earlier try made it: the branch's tip carries the
+/// dispatch's trailer and its parent is the HEAD the intent recorded.
+fn committed_before(run: &Run, d: &Dispatch, git: &Git, branch: &PyStr) -> Result<Option<String>> {
+    let Some(intent) = crate::dispatch::read_json_object(&run.paths.dispatch_commit(d.id()))?
+    else {
+        return Ok(None);
+    };
+    let Some(before) = crate::dispatch::field::<String>(&intent, "head_before") else {
+        return Ok(None);
+    };
+    let tip = head(git, &branch_ref(branch)?)?;
+    if tip == before {
+        return Ok(None);
+    }
+    let parent = ref_sha(git, os(&format!("{tip}^")))?;
+    let body = git.run(&[os("log"), os("-1"), os("--format=%B"), os(&tip)])?;
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let trailer = format!("{TRAILER}: {}", d.id());
+    let ours = parent.as_deref() == Some(before.as_str())
+        && py_splitlines(&body).contains(&trailer.as_str());
+    Ok(ours.then_some(tip))
+}
+
+/// The worker's own Git changes (G5), with its processes stopped: `None` once what can be kept
+/// is kept and undone; the `found` record of a void when what it changed can't be undone
+/// safely, kept and put back by then.
+fn own_changes(
+    run: &Run,
+    log: &Log,
+    d: &Dispatch,
+    git: &Git,
+    branch: &PyStr,
+    tip: &str,
+) -> Result<Option<events::Violation>> {
+    // A void found by an earlier try is finished.
+    if let Some(found) = log.check_violations().find(|v| {
+        v.stage.as_deref() == Some("found")
+            && given(&v.dispatch_id).map(String::as_str) == Some(d.id())
+    }) {
+        let found = found.clone();
+        violations::void(run, d.id(), None)?;
+        return Ok(Some(found));
+    }
+    let on = checked_out_branch(git)?;
+    let at = head(git, &branch_ref(branch)?)?;
+    let safe = on.as_ref() == Some(branch)
+        && operation(git)?.is_none()
+        && (at == tip || is_ancestor(git, os(tip), os(&at))?);
+    if !safe {
+        let found = violations::handback_found(run, log, d, tip, branch)?;
+        violations::void(run, d.id(), Some(found.clone()))?;
+        return Ok(Some(found));
+    }
+    keep_own_commits(run, log, d, git, branch, tip, &at)?;
+    Ok(None)
+}
+
+/// G5's safe cases: commits on top of `tip` (the branch is at `at`) and a staged index. What
+/// they hold is kept on `refs/leadhand/<run id>/violations/kept-<n>` (the worktree's state as
+/// a saved commit when it differs from `at`), recorded `violation{by: kept}`, which voids
+/// nothing, and the branch and the index put back at `tip`, the files left as they are; then
+/// recorded `restored`. Nothing when there is neither. Repeat-safe after a crash at any point.
+fn keep_own_commits(
+    run: &Run,
+    log: &Log,
+    d: &Dispatch,
+    git: &Git,
+    branch: &PyStr,
+    tip: &str,
+    at: &str,
+) -> Result<()> {
+    let mine = |stage: &str| {
+        log.violations().find(|v| {
+            by(v) == KEPT
+                && v.stage.as_deref() == Some(stage)
+                && given(&v.dispatch_id).map(String::as_str) == Some(d.id())
+        })
+    };
+    if mine("restored").is_some() {
+        return Ok(());
+    }
+    let found = match mine("found") {
+        Some(found) => found.clone(),
+        None => {
+            let staged = !yes_or_no(
+                git,
+                &[
+                    os("diff"),
+                    os("--cached"),
+                    os("--quiet"),
+                    os("--no-ext-diff"),
+                    os("HEAD"),
+                    os("--"),
+                ],
+            )?;
+            if at == tip && !staged {
+                return Ok(());
+            }
+            let n = 1 + log
+                .violations()
+                .filter(|v| by(v) == KEPT && v.stage.as_deref() == Some("found"))
+                .count();
+            let saved_ref = PyStr::from(format!(
+                "refs/leadhand/{}/violations/kept-{n}",
+                run_id(run)?
+            ));
+            let found = events::Violation {
+                stage: Some("found".into()),
+                by: Some(KEPT.into()),
+                dispatch_id: Some(Some(d.id().to_string())),
+                card: Some(d.req.card.clone()),
+                dispatch_kind: Some(Some(d.kind().to_string())),
+                n: Some(i64::try_from(n).unwrap_or(i64::MAX)),
+                r#ref: Some(saved_ref),
+                paths: Some(Some(violations::staged_paths(git, tip)?)),
+                head_moved: Some(Some(at != tip)),
+                index_dirty: Some(Some(staged)),
+                expected_head: Some(Some(tip.to_string())),
+                expected_branch: Some(Some(branch.clone())),
+                refs: Some(Some(PyMap::default())),
+                preserved: Some(Some(PyMap::default())),
+                ..events::Violation::default()
+            };
+            append_event(&run.paths, Event::Violation(found.clone()))?;
+            found
+        }
+    };
+    let saved_ref = found.r#ref.clone().unwrap_or_default();
+    let saved = keep_state(git, &saved_ref)?;
+    // The branch and the index back at the tip; the files as the worker left them.
+    git.run(&[os("reset"), os("--quiet"), os("--mixed"), os(tip), os("--")])?;
+    append_event(
+        &run.paths,
+        Event::Violation(events::Violation {
+            stage: Some("restored".into()),
+            by: Some(KEPT.into()),
+            dispatch_id: Some(Some(d.id().to_string())),
+            card: Some(d.req.card.clone()),
+            n: found.n,
+            r#ref: Some(saved_ref),
+            saved: Some(Some(saved)),
+            ..events::Violation::default()
+        }),
+    )?;
+    Ok(())
+}
+
+/// `git` answers yes (exit 0) or no (exit 1); anything else is an error naming the command.
+fn yes_or_no(git: &Git, argv: &[&std::ffi::OsStr]) -> Result<bool> {
+    let out = git.output(argv)?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git.failure(argv, &out)),
+    }
+}
+
+/// What each gap says, for the dispatch's block in a run of `mode`: one line each.
+pub fn described(gaps: &[Gap], mode: GuardMode) -> Vec<String> {
+    gaps.iter().map(|gap| describe(gap, mode)).collect()
+}
+
+fn describe(gap: &Gap, mode: GuardMode) -> String {
+    let proc =
+        |p: &crate::quiesce::census::ProcRecord| format!("pid {} (started {})", p.pid, p.start);
+    match gap {
+        Gap::NoMechanism => match mode {
+            GuardMode::Off => {
+                "the run is unguarded: no coverage mechanism holds its workers' processes"
+                    .to_string()
+            }
+            GuardMode::On => {
+                "no coverage mechanism holds the worker's processes on this platform".to_string()
+            }
+        },
+        // A census line that can't be read is named by its place (`quiesce::account`).
+        Gap::LostRecord { tool_use_id } => match tool_use_id.strip_prefix("census line ") {
+            Some(line) => format!("the census's line {line} can't be read: a record is lost"),
+            None => format!("the census lost the record of the worker's call {tool_use_id}"),
+        },
+        Gap::NoResult { tool_use_id } => format!(
+            "the worker's call {tool_use_id} has no result in its transcript, so it may still run"
+        ),
+        Gap::Transcript(why) => format!("the worker's transcript can't be read: {why}"),
+        Gap::Alive(p) => format!("a process of the worker's is still alive: {}", proc(p)),
+        Gap::Unclassified(p) => format!(
+            "a process can't be told to be the worker's or not: {}",
+            proc(p)
+        ),
+        Gap::LauncherGone => {
+            "the coverage mechanism lived in the launcher, which is gone".to_string()
+        }
+        Gap::TableUnreadable => "the process table, or the record of which process is the \
+                                 session's claude, can't be read"
+            .to_string(),
+        Gap::Error(why) => format!("the accounting failed: {why}"),
+    }
+}

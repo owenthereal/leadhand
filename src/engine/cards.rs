@@ -373,6 +373,16 @@ impl Log {
         self.ix.iter().map(|&ix| self.view(ix))
     }
 
+    /// The dispatches whose Claude handback was blocked: not every process their worker could
+    /// have left writing was accounted for (`handback::UNACCOUNTED_SOURCE`, design D19). Each
+    /// stays blocked until the operator acknowledges it.
+    pub fn unaccounted_handbacks(&self) -> impl Iterator<Item = Dispatch<'_>> + '_ {
+        self.dispatches().filter(|d| {
+            d.result
+                .is_some_and(|r| r.source.as_deref() == Some(super::handback::UNACCOUNTED_SOURCE))
+        })
+    }
+
     /// Each deck card's state (`state.fold_cards`).
     pub fn cards(&self, numbers: &[u32]) -> BTreeMap<u32, CardState> {
         fold_cards(&self.events, numbers)
@@ -452,11 +462,42 @@ impl Log {
         last
     }
 
-    /// The violations recorded, other than an implementer's leftovers (`_by(e) != "implementer"`)
-    /// and a difference from the run's copy no dispatch is charged with (`unattributed`, H4).
+    /// The violations recorded, other than an implementer's leftovers (`_by(e) != "implementer"`),
+    /// a difference from the run's copy no dispatch is charged with (`unattributed`, H4) and a
+    /// Claude worker's own Git change kept at its handback (`kept`, G5): none of those voids.
     pub fn check_violations(&self) -> impl Iterator<Item = &events::Violation> {
-        self.violations()
-            .filter(|v| !matches!(by(v), "implementer" | super::violations::UNATTRIBUTED))
+        self.violations().filter(|v| {
+            !matches!(
+                by(v),
+                "implementer" | super::violations::UNATTRIBUTED | super::violations::KEPT
+            )
+        })
+    }
+
+    /// The integrate dispatch `d` is, or that `d` answers or continues, through any chain
+    /// (`_integrate_origin`).
+    pub fn integrate_origin<'l>(&'l self, d: Option<Dispatch<'l>>) -> Option<Dispatch<'l>> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut d = d;
+        while let Some(x) = d {
+            if seen.contains(x.id()) {
+                break;
+            }
+            if x.kind() == "integrate" {
+                return Some(x);
+            }
+            if !matches!(x.kind(), "answer" | "continue") {
+                return None;
+            }
+            seen.insert(x.id().to_string());
+            let next = given(&x.req.continues)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .or_else(|| x.req.resumes.clone().filter(|s| !s.is_empty()))
+                .unwrap_or_default();
+            d = self.dispatch(Some(&next));
+        }
+        None
     }
 
     /// Every violation event.

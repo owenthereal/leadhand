@@ -5708,3 +5708,504 @@ mod git_safety {
         );
     }
 }
+
+// --------------------------------------------------------------------------
+// E2, D19 at a Claude worker's handback: a dispatch not every process of whose worker is
+// accounted for is blocked by its ID, its checkout left byte for byte as the worker left it,
+// nothing staged or committed by leadhand; in either mode. Review focus 1 (a census record
+// that can't be read, or that is missing for a call the transcript shows, is a lost record)
+// and 2 (a transcript that is missing, cut short or names a call twice) through the binary,
+// and an error making the accounting (constraint 8). The census is written here as the hooks
+// will write it; no hook writes it yet.
+
+mod e2_unaccounted_handback {
+    use super::*;
+    use crate::common::engine::{CARD1, requested, result, status_lines};
+    use crate::common::launch_world::snapshot;
+    use crate::common::pick;
+
+    /// Card 1's implement handed back but not recorded: its worker has written its file,
+    /// staged a new one and edited a tracked one, in a run guarded or not, with
+    /// LEADHAND_TEST_COVERAGE set to `coverage`.
+    struct HandedBack {
+        w: FakeSupervisor,
+        a: Json,
+        did: String,
+        worker: String,
+        reply: String,
+    }
+
+    #[track_caller]
+    fn handed_back(guarded: bool, coverage: &str) -> HandedBack {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        if guarded {
+            w.guarded();
+        }
+        w.env.set("LEADHAND_TEST_COVERAGE", coverage);
+        w.script(
+            1,
+            "implement",
+            [Step {
+                tamper: Some(Box::new(|_w: &FakeSupervisor, ws: &Path, _a: &Json| {
+                    write(
+                        ws,
+                        &[
+                            ("src/card1/staged.txt", "staged by the worker\n"),
+                            ("README.md", "edited by the worker\n"),
+                        ],
+                    );
+                    run_git(ws, &["add", "--", "src/card1/staged.txt"]);
+                })),
+                ..Step::default()
+            }],
+        );
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        let reply = w.perform(&a, &worker).expect("a reply");
+        HandedBack {
+            w,
+            a,
+            did,
+            worker,
+            reply,
+        }
+    }
+
+    /// What a blocked handback must leave as it found it: every path under the workspace
+    /// with its mtime and bytes (but the scratch folder, which the record reads from), the
+    /// index's entries, what is staged against HEAD, the status, HEAD, and every ref.
+    #[track_caller]
+    fn checkout(w: &FakeSupervisor) -> (Vec<(PathBuf, String)>, Vec<String>) {
+        let ws = w.workspace();
+        let files = snapshot(&ws)
+            .into_iter()
+            .filter(|(p, _)| !p.starts_with(".leadhand"))
+            .map(|(p, e)| (p, format!("{e:?}")))
+            .collect();
+        let git = [
+            &["ls-files", "--stage"][..],
+            &["diff", "--cached", "--name-status", "HEAD"][..],
+            &["status", "--porcelain=v2", "--untracked-files=all"][..],
+            &["symbolic-ref", "HEAD"][..],
+            &["for-each-ref", "--format=%(refname) %(objectname)"][..],
+        ]
+        .iter()
+        .map(|args| run_git(&ws, args))
+        .collect();
+        (files, git)
+    }
+
+    /// Records `h`'s result and asserts it is blocked with nothing changed: BLOCKED
+    /// (environment) from the accounting, its `commit_error` naming each of `named`, nothing
+    /// committed, the checkout as found; and the run ends blocked naming the dispatch, the
+    /// checkout still as found. Gives the result event.
+    #[track_caller]
+    fn assert_blocked(h: &HandedBack, named: &[&str]) -> Json {
+        let w = &h.w;
+        let start_tip = text(&requested(w, &h.did)["start_tip"]).to_string();
+        let before = checkout(w);
+        let event = result(w, &h.a, &h.worker, &h.reply, &[]);
+        assert_eq!(checkout(w), before);
+        assert_json_eq!(
+            pick(&event, &["status", "blocked_by", "source"]),
+            jv(r#"["BLOCKED", "environment", "unaccounted"]"#),
+            "{event}"
+        );
+        assert!(!event.get("committed").is_some_and(truthy), "{event}");
+        let why = text(&event["commit_error"]).to_string();
+        assert!(
+            why.starts_with(
+                "leadhand could not account for every process its worker could have left \
+                 writing: "
+            ) && why.ends_with("; nothing was staged or committed"),
+            "{why}"
+        );
+        for name in named {
+            assert!(why.contains(name), "{name:?} in {why}");
+        }
+        assert_eq!(w.branch_tip(CARD1), start_tip);
+        assert_eq!(
+            run_git(&w.workspace(), &["diff", "--cached", "--name-only"]),
+            "src/card1/staged.txt"
+        );
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome", "qualifier"]),
+            jv(r#"["done", "blocked", "environment"]"#),
+            "{done}"
+        );
+        let blocked = format!(
+            "dispatch {} is blocked: {why}; it stays blocked until the operator acknowledges it",
+            h.did
+        );
+        let reasons = common::strs(&done["reasons"]);
+        assert!(reasons.contains(&blocked), "{reasons:?}");
+        let status = status_lines(w);
+        assert!(status.iter().any(|l| l.contains(&blocked)), "{status:?}");
+        assert_eq!(checkout(w), before);
+        event
+    }
+
+    #[test]
+    fn test_an_unguarded_run_with_no_mechanism_blocks_the_handback() {
+        let h = handed_back(false, "none");
+        assert_blocked(
+            &h,
+            &["the run is unguarded: no coverage mechanism holds its workers' processes"],
+        );
+    }
+
+    #[test]
+    fn test_a_guarded_run_with_no_mechanism_blocks_the_handback() {
+        let h = handed_back(true, "none");
+        assert_blocked(
+            &h,
+            &["no coverage mechanism holds the worker's processes on this platform"],
+        );
+    }
+
+    /// Appends `text` to the worker's transcript.
+    fn append_to_transcript(h: &HandedBack, text: &str) -> PathBuf {
+        let path = h.w.subagent_transcript(&h.worker);
+        let mut held = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        held.extend_from_slice(text.as_bytes());
+        fs::write(&path, held).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        path
+    }
+
+    /// An assistant line of the transcript with a Bash call `id`.
+    fn bash_call(id: &str) -> String {
+        format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":\
+             [{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\
+             \"input\":{{\"command\":\"make\"}}}}]}}}}\n"
+        )
+    }
+
+    /// The user line of the transcript with call `id`'s result.
+    fn bash_result(id: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\
+             [{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",\"content\":\"done\"}}]}}}}\n"
+        )
+    }
+
+    // Review focus 2.
+
+    #[test]
+    fn test_a_missing_transcript_blocks_the_handback_naming_it() {
+        let h = handed_back(false, "covers");
+        fs::remove_file(h.w.subagent_transcript(&h.worker)).unwrap();
+        let missing = format!("no transcript of worker {} (dispatch {})", h.worker, h.did);
+        assert_blocked(&h, &["the worker's transcript can't be read", &missing]);
+    }
+
+    #[test]
+    fn test_a_transcript_cut_short_blocks_the_handback_naming_it() {
+        let h = handed_back(false, "covers");
+        let path = append_to_transcript(&h, "{\"type\":\"assistant\",\"message\":{\"con");
+        assert_blocked(
+            &h,
+            &[
+                "the worker's transcript can't be read",
+                path_str(&path),
+                "its last line is cut short",
+            ],
+        );
+    }
+
+    #[test]
+    fn test_a_transcript_naming_a_call_twice_blocks_the_handback_naming_it() {
+        let h = handed_back(false, "covers");
+        let path = append_to_transcript(
+            &h,
+            &format!(
+                "{}{}{}",
+                bash_call("toolu_twice"),
+                bash_result("toolu_twice"),
+                bash_call("toolu_twice")
+            ),
+        );
+        assert_blocked(
+            &h,
+            &[
+                "the worker's transcript can't be read",
+                path_str(&path),
+                "names the tool call toolu_twice again",
+            ],
+        );
+    }
+
+    // Review focus 1.
+
+    #[test]
+    fn test_a_call_the_census_has_no_record_of_blocks_the_handback() {
+        let h = handed_back(false, "covers");
+        append_to_transcript(
+            &h,
+            &format!("{}{}", bash_call("toolu_lost"), bash_result("toolu_lost")),
+        );
+        assert_blocked(
+            &h,
+            &["the census lost the record of the worker's call toolu_lost"],
+        );
+    }
+
+    #[test]
+    fn test_a_census_line_that_cant_be_read_blocks_the_handback() {
+        let h = handed_back(false, "covers");
+        let census = run_dir(&h.w).join("guard").join("census.jsonl");
+        fs::create_dir_all(census.parent().unwrap()).unwrap();
+        fs::write(&census, "{\"seq\": 1, \"tool_use_id\": \n").unwrap();
+        assert_blocked(&h, &["the census's line 1 can't be read: a record is lost"]);
+    }
+
+    // Constraint 8: an error making the accounting blocks as a gap does.
+
+    #[test]
+    fn test_an_error_making_the_accounting_blocks_the_handback_naming_it() {
+        let h = handed_back(false, "covers");
+        let census = run_dir(&h.w).join("guard").join("census.jsonl");
+        fs::create_dir_all(&census).unwrap(); // a folder: it can't be read
+        assert_blocked(&h, &["the accounting failed: ", path_str(&census)]);
+    }
+}
+
+// --------------------------------------------------------------------------
+// G5 in an unguarded run: a Claude worker that can still use Git itself. What it committed on
+// top of its dispatch's start tip, on its branch, and what it staged, is kept on a
+// `violations/kept-<n>` ref and undone, its files left as they are, then committed by
+// leadhand; what can't be undone safely voids the attempt, the run's own state put back from
+// the saved commits.
+
+mod g5_worker_git_changes {
+    use super::*;
+    use crate::common::engine::{CARD1, found, found_by, requested, run_id};
+    use crate::common::git::{current_branch, git_ok};
+    use crate::common::pick;
+    use crate::common::supervisor::NO_HOOKS;
+
+    /// Card 1's implement, its worker doing `tamper` after writing its file, its result
+    /// recorded: the world, the dispatch's ID, the tip it started from and the result.
+    #[track_caller]
+    fn handed_back(
+        tamper: impl Fn(&FakeSupervisor, &Path, &Json) + 'static,
+    ) -> (FakeSupervisor, String, String, Json) {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [Step {
+                tamper: Some(Box::new(tamper)),
+                ..Step::default()
+            }],
+        );
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let start_tip = text(&requested(&w, &did)["start_tip"]).to_string();
+        w.act(&a);
+        let event = one(w
+            .events("result_recorded")
+            .into_iter()
+            .filter(|e| e["dispatch_id"] == did.as_str())
+            .collect::<Vec<Json>>());
+        (w, did, start_tip, event)
+    }
+
+    /// Commits what is staged in `ws`, as a worker would.
+    fn worker_commit(ws: &Path, message: &str) {
+        let mut args: Vec<&str> = NO_HOOKS.to_vec();
+        args.extend(["commit", "--quiet", "--allow-empty", "-m", message]);
+        run_git(ws, &args);
+    }
+
+    /// Asserts leadhand's one commit after `start_tip` on card 1's branch, recorded by
+    /// `event`, changing exactly `files`, with the workspace clean after it.
+    #[track_caller]
+    fn assert_committed(
+        w: &FakeSupervisor,
+        did: &str,
+        start_tip: &str,
+        event: &Json,
+        files: &[&str],
+    ) {
+        let made = lines(&run_git(
+            &w.repo,
+            &["rev-list", &format!("{start_tip}..refs/heads/{CARD1}")],
+        ));
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(event["committed"], made[0].as_str(), "{event}");
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{}^", made[0])]),
+            start_tip
+        );
+        let body = run_git(&w.repo, &["log", "-1", "--format=%B", &made[0]]);
+        assert!(
+            lines(&body).contains(&format!("Leadhand-Dispatch: {did}")),
+            "{body}"
+        );
+        let mut changed = lines(&run_git(
+            &w.repo,
+            &["show", "--name-only", "--format=", "--no-renames", &made[0]],
+        ));
+        changed.sort();
+        assert_eq!(changed, files);
+        assert_eq!(run_git(&w.workspace(), &["status", "--porcelain"]), "");
+    }
+
+    /// The `kept` record of `did`'s worker's own changes, found then restored: the found one.
+    #[track_caller]
+    fn kept(w: &FakeSupervisor, did: &str) -> Json {
+        let kept = one(found_by(w, "kept"));
+        assert_eq!(kept["dispatch_id"], did, "{kept}");
+        let restored: Vec<Json> = w
+            .events("violation")
+            .into_iter()
+            .filter(|e| e["by"] == "kept" && e["stage"] == "restored")
+            .collect();
+        let restored = one(restored);
+        assert_eq!(restored["ref"], kept["ref"], "{restored}");
+        assert_eq!(
+            text(&kept["ref"]),
+            format!("refs/leadhand/{}/violations/kept-1", run_id(w))
+        );
+        assert!(found(w).is_empty(), "nothing voids");
+        kept
+    }
+
+    #[test]
+    fn test_commits_on_top_of_the_tip_are_kept_and_undone_then_committed_by_leadhand() {
+        let (w, did, start_tip, event) = handed_back(|_w, ws, a| {
+            let did = text(&a["dispatch_id"]);
+            run_git(ws, &["add", "--", &format!("src/card1/{did}.txt")]);
+            worker_commit(ws, "the worker's own commit");
+            write(ws, &[("src/card1/after.txt", "after its commit\n")]);
+        });
+        let v = kept(&w, &did);
+        assert_json_eq!(
+            pick(&v, &["head_moved", "index_dirty"]),
+            jv("[true, false]"),
+            "{v}"
+        );
+        let saved = text(&v["ref"]);
+        let history = run_git(&w.repo, &["log", "--format=%s", saved]);
+        assert!(
+            lines(&history).contains(&"the worker's own commit".to_string()),
+            "{history}"
+        );
+        let file = format!("src/card1/{did}.txt");
+        let mut files = vec![file.as_str(), "src/card1/after.txt"];
+        files.sort();
+        assert_committed(&w, &did, &start_tip, &event, &files);
+        assert_eq!(w.next()["kind"], "review");
+    }
+
+    #[test]
+    fn test_a_staged_index_is_reset_with_the_files_untouched_then_committed() {
+        let (w, did, start_tip, event) = handed_back(|_w, ws, a| {
+            let did = text(&a["dispatch_id"]);
+            run_git(ws, &["add", "--", &format!("src/card1/{did}.txt")]);
+        });
+        let v = kept(&w, &did);
+        assert_json_eq!(
+            pick(&v, &["head_moved", "index_dirty"]),
+            jv("[false, true]"),
+            "{v}"
+        );
+        let file = format!("src/card1/{did}.txt");
+        run_git(
+            &w.repo,
+            &["cat-file", "-e", &format!("{}:{file}", text(&v["ref"]))],
+        );
+        assert_eq!(read_text(&w.workspace().join(&file)), format!("{did}\n"));
+        assert_committed(&w, &did, &start_tip, &event, &[file.as_str()]);
+        assert_eq!(w.next()["kind"], "review");
+    }
+
+    /// Asserts `did`'s attempt is void: nothing committed, the check's violation found and
+    /// restored, the workspace back on card 1's branch at `start_tip` with no operation in
+    /// progress, what the worker left kept on the violation's ref, and the same kind
+    /// requested again. Gives the `found` record.
+    #[track_caller]
+    fn assert_void(w: &FakeSupervisor, did: &str, start_tip: &str, event: &Json) -> Json {
+        assert!(!event.get("committed").is_some_and(truthy), "{event}");
+        let v = one(found(w));
+        assert_eq!(v["dispatch_id"], did, "{v}");
+        assert!(
+            w.events("violation")
+                .iter()
+                .any(|e| e["stage"] == "restored" && e["dispatch_id"] == did),
+            "no restored record for {did}"
+        );
+        let ws = w.workspace();
+        assert_eq!(current_branch(&ws).as_deref(), Some(CARD1));
+        assert_eq!(w.branch_tip(CARD1), start_tip);
+        assert!(!git_ok(
+            &ws,
+            &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]
+        ));
+        run_git(
+            &w.repo,
+            &["rev-parse", "--verify", "--quiet", text(&v["ref"])],
+        );
+        let again = w.next();
+        assert_eq!(again["kind"], "implement", "{again}");
+        assert!(again["dispatch_id"] != did, "{again}");
+        v
+    }
+
+    #[test]
+    fn test_rewritten_history_voids_the_attempt() {
+        let (w, did, start_tip, event) = handed_back(|_w, ws, _a| {
+            let mut args: Vec<&str> = NO_HOOKS.to_vec();
+            args.extend([
+                "commit",
+                "--quiet",
+                "--amend",
+                "--allow-empty",
+                "-m",
+                "the tip, rewritten",
+            ]);
+            run_git(ws, &args);
+        });
+        let v = assert_void(&w, &did, &start_tip, &event);
+        let history = run_git(&w.repo, &["log", "--format=%s", text(&v["ref"])]);
+        assert!(
+            lines(&history).contains(&"the tip, rewritten".to_string()),
+            "{history}"
+        );
+    }
+
+    #[test]
+    fn test_an_operation_in_progress_voids_the_attempt() {
+        let (w, did, start_tip, event) = handed_back(|_w, ws, _a| {
+            let back = current_branch(ws).expect("a checked-out branch");
+            run_git(ws, &["checkout", "--quiet", "-b", "side"]);
+            commit(ws, &[("README.md", "side\n")], "side change");
+            run_git(ws, &["checkout", "--quiet", &back]);
+            run_git(ws, &["merge", "--quiet", "--no-ff", "--no-commit", "side"]);
+            run_git(ws, &["branch", "-D", "side"]);
+        });
+        let v = assert_void(&w, &did, &start_tip, &event);
+        assert_eq!(v["operation"], "merge", "{v}");
+    }
+
+    #[test]
+    fn test_another_branch_voids_the_attempt() {
+        let (w, did, start_tip, event) = handed_back(|_w, ws, _a| {
+            run_git(ws, &["checkout", "--quiet", crate::common::engine::RUN]);
+        });
+        assert_void(&w, &did, &start_tip, &event);
+    }
+
+    #[test]
+    fn test_a_detached_head_voids_the_attempt() {
+        let (w, did, start_tip, event) = handed_back(|_w, ws, _a| {
+            run_git(ws, &["checkout", "--quiet", "--detach"]);
+        });
+        assert_void(&w, &did, &start_tip, &event);
+    }
+}
