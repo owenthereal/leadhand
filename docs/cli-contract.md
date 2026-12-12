@@ -67,7 +67,7 @@ safety argument and a test; `procs` is the safe layer over the process table.
 
 ## 1. Commands, flags and positional arguments
 
-There are seventeen subcommands. Every form that works today keeps working, except where
+There are eighteen subcommands. Every form that works today keeps working, except where
 "Deliberate changes" says otherwise. A flag value of `-` reads standard input where noted.
 
 | Command | Arguments and flags |
@@ -89,6 +89,7 @@ There are seventeen subcommands. Every form that works today keeps working, exce
 | `dispatch` | `--run RUN_DIR`, `--dispatch-id ID`, `--attempt N`, `--role ROLE`, `--model MODEL`, `--effort EFFORT`, `--brief PATH`, `--report PATH` and `--cwd DIR`, all required; then `--card N`, `--resume THREAD_ID`, `--kind KIND` and `--branch BRANCH` |
 | `stop-dispatch` | `RUN_DIR`, `--dispatch ID` (required) |
 | `dispatch-runner` (hidden) | `WORKER_DIR` |
+| `acknowledge` (0.4.0) | `RUN_DIR`, `--dispatch ID` (required), `--note TEXT` (`-` reads stdin) |
 
 What each `record` kind needs:
 
@@ -212,6 +213,7 @@ there.
 | `report` | Only the report's path. The branch release changes report.md's content, not this output, so it stays exact parity (S1-R15). |
 | `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json, the guarded launch's line. With `--unguarded`, the same line ending `--unguarded`. Every word is shell-quoted. With `--json`, one object: `command`, the line, and `run`, the run directory, when the run was not given as a path. |
 | `status` | The rendered status (headline, attention lines, card rows, usage). While the run is unguarded (a leadhand before 0.4.0 started it, or any launch was, section 11), the headline ends ` · guard: off`. Without `RUN_DIR`, the run is the one the current directory belongs to (section 1; deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
+| `acknowledge` | `dispatch <id> acknowledged: `, then `its worker's edits are saved at <ref>, never committed, and its checkout is back where it started; ` for a commit kind whose worker left something, or `nothing of its worker's is committed; `, then `the same step is issued again. Go on with: <cli> run <run dir>`, shell-quoted. While the run's lock is taken it prints the ownership line alone on stderr, as `run` does, exit 3 (section 12). Section 8, "The operator's acknowledgment", says what it does. |
 | `run` | On stderr, for an unguarded launch, the attended-use warning naming the sandbox exclusion. When the CLI path contains whitespace, also `leadhand: warning: the leadhand CLI path contains whitespace (<cli>); the sandbox exclusion may not match; install leadhand under a path without spaces.` A refused launch prints its refusal instead (section 11). |
 
 Other lines:
@@ -247,7 +249,7 @@ Other lines:
 | 0 | Success. |
 | 1 | An error, with `error: …` on stderr (`check` prints it on stdout). Also `check` finding an error in the deck, and `route` with an exhausted ladder. |
 | 2 | A usage error, with a message on stderr. The wording may differ: Rust's comes from clap (deliberate change 4). Tests assert the code only. |
-| 3 | `run` refused because the run is owned (the ownership message on stderr). Also a second `dispatch-runner` for a worker folder that already has a live runner (`leadhand: another runner owns <dir>`). |
+| 3 | `run` or `acknowledge` refused because the run is owned (the ownership message on stderr). Also a second `dispatch-runner` for a worker folder that already has a live runner (`leadhand: another runner owns <dir>`). |
 | 75 | `dispatch` still running: run the same command again. Printed after the foreground wait: 540 s by default, `LEADHAND_TEST_FOREGROUND_WAIT` in tests. |
 | 97 | A test crash point. Testing builds only (`LEADHAND_TESTING=1`). |
 
@@ -566,7 +568,7 @@ only in some cases.
 | `brief_written` | Declared in the kind list; the binary never writes it. |
 | `dispatch_requested` | `dispatch_id`, `card`, `attempt`, `dispatch_kind`, `role`, `vendor`, `model`, `effort`, `brief`, `report`, `extra`, `notes`, `resumes`, `resume_worker`, `resume_session`, `minutes`. A check adds `expected_branch`, `expected_head` and `refs`. An implementer-side kind adds `refs`, `ref_scope`, `start_tip` and `untracked`. *opt* `continues`; a run-level dispatch adds `gate` and `wave`. *opt* `issuer_start` (0.4.0): the start time, in the process start-time format, of the `next` call that issued the dispatch; left out when the process table could not give it. |
 | `worker_started` | `dispatch_id`, `worker_id`, `card`, `deadline`, `session`; *opt* `reconciled` |
-| `result_recorded` | `dispatch_id`, `card`, `attempt`, `dispatch_kind`, `worker_id`, `tip`, `session_id`, `files`, `stopped`, `charge_ids`, plus the head: `status`, `blocked_by`, `head`, `verdict`, `result`, `source`, `raw_kept`. *opt*: `interrupted`, `reconciled`, `files_skipped`, `partial_commit`, `partial_commit_error`, `partial_gitlinks_skipped`; and for Codex, `committed`, `commit_error`, `commit_skipped` and `gitlinks_skipped` |
+| `result_recorded` | `dispatch_id`, `card`, `attempt`, `dispatch_kind`, `worker_id`, `tip`, `session_id`, `files`, `stopped`, `charge_ids`, plus the head: `status`, `blocked_by`, `head`, `verdict`, `result`, `source`, `raw_kept`. *opt*: `interrupted`, `reconciled`, `files_skipped`, `partial_commit`, `partial_commit_error`, `partial_gitlinks_skipped`; and for Codex, `committed`, `commit_error`, `commit_skipped` and `gitlinks_skipped`. *opt* `gaps` (0.4.0): for a Claude dispatch blocked because leadhand could not account for every process its worker could have left writing (`source` `unaccounted`), at its handback or in recovery, each gap as `{why}`, with `process` (`{pid, start, ppid, pgid, sid}`) for one that names a process |
 | `verdict_recorded` | `card`, `dispatch_id`, `verdict`, `findings`; *opt* `reason`, `wave` |
 | `fix_round` | `card`, `n`, `attempt`, `findings`, `review`, `pre_tip` |
 | `diff_checked` | `card`, `dispatch_id`, `ok`, `note` |
@@ -590,6 +592,8 @@ only in some cases.
 | `base_worktree_added` | `path` |
 | `base_worktree_ready` | `path` |
 | `requires_leadhand_0_4` | `run_id`. `start` appends it right after `run_started` (section 11, "The launch history"). |
+| `recovery_blocked` | `dispatch_id`, `gaps` (as `result_recorded`'s). Recovery found the dispatch's Claude worker dead and could not account for every process it could have left writing: nothing was staged or committed, and the checkout is as found, until the operator acknowledges it. Appended once per dispatch. |
+| `acknowledged` | `dispatch_id`, `note` (the operator's, or `null`). The operator's acknowledgment of a dispatch blocked that way, at its handback or in recovery. |
 | `launched` | `run_id`, `launch` (the nonce `holder.json` gets), `guard` (`on` or `off`), `passed` (for an unguarded launch, the guard's refusals it passed: the first refusal the launch history gave, one of `no_mark`, `unguarded_launch`, `unrecorded_launch`, `work_before_launch` and `resumed_without_launch`, when it gave one, then `guard_not_built`; empty for a guarded one) |
 
 Events come in intent and completion pairs around every side effect:
@@ -601,6 +605,45 @@ Events come in intent and completion pairs around every side effect:
 - `base_worktree_added` → `base_worktree_ready`.
 
 A crash between the two halves is reconciled by inspecting Git and the run directory.
+
+### Recovery of a Claude dispatch and the operator's acknowledgment
+
+A Claude dispatch whose worker recovery finds dead is recorded only when every process its
+worker could have left writing is accounted for, from what was recorded before the crash: then
+what it left uncommitted is committed on its branch once, as a partial commit (`partial_commit`,
+`<id>: partial work (stopped)` with the `Leadhand-Dispatch` trailer), and a read-only kind's
+result stands. Otherwise, and always in an unguarded run, the dispatch is blocked:
+`result_recorded` with `source` `unaccounted` and `gaps`, then `recovery_blocked`, nothing staged
+or committed and the checkout as found. While a dispatch is blocked this way, at its handback or
+in recovery, no ending moves the workspace's HEAD, index or files (the branch release records
+`skipped`), `next` ends the run `blocked` (`environment`, or `paused` for a pending pause) naming
+the dispatch with the `acknowledge` command, and `status` names them too.
+
+`acknowledge RUN --dispatch ID` is the one way past such a block. It takes `run.lock` as `run`
+does (section 12), so it is refused while any launch holds the run. It is refused, changing
+nothing, for a dispatch the run doesn't have, one not blocked this way, one acknowledged
+already, and an integration's. Under the lock it looks again, signalling nothing, for every
+writer leadhand knows of: each process recorded for the dispatch (by pid and start time, in its
+worker's census lines and its recorded gaps), the members of a recorded process group or
+session (but one whose recorded leader's pid is another process's now), what carries the run's
+`LEADHAND_RUN_DIR`, and what the coverage mechanism of the worker's launch holds; of a member
+or a match, one started before the dispatch was issued is not its, and the command and its
+ancestors are never counted. It needs no `holder.json`. If any is alive it changes nothing and
+names them, `error: dispatch <id> may still have a writer: pid <pid> (started <start>) still
+alive; nothing was changed. …`, exit 1; a process table it can't read is an error too.
+**The operator's word covers only the gaps in the evidence recorded before the crash** (a
+census line lost, a call with no result, a mechanism that answers nothing, an unguarded run),
+never a writer leadhand can see.
+
+Then, for any dispatch, a card's or a run-level one: a commit kind's found edits are kept as an
+implementer's leftovers, `violation` `found` with `why` naming the acknowledgment and `ref`
+`refs/leadhand/<run id>/leftovers/<n>` (stash-shaped, on no branch), numbered and kept in one
+hold of `state.lock`, and the checkout goes back on the tip the dispatch started from; a
+read-only kind's workspace is left to the next `next`, which compares and restores it as at any
+handback, and the evidence base worktree is reset before its next use. Then `acknowledged` is
+appended, and the next `next` issues the same step again as a new attempt. The blocked work is
+never committed to the branch. In an unguarded run the step issued again is a live dispatch
+whose own handback is accounted for best effort, from what its census attributes to its worker.
 
 ### Values
 
@@ -752,7 +795,7 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_CLI` | The path the binary names itself by, everywhere (see "Conventions"). |
 | `LEADHAND_TEST_FOREGROUND_WAIT` | Seconds, read as a float, that replace `FOREGROUND_WAIT` (540 s) as how long `dispatch` waits in the foreground before exit 75. It does not change the runner's limits, the heartbeat or `LEADHAND_MINUTE_SECONDS`. |
 | `LEADHAND_TEST_PROC_TABLE` | `unreadable`: the process table cannot be read. Every lookup of a process, and every read of the whole table, fails; whether a recorded process is still running is then unknown (docs/compatibility.md, "liveness has three answers"). |
-| `LEADHAND_TEST_RUN_AT` | The test point (`before_card_check_compare`, `before_run_check_compare`, `before_evidence_compare`, `between_launched_and_resumed`) at which to run `LEADHAND_TEST_RUN_PROGRAM`. |
+| `LEADHAND_TEST_RUN_AT` | The test point (`before_card_check_compare`, `before_run_check_compare`, `before_evidence_compare`, `between_launched_and_resumed`, `acknowledge_holds_the_run`) at which to run `LEADHAND_TEST_RUN_PROGRAM`. |
 | `LEADHAND_TEST_RUN_PROGRAM` | The program run at that point, with the point's name as its one argument and no stdin; the CLI waits for it, and a program that can't be run or fails ends the command with an error. |
 | `LEADHAND_TEST_SUBREAPER` | `fails`: the runner cannot become a child subreaper, on macOS too. It says so in `runner.err` and goes on (docs/compatibility.md, "processes that escape a stop"). |
 | `LEADHAND_TEST_COVERAGE` | `covers`: a test coverage mechanism stands in for the platform's, holding every process the census records for a Claude dispatch, so a handback whose census and transcript account for every call is accounted for; `none`: there is no coverage mechanism, as by rule in an unguarded launch, so a Claude handback is accounted for by what the census attributes to its worker, and its recovery is blocked. Unset, the platform's own answer stands (only a guarded run on macOS has one). Any other value is an error. |
@@ -893,7 +936,7 @@ existed a Rust process and a Python process excluded each other.
 | File | Mode | Held |
 |---|---|---|
 | `<run>/state.lock` | exclusive, blocking | Around every JSONL append and tail repair, every read, and every read-compute-append sequence. One of those is `next` keeping an implementer's leftovers: its look at the workspace, the number it takes, the keep and both records are one hold, so of two `next`s at once the second waits, and nothing is numbered or kept twice. It is re-entrant within a process. |
-| `<run>/run.lock` | exclusive, non-blocking | By `run`, the launcher, for its own life. See below. |
+| `<run>/run.lock` | exclusive, non-blocking | By `run`, the launcher, for its own life, and by `acknowledge` while it acts. See below. |
 | `<docs_dir>/runs.md.lock` | exclusive, blocking | Around the read-modify-replace of `runs.md`. |
 | `workers/<id>/owner.lock` | exclusive, non-blocking with retries | Around each ownership decision (inspect, cancel, supersede, spawn), each cancel, and each look's record of what its tag sweep left out (`procs.json`'s `tag_refused`). Never while waiting for a runner. Recovery (its look at a runner, and its stop of strays) takes it for that record alone and waits for it at most 2 s; if it is still busy then, the look records nothing. |
 | `workers/<id>/runner.lock` | exclusive, non-blocking (2 s of retries) | By a runner for its whole life. A held lock means a live runner, whatever its recorded pid says. Others probe it with a non-blocking lock and unlock at once. |
@@ -913,6 +956,11 @@ existed a Rust process and a Python process excluded each other.
   older object naming no live supervisor, retains the existing relaunch behavior.
 - holder.json's `launch` is a nonce the launcher makes at each launch (16 random bytes, as
   32 lowercase hex digits) and writes with the supervisor's pid and start time.
+- `acknowledge` takes the flock as `run` does, with the same refusals, and holds it while it
+  acts. It writes into `run.lock` itself, as JSON, `acknowledging_pid`, `acknowledging_start`
+  and `started_at`, and empties the file when it lets go. A `run` or `acknowledge` that finds the
+  flock taken while that names a live process refuses with `Run already in progress: the
+  operator's acknowledgment holds it, pid <pid> since <started_at> (run <id>)`, exit 3.
 
 **What every command checks first** (`launch::lock::recorded_session`): a command whose
 `LEADHAND_RUN_DIR` is set, a command of a supervisor's session, acts only for the session
