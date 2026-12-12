@@ -688,7 +688,7 @@ pub(crate) mod tests {
     const TESTING: (&str, &str) = ("LEADHAND_TESTING", "1");
 
     #[test]
-    fn no_mechanism_is_established_for_either_mode() {
+    fn for_mode_answers_what_is_established_on_the_platform_it_runs_on() {
         assert_eq!(for_mode_under(&[]).as_deref(), Ok(here()));
         // The hook variable alone is nothing, in any build.
         let alone = for_mode_under(&[("LEADHAND_TEST_COVERAGE", "covers")]);
@@ -753,41 +753,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// One case more than `for_mode_answers_what_is_established_on_the_platform_it_runs_on`:
+    /// alone, the hook variable is nothing when it names no mechanism either.
     #[test]
-    fn for_mode_answers_for_the_platform_it_runs_on() {
-        assert_eq!(for_mode_under(&[]).as_deref(), Ok(here()));
-        // The hook variable alone changes nothing, in any build, whatever it says.
-        for value in ["covers", "none"] {
-            let alone = for_mode_under(&[("LEADHAND_TEST_COVERAGE", value)]);
-            assert_eq!(alone.as_deref(), Ok(here()), "{value}");
-            let off = [("LEADHAND_TESTING", "0"), ("LEADHAND_TEST_COVERAGE", value)];
-            assert_eq!(for_mode_under(&off).as_deref(), Ok(here()), "{value}");
-        }
+    fn the_hook_variable_alone_is_nothing_when_it_names_no_mechanism_either() {
+        let alone = for_mode_under(&[("LEADHAND_TEST_COVERAGE", "none")]);
+        assert_eq!(alone.as_deref(), Ok(here()));
+        let off = [
+            ("LEADHAND_TESTING", "0"),
+            ("LEADHAND_TEST_COVERAGE", "none"),
+        ];
+        assert_eq!(for_mode_under(&off).as_deref(), Ok(here()));
     }
 
-    /// A build without the `testing` feature, as a release build is, never reads the variable.
-    #[cfg(not(feature = "testing"))]
-    #[test]
-    fn a_build_without_the_testing_feature_answers_for_its_platform_whatever_the_variable() {
-        for value in ["covers", "none", "maybe", ""] {
-            let got = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", value)]);
-            assert_eq!(got.as_deref(), Ok(here()), "{value:?}");
-        }
-    }
-
-    /// The engine's tests have no sandbox to ask: with the hooks on, `none` stands in no
-    /// mechanism where the platform has one, and `covers` the test mechanism.
+    /// One case more than `a_testing_build_stands_in_the_test_mechanism_the_variable_names`:
+    /// with the hooks on and the variable not set at all, the platform's own.
     #[cfg(feature = "testing")]
     #[test]
-    fn a_testing_build_stands_a_mechanism_or_none_in_for_the_platforms_own() {
-        let covers = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", "covers")]);
-        assert_eq!(covers.as_deref(), Ok("Test Test"));
-        let none = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", "none")]);
-        assert_eq!(none.as_deref(), Ok("None None"));
-        // Unset, or empty: the platform's own.
+    fn a_testing_build_answers_for_its_platform_when_the_variable_is_not_set_at_all() {
         assert_eq!(for_mode_under(&[TESTING]).as_deref(), Ok(here()));
-        let empty = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", "")]);
-        assert_eq!(empty.as_deref(), Ok(here()));
     }
 
     /// The rule, over every answer the sandbox can give about a process.
