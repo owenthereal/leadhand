@@ -1377,9 +1377,10 @@ fn a_changed_folder_names_its_changed_entries() {
         v.detail
     );
     assert!(!v.detail.contains("logs/HEAD"), "{}", v.detail);
-    // The word doesn't rest on the manifests: a changed fingerprint fails with them alike.
+    // A changed fingerprint whose manifests record no difference is an inconsistent view:
+    // unclear, never holds.
     r.entries.get_mut("admin").unwrap().after_entries = Some(before);
-    is(&selection(&r), Outcome::Fails);
+    unclear_with(&selection(&r), "manifests record no difference");
 }
 
 /// `admin`'s manifests: the folder `.` with `dev` 1 and `ino` 2 and its selection files,
@@ -1486,7 +1487,7 @@ fn a_manifest_names_the_one_rewritten_file_of_a_folder() {
 }
 
 #[test]
-fn a_folder_manifest_that_failed_keeps_its_error_for_the_fails_detail() {
+fn a_folder_manifest_that_failed_keeps_its_error_for_the_verdicts_detail() {
     let t = tempfile::tempdir().unwrap();
     let watch = vec![("gone".to_string(), t.path().join("absent"))];
     let before = BTreeMap::from([(
