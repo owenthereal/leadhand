@@ -19,16 +19,20 @@
 //! A step's `tamper(world, ws, action)` runs inside the worker before its report is written.
 //! A Claude worker's step may give `transcript`: `Some(Some(text))` is the text its
 //! transcript gets in place of the one usage record a worker appends by default (`None`:
-//! the key is absent); `Some(None)` (Python's `None`): the worker writes no transcript.
+//! the key is absent); `Some(None)` (Python's `None`): the worker writes no transcript, so
+//! there is none at its handback (the one its launch's prompt started is taken away).
 //!
 //! Steps are scripted per (card, kind): run-level dispatches have card `None`, and
 //! `(None, "fix_review")` is the review of a fix wave. By default the run is the card loop
 //! only (LEADHAND_TEST_CARD_LOOP_ONLY); `gates: true` runs the real end of run. `started`
 //! holds card dispatches, `run_started` run-level ones.
 //!
-//! Claude routes: the world records `started` with a fake agent ID, does the work, appends a
-//! usage record to that agent's fake transcript, writes the reply to the dispatch's reply
-//! file and records the result. Codex routes run the dispatch action's own command line (the
+//! Claude routes: the world records `started` with a fake agent ID and leaves what a launch
+//! would have left for the handback's accounting (`as_launched`: the holder, the prompt that
+//! opened the dispatch in the transcript; the shared environment stands the test coverage
+//! mechanism in, `LEADHAND_TEST_COVERAGE=covers`), does the work, appends a usage record to
+//! that agent's fake transcript, writes the reply to the dispatch's reply file and records the
+//! result. Codex routes run the dispatch action's own command line (the
 //! `dispatch` line the proxy would run) with the fake `codex` (`Env::fakes`) on PATH.
 //!
 //! A step's `crash` of "before_commit" or "after_commit" makes the worker die at that point.
@@ -921,7 +925,10 @@ impl FakeSupervisor {
         }
     }
 
-    /// Starts the dispatch's worker: records `started` with its agent ID.
+    /// Starts the dispatch's worker: records `started` with its agent ID, one no worker of
+    /// the run has had (as Claude Code's are), so each worker's transcript is its own. The
+    /// world's count alone can repeat one after a forked drive, whose launches this world never
+    /// saw; the run's events hold them.
     #[track_caller]
     pub fn launch(&mut self, a: &Json) -> String {
         if let Some(hook) = &self.before_launch {
@@ -931,7 +938,13 @@ impl FakeSupervisor {
         let worker = if truthy(resume) {
             text(&resume["worker_id"]).to_string()
         } else {
-            format!("agent{:04}", self.next_id())
+            let had: Vec<Json> = self.events("worker_started");
+            loop {
+                let id = format!("agent{:04}", self.next_id());
+                if !had.iter().any(|e| e["worker_id"] == id.as_str()) {
+                    break id;
+                }
+            }
         };
         let did = text(&a["dispatch_id"]).to_string();
         self.record(
@@ -943,6 +956,7 @@ impl FakeSupervisor {
                 OsStr::new(&worker),
             ],
         );
+        self.as_launched(a, &worker);
         if a["card"].is_null() {
             self.run_started.push(a.clone());
         } else {
@@ -965,6 +979,68 @@ impl FakeSupervisor {
             return Some(reply);
         }
         self.claude_worker(a, worker)
+    }
+
+    /// What a launch leaves for the handback's accounting (`quiesce::account`), as a real
+    /// launch would have left it, once each: the run's `holder.json`, and the prompt that
+    /// opened the dispatch's span in the Claude worker's transcript (the dispatch action's
+    /// message, as Claude Code records the prompt that started the worker, or one sent to a
+    /// resumed one).
+    ///
+    /// The holder names as the session's `claude` a process that has ended. The test process
+    /// can't stand in for a live one: `dispatch`'s caller check refuses every command from
+    /// outside a live supervisor's session (`dispatch::caller::check_holder`), and this world's
+    /// commands carry no session (`as_session` makes one, and writes its own holder).
+    #[track_caller]
+    pub fn as_launched(&self, a: &Json, worker: &str) {
+        let paths = self.paths();
+        if !paths.holder.exists() {
+            let mut ended = std::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("starting a process to name as the session's claude");
+            let pid = i32::try_from(ended.id()).expect("a pid");
+            let start = start_time(pid).expect("its start time");
+            drop(ended.stdin.take());
+            ended.wait().expect("its end");
+            let holder = Json::object([
+                ("run_id", self.meta()["run_id"].clone()),
+                ("launcher_pid", Json::from(pid)),
+                ("launcher_start", Json::from(start.as_str())),
+                ("supervisor_pid", Json::from(pid)),
+                ("supervisor_start", Json::from(start.as_str())),
+                ("started_at", Json::from("2026-11-10T00:00:00.000Z")),
+                ("launch", Json::from(GUARDED_LAUNCH)),
+            ]);
+            fs::write(&paths.holder, json::dumps_indent(&holder, 2) + "\n")
+                .unwrap_or_else(|e| panic!("writing {}: {e}", paths.holder.display()));
+        }
+        if a["agent"] == "leadhand:codex" {
+            return;
+        }
+        let mut prompt = vec![
+            ("type", Json::from("user")),
+            (
+                "message",
+                Json::object([
+                    ("role", Json::from("user")),
+                    ("content", a["message"].clone()),
+                ]),
+            ),
+        ];
+        if truthy(&a["resume"]) {
+            prompt.push((
+                "origin",
+                Json::object([("kind", Json::from("coordinator"))]),
+            ));
+        }
+        let line = format!("{}\n", json::dumps(&Json::object(prompt)));
+        let path = self.subagent_transcript(worker);
+        let held = fs::read(&path).unwrap_or_default();
+        if !String::from_utf8_lossy(&held).contains(line.as_str()) {
+            make_parent(&path);
+            append(&path, line.as_bytes());
+        }
     }
 
     // -- workers --------------------------------------------------------------
@@ -1044,6 +1120,7 @@ impl FakeSupervisor {
 
     #[track_caller]
     pub fn claude_worker(&mut self, a: &Json, worker: &str) -> Option<String> {
+        self.as_launched(a, worker);
         let step = self.take(a);
         let ws = self.workspace();
         let kind = text(&a["kind"]).to_string();
@@ -1106,7 +1183,14 @@ impl FakeSupervisor {
                 let path = self.subagent_transcript(worker);
                 self.append_message(&path, "claude-sonnet-4");
             }
-            Some(None) => {}
+            Some(None) => {
+                let path = self.subagent_transcript(worker);
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("removing {}: {e}", path.display()),
+                }
+            }
             Some(Some(t)) => {
                 let path = self.subagent_transcript(worker);
                 make_parent(&path);

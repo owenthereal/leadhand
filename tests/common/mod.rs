@@ -671,8 +671,11 @@ impl Env {
         text.extend_from_slice(b"\"\n");
         text.extend_from_slice(config_text.as_bytes());
         fs::write(&config, text).unwrap_or_else(|e| panic!("writing {}: {e}", config.display()));
-        let set: [(&str, OsString); 5] = [
+        // The engine's tests have no launcher and no sandbox: the test coverage mechanism
+        // stands in for the one a launch would have (`quiesce::coverage::for_mode`).
+        let set: [(&str, OsString); 6] = [
             ("LEADHAND_TESTING", "1".into()),
+            ("LEADHAND_TEST_COVERAGE", "covers".into()),
             ("LEADHAND_CONFIG", config.into()),
             ("CLAUDE_CONFIG_DIR", tmp.join("claude home").into()),
             ("CODEX_HOME", tmp.join("codex home").into()),
