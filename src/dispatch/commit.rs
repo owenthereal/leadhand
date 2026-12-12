@@ -169,12 +169,13 @@ struct Paths<'a> {
 /// in `record` before anything clears the marks, so that a retry after a crash between
 /// clearing them and marking them again (`hide_again`), which finds them unmarked, still leaves
 /// them out of the commit: those found now, and those `record` keeps that are still absent from
-/// the worktree. `record` (and its folder) is written only when there are any.
+/// the worktree. `record` (and its folder) is written only when there are any. A record that
+/// is there and can't be read whole is an error (`sparse_removed_record`).
 pub(crate) fn sparse_removed_kept(git: &Git, record: &Path) -> Result<Vec<Vec<u8>>> {
     let mut removed = sparse_removed_entries(git)?;
-    if let Some(kept) = read_json_object(record)? {
+    if let Some(kept) = sparse_removed_record(record)? {
         let (top, _) = top_and_prefix(git)?;
-        for path in paths_field(&kept, record)?.unwrap_or_default() {
+        for path in kept {
             let bytes = path.to_os()?.as_bytes().to_vec();
             if removed.contains(&bytes) {
                 continue;
@@ -198,6 +199,33 @@ pub(crate) fn sparse_removed_kept(git: &Git, record: &Path) -> Result<Vec<Vec<u8
         write_json_atomic(record, &Paths { paths: &paths })?;
     }
     Ok(removed)
+}
+
+/// The paths `record` keeps, `None` when there is no record. One that is there and is not
+/// UTF-8, not a JSON object or has no `paths` list of strings is an error, never taken for no
+/// record: a retry that ignored it would commit the paths it names as deletions.
+fn sparse_removed_record(record: &Path) -> Result<Option<Vec<PyStr>>> {
+    let bytes = match std::fs::read(record) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io(record, e)),
+    };
+    let damaged = |why: &str| {
+        Error::msg(format!(
+            "{}: can't be read as the record of what the worker's sparse checkout removed: \
+             {why}",
+            record.display()
+        ))
+    };
+    let text = String::from_utf8(bytes).map_err(|_| damaged("not UTF-8"))?;
+    let kept: PyMap<Box<RawValue>> =
+        serde_json::from_str(&text).map_err(|_| damaged("not a JSON object"))?;
+    let paths = kept
+        .get(&PyStr::from("paths"))
+        .ok_or_else(|| damaged("no paths"))?;
+    serde_json::from_str(paths.get())
+        .map(Some)
+        .map_err(|_| damaged("paths is not a list of strings"))
 }
 
 /// `commit.json`: the intent, in the Python's key order.
@@ -993,6 +1021,48 @@ mod tests {
         assert!(!w.ws.join("README.md").exists());
         let sparse = w.f.git(&w.ws, &["config", "--bool", "core.sparseCheckout"]);
         assert_eq!(sparse, "false");
+    }
+
+    /// After a crash between clearing the marks and setting them again, README.md, which the
+    /// sparse checkout removed, is unmarked and absent, and only the record still says so. A
+    /// record that is there and can't be read whole is no record: the commit fails naming it,
+    /// with nothing unmarked, staged or committed, and the record left as it is.
+    #[test]
+    fn a_damaged_sparse_removed_record_fails_the_commit_with_nothing_staged() {
+        let shapes: [(&[u8], &str); 5] = [
+            (b"{\"paths\": [\"README.md\xff\"]}", "not UTF-8"),
+            (b"{\"paths\": [\"READ", "not a JSON object"),
+            (b"[\"README.md\"]", "not a JSON object"),
+            (b"{}", "no paths"),
+            (b"{\"paths\": null}", "paths is not a list of strings"),
+        ];
+        for (damaged, why) in shapes {
+            let w = World::new();
+            let req = w.request();
+            fs::remove_file(w.ws.join("README.md")).unwrap();
+            w.f.write(&w.ws, &[("src/widget.py", "WIDGET = 1\n")]);
+            let record = w.wd().join(SPARSE_REMOVED);
+            fs::write(&record, damaged).unwrap();
+            let out = commit_work(&w.wd(), &req, None);
+            assert_eq!(out.committed, None, "{why}");
+            assert_eq!(
+                out.commit_error,
+                Some(PyStr::from(format!(
+                    "{}: can't be read as the record of what the worker's sparse checkout \
+                     removed: {why}",
+                    record.display()
+                ))),
+                "{why}"
+            );
+            assert_eq!(w.head(), w.base, "{why}");
+            assert_eq!(w.f.git(&w.ws, &["diff", "--cached", "--name-only"]), "");
+            assert_eq!(
+                w.f.git(&w.ws, &["ls-files", "-v", "--", "README.md"]),
+                "H README.md"
+            );
+            assert!(!w.ws.join("README.md").exists());
+            assert_eq!(fs::read(&record).unwrap(), damaged, "{why}");
+        }
     }
 
     #[test]

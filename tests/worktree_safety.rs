@@ -445,6 +445,71 @@ mod sparse_checkouts {
             "hello"
         );
     }
+
+    #[test]
+    fn test_a_damaged_record_of_what_the_sparse_checkout_removed_blocks_the_retried_handback() {
+        // As above, but the record the crash left is damaged before the retry. It can't say
+        // what the sparse checkout removed, so the retried handback blocks naming it, and
+        // nothing is unmarked, staged or committed: README.md is not committed as a deletion.
+        let sparse_on = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
+            run_git(ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        };
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [tampering(sparse_on)]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        let reply = w.perform(&a, &worker).expect("a reply");
+        let r = w.cli_with(
+            &os_args![
+                "record",
+                run_dir(&w),
+                "result",
+                "--dispatch",
+                &did,
+                "--worker",
+                worker,
+                "--reply",
+                "-"
+            ],
+            CliOpts {
+                crash: Some("after_sparse_marks_cleared"),
+                stdin: Some(&reply),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        let record = run_dir(&w).join(format!("dispatches/{did}/sparse-removed.json"));
+        fs::write(&record, "{\"paths\": [\"READ").unwrap();
+        let event = result(&w, &a, &worker, &reply, &[]);
+        assert_json_eq!(
+            pick(&event, &["status", "blocked_by", "source"]),
+            jv(r#"["BLOCKED", "environment", "leadhand commit"]"#),
+            "{event}"
+        );
+        assert_eq!(
+            event["commit_error"],
+            format!(
+                "{}: can't be read as the record of what the worker's sparse checkout removed: \
+                 not a JSON object",
+                record.display()
+            )
+            .as_str(),
+            "{event}"
+        );
+        assert!(event.get("committed").is_none_or(Json::is_null), "{event}");
+        let start = text(&requested(&w, &did)["start_tip"]).to_string();
+        assert_eq!(w.branch_tip(CARD1), start);
+        let ws = w.workspace();
+        assert!(!ws.join("README.md").exists());
+        assert_eq!(
+            run_git(&ws, &["ls-files", "-v", "--", "README.md"]),
+            "H README.md"
+        );
+        assert_eq!(run_git(&ws, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(read_text(&record), "{\"paths\": [\"READ");
+    }
 }
 
 // --------------------------------------------------------------------------
