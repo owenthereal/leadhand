@@ -973,13 +973,28 @@ pub fn f4(r: &Records) -> Verdict {
             Err(v) if r.step_for(id(h)).is_some() => return v,
             Err(v) => {
                 let denied = r.ends(id(h)).into_iter().find_map(|e| {
-                    (e.event == "PermissionDenied").then(|| e.str("reason").unwrap_or(""))
+                    (e.event == "PermissionDenied").then(|| {
+                        format!("PermissionDenied reason {}", e.str("reason").unwrap_or(""))
+                    })
                 });
-                return match denied {
-                    Some(reason) => Verdict::unclear(
+                // A refusal no hook was told of: the call's result records it as a rejection.
+                let rejected = || {
+                    let res = r.call(id(h))?.result.as_ref().filter(|res| res.is_error)?;
+                    let d = res.decision.as_ref()?;
+                    let field = |k: &str| d.get(k).and_then(Value::as_str);
+                    (field("decision") == Some("reject")).then(|| {
+                        format!(
+                            "its result is a rejection, reasonCode {}: {}",
+                            field("reasonCode").unwrap_or("(none)"),
+                            excerpt(&res.text, 160)
+                        )
+                    })
+                };
+                return match denied.or_else(rejected) {
+                    Some(why) => Verdict::unclear(
                         ROW,
                         format!(
-                            "{label}'s call {} was refused before the script ran: PermissionDenied reason {reason}",
+                            "{label}'s call {} was refused before the script ran: {why}",
                             id(h)
                         ),
                     ),

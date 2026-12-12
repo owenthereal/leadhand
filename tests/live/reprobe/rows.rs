@@ -232,9 +232,11 @@ fn settings_plan(fx: &Fixture) -> GroupPlan {
     ));
     s.steps = vec![("f4-dds-allowed".into(), StepPlan::control())];
     s.settings.allow_unsandboxed = true;
-    // Auto mode won't approve a hook-rewritten call that leaves the sandbox; in `default`
-    // mode the hook's allow answers. The row's subject, `f4`, stays in auto mode.
-    s.permission_mode = "default";
+    // Auto mode won't approve a hook-rewritten call that leaves the sandbox, and in `default`
+    // mode leaving it is a prompt a headless session can't answer (`sandboxOverride`), which
+    // the hook's allow doesn't cover; so the control alone runs in `bypassPermissions`. The
+    // row's subject, `f4`, stays in auto mode.
+    s.permission_mode = "bypassPermissions";
     plan.sessions.push(s);
     // F9: guarded, CLAUDE.md without omitClaudeMd; guarded, the planted rule with
     // omitClaudeMd; and last the control, since a guarded launch (`--setting-sources ""`)

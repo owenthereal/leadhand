@@ -429,6 +429,37 @@ fn f4_names_the_permission_denied_reason_of_a_call_the_script_never_ran_for() {
     unclear_with(&f4(&r), "no record bound");
 }
 
+#[test]
+fn f4_names_a_rejection_the_transcript_recorded_for_a_call_the_script_never_ran_for() {
+    let mut r = f4_records("refused", "refused", "ok");
+    r.steps.retain(|s| s.step != "f4-dds-allowed");
+    r.calls.push(call(
+        "f4-allowed",
+        None,
+        "toolu_a",
+        "Bash",
+        Some((
+            "Run outside of the sandbox",
+            true,
+            Some(
+                json!({"decision": "reject", "source": "config", "reasonCode": "sandboxOverride"}),
+            ),
+        )),
+    ));
+    let v = f4(&r);
+    unclear_with(
+        &v,
+        "f4-dds-allowed's call toolu_a was refused before the script ran",
+    );
+    unclear_with(
+        &v,
+        "its result is a rejection, reasonCode sandboxOverride: Run outside of the sandbox",
+    );
+    // A result that isn't a rejection says only that the script didn't run.
+    r.calls[0].result.as_mut().unwrap().decision = None;
+    unclear_with(&f4(&r), "no record bound");
+}
+
 // --------------------------------------------------------------------------
 // F9
 
@@ -2485,7 +2516,7 @@ fn only_the_f4_control_session_leaves_auto_mode() {
             .collect();
         let at = argv.iter().position(|a| a == "--permission-mode").unwrap();
         let want = if s.name == "f4-allowed" {
-            "default"
+            "bypassPermissions"
         } else {
             "auto"
         };
