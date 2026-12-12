@@ -532,38 +532,41 @@ mod leftovers {
     use super::*;
 
     #[test]
-    fn test_leftovers_preserved_on_ref_before_review() {
-        // The implementer commits, then leaves a staged edit, a different unstaged edit of the
-        // same file, and an edit hidden behind assume-unchanged. Before the review they are
-        // kept on refs/leadhand/<run id>/leftovers/1 (a stash-style commit: the work tree's
-        // files, the index as its second parent), the worktree is put back on the card tip,
-        // and the review is not voided.
+    fn test_staging_kept_on_a_ref_and_staged_and_hidden_edits_committed_before_review() {
+        // The implementer leaves a staged edit, a different unstaged edit of the same file,
+        // and an edit of a file the run tracks hidden behind assume-unchanged. At its
+        // handback its staging is kept on refs/leadhand/<run id>/violations/kept-1 (a
+        // stash-style commit: the work tree's files, the index as its second parent) and
+        // undone, leadhand's commit takes the unstaged and the hidden edits, and the review is
+        // not voided.
         let leave = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
             write(ws, &[("README.md", "staged by the implementer\n")]);
             run_git(ws, &["add", "--", "README.md"]);
             write(ws, &[("README.md", "unstaged by the implementer\n")]);
-            run_git(ws, &["update-index", "--assume-unchanged", CARD1_FILE]);
-            write(ws, &[(CARD1_FILE, "hidden by the implementer\n")]);
+            run_git(ws, &["update-index", "--assume-unchanged", "notes.txt"]);
+            write(ws, &[("notes.txt", "hidden by the implementer\n")]);
         };
         let mut w = FakeSupervisor::new(&[card(1)]);
+        w.base = commit(&w.repo, &[("notes.txt", "notes\n")], "notes");
+        w.write_deck(&[card(1)]);
         w.start();
         w.script(1, "implement", [tampering(leave)]);
         assert_eq!(run_to_end(&mut w)["action"], "done");
-        let v = one(found_by(&w, "implementer"));
-        let saved = format!("refs/leadhand/{}/leftovers/1", run_id(&w));
+        let v = one(found_by(&w, "kept"));
+        let saved = format!("refs/leadhand/{}/violations/kept-1", run_id(&w));
         assert_eq!(v["ref"], saved.as_str());
-        assert_eq!(v["why"], "before review c1-a1-review-1");
+        assert_eq!(v["dispatch_id"], "c1-a1-implement-1");
         let mut paths = strs(&v["paths"]);
         paths.sort();
-        assert_eq!(paths, ["README.md", CARD1_FILE]);
+        assert_eq!(paths, ["README.md"]);
         assert!(truthy(&v["index_dirty"]), "{v}");
-        assert_json_eq!(v["hidden"], Json::from(&[CARD1_FILE][..]));
+        assert!(v.get("hidden").is_none(), "{v}");
         assert!(seq(&v) < seq(&requested(&w, "c1-a1-review-1")));
         let restored = one(w
             .events("violation")
             .into_iter()
             .filter(|e| {
-                e.get("by").is_some_and(|b| b == "implementer")
+                e.get("by").is_some_and(|b| b == "kept")
                     && e.get("stage").is_some_and(|s| s == "restored")
             })
             .collect());
@@ -573,7 +576,11 @@ mod leftovers {
         );
 
         let tip = text(&requested(&w, "c1-a1-review-1")["expected_head"]).to_string();
-        assert_eq!(run_git(&w.repo, &["rev-parse", &format!("{saved}^1")]), tip);
+        let start = text(&requested(&w, "c1-a1-implement-1")["start_tip"]).to_string();
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{saved}^1")]),
+            start
+        );
         assert_eq!(
             run_git(&w.repo, &["show", &format!("{saved}:README.md")]),
             "unstaged by the implementer"
@@ -583,7 +590,7 @@ mod leftovers {
             "staged by the implementer"
         );
         assert_eq!(
-            run_git(&w.repo, &["show", &format!("{saved}:{CARD1_FILE}")]),
+            run_git(&w.repo, &["show", &format!("{tip}:notes.txt")]),
             "hidden by the implementer"
         );
         assert_eq!(
@@ -598,7 +605,10 @@ mod leftovers {
             ""
         );
         assert_empty!(flagged(&ws));
-        assert_eq!(read_text(&ws.join("README.md")), "hello\n");
+        assert_eq!(
+            read_text(&ws.join("README.md")),
+            "unstaged by the implementer\n"
+        );
         assert_eq!(read_text(&ws.join(CARD1_FILE)), "c1-a1-implement-1\n");
         assert_empty!(found(&w));
         assert_eq!(w.dispatch_ids(), ["c1-a1-implement-1", "c1-a1-review-1"]);
@@ -609,7 +619,7 @@ mod leftovers {
         assert_eq!(w.branch_tip(RUN), tip);
         assert_eq!(
             run_git(&w.repo, &["show", &format!("{RUN}:README.md")]),
-            "hello"
+            "unstaged by the implementer"
         );
     }
 }
