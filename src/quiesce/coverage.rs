@@ -627,15 +627,15 @@ pub(crate) mod tests {
 
     #[test]
     fn no_mechanism_is_established_for_either_mode() {
-        assert_eq!(for_mode_under(&[]).as_deref(), Ok("None None"));
+        assert_eq!(for_mode_under(&[]).as_deref(), Ok(here()));
         // The hook variable alone is nothing, in any build.
         let alone = for_mode_under(&[("LEADHAND_TEST_COVERAGE", "covers")]);
-        assert_eq!(alone.as_deref(), Ok("None None"));
+        assert_eq!(alone.as_deref(), Ok(here()));
         let off = [
             ("LEADHAND_TESTING", "0"),
             ("LEADHAND_TEST_COVERAGE", "covers"),
         ];
-        assert_eq!(for_mode_under(&off).as_deref(), Ok("None None"));
+        assert_eq!(for_mode_under(&off).as_deref(), Ok(here()));
     }
 
     /// A build without the `testing` feature, as a release build is, ignores the variable.
@@ -644,7 +644,7 @@ pub(crate) mod tests {
     fn a_build_without_the_testing_feature_ignores_the_coverage_variable() {
         for value in ["covers", "none", "maybe", ""] {
             let got = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", value)]);
-            assert_eq!(got.as_deref(), Ok("None None"), "{value:?}");
+            assert_eq!(got.as_deref(), Ok(here()), "{value:?}");
         }
     }
 
@@ -656,7 +656,7 @@ pub(crate) mod tests {
         let none = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", "none")]);
         assert_eq!(none.as_deref(), Ok("None None"));
         let unset = for_mode_under(&[TESTING, ("LEADHAND_TEST_COVERAGE", "")]);
-        assert_eq!(unset.as_deref(), Ok("None None"));
+        assert_eq!(unset.as_deref(), Ok(here()));
         // Any other value fails loudly, as every hook's does.
         for value in ["maybe", "Covers", " covers", "1"] {
             let err =
