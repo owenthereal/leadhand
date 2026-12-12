@@ -1207,6 +1207,79 @@ pub(super) fn ensure_clean(
     Ok(true)
 }
 
+/// The operator's acknowledgment of commit-kind dispatch `d` (D27): what its worker left in
+/// the workspace (edits, a staged index, its own commits, an operation in progress, the
+/// untracked files Git does not ignore) is kept as an implementer's leftovers,
+/// `refs/leadhand/<run id>/leftovers/<n>` with `preserve_and_restore`'s siblings, never on a
+/// branch, and the workspace is put back on `branch` at `tip`, the tip the dispatch started
+/// from. The `found` record names the dispatch (`dispatch_id`, `card`, `dispatch_kind`) and no
+/// `after_dispatch`, so it voids nothing and counts as no failure of the worker's. The saved
+/// ref, or `None` when the workspace was already as the dispatch started.
+///
+/// The look, the number and the keep are one hold of the state lock, as `ensure_clean`'s are.
+/// Repeat-safe: a record of the dispatch's found already is finished (`finish_leftovers`),
+/// never made again.
+pub(super) fn keep_acknowledged(
+    run: &Run,
+    d: &super::cards::Dispatch,
+    branch: &PyStr,
+    tip: &str,
+    why: &PyStr,
+) -> Result<Option<PyStr>> {
+    let _lock = state_lock(&run.root)?;
+    let log = Log::read(&run.paths)?;
+    let earlier = log.violations().find(|v| {
+        by(v) == "implementer"
+            && v.stage.as_deref() == Some("found")
+            && given(&v.dispatch_id).map(String::as_str) == Some(d.id())
+    });
+    if let Some(found) = earlier {
+        finish_leftovers(run, &[found])?;
+        return Ok(found.r#ref.clone());
+    }
+    let git = run.git()?;
+    refuse_symbolic_at(&git, &branch_ref(branch)?, Some(tip))?;
+    let op = operation(&git)?;
+    let v = detect_violation(&git, tip, branch)?;
+    let paths = untracked_files(&git).map_err(Error::from)?;
+    let loose = untracked_to_take(&run.root, &git, &paths, GIT_TIMEOUT)?;
+    if op.is_none() && v.is_none() && loose.is_empty() {
+        return Ok(None);
+    }
+    let n = 1 + log
+        .violations()
+        .filter(|e| by(e) == "implementer" && e.stage.as_deref() == Some("found"))
+        .count();
+    let hidden = v.as_ref().map(|v| v.hidden.clone()).unwrap_or_default();
+    let saved_ref = PyStr::from(format!("refs/leadhand/{}/leftovers/{n}", run_id(run)?));
+    let found = events::Violation {
+        stage: Some("found".into()),
+        by: Some("implementer".into()),
+        dispatch_id: Some(Some(d.id().to_string())),
+        card: Some(d.req.card.clone()),
+        dispatch_kind: Some(Some(d.kind().to_string())),
+        n: Some(i64::try_from(n).unwrap_or(i64::MAX)),
+        r#ref: Some(saved_ref.clone()),
+        paths: Some(Some(violation_paths(&git, v.as_ref())?)),
+        operation: Some(op.map(str::to_string)),
+        head_moved: Some(Some(v.as_ref().is_some_and(|v| v.head_moved))),
+        index_dirty: Some(Some(v.as_ref().is_some_and(|v| v.index_dirty))),
+        expected_head: Some(Some(tip.to_string())),
+        expected_branch: Some(Some(branch.clone())),
+        after_dispatch: Some(None),
+        why: Some(Some(why.clone())),
+        untracked: (!loose.is_empty()).then_some(Some(loose)),
+        hidden: (!hidden.is_empty()).then_some(Some(hidden)),
+        ..events::Violation::default()
+    };
+    let (found, _) = append_event(&run.paths, Event::Violation(found))?;
+    let Event::Violation(found) = found else {
+        unreachable!("append_event returns the event it appended");
+    };
+    finish_leftovers(run, &[&found])?;
+    Ok(Some(saved_ref))
+}
+
 /// Keeps and clears every recorded leftovers violation not restored yet (`_finish_leftovers`).
 /// Repeat-safe: a workspace already clean is not kept again, so the saved state is never
 /// replaced.

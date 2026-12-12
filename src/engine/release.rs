@@ -124,7 +124,19 @@ pub(super) fn release(run: &Run, log: &Log, ended: &Outcome) -> Result<()> {
         };
         let ws = PathBuf::from(intent.worktree.clone().unwrap_or_default().to_os()?);
         let branch = intent.branch.clone().unwrap_or_default();
-        let skipped = detach(run, &ws, &branch, intent.sha.as_deref());
+        // No ending moves the checkout while a dispatch's worker is unaccounted for: it stays
+        // exactly as found until the operator acknowledges the dispatch (D19, D27).
+        let blocked = log.unaccounted_handbacks().next().map(|d| {
+            PyStr::from(format!(
+                "dispatch {} is blocked until the operator acknowledges it: its checkout stays \
+                 as found",
+                d.id()
+            ))
+        });
+        let skipped = match blocked {
+            Some(why) => Some(why),
+            None => detach(run, &ws, &branch, intent.sha.as_deref()),
+        };
         append_event(&run.paths, released_event(&intent, skipped.as_ref()))?;
     }
     Ok(())
@@ -429,6 +441,67 @@ mod tests {
                  leadhand/demo` (the run worktree {} is detached at {})",
                 run.ws.display(),
                 &sha[..12]
+            )
+        );
+    }
+
+    /// A run that ends (failed, say, when its copy can't be held) while a dispatch's worker is
+    /// unaccounted for moves no checkout (D19): the release records why it was skipped, naming
+    /// the dispatch, and HEAD, the index and the files stay as they were.
+    #[test]
+    fn an_ending_while_a_dispatch_is_unaccounted_for_moves_no_checkout() {
+        let f = Fixture::new();
+        let (run, sha) = run(&f);
+        let id = "c1-a1-implement-1";
+        append_event(
+            &run.paths,
+            Event::DispatchRequested(events::DispatchRequested {
+                dispatch_id: Some(id.into()),
+                dispatch_kind: Some("implement".into()),
+                ..events::DispatchRequested::default()
+            }),
+        )
+        .unwrap();
+        append_event(
+            &run.paths,
+            Event::ResultRecorded(events::ResultRecorded {
+                dispatch_id: Some(id.into()),
+                status: Some("BLOCKED".into()),
+                source: Some(super::super::handback::UNACCOUNTED_SOURCE.into()),
+                ..events::ResultRecorded::default()
+            }),
+        )
+        .unwrap();
+        std::fs::write(run.ws.join("README.md"), "a worker's edit\n").unwrap();
+        f.git(&run.ws, &["add", "README.md"]);
+        let before = [
+            f.git(&run.ws, &["symbolic-ref", "HEAD"]),
+            f.git(&run.ws, &["ls-files", "--stage"]),
+            f.git(&run.ws, &["status", "--porcelain=v2"]),
+        ];
+        let ended = outcome(&run, "failed", &sha);
+        let log = Log::read(&run.paths).unwrap();
+        release_branch(&run, &log, &ended).unwrap();
+        let after = [
+            f.git(&run.ws, &["symbolic-ref", "HEAD"]),
+            f.git(&run.ws, &["ls-files", "--stage"]),
+            f.git(&run.ws, &["status", "--porcelain=v2"]),
+        ];
+        assert_eq!(after, before);
+        assert_eq!(
+            std::fs::read_to_string(run.ws.join("README.md")).unwrap(),
+            "a worker's edit\n"
+        );
+        let events = read_events(&run.paths).unwrap();
+        let Some(Event::BranchReleased(done)) = events.last().map(|(e, _)| e) else {
+            panic!("{:?}", kinds(&run))
+        };
+        assert_eq!(done.skipped, Some(Some(true)));
+        assert_eq!(
+            done.reason.clone().flatten().unwrap().lossy(),
+            format!(
+                "dispatch {id} is blocked until the operator acknowledges it: its checkout \
+                 stays as found"
             )
         );
     }

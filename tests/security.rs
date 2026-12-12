@@ -5857,7 +5857,7 @@ mod e2_unaccounted_handback {
     /// with its mtime and bytes (but the scratch folder, which the record reads from), the
     /// index's entries, what is staged against HEAD, the status, HEAD, and every ref.
     #[track_caller]
-    fn checkout(w: &FakeSupervisor) -> (Vec<(PathBuf, String)>, Vec<String>) {
+    pub(super) fn checkout(w: &FakeSupervisor) -> (Vec<(PathBuf, String)>, Vec<String>) {
         let ws = w.workspace();
         let files = snapshot(&ws)
             .into_iter()
@@ -6044,7 +6044,7 @@ mod e2_unaccounted_handback {
     }
 
     /// An assistant line of the transcript with a Bash call `id`.
-    fn bash_call(id: &str) -> String {
+    pub(super) fn bash_call(id: &str) -> String {
         format!(
             "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":\
              [{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\
@@ -6053,7 +6053,7 @@ mod e2_unaccounted_handback {
     }
 
     /// The user line of the transcript with call `id`'s result.
-    fn bash_result(id: &str) -> String {
+    pub(super) fn bash_result(id: &str) -> String {
         format!(
             "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\
              [{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",\"content\":\"done\"}}]}}}}\n"
@@ -6584,5 +6584,750 @@ mod g5_worker_git_changes {
             run_git(ws, &["checkout", "--quiet", "--detach"]);
         });
         assert_void(&w, &did, &start_tip, &event);
+    }
+}
+
+// --------------------------------------------------------------------------
+// D19 and D27: a Claude dispatch found without a result after its supervisor's session died is
+// committed only when recovery accounts for every process its worker could have left writing;
+// otherwise it is blocked, its checkout as found, until the operator's acknowledgment. That
+// looks again for every writer leadhand knows of and changes nothing while one is alive; then a
+// commit kind's edits are saved on a leftovers ref (never on a branch) and its checkout put back
+// where it started, a read-only kind's workspace is compared and restored as at any handback,
+// and the same step is issued again.
+
+mod d27_recovery_and_acknowledgment {
+    use super::e2_unaccounted_handback::{bash_call, bash_result, checkout};
+    use super::*;
+    use crate::common::engine::{CARD1, RUN, requested, run_id, status_lines, with_verdict};
+    use crate::common::pick;
+    use crate::common::recovery::{resume, resume_guarded};
+    use crate::common::supervisor::{CliOpts, GUARDED_LAUNCH, Tamper};
+    use crate::common::{hold_lock, start_time};
+
+    /// The worker of card 1's implement wrote its file, staged a new one, edited a tracked one
+    /// and wrote its report; then its supervisor's session died before its result was
+    /// recorded. In a guarded run (with the test's stand-in mechanism), or not.
+    struct Dead {
+        w: FakeSupervisor,
+        a: Json,
+        did: String,
+        worker: String,
+    }
+
+    #[track_caller]
+    fn dead(guarded: bool) -> Dead {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.session("supervisor-1");
+        w.start();
+        if guarded {
+            w.guarded();
+        }
+        w.script(
+            1,
+            "implement",
+            [Step {
+                tamper: Some(Box::new(|_w: &FakeSupervisor, ws: &Path, _a: &Json| {
+                    write(
+                        ws,
+                        &[
+                            ("src/card1/staged.txt", "staged by the worker\n"),
+                            ("README.md", "edited by the worker\n"),
+                        ],
+                    );
+                    run_git(ws, &["add", "--", "src/card1/staged.txt"]);
+                })),
+                ..Step::default()
+            }],
+        );
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        w.perform(&a, &worker).expect("a reply");
+        Dead { w, a, did, worker }
+    }
+
+    /// Appends `text` to `worker`'s transcript.
+    fn append_to_transcript(w: &FakeSupervisor, worker: &str, text: &str) {
+        let path = w.subagent_transcript(worker);
+        let mut held = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        held.extend_from_slice(text.as_bytes());
+        fs::write(&path, held).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    }
+
+    /// `worker`'s Bash call `id`, returned, in its transcript and in the census: its start, and
+    /// its end with `procs`, the processes it had then.
+    fn record_call(w: &FakeSupervisor, worker: &str, id: &str, procs: &[Json]) {
+        append_to_transcript(w, worker, &format!("{}{}", bash_call(id), bash_result(id)));
+        let census = run_dir(w).join("guard").join("census.jsonl");
+        fs::create_dir_all(census.parent().unwrap()).unwrap();
+        let held = fs::read_to_string(&census).unwrap_or_default();
+        let seq = held.lines().count() as i64;
+        let line = |seq: i64, event: Json, procs: &[Json]| {
+            let line = Json::object([
+                ("seq", Json::from(seq)),
+                ("at", Json::from(1.0)),
+                ("launch", Json::from(GUARDED_LAUNCH)),
+                ("agent_id", Json::from(worker)),
+                ("tool_use_id", Json::from(id)),
+                ("tool", Json::from("Bash")),
+                ("event", event),
+                ("procs", Json::Arr(procs.to_vec())),
+            ]);
+            format!("{}\n", json::dumps(&line))
+        };
+        let started = jv(r#"{"kind": "start"}"#);
+        let ended = jv(r#"{"kind": "ended", "outcome": {"kind": "succeeded"}}"#);
+        let text = held + &line(seq + 1, started, &[]) + &line(seq + 2, ended, procs);
+        fs::write(&census, text).unwrap();
+    }
+
+    /// A census record of the process `pid`, with the start time `start`, leading a process
+    /// group and a session of its own.
+    fn proc_record(pid: i32, start: &str) -> Json {
+        Json::object([
+            ("pid", Json::from(pid)),
+            ("start", Json::from(start)),
+            ("ppid", Json::from(1)),
+            ("pgid", Json::from(pid)),
+            ("sid", Json::from(pid)),
+        ])
+    }
+
+    /// This test's own process, as the census records a live one: no `leadhand` it starts
+    /// signals it (it is an ancestor of each). Its pid and start time, and the record.
+    fn me() -> (i32, String, Json) {
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let start = start_time(pid).expect("this process's start");
+        let record = proc_record(pid, &start);
+        (pid, start, record)
+    }
+
+    /// `acknowledge RUN --dispatch <did>`, with `env`.
+    fn acknowledge_with(w: &FakeSupervisor, did: &str, env: Vec<(OsString, OsString)>) -> Out {
+        w.cli_with(
+            &os_args!["acknowledge", run_dir(w), "--dispatch", did],
+            CliOpts {
+                env,
+                ..CliOpts::default()
+            },
+        )
+    }
+
+    fn acknowledge(w: &FakeSupervisor, did: &str) -> Out {
+        acknowledge_with(w, did, Vec::new())
+    }
+
+    /// The run's events, as many as there are.
+    fn event_count(w: &FakeSupervisor) -> usize {
+        fs::read_to_string(&w.paths().events)
+            .unwrap()
+            .lines()
+            .count()
+    }
+
+    /// `next` ends the run blocked (environment); gives the `done` action.
+    #[track_caller]
+    fn ends_blocked(w: &FakeSupervisor) -> Json {
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome", "qualifier"]),
+            jv(r#"["done", "blocked", "environment"]"#),
+            "{done}"
+        );
+        done
+    }
+
+    /// The recorded result of dispatch `did`.
+    #[track_caller]
+    fn result_of(w: &FakeSupervisor, did: &str) -> Json {
+        w.events("result_recorded")
+            .into_iter()
+            .find(|e| e["dispatch_id"] == did)
+            .unwrap_or_else(|| panic!("no result for {did}"))
+    }
+
+    /// The lines naming dispatch `did` blocked, and the command that acknowledges it, among
+    /// `lines`.
+    #[track_caller]
+    fn names_the_block(lines: &[String], w: &FakeSupervisor, did: &str) {
+        let blocked = format!("dispatch {did} is blocked: leadhand could not account for");
+        assert!(lines.iter().any(|l| l.starts_with(&blocked)), "{lines:?}");
+        let command = format!("acknowledge '{}' --dispatch {did}", path_str(&run_dir(w)));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("once nothing of") && l.contains(&command)),
+            "{command:?} in {lines:?}"
+        );
+    }
+
+    // -- recovery ---------------------------------------------------------------
+
+    /// Recovery accounts for every process the dead worker could have left writing: what it
+    /// left uncommitted is committed on its branch, once, with its dispatch's trailer, and its
+    /// report stands.
+    #[test]
+    fn test_a_found_dead_dispatch_recovery_accounts_for_is_committed_once() {
+        let Dead { mut w, a, did, .. } = dead(true);
+        let start_tip = text(&requested(&w, &did)["start_tip"]).to_string();
+        resume_guarded(&mut w);
+        let nxt = w.next();
+        assert_json_eq!(
+            pick(&nxt, &["action", "kind", "dispatch_id"]),
+            jv(r#"["dispatch", "review", "c1-a1-review-1"]"#)
+        );
+        let res = result_of(&w, &did);
+        assert_eq!(res["status"], "READY", "{res}");
+        let tip = w.branch_tip(CARD1);
+        assert_eq!(res["partial_commit"], tip.as_str(), "{res}");
+        assert_eq!(res["tip"], tip.as_str(), "{res}");
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            start_tip
+        );
+        let body = run_git(&w.repo, &["log", "-1", "--format=%B", &tip]);
+        assert!(
+            lines(&body).contains(&format!("Leadhand-Dispatch: {did}")),
+            "{body}"
+        );
+        let mut changed = lines(&run_git(
+            &w.repo,
+            &["show", "--name-only", "--format=", "--no-renames", &tip],
+        ));
+        changed.sort();
+        let mut want = vec![
+            "README.md".to_string(),
+            w.default_file(&a),
+            "src/card1/staged.txt".to_string(),
+        ];
+        want.sort();
+        assert_eq!(changed, want);
+        assert_eq!(run_git(&w.workspace(), &["status", "--porcelain"]), "");
+        assert!(w.events("recovery_blocked").is_empty());
+        // Once: the next `next` commits nothing more.
+        assert_eq!(w.next()["dispatch_id"], "c1-a1-review-1");
+        assert_eq!(w.branch_tip(CARD1), tip);
+    }
+
+    /// Recovery can't account for a process the census records (this test's own, alive): the
+    /// dispatch is blocked, `recovery_blocked` names the process, nothing is staged or
+    /// committed and the checkout is exactly as found; the outcome and the status name the
+    /// dispatch and the command that acknowledges it.
+    #[test]
+    fn test_a_found_dead_dispatch_recovery_cannot_account_for_is_blocked_with_its_checkout_as_found()
+     {
+        let Dead {
+            mut w, did, worker, ..
+        } = dead(true);
+        let start_tip = text(&requested(&w, &did)["start_tip"]).to_string();
+        let (pid, start, me) = me();
+        record_call(&w, &worker, "toolu_alive", &[me]);
+        resume_guarded(&mut w);
+        let before = checkout(&w);
+        let done = ends_blocked(&w);
+        assert_eq!(checkout(&w), before);
+        assert_eq!(w.branch_tip(CARD1), start_tip);
+        let alive =
+            format!("a process of the worker's is still alive: pid {pid} (started {start})");
+        let res = result_of(&w, &did);
+        assert_json_eq!(
+            pick(&res, &["status", "blocked_by", "source"]),
+            jv(r#"["BLOCKED", "environment", "unaccounted"]"#),
+            "{res}"
+        );
+        assert!(text(&res["commit_error"]).contains(&alive), "{res}");
+        assert!(res.get("partial_commit").is_none(), "{res}");
+        let blocked = one(w.events("recovery_blocked"));
+        assert_eq!(blocked["dispatch_id"], did.as_str());
+        assert_json_eq!(
+            blocked["gaps"],
+            Json::Arr(vec![Json::object([
+                ("why", Json::from(alive.as_str())),
+                ("process", proc_record(pid, &start)),
+            ])])
+        );
+        assert_json_eq!(res["gaps"], blocked["gaps"]);
+        names_the_block(&common::strs(&done["reasons"]), &w, &did);
+        names_the_block(&status_lines(&w), &w, &did);
+    }
+
+    /// An unguarded run's census is one its workers could have written: its recovery never
+    /// commits a found-dead dispatch, and its gaps say the run was unguarded.
+    #[test]
+    fn test_an_unguarded_runs_recovery_always_blocks_naming_it() {
+        let Dead { mut w, did, .. } = dead(false);
+        let start_tip = text(&requested(&w, &did)["start_tip"]).to_string();
+        resume(&mut w);
+        let before = checkout(&w);
+        ends_blocked(&w);
+        assert_eq!(checkout(&w), before);
+        assert_eq!(w.branch_tip(CARD1), start_tip);
+        let blocked = one(w.events("recovery_blocked"));
+        assert_json_eq!(
+            blocked["gaps"],
+            jv(
+                r#"[{"why": "the run is unguarded: no coverage mechanism holds its workers' processes"}]"#
+            )
+        );
+        assert_eq!(result_of(&w, &did)["source"], "unaccounted");
+    }
+
+    /// A transcript that ends at a Bash call: the call may still be running, and a mechanism
+    /// that holds only the census's records doesn't account for it (one that holds the whole
+    /// session does: `quiesce`'s own test).
+    #[test]
+    fn test_a_found_dead_dispatch_whose_transcript_ends_at_a_bash_call_is_blocked() {
+        let Dead {
+            mut w, did, worker, ..
+        } = dead(true);
+        append_to_transcript(&w, &worker, &bash_call("toolu_open"));
+        resume_guarded(&mut w);
+        let before = checkout(&w);
+        ends_blocked(&w);
+        assert_eq!(checkout(&w), before);
+        let res = result_of(&w, &did);
+        assert!(
+            text(&res["commit_error"]).contains(
+                "the worker's call toolu_open has no result in its transcript, so it may still run"
+            ),
+            "{res}"
+        );
+    }
+
+    // -- the acknowledgment -------------------------------------------------------
+
+    /// Card 1's implement found dead and blocked in an unguarded run's recovery.
+    #[track_caller]
+    fn blocked_unguarded() -> Dead {
+        let mut d = dead(false);
+        resume(&mut d.w);
+        ends_blocked(&d.w);
+        d
+    }
+
+    /// While a launch holds the run (its supervisor alive, the flock taken), the
+    /// acknowledgment is refused naming it, and changes nothing.
+    #[test]
+    fn test_acknowledge_is_refused_while_a_launch_holds_the_run() {
+        let d = blocked_unguarded();
+        let w = &d.w;
+        let mut supervisor = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(supervisor.id()).unwrap();
+        let start = start_time(pid).unwrap();
+        let paths = w.paths();
+        let holder = Json::object([
+            ("run_id", w.meta()["run_id"].clone()),
+            ("supervisor_pid", Json::from(pid)),
+            ("supervisor_start", Json::from(start.as_str())),
+            ("started_at", Json::from("2026-12-12T00:00:00.000Z")),
+            ("launch", Json::from(GUARDED_LAUNCH)),
+        ]);
+        fs::write(&paths.holder, json::dumps(&holder)).unwrap();
+        let flock = hold_lock(&paths.lock);
+        let before = (checkout(w), event_count(w));
+        let r = acknowledge(w, &d.did);
+        assert_eq!(r.code, 3, "{r}");
+        assert_eq!(
+            r.stderr_text().trim_end(),
+            format!(
+                "Run already in progress: supervisor pid {pid} since 2026-12-12T00:00:00.000Z \
+                 (run {})",
+                run_id(w)
+            ),
+            "{r}"
+        );
+        assert_eq!((checkout(w), event_count(w)), before);
+        drop(flock);
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+    }
+
+    /// Only a dispatch blocked because its worker's processes could not be accounted for is
+    /// acknowledged, and only once.
+    #[test]
+    fn test_acknowledge_is_refused_for_a_dispatch_that_isnt_blocked_this_way() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let a = w.next();
+        w.act(&a); // implement, READY
+        for (id, why) in [
+            (
+                "c1-a1-implement-1",
+                "error: dispatch c1-a1-implement-1 is not blocked on its worker's processes",
+            ),
+            (
+                "c9-a1-implement-1",
+                "error: this run has no dispatch c9-a1-implement-1",
+            ),
+        ] {
+            let before = (checkout(&w), event_count(&w));
+            let r = acknowledge(&w, id);
+            assert_eq!(r.code, 1, "{r}");
+            assert!(r.stderr_text().starts_with(why), "{r}");
+            assert_eq!((checkout(&w), event_count(&w)), before);
+        }
+        let d = blocked_unguarded();
+        acknowledge(&d.w, &d.did).ok();
+        let r = acknowledge(&d.w, &d.did);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text().starts_with(&format!(
+                "error: dispatch {} is acknowledged already",
+                d.did
+            )),
+            "{r}"
+        );
+        assert_eq!(d.w.events("acknowledged").len(), 1);
+    }
+
+    /// The acceptance case: the supervisor is dead and the run's lock free, and a process the
+    /// census records for the dispatch is still alive. The acknowledgment changes nothing,
+    /// leaves the checkout byte-identical, names the process and signals nothing. The dispatch
+    /// is blocked by a call with no result; the census then records a live process for it, as
+    /// it would one of a call that went on running (recovery would have stopped one it
+    /// recorded before, and this test's own process, which no stop signals, is an ancestor of
+    /// the acknowledgment's, which the second look never counts).
+    #[test]
+    fn test_acknowledge_changes_nothing_while_a_process_recorded_for_the_dispatch_is_alive() {
+        let Dead {
+            mut w, did, worker, ..
+        } = dead(true);
+        append_to_transcript(&w, &worker, &bash_call("toolu_open"));
+        resume_guarded(&mut w);
+        ends_blocked(&w);
+        let mut writer = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(writer.id()).unwrap();
+        let start = start_time(pid).unwrap();
+        record_call(&w, &worker, "toolu_alive", &[proc_record(pid, &start)]);
+        assert!(common::lockable(&w.paths().lock));
+        let before = (checkout(&w), event_count(&w));
+        let r = acknowledge(&w, &did);
+        assert_eq!(r.code, 1, "{r}");
+        let stderr = r.stderr_text();
+        assert!(
+            stderr.starts_with(&format!(
+                "error: dispatch {did} may still have a writer: pid {pid} (started {start}) \
+                 still alive; nothing was changed."
+            )),
+            "{r}"
+        );
+        assert_eq!((checkout(&w), event_count(&w)), before);
+        assert!(w.events("acknowledged").is_empty());
+        assert_eq!(start_time(pid).as_deref(), Some(start.as_str()));
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+    }
+
+    /// A pid the census records, now another process's (its start differs), is neither
+    /// stopped nor counted alive, and neither is the process group or session it led: the
+    /// dispatch, blocked by a call with no result, is acknowledged.
+    #[test]
+    fn test_a_recorded_pid_another_process_has_now_is_neither_stopped_nor_counted_alive() {
+        use std::os::unix::process::CommandExt;
+        let Dead {
+            mut w, did, worker, ..
+        } = dead(true);
+        let mut other = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(other.id()).unwrap();
+        let start = start_time(pid).unwrap();
+        record_call(&w, &worker, "toolu_reused", &[proc_record(pid, "1.000000")]);
+        append_to_transcript(&w, &worker, &bash_call("toolu_open"));
+        resume_guarded(&mut w);
+        ends_blocked(&w);
+        assert_eq!(start_time(pid).as_deref(), Some(start.as_str()));
+        acknowledge(&w, &did).ok();
+        assert_eq!(start_time(pid).as_deref(), Some(start.as_str()));
+        assert_eq!(w.events("acknowledged").len(), 1);
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// The second look needs no live supervisor and no `holder.json`: after the session died
+    /// the holder may be stale or gone.
+    #[test]
+    fn test_the_acknowledgment_needs_no_holder() {
+        let d = blocked_unguarded();
+        fs::remove_file(&d.w.paths().holder).unwrap();
+        acknowledge(&d.w, &d.did).ok();
+        assert_eq!(d.w.events("acknowledged").len(), 1);
+    }
+
+    /// A gap in the evidence (here: no mechanism holds the launch's processes, its sandbox's
+    /// folders not recorded) is what the operator's word covers: the acknowledgment acts on
+    /// it, where a live writer it can see stops it (the acceptance case above).
+    #[test]
+    fn test_a_gap_in_the_evidence_is_covered_by_the_operators_word() {
+        let Dead { mut w, did, .. } = dead(true);
+        resume_guarded(&mut w);
+        w.env.remove("LEADHAND_TEST_COVERAGE");
+        ends_blocked(&w);
+        let res = result_of(&w, &did);
+        assert!(
+            text(&res["commit_error"])
+                .contains("no coverage mechanism holds the worker's processes"),
+            "{res}"
+        );
+        acknowledge(&w, &did).ok();
+        assert_eq!(w.events("acknowledged").len(), 1);
+    }
+
+    /// Of two acknowledgments at once, and of an acknowledgment and a launch, exactly one acts:
+    /// while the first holds the run, the second acknowledgment and `run` are refused (exit 3)
+    /// naming it.
+    #[test]
+    fn test_of_two_acknowledgments_at_once_or_one_beside_a_launch_exactly_one_acts() {
+        let d = blocked_unguarded();
+        let w = &d.w;
+        let seen = w.tmp.join("beside");
+        let script = w.tmp.join("beside.sh");
+        let q = |p: &Path| format!("'{}'", path_str(p));
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 echo $PPID > {seen}/holder\n\
+                 {bin} acknowledge {run} --dispatch {did} 2> {seen}/acknowledge.err\n\
+                 echo $? > {seen}/acknowledge.code\n\
+                 {bin} run {run} --unguarded > /dev/null 2> {seen}/run.err\n\
+                 echo $? > {seen}/run.code\n",
+                seen = q(&seen),
+                bin = q(&common::bin()),
+                run = q(&run_dir(w)),
+                did = d.did,
+            ),
+        );
+        fs::create_dir(&seen).unwrap();
+        let r = acknowledge_with(
+            w,
+            &d.did,
+            vec![
+                (
+                    "LEADHAND_TEST_RUN_AT".into(),
+                    "acknowledge_holds_the_run".into(),
+                ),
+                ("LEADHAND_TEST_RUN_PROGRAM".into(), script.into()),
+            ],
+        );
+        r.ok();
+        assert_eq!(w.events("acknowledged").len(), 1);
+        let holder = read_text(&seen.join("holder")).trim().to_string();
+        for name in ["acknowledge", "run"] {
+            assert_eq!(
+                read_text(&seen.join(format!("{name}.code"))),
+                "3\n",
+                "{name}"
+            );
+            let err = read_text(&seen.join(format!("{name}.err")));
+            assert!(
+                err.starts_with(&format!(
+                    "Run already in progress: the operator's acknowledgment holds it, pid \
+                     {holder} since "
+                )) && err.trim_end().ends_with(&format!("(run {})", run_id(w))),
+                "{name}: {err}"
+            );
+        }
+        assert!(
+            w.events("resumed").len() == 1,
+            "the run was relaunched beside it"
+        );
+    }
+
+    /// A pending pause hides no block: the run ends blocked (paused) naming the dispatch, and
+    /// the command that acknowledges it, as the status does before the run has ended.
+    #[test]
+    fn test_a_pause_names_a_blocked_dispatch_and_the_command_that_acknowledges_it() {
+        let Dead {
+            w, a, did, worker, ..
+        } = dead(true);
+        let (_, _, me) = me();
+        record_call(&w, &worker, "toolu_alive", &[me]);
+        let reply = text(&a["reply_file"]).to_string();
+        let reply = fs::read_to_string(&reply).unwrap_or_default();
+        crate::common::engine::result(&w, &a, &worker, &reply, &[]);
+        assert_eq!(result_of(&w, &did)["source"], "unaccounted");
+        names_the_block(&status_lines(&w), &w, &did);
+        w.cli(&os_args!["pause", run_dir(&w)]).ok();
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome", "qualifier"]),
+            jv(r#"["done", "blocked", "paused"]"#),
+            "{done}"
+        );
+        names_the_block(&common::strs(&done["reasons"]), &w, &did);
+        names_the_block(&status_lines(&w), &w, &did);
+    }
+
+    /// Drives a gated card 1 run (its final review finding defects, unless that review is the
+    /// step blocked) until `next` gives a dispatch of `kind` (a dispatch kind, or a gate),
+    /// whose worker then does its work, `tamper` after it, and its session dies; a relaunch's
+    /// recovery blocks it (the run is unguarded). The world and the dispatch.
+    #[track_caller]
+    fn blocked_at(kind: &str, tamper: Option<Tamper>) -> (FakeSupervisor, Json) {
+        let mut w = gated(&[card(1)]);
+        if kind != "final_review" {
+            w.script(None, "final_review", [with_verdict("defects")]);
+        }
+        let step = Step {
+            tamper,
+            ..Step::default()
+        };
+        match kind {
+            "final_fix" | "final_review" | "evidence" => w.script(None, kind, [step]),
+            _ => w.script(1, kind, [step]),
+        }
+        w.session("supervisor-1");
+        w.start();
+        let mut a = Json::Null;
+        for _ in 0..60 {
+            a = w.next();
+            if a["action"] == "dispatch"
+                && (a.get("gate").is_some_and(|g| g == kind) || a["kind"] == kind)
+            {
+                break;
+            }
+            w.act(&a);
+        }
+        assert_eq!(a["action"], "dispatch", "{a}");
+        let worker = w.launch(&a);
+        w.perform(&a, &worker);
+        resume(&mut w);
+        ends_blocked(&w);
+        (w, a)
+    }
+
+    /// A commit kind, a card's `implement` and the run-level `final_fix`: the acknowledgment
+    /// saves its worker's edits on `leftovers/<n>`, a stash-shaped commit on no branch, puts
+    /// its checkout back on the tip it started from, and the status names the saved commit;
+    /// the same step is issued again as a new attempt, and the run completes.
+    #[test]
+    fn test_acknowledging_a_commit_kind_saves_its_edits_and_issues_the_step_again() {
+        for (kind, branch, again) in [
+            ("implement", CARD1.to_string(), "c1-a1-implement-2"),
+            (
+                "final_fix",
+                format!("{RUN}--card-final"),
+                "run-w1-final_fix-2",
+            ),
+        ] {
+            let (mut w, a) = blocked_at(kind, None);
+            let did = text(&a["dispatch_id"]).to_string();
+            let start_tip = text(&requested(&w, &did)["start_tip"]).to_string();
+            let ws = w.workspace();
+            let file = w.default_file(&a);
+            assert!(ws.join(&file).exists(), "{file}");
+            let r = acknowledge(&w, &did).ok();
+            let saved = format!("refs/leadhand/{}/leftovers/1", run_id(&w));
+            assert!(r.stdout_text().contains(&saved), "{r}");
+            let found = one(w
+                .events("violation")
+                .into_iter()
+                .filter(|v| v["stage"] == "found")
+                .collect());
+            assert_json_eq!(
+                pick(&found, &["by", "dispatch_id", "ref", "expected_head"]),
+                Json::Arr(
+                    ["implementer", &did, &saved, &start_tip]
+                        .map(Json::from)
+                        .to_vec()
+                )
+            );
+            // Stash-shaped: its first parent is the checkout's HEAD, its tree the worker's.
+            assert_eq!(
+                run_git(&ws, &["rev-parse", &format!("{saved}^1")]),
+                start_tip
+            );
+            run_git(&ws, &["cat-file", "-e", &format!("{saved}:{file}")]);
+            assert_eq!(run_git(&ws, &["branch", "--all", "--contains", &saved]), "");
+            assert_eq!(w.branch_tip(&branch), start_tip, "{kind}");
+            assert_eq!(run_git(&ws, &["symbolic-ref", "--short", "HEAD"]), branch);
+            assert_eq!(run_git(&ws, &["status", "--porcelain"]), "", "{kind}");
+            let status = status_lines(&w);
+            assert!(
+                status.iter().any(|l| l.contains(&format!("dispatch {did}"))
+                    && l.contains(&format!(
+                        "whose block the operator acknowledged: saved at {saved}, never committed"
+                    ))),
+                "{status:?}"
+            );
+            assert_eq!(one(w.events("acknowledged"))["dispatch_id"], did.as_str());
+            resume(&mut w);
+            let nxt = w.next();
+            assert_json_eq!(
+                pick(&nxt, &["action", "kind", "dispatch_id"]),
+                Json::Arr(["dispatch", kind, again].map(Json::from).to_vec()),
+                "{kind}"
+            );
+            assert_eq!(nxt["attempt"], a["attempt"], "{kind}");
+            w.act(&nxt);
+            let done = w.run().pop().unwrap();
+            assert_eq!(done["outcome"], "complete", "{kind}: {done}");
+        }
+    }
+
+    /// A read-only kind, a card's review and the run-level evidence and final review: the
+    /// acknowledgment saves nothing and leaves the workspace to the next `next`, which compares
+    /// and restores it as at any handback (H4); the evidence base worktree is reset before its
+    /// next use; the same step is issued again, and the run completes.
+    #[test]
+    fn test_acknowledging_a_read_only_kind_restores_its_workspace_and_issues_the_step_again() {
+        for (kind, again) in [
+            ("review", "c1-a1-review-2"),
+            ("evidence", "run-evidence-2"),
+            ("final_review", "run-final_review-2"),
+        ] {
+            // The harness's worker works in the workspace; an evidence worker's is the base
+            // worktree.
+            let tamper: Tamper = Box::new(|w: &FakeSupervisor, ws: &Path, a: &Json| {
+                let at = if a["kind"] == "evidence" {
+                    base_wt(w)
+                } else {
+                    ws.to_path_buf()
+                };
+                write(&at, &[("README.md", "written by a read-only worker\n")]);
+            });
+            let (mut w, a) = blocked_at(kind, Some(tamper));
+            let did = text(&a["dispatch_id"]).to_string();
+            let where_ = if kind == "evidence" {
+                base_wt(&w)
+            } else {
+                w.workspace()
+            };
+            let before = read_text(&where_.join("README.md"));
+            assert_eq!(before, "written by a read-only worker\n", "{kind}");
+            acknowledge(&w, &did).ok();
+            assert!(
+                w.events("violation")
+                    .iter()
+                    .all(|v| v["by"] != "implementer"),
+                "{kind}"
+            );
+            assert_eq!(read_text(&where_.join("README.md")), before, "{kind}");
+            resume(&mut w);
+            let nxt = w.next();
+            assert_json_eq!(
+                pick(&nxt, &["action", "dispatch_id"]),
+                Json::Arr(["dispatch", again].map(Json::from).to_vec()),
+                "{kind}"
+            );
+            assert_ne!(
+                read_text(&where_.join("README.md")),
+                "written by a read-only worker\n",
+                "{kind}"
+            );
+            w.act(&nxt);
+            let done = w.run().pop().unwrap();
+            assert_eq!(done["outcome"], "complete", "{kind}: {done}");
+        }
     }
 }

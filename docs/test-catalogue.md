@@ -456,7 +456,7 @@ row names exists.
 | test_recovery::PauseCancel::test_run_skill_steers_with_plain_commands | plugin file check (plugin_files) |
 | test_recovery::FixRound1::test_cancel_after_an_interrupted_acceptance_reconciles_first | recovery::fix_round1::test_cancel_after_an_interrupted_acceptance_reconciles_first |
 | test_recovery::FixRound1::test_cancel_commits_a_stopped_claude_workers_partial_work | recovery::fix_round1::test_cancel_commits_a_stopped_claude_workers_partial_work |
-| test_recovery::FixRound1::test_cancel_commits_partial_work_of_a_worker_that_died_with_its_session | recovery::fix_round1::test_unguarded_cancel_blocks_a_worker_that_died_with_its_session_committing_nothing |
+| test_recovery::FixRound1::test_cancel_commits_partial_work_of_a_worker_that_died_with_its_session | recovery::fix_round1::test_unguarded_cancel_blocks_a_worker_that_died_with_its_session_committing_nothing; recovery::fix_round1::test_cancel_commits_partial_work_of_a_worker_found_dead_once_recovery_accounts_for_it |
 | test_recovery::FixRound1::test_stopped_check_worker_changes_are_not_committed | recovery::fix_round1::test_stopped_check_worker_changes_are_not_committed |
 | test_recovery::FixRound1::test_failed_reconciliation_stops_live_codex_before_the_outcome | recovery::fix_round1::test_failed_reconciliation_stops_live_codex_before_the_outcome |
 | test_recovery::FixRound1::test_orphaned_codex_is_cancelled_before_anything_else | recovery::fix_round1::test_orphaned_codex_is_cancelled_before_anything_else |

@@ -22,8 +22,11 @@
 //! - `recover`: reconciling a relaunched run, the operator's flags recorded, and a stopped or
 //!   interrupted Claude worker's partial work committed (R42);
 //! - `control`: the operator's `pause`, `cancel` and `unpark`;
+//! - `acknowledge`: the operator's acknowledgment of a dispatch blocked because its worker's
+//!   processes could not be accounted for (D27);
 //! - `timer`: waiting on a dispatch.
 
+pub mod acknowledge;
 pub mod cards;
 pub mod control;
 pub mod finish;

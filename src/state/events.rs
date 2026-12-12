@@ -117,12 +117,35 @@ pub struct RefMove {
     pub new: Option<String>,
 }
 
+/// A gap in the accounting of a worker's processes, as a blocked result or `recovery_blocked`
+/// records it (D19): its words, and the process it names, when it names one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GapRecord {
+    pub why: PyStr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<GapProcess>,
+}
+
+/// A process a gap names, as the census records one: its identity (pid and start time), and
+/// its parent, process group and session then.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GapProcess {
+    pub pid: i64,
+    pub start: String,
+    pub ppid: i64,
+    pub pgid: i64,
+    pub sid: i64,
+}
+
 /// One struct per event kind, the `kind` marker types, the `Event` enum over them and the
 /// tag-first decoder, from one list.
 macro_rules! event_kinds {
     ($($variant:ident = $kind:literal,)*) => {
         /// The event kinds, in the Python's order (`state.EVENT_KINDS`), then the branch
-        /// release's two (spec, "The branch release"), then the launch history's two (D20).
+        /// release's two (spec, "The branch release"), then the launch history's two (D20),
+        /// then recovery's block and the operator's acknowledgment (D19, D27).
         pub const EVENT_KINDS: &[&str] = &[$($kind),*];
 
         /// Each event kind's `kind` field: written as the kind's name, and read only when it
@@ -244,6 +267,8 @@ event_kinds! {
     BranchReleased = "branch_released",
     RequiresLeadhand04 = "requires_leadhand_0_4",
     Launched = "launched",
+    RecoveryBlocked = "recovery_blocked",
+    Acknowledged = "acknowledged",
 }
 
 /// An event struct: `seq`, `ts` and its `kind` marker, then its own fields.
@@ -397,6 +422,11 @@ event!(
         commit_skipped: Opt<PyStr>,
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         gitlinks_skipped: Opt<Vec<PyStr>>,
+        /// A Claude result blocked because not every process its worker could have left
+        /// writing was accounted for (`source: unaccounted`): the gaps, each with the process
+        /// it names.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        gaps: Opt<Vec<GapRecord>>,
     }
 );
 
@@ -676,6 +706,26 @@ event!(
     }
 );
 
+event!(
+    /// Recovery found a Claude dispatch without a result after its supervisor session died and
+    /// could not account for every process its worker could have left writing (D19): the
+    /// dispatch is blocked, its checkout left as found, until the operator acknowledges it.
+    RecoveryBlocked {
+        dispatch_id: Option<String>,
+        gaps: Option<Vec<GapRecord>>,
+    }
+);
+
+event!(
+    /// The operator's acknowledgment of a dispatch blocked because its worker's processes
+    /// could not be accounted for (D27), with the operator's note (`null` without one).
+    Acknowledged {
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        dispatch_id: Opt<String>,
+        note: Option<PyStr>,
+    }
+);
+
 impl Event {
     /// The event's `card`, for the kinds that name one.
     pub fn card(&self) -> Option<&CardRef> {
@@ -795,13 +845,14 @@ mod tests {
             "base_worktree_ready",
         ];
         // The Python's kinds, in its order, then the branch release's two, then the launch
-        // history's two (D20).
+        // history's two (D20), then recovery's block and the acknowledgment (D19, D27).
         assert_eq!(&EVENT_KINDS[..28], python_kinds);
         assert_eq!(
             &EVENT_KINDS[28..30],
             ["branch_release_started", "branch_released"]
         );
-        assert_eq!(&EVENT_KINDS[30..], ["requires_leadhand_0_4", "launched"]);
+        assert_eq!(&EVENT_KINDS[30..32], ["requires_leadhand_0_4", "launched"]);
+        assert_eq!(&EVENT_KINDS[32..], ["recovery_blocked", "acknowledged"]);
         let mut unique = EVENT_KINDS.to_vec();
         unique.sort_unstable();
         unique.dedup();

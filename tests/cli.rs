@@ -60,6 +60,46 @@ mod launch_modes {
     }
 }
 
+mod acknowledge {
+    use crate::common::{Env, TempRoot, cli};
+
+    #[test]
+    fn test_acknowledge_names_its_run_and_dispatch_and_takes_a_note() {
+        // D27: the operator's command; its help names its flags, and the run and the dispatch
+        // are always named.
+        let tmp = TempRoot::new("lh cli ");
+        let env = Env::new(&tmp);
+        let help = cli(&os_args!["acknowledge", "--help"], &env, &tmp).ok();
+        for flag in ["--dispatch", "--note"] {
+            assert!(help.stdout_text().contains(flag), "{help}");
+        }
+        let missing = tmp.join("no run here");
+        let r = cli(&os_args!["acknowledge", missing], &env, &tmp);
+        assert_eq!(r.code, 2, "{r}");
+        let r = cli(
+            &os_args!["acknowledge", "--dispatch", "c1-a1-implement-1"],
+            &env,
+            &tmp,
+        );
+        assert_eq!(r.code, 2, "{r}");
+        // Accepted, not a usage error: the run that isn't one is the usual error.
+        let r = cli(
+            &os_args![
+                "acknowledge",
+                missing,
+                "--dispatch",
+                "c1-a1-implement-1",
+                "--note",
+                "-"
+            ],
+            &env,
+            &tmp,
+        );
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().starts_with("error: "), "{r}");
+    }
+}
+
 mod plugin_commands {
     use std::collections::BTreeMap;
 

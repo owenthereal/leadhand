@@ -175,6 +175,18 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
     if failure.is_none() {
         reasons.extend(why);
     }
+    // A dispatch blocked until the operator acknowledges it: the command that does (D27).
+    for d in log.unaccounted_handbacks() {
+        let mut line = PyStr::from(format!(
+            "next, once nothing of dispatch {}'s worker runs: ",
+            d.id()
+        ));
+        line.push(&PyStr::from_os(&super::acknowledge::command_line(
+            &run.root,
+            d.id(),
+        )));
+        reasons.push(line);
+    }
     append_event(
         &run.paths,
         Event::Outcome(events::Outcome {

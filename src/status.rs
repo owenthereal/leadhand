@@ -489,6 +489,23 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
             .flatten()
             .find(|d| !d.is_empty())
             .map_or("unknown", String::as_str);
+        // What a blocked dispatch's worker left, saved when the operator acknowledged it
+        // (D27): never committed, and the step was issued again.
+        if v.why.as_ref().and_then(Option::as_ref).map(|w| w.lossy())
+            == Some(crate::engine::acknowledge::WHY.into())
+        {
+            let mut line = PyStr::from(format!("Edits of the {who} worker of dispatch {dispatch}"));
+            if let Some(card) = given(&v.card) {
+                line.push_str(" on card ");
+                line.push(&card.text());
+            }
+            line.push_str(", whose block the operator acknowledged: saved at ");
+            line.push(&place);
+            line.push_str(", never committed; the step was issued again — next: inspect ");
+            line.push(&place);
+            out.push(line);
+            continue;
+        }
         // A Claude worker's own Git changes, kept at its handback (G5), void nothing.
         let kept = v.by.as_deref() == Some(crate::engine::violations::KEPT);
         line.push_str(&format!(" (dispatch {dispatch}): "));
@@ -503,6 +520,37 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
         }
         line.push_str(" — next: inspect ");
         line.push(&place);
+        out.push(line);
+    }
+    out
+}
+
+/// A line for each dispatch blocked because its worker's processes could not be accounted for,
+/// at its handback or in recovery (D19), and not acknowledged yet: its ID, why, and the
+/// command that lets it go on (D27), for the run at `root`.
+pub fn blocked_lines(events: &[Event], root: &Path) -> Vec<PyStr> {
+    let acknowledged = crate::engine::cards::acknowledged_dispatches(events);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in events {
+        let Event::ResultRecorded(r) = e else {
+            continue;
+        };
+        let Some(id) = r.dispatch_id.as_deref() else {
+            continue;
+        };
+        if !seen.insert(id) || acknowledged.contains(id) {
+            continue;
+        }
+        if r.source.as_deref() != Some(crate::engine::handback::UNACCOUNTED_SOURCE) {
+            continue;
+        }
+        let mut line = PyStr::from(format!("dispatch {id} is blocked: "));
+        line.push(&given(&r.commit_error).cloned().unwrap_or_default());
+        line.push_str("; it stays blocked until the operator acknowledges it — next, once nothing of its worker's runs: ");
+        line.push(&PyStr::from_os(&crate::engine::acknowledge::command_line(
+            root, id,
+        )));
         out.push(line);
     }
     out
@@ -821,6 +869,11 @@ pub fn build_status(
     }
     attention.extend(violation_lines(&snap.events));
     attention.extend(outside_changes(snap));
+    if outcome.is_none() {
+        // A run that hasn't ended yet: its outcome will name them as well.
+        let root = std::path::absolute(&snap.root).map_err(|e| Failure::io(&snap.root, e))?;
+        attention.extend(blocked_lines(&snap.events, &pure_path(root.as_os_str())));
+    }
 
     let progress = format!("{accepted} of {total} accepted");
     let mut state = "running".to_string();

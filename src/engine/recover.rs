@@ -17,7 +17,10 @@
 //!   about, so the cancel fails rather than dispatching again). Otherwise
 //!   the worker counts as interrupted: a report in the scratch folder is recorded as its result,
 //!   else the result is marked interrupted, and the next step continues from the branch's commits
-//!   or requests the same attempt again (`next::recovery`);
+//!   or requests the same attempt again (`next::recovery`). A Claude worker's is recorded so
+//!   only when recovery accounts for every process it could have left writing (D19, with its
+//!   uncommitted work committed then); otherwise the dispatch is blocked (`recovery_blocked`),
+//!   its checkout left as found, until the operator acknowledges it (`acknowledge`, D27);
 //! - a Codex dispatch the run no longer waits on is cancelled; a finished one's leftover
 //!   processes are stopped (P14);
 //! - an acceptance whose fast-forward may not have happened is completed;
@@ -35,6 +38,7 @@ use super::cards::{
     session_env, short_sha,
 };
 use super::finish::{end, stop_codex_runners};
+use super::handback::UNACCOUNTED_SOURCE;
 use super::next::{Decision, Ending, Progress, RunState, branch_progress};
 use super::protocol::{IMPLEMENTER_KINDS, budget_seconds, format_time, now};
 use super::record::{cancel_codex, store_result};
@@ -360,15 +364,32 @@ fn reconcile_dispatch(
         None,
     )?;
     let fresh = Log::read(&run.paths)?;
-    let interrupted = fresh
-        .dispatch(Some(d.id()))
-        .and_then(|x| x.result)
+    let result = fresh.dispatch(Some(d.id())).and_then(|x| x.result);
+    let interrupted = result
         .and_then(|r| given(&r.interrupted).copied())
         .unwrap_or(false);
+    let blocked = result.is_some_and(|r| r.source.as_deref() == Some(UNACCOUNTED_SOURCE));
+    let implementer_side = IMPLEMENTER_KINDS.contains(&d.kind()) || d.kind() == "final_fix";
+    if blocked {
+        // Its checkout stays as found until the operator acknowledges it (D19, D27); a branch
+        // rewritten since the dispatch started still fails the run.
+        if implementer_side && interrupted {
+            let st = RunState::new(run, fresh);
+            if let Progress::Mismatch(why) = progress(&st, d)? {
+                return Ok(Err(why));
+            }
+        }
+        return Ok(Ok(format!(
+            "{who}'s {} worker could not be accounted for: dispatch {} is blocked until the \
+             operator acknowledges it",
+            d.kind(),
+            d.id()
+        )));
+    }
     if !interrupted {
         return Ok(Ok(format!("{who}'s report was found and recorded")));
     }
-    if IMPLEMENTER_KINDS.contains(&d.kind()) || d.kind() == "final_fix" {
+    if implementer_side {
         let st = RunState::new(run, fresh);
         return Ok(match progress(&st, d)? {
             Progress::Commits => Ok(format!("{who}'s commits were found and recorded")),
@@ -545,12 +566,43 @@ pub(crate) fn commit_partial_accounted(
     run: &Run,
     d: &Dispatch,
 ) -> Result<std::result::Result<Partial, Vec<Gap>>> {
-    let mode = run_mode(&Log::read(&run.paths)?.events);
-    match account(run, d, mode, When::Recovery) {
-        Ok(Accounting::Accounted { .. }) => commit_partial(run, d).map(Ok),
-        Ok(Accounting::Unaccounted { gaps }) => Ok(Err(gaps)),
-        Err(e) => Ok(Err(vec![Gap::Error(e.message)])),
+    match recovery_accounted(run, d) {
+        Ok(()) => commit_partial(run, d).map(Ok),
+        Err(gaps) => Ok(Err(gaps)),
     }
+}
+
+/// Recovery's accounting of Claude dispatch `d`, found without a result after its supervisor's
+/// session died (`quiesce::account`, `When::Recovery`; design D19): nothing when every process
+/// its worker could have left writing is accounted for, else the gaps (an error making the
+/// accounting among them, `Gap::Error`). An unguarded run's recovery never accounts for it.
+pub(crate) fn recovery_accounted(run: &Run, d: &Dispatch) -> std::result::Result<(), Vec<Gap>> {
+    let log = Log::read(&run.paths).map_err(|e| vec![Gap::Error(e.message)])?;
+    match account(run, d, run_mode(&log.events), When::Recovery) {
+        Ok(Accounting::Accounted { .. }) => Ok(()),
+        Ok(Accounting::Unaccounted { gaps }) => Err(gaps),
+        Err(e) => Err(vec![Gap::Error(e.message)]),
+    }
+}
+
+/// `recovery_blocked{dispatch_id, gaps}` (D19), once per dispatch: recovery could not account
+/// for every process the worker of `d` could have left writing.
+pub(crate) fn record_blocked(run: &Run, d: &Dispatch, gaps: Vec<events::GapRecord>) -> Result<()> {
+    let log = Log::read(&run.paths)?;
+    let recorded = log.events.iter().any(
+        |e| matches!(e, Event::RecoveryBlocked(b) if b.dispatch_id.as_deref() == Some(d.id())),
+    );
+    if !recorded {
+        append_event(
+            &run.paths,
+            Event::RecoveryBlocked(events::RecoveryBlocked {
+                dispatch_id: Some(d.id().to_string()),
+                gaps: Some(gaps),
+                ..events::RecoveryBlocked::default()
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 /// `_commit_partial`'s Git steps; `intent` records the intent before anything is staged.

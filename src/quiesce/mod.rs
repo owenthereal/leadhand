@@ -869,6 +869,213 @@ impl Stop<'_> {
     }
 }
 
+// --------------------------------------------------------------------------
+// The acknowledgment's second look (D27)
+
+/// The acknowledgment's second look (D27) at every writer leadhand knows of for dispatch `d`,
+/// signalling nothing: the live processes it can see that may be the dispatch's writers. While
+/// there is one, the acknowledgment changes nothing. It looks at
+///
+/// - every process recorded for it, by its identity (pid and start time): in the census
+///   lines of its worker (any call, any launch), and in the gaps its blocked results and
+///   `recovery_blocked` record;
+/// - every member of a recorded process group or session, but for a group or session whose
+///   recorded leader's pid is another process's now (its number reused);
+/// - what carries the run's variable (`LEADHAND_RUN_DIR`), the tag sweep's matches;
+/// - whatever the coverage mechanism of the launch the worker ran under holds now.
+///
+/// Of a member or a match, one that started before the dispatch was issued (its time floor,
+/// when it has one) is not its; this process and its ancestors are never counted.
+///
+/// It needs no `holder.json` and no live supervisor. What it can't read of the evidence (a
+/// census that can't be read or a lost line, a mechanism that answers nothing) is a gap in it,
+/// which the operator's word covers: it looks at the rest. The process table is another
+/// matter: one it can't read is the error, never a look that found nothing.
+pub fn look_again(run: &Run, d: &Dispatch) -> Result<Vec<ProcRecord>> {
+    let log = Log::read(&run.paths)?;
+    let mode = crate::launch::history::run_mode(&log.events);
+    let mut recorded: Vec<ProcRecord> = Vec::new();
+    let note = |p: ProcRecord, recorded: &mut Vec<ProcRecord>| {
+        if !recorded.iter().any(|r| same(r, &p)) {
+            recorded.push(p);
+        }
+    };
+    for e in &log.events {
+        let records = match e {
+            crate::state::Event::ResultRecorded(r) if r.dispatch_id.as_deref() == Some(d.id()) => {
+                given(&r.gaps)
+            }
+            crate::state::Event::RecoveryBlocked(b) if b.dispatch_id.as_deref() == Some(d.id()) => {
+                b.gaps.as_ref()
+            }
+            _ => None,
+        };
+        for p in records
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g.process.as_ref())
+        {
+            let id = |n: i64| i32::try_from(n).unwrap_or(0);
+            let p = ProcRecord {
+                pid: id(p.pid),
+                start: p.start.clone(),
+                ppid: id(p.ppid),
+                pgid: id(p.pgid),
+                sid: id(p.sid),
+            };
+            note(p, &mut recorded);
+        }
+    }
+    let worker = d.started.and_then(|s| s.worker_id.as_ref());
+    let worker = worker.or(d.result.and_then(|r| r.worker_id.as_ref()));
+    let agent = worker.and_then(|w| w.encode_utf8().ok());
+    // A census that can't be read, or a line of it lost, is a gap: the operator's word.
+    if let Ok(read) = census::read(&run.paths) {
+        let mine = read
+            .lines
+            .into_iter()
+            .filter(|l| Some(l.agent_id.as_str()) == agent);
+        for p in mine.flat_map(|l| l.procs) {
+            note(p, &mut recorded);
+        }
+    }
+    let began = d.started.map_or(d.req.seq, |s| s.seq);
+    let launch = launches(&log.events)
+        .filter(|l| l.seq < began)
+        .last()
+        .and_then(|l| l.launch.clone());
+    // A mechanism that answers nothing is a gap too.
+    let held = coverage::of_launch(coverage::for_mode(mode), &run.paths, launch.as_deref())
+        .ok()
+        .and_then(|mechanism| mechanism.held(&recorded).ok())
+        .unwrap_or_default();
+    let floor = given(&d.req.issuer_start).filter(|floor| orders(floor));
+    look_on(
+        &run.paths.root,
+        &recorded,
+        &held,
+        floor.map(String::as_str),
+        &LookTable::live(),
+    )
+}
+
+/// The process table as the second look reads it: the live one (`LookTable::live`), or a
+/// test's.
+struct LookTable<'a> {
+    /// Whether the process a record names is alive under that identity.
+    presence: &'a dyn Fn(&ProcRecord) -> Presence,
+    /// Every process there is; `None` when the table can't be read.
+    all: &'a dyn Fn() -> Option<Vec<ProcInfo>>,
+    /// The processes of a session; `None` when the table can't be read.
+    session: &'a dyn Fn(i32) -> Option<Vec<ProcInfo>>,
+    /// The live processes whose environment holds an entry, or why no sweep could be made.
+    tagged: &'a dyn Fn(&[u8]) -> Swept,
+    /// This process and its ancestors; `None` when the table can't give the chain.
+    chain: &'a dyn Fn() -> Option<Vec<i32>>,
+}
+
+impl LookTable<'static> {
+    fn live() -> LookTable<'static> {
+        LookTable {
+            presence: &|p| procs::presence(Some(p.pid), Some(&p.start)),
+            all: &sys::all_procs,
+            session: &procs::in_session,
+            tagged: &procs::tagged_bytes,
+            chain: &|| {
+                let me = getpid().as_raw_pid();
+                procs::ancestors(me).map(|mut chain| {
+                    chain.push(me);
+                    chain
+                })
+            },
+        }
+    }
+}
+
+/// The error of a second look that could not read the process table.
+fn unreadable_table() -> crate::error::Error {
+    crate::error::Error::msg(
+        "the process table can't be read, so whether a writer of the dispatch's is still alive \
+         is not known",
+    )
+}
+
+/// `look_again`'s look at the table, for the processes `recorded` for the dispatch, those the
+/// mechanism `held`, and the run folder `root`'s tag: the live ones that may be its writers.
+fn look_on(
+    root: &Path,
+    recorded: &[ProcRecord],
+    held: &[ProcRecord],
+    floor: Option<&str>,
+    table: &LookTable,
+) -> Result<Vec<ProcRecord>> {
+    let chain = (table.chain)().ok_or_else(unreadable_table)?;
+    let mut alive: Vec<ProcRecord> = Vec::new();
+    let seen = |p: ProcRecord, alive: &mut Vec<ProcRecord>| {
+        if !chain.contains(&p.pid) && !alive.iter().any(|a| same(a, &p)) {
+            alive.push(p);
+        }
+    };
+    // Recorded, and held by the mechanism: each by its identity.
+    for p in recorded.iter().chain(held).filter(|p| !malformed(p)) {
+        match (table.presence)(p) {
+            Presence::Alive => seen(p.clone(), &mut alive),
+            Presence::Gone => {}
+            Presence::Unknown => return Err(unreadable_table()),
+        }
+    }
+    // Of a group, a session or the sweep: not one that started before the dispatch was issued.
+    let after_floor =
+        |start: &str| floor.is_none_or(|f| procs::started_before(start, f) != Some(true));
+    let all = (table.all)().ok_or_else(unreadable_table)?;
+    // A recorded leader's pid that is another process's now: the group or session it led is
+    // gone, and its number may be a new one's.
+    let reused = |id: i32| {
+        recorded.iter().any(|r| r.pid == id && !r.start.is_empty())
+            && all.iter().any(|p| p.pid == id)
+            && !recorded
+                .iter()
+                .any(|r| r.pid == id && all.iter().any(|p| p.pid == id && p.start == r.start))
+    };
+    let mut groups: Vec<i32> = recorded.iter().map(|r| r.pgid).filter(|g| *g > 1).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    for g in groups.into_iter().filter(|g| !reused(*g)) {
+        let members = all.iter().filter(|p| p.pgid == g && !p.zombie);
+        for p in members.filter(|p| after_floor(&p.start)) {
+            seen(record_of(p.clone()), &mut alive);
+        }
+    }
+    let mut sessions: Vec<i32> = recorded.iter().map(|r| r.sid).filter(|s| *s > 1).collect();
+    sessions.sort_unstable();
+    sessions.dedup();
+    for s in sessions.into_iter().filter(|s| !reused(*s)) {
+        let members = (table.session)(s).ok_or_else(unreadable_table)?;
+        for p in members
+            .into_iter()
+            .filter(|p| !p.zombie && after_floor(&p.start))
+        {
+            seen(record_of(p), &mut alive);
+        }
+    }
+    let entry = [b"LEADHAND_RUN_DIR=", root.as_os_str().as_bytes()].concat();
+    match (table.tagged)(&entry) {
+        Ok((found, _)) => {
+            for p in found
+                .into_iter()
+                .filter(|p| !p.zombie && after_floor(&p.start))
+            {
+                seen(record_of(p), &mut alive);
+            }
+        }
+        // As the stop's sweep: one the environment reader's failed self-check keeps from
+        // being made finds nothing.
+        Err(NoSweep::Environments) => {}
+        Err(NoSweep::Table) => return Err(unreadable_table()),
+    }
+    Ok(alive)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -3024,5 +3231,147 @@ mod tests {
         };
         assert_eq!(answer(), want);
         assert!(alive(&operators));
+    }
+
+    // -- the acknowledgment's second look (D27) ------------------------------------------
+
+    /// The second look at the live table, for `recorded` and `held`, with the time floor
+    /// `floor`, of a run folder no process is tagged with.
+    fn look(recorded: &[ProcRecord], held: &[ProcRecord], floor: Option<&str>) -> Vec<i32> {
+        let root = Path::new("/no such run folder");
+        let alive = look_on(root, recorded, held, floor, &LookTable::live()).unwrap();
+        alive.iter().map(|p| p.pid).collect()
+    }
+
+    /// A record of no live process, in process group `pgid` and session `sid`.
+    fn gone_in(pgid: i32, sid: i32) -> ProcRecord {
+        let (kid, mut gone) = running();
+        drop(kid);
+        assert!(!alive(&gone));
+        gone.pgid = pgid;
+        gone.sid = sid;
+        gone
+    }
+
+    #[test]
+    fn the_second_look_names_a_recorded_process_alive_by_its_identity_and_signals_nothing() {
+        let (kid, p) = running();
+        assert_eq!(look(std::slice::from_ref(&p), &[], None), [p.pid]);
+        assert!(alive(&p));
+        // Whatever the mechanism holds, too.
+        assert_eq!(look(&[], std::slice::from_ref(&p), None), [p.pid]);
+        drop(kid);
+        assert_eq!(look(std::slice::from_ref(&p), &[], None), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn the_second_look_names_the_members_of_a_recorded_group_or_session() {
+        let (_kid, p) = running();
+        assert_eq!(look(&[gone_in(p.pid, 0)], &[], None), [p.pid]);
+        assert_eq!(look(&[gone_in(0, p.sid)], &[], None), [p.pid]);
+        // But one that started before the dispatch was issued, which isn't its.
+        let floor = a_start_after(&p);
+        assert_eq!(
+            look(&[gone_in(p.pid, p.sid)], &[], Some(&floor)),
+            Vec::<i32>::new()
+        );
+        // A recorded process itself is the dispatch's, floor or none.
+        assert_eq!(look(std::slice::from_ref(&p), &[], Some(&floor)), [p.pid]);
+    }
+
+    /// Review focus 3: identity is the pid and the start time, never the pid alone.
+    #[test]
+    fn a_recorded_pid_another_process_has_now_is_not_counted_nor_the_group_or_session_it_led() {
+        let (_kid, p) = running();
+        let mut reused = p.clone();
+        reused.start = long_ago();
+        assert_ne!(reused.start, p.start);
+        assert_eq!(look(&[reused.clone()], &[], None), Vec::<i32>::new());
+        // A member's record naming the reused leader's group and session counts nothing either.
+        assert_eq!(
+            look(&[reused, gone_in(p.pid, p.sid)], &[], None),
+            Vec::<i32>::new()
+        );
+        assert!(alive(&p));
+    }
+
+    #[test]
+    fn the_second_look_never_counts_this_process_or_its_ancestors() {
+        let me = getpid().as_raw_pid();
+        let mine = record_of(me, false);
+        let parent = record_of(getppid().unwrap().as_raw_pid(), false);
+        assert_eq!(look(&[mine, parent], &[], None), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn the_second_look_names_what_carries_the_runs_tag_since_the_dispatch_was_issued() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_kid, tagged) = running_with(&[("LEADHAND_RUN_DIR", tmp.path().as_os_str())]);
+        let at = |floor: Option<&str>| {
+            let alive = look_on(tmp.path(), &[], &[], floor, &LookTable::live()).unwrap();
+            alive.iter().map(|p| p.pid).collect::<Vec<i32>>()
+        };
+        assert_eq!(at(None), [tagged.pid]);
+        assert_eq!(at(Some(&long_ago())), [tagged.pid]);
+        assert_eq!(at(Some(&a_start_after(&tagged))), Vec::<i32>::new());
+    }
+
+    /// Constraint point 3: the second look never concludes nothing is alive without reading
+    /// the process table; one it can't read is the error.
+    #[test]
+    fn a_table_the_second_look_cant_read_is_the_error_never_a_look_that_found_nothing() {
+        let (_kid, p) = running();
+        let unknown = |_: &ProcRecord| Presence::Unknown;
+        let no_table = || None;
+        let no_chain = || None;
+        let no_session = |_: i32| None;
+        let no_sweep = |_: &[u8]| Err(NoSweep::Table);
+        let tables = [
+            LookTable {
+                presence: &unknown,
+                ..LookTable::live()
+            },
+            LookTable {
+                all: &no_table,
+                ..LookTable::live()
+            },
+            LookTable {
+                session: &no_session,
+                ..LookTable::live()
+            },
+            LookTable {
+                tagged: &no_sweep,
+                ..LookTable::live()
+            },
+            LookTable {
+                chain: &no_chain,
+                ..LookTable::live()
+            },
+        ];
+        for (n, table) in tables.iter().enumerate() {
+            let e =
+                look_on(Path::new("/r"), std::slice::from_ref(&p), &[], None, table).unwrap_err();
+            assert_eq!(e.message, unreadable_table().message, "table {n}");
+        }
+    }
+
+    /// The brief's "unless the mechanism accounts for it", in recovery: a call with no result
+    /// is a gap under a mechanism that needs the census's records, and none under one that
+    /// holds the whole session.
+    #[test]
+    fn in_recovery_a_call_with_no_result_is_accounted_only_by_a_mechanism_that_holds_the_session() {
+        let w = world_of("worker-killed", &handback_brief());
+        w.record_whole(&[2]);
+        w.record(3, CensusEvent::Start, vec![]);
+        assert_eq!(
+            w.account(&covers(), GuardMode::On, When::Recovery),
+            unaccounted(&[Gap::NoResult {
+                tool_use_id: call(3)
+            }])
+        );
+        assert_eq!(
+            w.account(&session(vec![]), GuardMode::On, When::Recovery),
+            accounted(&[])
+        );
     }
 }

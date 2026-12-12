@@ -27,7 +27,8 @@ pub(super) fn after_run_result(
     let r = d.result.expect("after_run_result is called with a result");
     let req = d.req;
     let accepted = accepted_cards(st.run, &st.cards)?;
-    let interrupted = given(&r.interrupted).copied().unwrap_or(false);
+    // An interruption, or a block the operator acknowledged (D27): the step runs again.
+    let interrupted = st.log.interrupted(d);
     if given(&req.gate).is_some_and(|g| !g.is_empty()) {
         let recorded =
             st.log.events.iter().any(
@@ -414,9 +415,8 @@ fn worker_failed(st: &RunState, d: &Dispatch, accepted: &[&Card]) -> Step<Decisi
                     && given(&x.req.wave) == given(&req.wave)
                     && given(&x.req.gate) == given(&req.gate)
                     && given(&x.req.expected_head) == given(&req.expected_head)
-                    && x.result.is_some_and(|xr| {
-                        xr.seq > since && !given(&xr.interrupted).copied().unwrap_or(false)
-                    })
+                    && x.result.is_some_and(|xr| xr.seq > since)
+                    && !st.log.interrupted(x)
                     && !voided.contains(x.id())
                     && !usable(x)
             })

@@ -1,11 +1,12 @@
-//! The command line: all seventeen subcommands, with the Python's flags, positional
-//! arguments and defaults (contract item 1), parsed by clap (usage errors exit 2, deliberate
-//! change 4); the one caller-check entry point; and how a command's result becomes output
-//! and an exit code.
+//! The command line: all seventeen subcommands of the Python's, with its flags, positional
+//! arguments and defaults (contract item 1), then `acknowledge` (D27), parsed by clap (usage
+//! errors exit 2, deliberate change 4); the one caller-check entry point; and how a command's
+//! result becomes output and an exit code.
 //!
 //! The commands a person types (`run`, `start`, `status`, `pause`, `cancel`, `unpark`,
-//! `report`, `check`, `launch-line`, `version`) carry a one-line purpose and an example in
-//! their help. Long flags may be abbreviated to any unambiguous prefix, as argparse allows.
+//! `report`, `check`, `launch-line`, `version`, `acknowledge`) carry a one-line purpose and an
+//! example in their help. Long flags may be abbreviated to any unambiguous prefix, as argparse
+//! allows.
 
 pub mod human;
 
@@ -35,7 +36,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// The subcommands, in the Python's order.
+/// The subcommands, in the Python's order, then `acknowledge`.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(
@@ -203,12 +204,35 @@ pub enum Command {
         #[arg(long, help = "print the report's path as one JSON object")]
         json: bool,
     },
+
+    #[command(
+        about = "let a dispatch blocked because its worker's processes could not be accounted \
+                 for go on, once nothing of its worker's runs: its edits are saved, never \
+                 committed, and the step is issued again",
+        after_help = "Example:\n  leadhand acknowledge ~/.leadhand/myapp/runs/2026-11-10-retry-uploads \
+                      --dispatch c2-a1-implement-1 --note 'its terminal was closed'"
+    )]
+    Acknowledge {
+        #[arg(help = ACKNOWLEDGE_RUN_HELP)]
+        run_dir: OsString,
+        #[arg(long, help = "the ID of the blocked dispatch, as status names it")]
+        dispatch: String,
+        #[arg(
+            long,
+            help = "why the operator knows nothing of its worker's runs; - reads stdin"
+        )]
+        note: Option<OsString>,
+    },
 }
 
 /// How the commands that find a run take it (spec, "Commands you type").
 const RUN_HELP: &str = "the run: its directory, its deck.md, its run ID, its directory's name or \
                         its slug; default: the run whose worktree holds the current directory, \
                         else the only unfinished run of this repository";
+
+/// How `acknowledge` takes the run: always named, in any of the ways `status` takes one.
+const ACKNOWLEDGE_RUN_HELP: &str = "the run: its directory, its deck.md, its run ID, its \
+                                    directory's name or its slug";
 
 /// `run --unguarded` (D1).
 const UNGUARDED_HELP: &str = "launch without the run guard, as 0.3.0 launched every run \
@@ -486,6 +510,11 @@ fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
             note,
             json,
         } => crate::engine::control::unpark_command(run_dir.as_deref(), card, &note, json),
+        Command::Acknowledge {
+            run_dir,
+            dispatch,
+            note,
+        } => crate::engine::acknowledge::command(&run_dir, &dispatch, note.as_deref()),
     }
 }
 
@@ -770,7 +799,47 @@ mod tests {
     fn the_seventeen_python_commands_in_order() {
         let cli = Cli::command();
         let names: Vec<&str> = cli.get_subcommands().map(|c| c.get_name()).collect();
-        assert_eq!(names, PYTHON_COMMANDS);
+        assert_eq!(names[..17], PYTHON_COMMANDS);
+        assert_eq!(names[17..], ["acknowledge"]);
+    }
+
+    #[test]
+    fn acknowledge_has_a_purpose_an_example_and_takes_its_run_dispatch_and_note() {
+        let text = help("acknowledge");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            !lines[0].is_empty() && !lines[0].starts_with("Usage:"),
+            "{text}"
+        );
+        let at = lines
+            .iter()
+            .position(|l| *l == "Example:")
+            .unwrap_or_else(|| panic!("no example:\n{text}"));
+        let words = shell_words(lines[at + 1].trim());
+        let args: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
+        assert_eq!(parse_ok(&args).1, "acknowledge", "{text}");
+        match parse_ok(&["acknowledge", "/r", "--dispatch", "c1-a1-implement-1"]).0 {
+            Command::Acknowledge {
+                run_dir,
+                dispatch,
+                note: None,
+            } => assert_eq!(
+                (run_dir, dispatch.as_str()),
+                (os("/r"), "c1-a1-implement-1")
+            ),
+            other => panic!("{other:?}"),
+        }
+        match parse_ok(&["acknowledge", "/r", "--dispatch", "d", "--note", "-"]).0 {
+            Command::Acknowledge { note, .. } => assert_eq!(note, Some(os("-"))),
+            other => panic!("{other:?}"),
+        }
+        // The run and the dispatch are always named.
+        for args in [
+            &["acknowledge", "/r"][..],
+            &["acknowledge", "--dispatch", "d"],
+        ] {
+            assert_eq!(usage_error(args).exit_code(), 2, "{args:?}");
+        }
     }
 
     #[test]

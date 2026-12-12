@@ -290,6 +290,27 @@ pub fn described(gaps: &[Gap], mode: GuardMode) -> Vec<String> {
     gaps.iter().map(|gap| describe(gap, mode)).collect()
 }
 
+/// The gaps as a blocked result and `recovery_blocked` record them: each one's words, and the
+/// process it names (a live one, or one that can't be classified), which the operator's
+/// acknowledgment looks for again (D27).
+pub fn gap_records(gaps: &[Gap], mode: GuardMode) -> Vec<events::GapRecord> {
+    gaps.iter()
+        .map(|gap| events::GapRecord {
+            why: PyStr::from(describe(gap, mode)),
+            process: match gap {
+                Gap::Alive(p) | Gap::Unclassified(p) => Some(events::GapProcess {
+                    pid: i64::from(p.pid),
+                    start: p.start.clone(),
+                    ppid: i64::from(p.ppid),
+                    pgid: i64::from(p.pgid),
+                    sid: i64::from(p.sid),
+                }),
+                _ => None,
+            },
+        })
+        .collect()
+}
+
 fn describe(gap: &Gap, mode: GuardMode) -> String {
     let proc =
         |p: &crate::quiesce::census::ProcRecord| format!("pid {} (started {})", p.pid, p.start);

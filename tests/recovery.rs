@@ -67,7 +67,7 @@ use common::git::{commit, run_git, write};
 use common::json::{self, Json};
 use common::recovery::{
     DATES, codex_alive, codex_log, codex_starts, drive as stable_drive, final_state, relaunch,
-    resume, resume_as, stable_hooks, stable_supervisor, wait_for_orphans,
+    resume, resume_as, resume_guarded, stable_hooks, stable_supervisor, wait_for_orphans,
 };
 use common::rundir::{append_event, outcome};
 use common::supervisor::{
@@ -1327,6 +1327,53 @@ mod fix_round1 {
              was staged or committed",
             "{res}"
         );
+    }
+
+    // R42 in a guarded run: a worker the cancel found dead, every process it could have left
+    // writing accounted for (the census records none, and the test's mechanism holds the
+    // rest), has its partial work committed on its branch once, with its dispatch's trailer
+    // and the `partial_work` intent, and the run ends cancelled.
+    #[test]
+    fn test_cancel_commits_partial_work_of_a_worker_found_dead_once_recovery_accounts_for_it() {
+        let mut w = session_world(&[card(1)]);
+        w.guarded();
+        w.script(1, "implement", [crashing("before_commit")]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        assert!(w.perform(&a, &worker).is_none()); // its files are written, not committed
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        resume_guarded(&mut w);
+        let done = w.next(); // no stop needed: it died with the session
+        assert_json_eq!(
+            pick(&done, &["outcome", "qualifier"]),
+            jv(r#"["incomplete", "cancelled"]"#)
+        );
+        let res = one(w.events("result_recorded"));
+        let tip = w.branch_tip(CARD1);
+        assert_json_eq!(
+            pick(&res, &["partial_commit", "tip", "interrupted"]),
+            ja![tip.as_str(), tip.as_str(), true]
+        );
+        assert_eq!(run_git(&w.repo, &["rev-parse", &format!("{tip}^")]), w.base);
+        assert_eq!(
+            run_git(&w.repo, &["show", "--name-status", "--format=", &tip]),
+            format!("A\tsrc/card1/{did}.txt")
+        );
+        assert_eq!(
+            git_log_body(&w.repo, CARD1),
+            format!("{did}: partial work (stopped)\n\nLeadhand-Dispatch: {did}")
+        );
+        let intent = one(reconciled_at(&w, "partial_work"));
+        assert_json_eq!(
+            pick(&intent, &["dispatch_id", "head_before"]),
+            ja![did.as_str(), w.base.as_str()]
+        );
+        assert_eq!(run_git(&w.workspace(), &["status", "--porcelain"]), "");
+        assert_empty!(w.events("recovery_blocked"));
+        // Once: the run's end commits nothing more.
+        w.next();
+        assert_eq!(w.branch_tip(CARD1), tip);
     }
 
     // R42 in a guarded run (constraint 8): an error making the accounting of a worker the

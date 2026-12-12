@@ -373,14 +373,31 @@ impl Log {
         self.ix.iter().map(|&ix| self.view(ix))
     }
 
-    /// The dispatches whose Claude handback was blocked: not every process their worker could
-    /// have left writing was accounted for (`handback::UNACCOUNTED_SOURCE`, design D19). Each
-    /// stays blocked until the operator acknowledges it.
+    /// The dispatches whose Claude handback was blocked, at a handback or in recovery: not every
+    /// process their worker could have left writing was accounted for
+    /// (`handback::UNACCOUNTED_SOURCE`, design D19). Each stays blocked until the operator
+    /// acknowledges it (`acknowledged`, D27).
     pub fn unaccounted_handbacks(&self) -> impl Iterator<Item = Dispatch<'_>> + '_ {
-        self.dispatches().filter(|d| {
+        let acknowledged = acknowledged_dispatches(&self.events);
+        self.dispatches().filter(move |d| {
             d.result
                 .is_some_and(|r| r.source.as_deref() == Some(super::handback::UNACCOUNTED_SOURCE))
+                && !acknowledged.contains(d.id())
         })
+    }
+
+    /// Whether the operator acknowledged dispatch `id` (D27).
+    pub fn acknowledged(&self, id: &str) -> bool {
+        acknowledged_dispatches(&self.events).contains(id)
+    }
+
+    /// Whether `d`'s result is one the step after it treats as an interruption: its worker died
+    /// with an earlier session and left no report, or the operator acknowledged it after its
+    /// block (D27), which costs the attempt and never the work.
+    pub fn interrupted(&self, d: &Dispatch) -> bool {
+        d.result
+            .is_some_and(|r| given(&r.interrupted).copied().unwrap_or(false))
+            || self.acknowledged(d.id())
     }
 
     /// Each deck card's state (`state.fold_cards`).
@@ -632,6 +649,17 @@ impl Log {
             .iter()
             .any(|e| matches!(e, Event::Paused(p) if p.seq > since))
     }
+}
+
+/// The dispatches the operator acknowledged after their block (`acknowledged`, D27).
+pub fn acknowledged_dispatches(events: &[Event]) -> HashSet<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Acknowledged(a) => given(&a.dispatch_id).map(String::as_str),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Who a violation was by (`_by`: `by`, else `check`).

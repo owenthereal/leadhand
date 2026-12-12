@@ -101,8 +101,13 @@ pub(super) fn pause_step(st: &RunState, obs: &Observations) -> Step<Decision> {
     {
         return in_flight(st, obs, &d);
     }
+    // A dispatch blocked until the operator acknowledges it is named by the pause too (M4).
+    let why = super::unaccounted_handbacks(st)
+        .map(|blocked| blocked.why)
+        .unwrap_or_default();
     Ok(Decision::End(Ending {
         blocked: Some(Blocked::Paused),
+        why,
         ..Ending::default()
     }))
 }

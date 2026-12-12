@@ -1016,7 +1016,8 @@ fn after_result(st: &RunState, obs: &Observations, c: &CardState, d: &Dispatch) 
             }
         }
     }
-    if given(&r.interrupted).copied().unwrap_or(false) {
+    // An interruption, or a block the operator acknowledged (D27): the same step again.
+    if st.log.interrupted(d) {
         return recovery::after_interrupted(st, obs, c, d);
     }
     if d.kind() == "verify" {
@@ -1166,9 +1167,9 @@ fn worker_failed(st: &RunState, obs: &Observations, c: &CardState, d: &Dispatch)
             .card_dispatches(c.number, Some(d.attempt()), Some(&[d.kind()]))
             .into_iter()
             .filter(|x| {
-                x.result.is_some_and(|xr| {
-                    xr.seq > since && !given(&xr.interrupted).copied().unwrap_or(false)
-                }) && !voided.contains(x.id())
+                x.result.is_some_and(|xr| xr.seq > since)
+                    && !st.log.interrupted(x)
+                    && !voided.contains(x.id())
             })
             .collect();
         if status == "BLOCKED" {

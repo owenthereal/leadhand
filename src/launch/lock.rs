@@ -10,12 +10,20 @@
 //! again once the flock is held (the authoritative check). The flock is the Python's, on the
 //! same file, so a Rust and a Python launcher exclude each other.
 //!
+//! The operator's acknowledgment (D27) takes the same flock, so it is refused while a launch
+//! holds the run and a launch is refused while it acts. It writes no `holder.json`, whose
+//! launch nonce the launch history checks: it names itself in `run.lock` instead, for as long
+//! as it holds the flock (`mark_acknowledging`), so whoever finds the flock taken is told
+//! which process holds it. A record left by an acknowledgment that died is read as no holder:
+//! its process is gone, or the pid is another process's now.
+//!
 //! `holder.json`'s `launch` is a nonce new at each launch. A command of a supervisor's
 //! session acts only when `holder.json` names a live supervisor among its ancestors
 //! (`recorded_session`, spec 1.6): a `claude` the launcher did not record, or an earlier
 //! launch's, gets nothing.
 
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use rustix::fs::{FlockOperation, flock};
@@ -42,6 +50,8 @@ pub struct RunLock {
     paths: RunPaths,
     run_id: PyStr,
     launch: String,
+    /// Whether `run.lock` names this process as the acknowledgment holding it.
+    marked: bool,
 }
 
 /// `holder.json`'s entries (`RunLock._holder`): none when it is missing, not UTF-8, not JSON
@@ -231,7 +241,14 @@ impl RunLock {
             Ok(()) => {}
             // EAGAIN is EWOULDBLOCK on both platforms.
             Err(Errno::WOULDBLOCK | Errno::ACCESS) => {
+                let acknowledging = acknowledgment_holding(&file);
                 drop(file);
+                if let Some(message) = acknowledging {
+                    return Err(Error::refused(format!(
+                        "{message} (run {})",
+                        run_id.lossy()
+                    )));
+                }
                 let holder = read()?;
                 return Err(refuse(&holder, supervisor_presence(&holder)));
             }
@@ -242,6 +259,7 @@ impl RunLock {
             paths: paths.clone(),
             run_id: run_id.clone(),
             launch,
+            marked: false,
         };
         let holder = read()?;
         let supervisor = supervisor_presence(&holder);
@@ -278,6 +296,30 @@ impl RunLock {
         write_json_atomic(&self.paths.holder, &holder)
     }
 
+    /// Names this process in `run.lock` as the operator's acknowledgment holding the run (D27),
+    /// until the lock is released: its pid, its start time and when. Without the start time
+    /// it can't be told from a later process with its pid, so a table that can't give it is
+    /// the error, and nothing is written.
+    pub fn mark_acknowledging(&mut self) -> Result<()> {
+        let me = rustix::process::getpid().as_raw_pid();
+        let Some(start) = procs::identify(me).map(|id| id.start) else {
+            return Err(Error::msg(
+                "the process table could not be read, so this process's start time is not known",
+            ));
+        };
+        let record = AcknowledgingRecord {
+            acknowledging_pid: me,
+            acknowledging_start: start,
+            started_at: utc_now(),
+        };
+        let text = serde_json::to_vec(&record).map_err(|e| Error::msg(e.to_string()))?;
+        self.marked = true;
+        self.file
+            .set_len(0)
+            .and_then(|()| self.file.write_all_at(&text, 0))
+            .map_err(|e| Error::io(&self.paths.lock, e))
+    }
+
     /// This launch's nonce: the one `record_supervisor` writes to `holder.json`, and its
     /// `launched` event carries (D20).
     pub fn launch(&self) -> &str {
@@ -298,9 +340,40 @@ impl RunLock {
 
 impl Drop for RunLock {
     fn drop(&mut self) {
+        if self.marked {
+            // The record names the holder only while it holds the flock; one left behind is
+            // read as no holder anyway, its process gone.
+            let _ = self.file.set_len(0);
+        }
         // A close-on-exec descriptor can still be duplicated briefly between fork and exec.
         // Explicitly unlock so a duplicate cannot keep the run held.
         let _ = flock(&self.file, FlockOperation::Unlock);
+    }
+}
+
+/// `run.lock`'s record of the acknowledgment holding the run (`mark_acknowledging`).
+#[derive(Serialize, serde::Deserialize)]
+struct AcknowledgingRecord {
+    acknowledging_pid: i32,
+    acknowledging_start: String,
+    started_at: String,
+}
+
+/// Who holds the flock on `file`, when `run.lock` names an acknowledgment whose process is
+/// still alive with its recorded start time: the refusal's words. `None` for any other holder,
+/// and for a record that can't be read or names a process that is gone or that the process
+/// table can't tell about (`holder.json` then says what it can).
+fn acknowledgment_holding(file: &File) -> Option<String> {
+    let mut bytes = vec![0u8; 4096];
+    let n = file.read_at(&mut bytes, 0).ok()?;
+    let record: AcknowledgingRecord = serde_json::from_slice(&bytes[..n]).ok()?;
+    let pid = record.acknowledging_pid;
+    match procs::presence(Some(pid), Some(&record.acknowledging_start)) {
+        Presence::Alive => Some(format!(
+            "Run already in progress: the operator's acknowledgment holds it, pid {pid} since {}",
+            record.started_at
+        )),
+        Presence::Gone | Presence::Unknown => None,
     }
 }
 
@@ -389,6 +462,49 @@ mod tests {
         assert!(refused.message.contains(" since "), "{refused}");
         std::fs::remove_file(&paths.holder).unwrap();
         RunLock::acquire(&paths, &id).unwrap().release();
+    }
+
+    /// Review focus 5: an acknowledgment holding the run is named to whoever finds the flock
+    /// taken, by its pid; its record names no holder once it is released, nor when its process
+    /// is gone, and `holder.json` is never written.
+    #[test]
+    fn an_acknowledgment_holding_the_run_is_named_to_whoever_finds_it_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = run_paths(dir.path());
+        let id = PyStr::from("abc123");
+        let mut lock = RunLock::acquire(&paths, &id).unwrap();
+        lock.mark_acknowledging().unwrap();
+        let busy = RunLock::acquire(&paths, &id).unwrap_err();
+        assert_eq!(busy.exit, 3);
+        let me = rustix::process::getpid().as_raw_pid();
+        assert!(
+            busy.message.starts_with(&format!(
+                "Run already in progress: the operator's acknowledgment holds it, pid {me} since "
+            )) && busy.message.ends_with(" (run abc123)"),
+            "{busy}"
+        );
+        assert!(!paths.holder.exists());
+        lock.release();
+        assert_eq!(std::fs::read(&paths.lock).unwrap(), b"");
+        // A record an acknowledgment that died left behind: its process is gone.
+        let other = crate::sys::tests::sleeper(false);
+        let start = procs::identify(other.pid()).unwrap().start;
+        std::fs::write(
+            &paths.lock,
+            format!(
+                r#"{{"acknowledging_pid": {}, "acknowledging_start": "{start}", "started_at": "t"}}"#,
+                other.pid()
+            ),
+        )
+        .unwrap();
+        let file = open_lock_file(&paths.lock).unwrap();
+        assert!(acknowledgment_holding(&file).is_some());
+        drop(other);
+        assert_eq!(acknowledgment_holding(&file), None);
+        // The flock alone, held by another process's open file: no supervisor recorded.
+        flock(&file, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let busy = RunLock::acquire(&paths, &id).unwrap_err();
+        assert!(busy.message.contains("no supervisor recorded"), "{busy}");
     }
 
     #[test]
