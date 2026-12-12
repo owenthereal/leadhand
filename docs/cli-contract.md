@@ -892,7 +892,7 @@ existed a Rust process and a Python process excluded each other.
 
 | File | Mode | Held |
 |---|---|---|
-| `<run>/state.lock` | exclusive, blocking | Around every JSONL append and tail repair, every read, and every read-compute-append sequence. It is re-entrant within a process. |
+| `<run>/state.lock` | exclusive, blocking | Around every JSONL append and tail repair, every read, and every read-compute-append sequence. One of those is `next` keeping an implementer's leftovers: its look at the workspace, the number it takes, the keep and both records are one hold, so of two `next`s at once the second waits, and nothing is numbered or kept twice. It is re-entrant within a process. |
 | `<run>/run.lock` | exclusive, non-blocking | By `run`, the launcher, for its own life. See below. |
 | `<docs_dir>/runs.md.lock` | exclusive, blocking | Around the read-modify-replace of `runs.md`. |
 | `workers/<id>/owner.lock` | exclusive, non-blocking with retries | Around each ownership decision (inspect, cancel, supersede, spawn), each cancel, and each look's record of what its tag sweep left out (`procs.json`'s `tag_refused`). Never while waiting for a runner. Recovery (its look at a runner, and its stop of strays) takes it for that record alone and waits for it at most 2 s; if it is still busy then, the look records nothing. |

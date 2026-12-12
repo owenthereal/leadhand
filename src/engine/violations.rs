@@ -70,7 +70,7 @@ use crate::launch::history::{GuardMode, marked, run_mode};
 use crate::pytext::path_text;
 use crate::state::events::{self, RefMove, given};
 use crate::state::{Event, append_event};
-use crate::store::write_json_atomic;
+use crate::store::{state_lock, write_json_atomic};
 use crate::wire::{PyMap, PyStr};
 
 /// `why` of a check violation whose dispatch a leadhand before 0.4.0 issued, in a run one
@@ -1144,6 +1144,11 @@ fn present_siblings(saved_ref: &PyStr, now: &PyMap<String>) -> Vec<PyStr> {
 /// (I3). A `branch` that is a symbolic ref is neither read nor recorded through: it is refused
 /// first, with the command that makes it a branch again at the tip the run recorded for it,
 /// where there is one (S1-R99). Whether anything was found.
+///
+/// The look, the number and the keep are one hold of the state lock. No run issues two `next`s
+/// at once, and nothing stops it: without the lock two that found the same leftovers each took
+/// the same number and each kept what the other was clearing. The second now waits, and finds
+/// the workspace clean.
 pub(super) fn ensure_clean(
     run: &Run,
     branch: &PyStr,
@@ -1152,6 +1157,7 @@ pub(super) fn ensure_clean(
     operations_only: bool,
     untracked: bool,
 ) -> Result<bool> {
+    let _lock = state_lock(&run.root)?;
     let git = run.git()?;
     let op = operation(&git)?;
     if operations_only && op.is_none() {
@@ -1204,12 +1210,19 @@ pub(super) fn ensure_clean(
 /// Keeps and clears every recorded leftovers violation not restored yet (`_finish_leftovers`).
 /// Repeat-safe: a workspace already clean is not kept again, so the saved state is never
 /// replaced.
+///
+/// One hold of the state lock, and a record restored since `pending` was read is left alone:
+/// of two `next`s that come to finish the same record, the second waits for the first, and
+/// then keeps nothing and records nothing.
 pub(super) fn finish_leftovers(run: &Run, pending: &[&events::Violation]) -> Result<()> {
+    let _lock = state_lock(&run.root)?;
+    let log = Log::read(&run.paths)?;
+    let still: HashSet<Option<i64>> = log.pending_leftovers().iter().map(|f| f.n).collect();
     let git = run.git()?;
     // Git names untracked paths from the checkout's top.
     let top = checkout_top(&git, &run.ws);
     let id = run_id(run)?;
-    for f in pending {
+    for f in pending.iter().filter(|f| still.contains(&f.n)) {
         let loose: Vec<PyStr> = given(&f.untracked)
             .map(Vec::as_slice)
             .unwrap_or_default()
@@ -1256,6 +1269,7 @@ pub(super) fn finish_leftovers(run: &Run, pending: &[&events::Violation]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::fixture::Fixture;
 
     /// A replacement ref's change as a 0.3.0 `found` record's `replace_refs` lists it: Git's
     /// line for a ref update, `<old> <new> <ref>`, with zeros for a side that names nothing (as
@@ -1493,5 +1507,172 @@ mod tests {
             b"refs/heads/a\xffb",
         ));
         assert_eq!(ref_slug(&odd), "heads-a-b");
+    }
+
+    const DECK: &str = "# Deck: Demo deck\nSource: docs/plan.md\nBase: main @ BASE\n\
+        Branch: leadhand/demo\nBuild: true\nTest: true\n\n\
+        ## Card 1: Card number 1\n- Role: implementer\n- Hard: no\n- Risk: low\n\
+        - Depends on: none\n- Allowed paths: src/, tests/\n\
+        - Done when: the card's file exists and the tests pass\n- Stop if: the design has to change\n";
+    const CARD: &str = "leadhand/demo--card-1";
+    const LEFTOVERS: &str = "refs/leadhand/abc123abc123/leftovers/1";
+
+    /// A run whose card 1 is cut and checked out in the run's worktree, where README.md is
+    /// edited and not committed, as an implementer leaves it. The run folder, the workspace and
+    /// the card's tip.
+    fn run_with_leftovers(f: &Fixture) -> (PathBuf, PathBuf, String) {
+        let repo = f.make_repo("repo");
+        let ws = f.root().join("work space");
+        f.git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "leadhand/demo",
+                ws.to_str().unwrap(),
+            ],
+        );
+        f.git(&ws, &["checkout", "-q", "-b", CARD]);
+        let base = f.git(&repo, &["rev-parse", "HEAD"]);
+        let root = f.root().join("docs dir/runs/2026-11-14-demo-deck");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("deck.md"), DECK.replace("BASE", &base)).unwrap();
+        let user = f.root().join("user.toml");
+        std::fs::write(&user, "").unwrap();
+        let config = crate::config::load_config_from(&repo, &user).unwrap();
+        write_json_atomic(
+            &root.join(crate::config::SNAPSHOT),
+            &crate::config::ConfigSnapshot(&config),
+        )
+        .unwrap();
+        let meta = serde_json::json!({
+            "run_id": "abc123abc123", "repo": repo, "deck_source": root.join("deck.md"),
+            "deck_digest": "0", "base_ref": "main", "base_sha": base, "branch": "leadhand/demo",
+            "branch_requested": "leadhand/demo", "workspace": ws, "slug": "demo-deck",
+            "created_at": "2026-11-14T00:00:00.000Z", "supervisor_sessions": [],
+        });
+        std::fs::write(root.join("run.json"), meta.to_string()).unwrap();
+        crate::git::fixture::record_tree(&root, &ws).unwrap();
+        let cut = format!(
+            r#"{{"seq":1,"ts":"t","kind":"card_cut","card":1,"branch":"{CARD}","base":"{base}"}}
+"#
+        );
+        std::fs::write(crate::state::run_paths(&root).events, cut).unwrap();
+        f.write(&ws, &[("README.md", "hello, left over\n")]);
+        (root, ws, base)
+    }
+
+    /// The run's leftovers records in order, each as its stage and number.
+    fn leftovers_records(root: &Path) -> Vec<(String, Option<i64>)> {
+        Log::read(&crate::state::run_paths(root))
+            .unwrap()
+            .violations()
+            .map(|v| (v.stage.as_deref().unwrap_or_default().to_string(), v.n))
+            .collect()
+    }
+
+    /// One `found` and one `restored`, both number 1; the edit is on the leftovers ref, the
+    /// only ref the run made; the workspace is clean.
+    fn assert_kept_once(f: &Fixture, root: &Path, ws: &Path) {
+        assert_eq!(
+            leftovers_records(root),
+            [
+                ("found".to_string(), Some(1)),
+                ("restored".to_string(), Some(1))
+            ]
+        );
+        assert_eq!(
+            f.git(
+                ws,
+                &["for-each-ref", "--format=%(refname)", "refs/leadhand/"]
+            ),
+            LEFTOVERS
+        );
+        assert_eq!(
+            f.git(ws, &["show", &format!("{LEFTOVERS}:README.md")]),
+            "hello, left over"
+        );
+        assert_eq!(f.git(ws, &["status", "--porcelain"]), "");
+    }
+
+    // Two `next`s at once each find what an implementer left. No run issues two, and nothing
+    // stops it. One takes number 1, keeps the work and records it; the other waits for the
+    // state lock and then finds the workspace clean. With no lock each took number 1 and each
+    // tried to make its ref.
+    #[test]
+    fn two_that_find_the_same_leftovers_at_once_number_and_keep_them_once() {
+        let f = Fixture::new();
+        let (root, ws, _) = run_with_leftovers(&f);
+        let together = std::sync::Barrier::new(2);
+        let mut found: Vec<Result<bool>> = std::thread::scope(|s| {
+            let finders: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        // A fixture of its own seals this thread's Git calls, as `f` seals the
+                        // test's.
+                        let _sealed = Fixture::new();
+                        let run = Run::load(&root).unwrap();
+                        together.wait();
+                        ensure_clean(
+                            &run,
+                            &CARD.into(),
+                            &"before the review".into(),
+                            None,
+                            false,
+                            false,
+                        )
+                    })
+                })
+                .collect();
+            finders.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        found.sort_by_key(|found| *found == Ok(true));
+        assert_eq!(found, [Ok(false), Ok(true)]);
+        assert_kept_once(&f, &root, &ws);
+    }
+
+    // Leftovers are recorded found and not restored, as when a `next` stops between the two,
+    // and two `next`s at once each read the log and go to finish them. One keeps them; the
+    // other waits for the state lock, finds them restored and does nothing. With no lock each
+    // tried to make the ref, or the second saved the workspace again while the first cleared
+    // it, and each recorded `restored`.
+    #[test]
+    fn two_that_finish_the_same_recorded_leftovers_at_once_keep_them_once() {
+        let f = Fixture::new();
+        let (root, ws, tip) = run_with_leftovers(&f);
+        append_event(
+            &crate::state::run_paths(&root),
+            Event::Violation(events::Violation {
+                stage: Some("found".into()),
+                by: Some("implementer".into()),
+                n: Some(1),
+                r#ref: Some(LEFTOVERS.into()),
+                expected_head: Some(Some(tip)),
+                expected_branch: Some(Some(CARD.into())),
+                ..events::Violation::default()
+            }),
+        )
+        .unwrap();
+        let together = std::sync::Barrier::new(2);
+        let finished: Vec<Result<()>> = std::thread::scope(|s| {
+            let finishers: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        // A fixture of its own seals this thread's Git calls, as `f` seals the
+                        // test's.
+                        let _sealed = Fixture::new();
+                        let run = Run::load(&root).unwrap();
+                        let log = Log::read(&run.paths).unwrap();
+                        together.wait();
+                        finish_leftovers(&run, &log.pending_leftovers())
+                    })
+                })
+                .collect();
+            finishers.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(finished, [Ok(()), Ok(())]);
+        assert_kept_once(&f, &root, &ws);
     }
 }
