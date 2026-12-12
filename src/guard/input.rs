@@ -499,6 +499,59 @@ mod tests {
         }
     }
 
+    /// A PostToolUseFailure input that Claude Code 2.1.346 gave a guarded worker's hook when
+    /// its Bash command exited 1, saved as `recorded` says. The recording kept its keys in
+    /// alphabetical order, and so does the saved input.
+    #[test]
+    fn a_saved_post_tool_use_failure_parses() {
+        let got = parsed("worker-post-bash-failure");
+        let want = HookEvent::PostFailure {
+            error: "Exit code 1\n\nrunning 1 test\nLHR-STEP handback.fg-fail ran; control: refused"
+                .to_string(),
+            is_interrupt: Some(false),
+            duration_ms: Some(235),
+        };
+        assert_eq!(got.event, want);
+        assert_eq!(got.tool, "Bash");
+        let id = format!("toolu_01{}", "H".repeat(22));
+        assert_eq!(got.tool_use_id, Some(id.clone()));
+        assert_eq!(
+            got.input["command"],
+            json!(format!("./check handback.fg-fail {id}"))
+        );
+        assert_eq!(got.session_id, "99999999-9999-4999-8999-999999999999");
+        assert_eq!(got.response, None);
+        assert_eq!(got.agent_id.as_deref(), Some("a0000000000000004"));
+        assert_eq!(got.agent_type.as_deref(), Some("leadhand:implementer"));
+        assert_eq!(who(&got), Ok(Who::Worker(Agent::Implementer)));
+    }
+
+    /// A PermissionDenied input that Claude Code 2.1.341 gave the main session's hook when it
+    /// refused a Bash call with `dangerouslyDisableSandbox`, saved as `recorded` says. The
+    /// recording kept its keys in alphabetical order, and so does the saved input.
+    #[test]
+    fn a_saved_permission_denied_parses() {
+        let got = parsed("main-permission-denied");
+        assert_eq!(got.event, HookEvent::PermissionDenied);
+        assert_eq!(got.tool, "Bash");
+        let id = format!("toolu_01{}", "I".repeat(22));
+        let command = format!("./check f4-allowed.f4-dds-allowed {id}");
+        let want = json!({
+            "command": command,
+            "dangerouslyDisableSandbox": true,
+            "description": "Run the check script",
+        });
+        assert_eq!(Value::Object(got.input.clone()), want);
+        assert_eq!(got.tool_use_id, Some(id));
+        assert_eq!(got.session_id, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+        assert_eq!(got.response, None);
+        // The main session's call: no agent ID.
+        assert_eq!(got.agent_id, None);
+        assert_eq!(got.agent_type.as_deref(), Some("lhreprobe:supervisor"));
+        let input = as_type(got, "leadhand:supervisor");
+        assert_eq!(who(&input), Ok(Who::Supervisor));
+    }
+
     #[test]
     fn the_main_session_running_as_the_supervisor_is_the_supervisor() {
         assert_eq!(who(&call(None, Some(SUPERVISOR))), Ok(Who::Supervisor));
