@@ -797,20 +797,40 @@ mod worktree_rewrites {
         // never the operator's, so cutting a card branch may overwrite it (an in-place run
         // refused to). Card 1 tracks local.env (ignored by .gitignore) and is accepted; card 2
         // stops tracking it, leaves its own version behind and is parked; card 3 is cut at the
-        // run tip, which tracks it again.
-        let track = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
-            write(ws, &[("local.env", "card one's settings\n")]);
-            run_git(ws, &["add", "--force", "--", "local.env"]);
-            run_git(ws, &["commit", "--quiet", "-m", "track local.env"]);
+        // run tip, which tracks it again. Cards 1 and 2 are Codex workers, whose own commits
+        // stay on their branches (a Claude worker's are kept and undone, G5, and leadhand's
+        // commit never adds an ignored file).
+        let track = Step {
+            files: Some(vec![
+                (CARD1_FILE.into(), "c1-a1-implement-1\n".into()),
+                ("local.env".into(), "card one's settings\n".into()),
+            ]),
+            git: vec![
+                git_command(&os_args!["add", "--force", "--", "local.env"]),
+                git_command(&os_args!["commit", "--quiet", "-m", "track local.env"]),
+            ],
+            ..Step::default()
         };
-        let untrack = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
-            run_git(ws, &["rm", "--quiet", "--cached", "--", "local.env"]);
-            run_git(ws, &["commit", "--quiet", "-m", "stop tracking local.env"]);
-            write(ws, &[("local.env", "a worker's leftover\n")]);
-            assert!(
-                lines(&run_git(ws, &["status", "--porcelain", "--ignored"]))
-                    .contains(&"!! local.env".to_string())
-            );
+        let untrack = Step {
+            status: Some("QUESTION".into()),
+            files: Some(vec![
+                (
+                    "src/card2/c2-a1-implement-1.txt".into(),
+                    "c2-a1-implement-1\n".into(),
+                ),
+                ("local.env".into(), "a worker's leftover\n".into()),
+            ]),
+            commit: Some(false),
+            git: vec![
+                git_command(&os_args!["rm", "--quiet", "--cached", "--", "local.env"]),
+                git_command(&os_args![
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "stop tracking local.env"
+                ]),
+            ],
+            ..Step::default()
         };
         let seen: Rc<RefCell<HashMap<&'static str, String>>> = Rc::default();
         let record = seen.clone();
@@ -820,8 +840,21 @@ mod worktree_rewrites {
                 .insert("local.env", read_text(&ws.join("local.env")));
         };
 
-        let cards = [card(1), card(2), card(3)];
-        let mut w = FakeSupervisor::new(&cards);
+        let routed = |n: i64, route: &'static str| {
+            card_with(
+                n,
+                CardOpts {
+                    route: Some(route),
+                    ..CardOpts::default()
+                },
+            )
+        };
+        let cards = [
+            routed(1, CODEX_CARD),
+            routed(2, CODEX_CARD),
+            routed(3, "claude sonnet low"),
+        ];
+        let mut w = codex_world(&cards, Options::default());
         w.base = commit(
             &w.repo,
             &[(".gitignore", "local.env\n")],
@@ -829,19 +862,29 @@ mod worktree_rewrites {
         );
         w.write_deck(&cards);
         w.start();
-        w.script(1, "implement", [tampering(track)]);
-        w.script(
-            2,
-            "implement",
-            [Step {
-                status: Some("QUESTION".into()),
-                ..tampering(untrack)
-            }],
-        );
+        w.script(1, "implement", [track]);
+        w.script(2, "implement", [untrack]);
         w.script(3, "implement", [tampering(look)]);
         w.parks
             .insert(2, "decision needed: settings format".to_string());
-        let done = run_to_end(&mut w);
+        let mut left_behind = false;
+        let done = loop {
+            let a = w.next();
+            if a["action"] == "done" {
+                break a;
+            }
+            w.act(&a);
+            if a["action"] == "dispatch" && a["dispatch_id"] == "c2-a1-implement-1" {
+                // Card 2's worker has left local.env behind, ignored and untracked.
+                let ws = w.workspace();
+                assert!(
+                    lines(&run_git(&ws, &["status", "--porcelain", "--ignored"]))
+                        .contains(&"!! local.env".to_string())
+                );
+                left_behind = true;
+            }
+        };
+        assert!(left_behind);
         assert_eq!(done["action"], "done");
         assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1, 3]"));
         let accepted: HashMap<i64, Json> = w
