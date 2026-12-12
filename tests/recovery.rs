@@ -1329,6 +1329,55 @@ mod fix_round1 {
         );
     }
 
+    // R42 in a guarded run (constraint 8): an error making the accounting of a worker the
+    // cancel found dead blocks the dispatch, naming the error, and nothing is committed.
+    #[test]
+    fn test_cancel_blocks_a_worker_found_dead_whose_accounting_fails_naming_the_error() {
+        let mut w = session_world(&[card(1)]);
+        w.guarded();
+        w.script(1, "implement", [crashing("before_commit")]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        assert!(w.perform(&a, &worker).is_none()); // its files are written, not committed
+        let census = run_dir(&w).join("guard").join("census.jsonl");
+        fs::create_dir_all(&census).unwrap(); // a folder: it can't be read
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        // A guarded relaunch, as `run` records one (its launch, then `resumed`): the harness's
+        // `relaunch` is unguarded, since the guard's launch is not built.
+        w.session("supervisor-2");
+        w.guarded();
+        let run_id = w.meta()["run_id"].clone();
+        common::rundir::append_event(&run_dir(&w), "resumed", [("run_id", run_id)]);
+        let done = w.next(); // no stop needed: it died with the session
+        assert_json_eq!(
+            pick(&done, &["outcome", "qualifier"]),
+            jv(r#"["blocked", "environment"]"#)
+        );
+        assert_eq!(w.branch_tip(CARD1), w.base);
+        assert_eq!(
+            read_text(&w.workspace().join(format!("src/card1/{did}.txt"))),
+            format!("{did}\n")
+        );
+        let res = one(w.events("result_recorded"));
+        assert_json_eq!(
+            pick(&res, &["tip", "status", "source"]),
+            ja![w.base.as_str(), "BLOCKED", "unaccounted"]
+        );
+        assert!(res.get("partial_commit").is_none(), "{res}");
+        assert_eq!(
+            res["commit_error"],
+            format!(
+                "leadhand could not account for every process its worker could have left \
+                 writing: the accounting failed: [Errno 21] Is a directory: '{}'; nothing was \
+                 staged or committed",
+                census.display()
+            )
+            .as_str(),
+            "{res}"
+        );
+    }
+
     #[test]
     fn test_stopped_check_worker_changes_are_not_committed() {
         let mut w = session_world(&[card(1)]);
