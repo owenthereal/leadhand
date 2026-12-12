@@ -989,7 +989,22 @@ mod pause_cancel {
         let res = one(w.events("result_recorded"));
         assert!(seq(&cancelled) < seq(&res));
         assert!(seq(&res) < seq(&out));
-        assert_eq!(w.branch_tip(CARD1), partial); // partial work stays on the card branch
+        // partial work stays on the card branch: the worker's own commit kept on a ref and
+        // undone, its files committed by leadhand (G5)
+        assert_eq!(w.branch_tip(CARD1), text(&res["committed"]));
+        run_git(
+            &w.repo,
+            &["cat-file", "-e", &format!("{CARD1}:src/card1/partial.txt")],
+        );
+        let kept = w
+            .events("violation")
+            .into_iter()
+            .find(|e| e["by"] == "kept" && e["stage"] == "found")
+            .expect("the worker's own commit kept");
+        run_git(
+            &w.repo,
+            &["merge-base", "--is-ancestor", &partial, text(&kept["ref"])],
+        );
         assert_eq!(w.branch_tip(RUN), w.base);
         assert_eq!(w.events("dispatch_requested").len(), 1);
         assert!(!w.paths().cancel_flag.exists());
@@ -1247,11 +1262,21 @@ mod fix_round1 {
         let body = git_log_body(&w.repo, CARD1);
         let trailer = format!("Leadhand-Dispatch: {did}");
         assert!(lines(&body).contains(&trailer), "{body}");
-        assert!(body.contains("partial work (stopped)"), "{body}");
+        // leadhand's commit at the handback (E1, D18), with its intent beside the dispatch
+        assert!(
+            body.starts_with("implement card 1: Card number 1\n"),
+            "{body}"
+        );
+        assert_eq!(event["committed"], tip.as_str());
         assert_eq!(run_git(&ws, &["status", "--porcelain"]), "");
-        let intent = reconciled_at(&w, "partial_work");
-        assert_json_eq!(field(&intent, "dispatch_id"), ja![did.as_str()]);
-        assert!(seq(&intent[0]) < seq(&event));
+        assert_empty!(reconciled_at(&w, "partial_work"));
+        let intent = read_json(
+            &run_dir(&w)
+                .join("dispatches")
+                .join(&did)
+                .join("commit.json"),
+        );
+        assert_eq!(intent["head_before"], w.base.as_str());
     }
 
     #[test]
@@ -1265,24 +1290,28 @@ mod fix_round1 {
         w.cli(&os_args!["cancel", run_dir(&w)]).ok();
         resume(&mut w);
         let done = w.next(); // no stop needed: it died with the session
+        // An unguarded run's recovery never commits a found-dead worker's work (D19): the
+        // dispatch is blocked, its files left as the worker left them.
         assert_json_eq!(
             pick(&done, &["outcome", "qualifier"]),
-            jv(r#"["incomplete", "cancelled"]"#)
+            jv(r#"["blocked", "environment"]"#)
         );
-        run_git(
-            &w.repo,
-            &["cat-file", "-e", &format!("{CARD1}:src/card1/{did}.txt")],
-        );
-        let body = git_log_body(&w.repo, CARD1);
-        assert!(
-            lines(&body).contains(&format!("Leadhand-Dispatch: {did}")),
-            "{body}"
+        assert_eq!(w.branch_tip(CARD1), w.base);
+        assert_eq!(
+            read_text(&w.workspace().join(format!("src/card1/{did}.txt"))),
+            format!("{did}\n")
         );
         let res = one(w.events("result_recorded"));
-        let tip = w.branch_tip(CARD1);
         assert_json_eq!(
-            pick(&res, &["tip", "partial_commit"]),
-            ja![tip.as_str(), tip.as_str()]
+            pick(&res, &["tip", "status", "source"]),
+            ja![w.base.as_str(), "BLOCKED", "unaccounted"]
+        );
+        assert!(res.get("partial_commit").is_none(), "{res}");
+        assert!(
+            text(&res["commit_error"]).contains(
+                "the run is unguarded: no coverage mechanism holds its workers' processes"
+            ),
+            "{res}"
         );
     }
 
@@ -2611,8 +2640,16 @@ mod untested {
     #[test]
     fn test_worker_crash_before_commit_escalates() {
         let (w, event) = assert_worker_crash!("before_commit");
-        assert_eq!(event["tip"], w.base.as_str());
-        assert_eq!(w.branch_tip(CARD1), w.base);
+        // the files it wrote are committed at its handback, whatever its status (D18): one
+        // leadhand commit on the base
+        let tip = text(&event["tip"]).to_string();
+        assert_eq!(tip, w.branch_tip(CARD1));
+        assert_eq!(run_git(&w.repo, &["rev-parse", &format!("{tip}^")]), w.base);
+        let body = git_log_body(&w.repo, CARD1);
+        assert!(
+            lines(&body).contains(&"Leadhand-Dispatch: c1-a1-implement-1".to_string()),
+            "{body}"
+        );
     }
 
     #[test]
@@ -2735,7 +2772,11 @@ mod crash_protocol {
             let want = if code == 97 { ja![] } else { ja![did.as_str()] };
             assert_json_eq!(recorded, want, "env={overrides:?}");
             if code == 0 {
-                assert_eq!(r.json()["status"], "READY", "env={overrides:?}");
+                // With the hooks off the coverage stand-in is off too: no mechanism holds the
+                // worker's processes, and its handback is blocked (D19).
+                let hooked = overrides.contains(&("LEADHAND_TESTING", "1"));
+                let status = if hooked { "READY" } else { "BLOCKED" };
+                assert_eq!(r.json()["status"], status, "env={overrides:?}");
             }
         }
     }

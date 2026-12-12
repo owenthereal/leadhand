@@ -2880,14 +2880,14 @@ mod engine_side {
             "Status: SPENT (time limit)",
             &os_args!["--stopped"],
         );
-        assert!(event.get("partial_commit").is_some_and(truthy), "{event}");
+        assert!(event.get("committed").is_some_and(truthy), "{event}");
         let files = lines(&run_git(
             &w.repo,
             &[
                 "show",
                 "--name-only",
                 "--format=",
-                text(&event["partial_commit"]),
+                text(&event["committed"]),
             ],
         ));
         assert_eq!(files, ["src/card1/fix-partial.txt"]);

@@ -720,14 +720,14 @@ mod violations {
             ])
             .ok()
             .json();
-        assert!(event.get("partial_commit").is_some(), "{event}");
+        assert!(event.get("committed").is_some(), "{event}");
         assert_eq!(
             run_git(&ws, &["show", "HEAD:README.md"]),
             "a stopped worker's hidden edit"
         );
         assert_eq!(
             run_git(&w.repo, &["rev-parse", &format!("refs/heads/{CARD1}")]),
-            text(&event["partial_commit"])
+            text(&event["committed"])
         );
         assert_eq!(
             run_git(&w.repo, &["show", &format!("{CARD1}:README.md")]),
@@ -1339,18 +1339,19 @@ mod fix_round1 {
             w.dispatch_ids()[..2],
             ["c1-a1-implement-1", "c1-a1-implement-2"]
         );
-        let v = one(found_by(&w, "implementer"));
+        // G5: an operation in progress at the handback voids the attempt.
+        let v = one(found(&w));
         let run_id = run_id(&w);
         assert_json_eq!(
-            pick(&v, &["operation", "after_dispatch", "ref"]),
+            pick(&v, &["operation", "dispatch_id", "ref"]),
             tuple(vec![
                 "merge".into(),
                 "c1-a1-implement-1".into(),
-                format!("refs/leadhand/{run_id}/leftovers/1").into()
+                format!("refs/leadhand/{run_id}/violations/1").into()
             ])
         );
         let vref = text(&v["ref"]);
-        assert_eq!(leadhand_refs(&w, "leftovers"), [vref]);
+        assert_eq!(leadhand_refs(&w, "violations"), [vref]);
         assert_eq!(
             run_git(&w.repo, &["show", &format!("{vref}:README.md")]),
             "side"
