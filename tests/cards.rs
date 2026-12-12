@@ -247,6 +247,40 @@ mod happy_path {
         assert_eq!(w.events("dispatch_requested").len(), 1);
     }
 
+    /// 0.4.0: a request records when the `next` call that issued it started, in the process
+    /// table's own format, so a process's start orders against it.
+    #[test]
+    fn a_requested_dispatch_records_the_start_of_the_next_call_that_issued_it() {
+        use leadhand::procs::started_before;
+
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let me = i32::try_from(std::process::id()).unwrap();
+        let test_started = common::start_time(me).expect("this process");
+        let a = w.next();
+        assert_eq!(a["action"], "dispatch", "{a}");
+        let requested = w.events("dispatch_requested");
+        assert_eq!(requested.len(), 1);
+        let issued = text(&requested[0]["issuer_start"]);
+        // The call started after this test did, and no later than a process started once
+        // it had returned (`cat`, which ends when its stdin closes, as it does if this test
+        // fails first).
+        assert_eq!(started_before(issued, &test_started), Some(false));
+        let mut later = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let later_started = common::start_time(i32::try_from(later.id()).unwrap());
+        drop(later.stdin.take());
+        later.wait().unwrap();
+        let later_started = later_started.expect("a live child");
+        assert_eq!(started_before(&later_started, issued), Some(false));
+        // Asked again, the same dispatch is repeated and nothing new is recorded.
+        w.next();
+        assert_eq!(w.events("dispatch_requested"), requested);
+    }
+
     #[test]
     fn test_started_dispatch_returns_wait_then_stop_worker_after_deadline() {
         let mut w = FakeSupervisor::new(&[card(1)]);

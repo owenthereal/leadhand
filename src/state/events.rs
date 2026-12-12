@@ -296,7 +296,7 @@ event!(
     /// A worker about to be launched. The fields after `minutes` depend on the dispatch: a
     /// check's guard (`expected_branch`, `expected_head`, `refs`), an implementer's (`refs`,
     /// `ref_scope`, `start_tip`, `untracked`, `continues`), a run-level dispatch's (`gate`,
-    /// `wave`).
+    /// `wave`), and since 0.4.0 `issuer_start`.
     DispatchRequested {
         dispatch_id: Option<String>,
         card: Option<CardRef>,
@@ -333,6 +333,12 @@ event!(
         untracked: Opt<Vec<PyStr>>,
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         continues: Opt<String>,
+        /// The start time, as the process table gives it (`procs::ProcId`), of the process
+        /// that issued the dispatch: the `next` call that appended this event. Nothing of the
+        /// dispatch's can have started before it. Missing from an event a leadhand before
+        /// 0.4.0 wrote, and when the process table could not give it.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        issuer_start: Opt<String>,
     }
 );
 
@@ -947,6 +953,31 @@ mod tests {
                 assert_eq!(p.card.as_ref().unwrap().number(), None);
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_requests_issuer_start_is_read_and_written_back_and_an_older_request_has_none() {
+        // A request as 0.3.0 wrote it, and the same with the field 0.4.0 adds.
+        let older = concat!(
+            r#"{"seq":1,"ts":"2026-11-10T00:00:00.000Z","kind":"dispatch_requested","#,
+            r#""dispatch_id":"c1-a1-implement-1","card":1,"attempt":1,"#,
+            r#""dispatch_kind":"implement","role":"implementer","vendor":"claude","#,
+            r#""model":"sonnet","effort":"medium","brief":"/b","report":"/r","extra":{},"#,
+            r#""notes":"","resumes":null,"resume_worker":null,"resume_session":null,"#,
+            r#""minutes":60}"#
+        );
+        let newer = format!(
+            r#"{},"issuer_start":"1797038463.000001"}}"#,
+            older.strip_suffix('}').unwrap()
+        );
+        for (line, start) in [(older, None), (newer.as_str(), Some("1797038463.000001"))] {
+            let (event, _) = decode_event(serde_json::from_str(line).unwrap()).unwrap();
+            let Event::DispatchRequested(e) = &event else {
+                panic!("{event:?}");
+            };
+            assert_eq!(given(&e.issuer_start).map(String::as_str), start);
+            assert_eq!(wire::to_line(&event).unwrap(), line);
         }
     }
 

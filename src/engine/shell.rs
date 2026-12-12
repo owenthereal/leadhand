@@ -16,6 +16,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
 
+use rustix::process::getpid;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
@@ -40,6 +41,7 @@ use crate::git::cards::{
 };
 use crate::git::workspace::head;
 use crate::git::{Copy, Git, untracked_files};
+use crate::procs;
 use crate::pytext::path_text;
 use crate::state::events::{self, Opt, given};
 use crate::state::{CardRef, CardStage, Event, append_event, two_phase, two_phase_resume};
@@ -739,6 +741,9 @@ pub(super) fn append_request(
             start_tip: guard.start_tip,
             untracked: guard.untracked,
             continues: guard.continues,
+            // The time floor of the dispatch's processes (`quiesce::account`): this call's
+            // own start. Left out when the process table can't give it.
+            issuer_start: procs::identify(getpid().as_raw_pid()).map(|me| Some(me.start)),
             ..events::DispatchRequested::default()
         }),
     )?;
