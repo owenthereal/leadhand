@@ -501,7 +501,10 @@ pub(crate) fn store_result(
     let mut commit = ClaudeCommit::default();
     if let Some(mode) = handback {
         match handback::claude(run, d, mode) {
-            Ok(Handback::Committed(sha)) => commit.committed = Some(sha),
+            Ok(Handback::Committed(sha, gitlinks)) => {
+                commit.committed = Some(sha);
+                commit.gitlinks_skipped = (!gitlinks.is_empty()).then_some(gitlinks);
+            }
             Ok(Handback::NoChange | Handback::Void(_)) => {}
             Ok(Handback::Blocked(gaps)) => {
                 head.block(UNACCOUNTED_SOURCE);
@@ -695,6 +698,9 @@ fn commit_failed(result: &DispatchResult) -> bool {
 struct ClaudeCommit {
     committed: Option<String>,
     commit_error: Option<PyStr>,
+    /// The gitlinks the commit left out, when there are some (R45), as the runner's result
+    /// names them.
+    gitlinks_skipped: Option<Vec<PyStr>>,
 }
 
 /// The `commit_error` of a Claude dispatch blocked because not every process its worker could
@@ -768,6 +774,7 @@ fn result_event(
         // A Claude worker's: leadhand's commit of its work, or why there is none.
         e.committed = commit.committed.clone().map(Some);
         e.commit_error = commit.commit_error.clone().map(Some);
+        e.gitlinks_skipped = commit.gitlinks_skipped.clone().map(Some);
     }
     Event::ResultRecorded(e)
 }

@@ -5709,6 +5709,67 @@ mod git_safety {
             jv(r#"["src/tracked sub"]"#)
         );
     }
+
+    #[test]
+    fn test_a_claude_handback_commits_no_gitlink_and_names_those_it_left_out() {
+        // The runner's test above, for a Claude worker: leadhand's commit at its handback
+        // takes the file and neither gitlink, and its result names the gitlink it left out,
+        // as the runner's does (R45).
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let tracked = make_repo_named(&w.tmp, "tracked nested", "main");
+        let old = run_git(&tracked, &["rev-parse", "HEAD"]);
+        run_git(
+            &w.repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{old},src/tracked sub"),
+            ],
+        );
+        run_git(&w.repo, &["commit", "--quiet", "-m", "a submodule pointer"]);
+        w.base = run_git(&w.repo, &["rev-parse", "HEAD"]);
+        w.write_deck(&[card(1)]);
+        commit(&tracked, &[("README.md", "moved\n")], "moved");
+        let fresh = make_repo_named(&w.tmp, "new nested", "main");
+        w.start();
+        let tracked_git = format!(
+            "gitdir: {}\n",
+            run_git(&tracked, &["rev-parse", "--absolute-git-dir"])
+        );
+        let fresh_git = format!(
+            "gitdir: {}\n",
+            run_git(&fresh, &["rev-parse", "--absolute-git-dir"])
+        );
+        w.script(
+            1,
+            "implement",
+            [files(&[
+                ("src/tracked sub/.git", &tracked_git),
+                ("src/tracked sub/README.md", "moved\n"),
+                ("src/new sub/.git", &fresh_git),
+                ("src/new sub/README.md", "hello\n"),
+                ("src/widget.py", "W = 1\n"),
+            ])],
+        );
+        let a = w.next();
+        w.act(&a);
+        let event = one(w.events("result_recorded"));
+        let tip = w.branch_tip(crate::common::engine::CARD1);
+        assert_eq!(event["committed"], tip.as_str(), "{event}");
+        let tree = run_git(&w.repo, &["ls-tree", "-r", &tip]);
+        assert!(!tree.contains("new sub"), "{tree}");
+        assert!(tree.contains("src/widget.py"), "{tree}");
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}:src/tracked sub")]),
+            old
+        );
+        assert_json_eq!(
+            event.get("gitlinks_skipped").cloned().unwrap_or(Json::Null),
+            jv(r#"["src/tracked sub"]"#),
+            "{event}"
+        );
+    }
 }
 
 // --------------------------------------------------------------------------

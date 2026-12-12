@@ -43,8 +43,9 @@ pub const UNACCOUNTED_SOURCE: &str = "unaccounted";
 /// What a Claude worker's handback came to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Handback {
-    /// leadhand committed the worker's eligible edits: the commit.
-    Committed(String),
+    /// leadhand committed the worker's eligible edits: the commit, and the gitlinks it left out
+    /// (sorted; never committed, R45), which a retry that finds the commit made doesn't know.
+    Committed(String, Vec<PyStr>),
     /// Nothing was committed: a read-only kind, an integration, or a commit kind that left no
     /// eligible change.
     NoChange,
@@ -86,7 +87,7 @@ fn commit_kind(run: &Run, log: &Log, d: &Dispatch) -> Result<Handback> {
     let branch = work_branch(run, &log.cards(&run.numbers()), d)?;
     // A retry after a crash past the commit: it is the dispatch's, and stands.
     if let Some(sha) = committed_before(run, d, &git, &branch)? {
-        return Ok(Handback::Committed(sha));
+        return Ok(Handback::Committed(sha, Vec::new()));
     }
     // The tip the dispatch started from; one issued before it was recorded has none, and its
     // branch's own commits stand.
@@ -102,7 +103,10 @@ fn commit_kind(run: &Run, log: &Log, d: &Dispatch) -> Result<Handback> {
         return Err(Error::msg(why.lossy().into_owned()));
     }
     match out.committed.filter(|c| !c.is_empty()) {
-        Some(sha) => Ok(Handback::Committed(sha)),
+        Some(sha) => Ok(Handback::Committed(
+            sha,
+            out.gitlinks_skipped.unwrap_or_default(),
+        )),
         None if !out.changes => Ok(Handback::NoChange),
         // Changes the commit passed over: they must not pass for committed work.
         None => Err(Error::msg(out.commit_skipped.map_or_else(
