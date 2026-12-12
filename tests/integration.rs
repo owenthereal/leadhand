@@ -1372,8 +1372,11 @@ mod fix_round1 {
 
     #[test]
     fn test_implementer_leftovers_are_preserved_before_review_without_voiding() {
+        // What leadhand leaves out of its commit is left over: README.md marked skip-worktree
+        // and removed, as a sparse checkout removes it, is no deletion of the worker's.
         let leave_dirty = |_w: &FakeSupervisor, ws: &Path, _a: &Json| {
-            git::write(ws, &[("README.md", "uncommitted by the implementer\n")]);
+            run_git(ws, &["update-index", "--skip-worktree", "--", "README.md"]);
+            std::fs::remove_file(ws.join("README.md")).expect("removing README.md");
         };
         let mut w = FakeSupervisor::new(&[card(1)]);
         w.start();
@@ -1387,9 +1390,13 @@ mod fix_round1 {
         assert_empty!(leadhand_refs(&w, "violations"));
         let vref = text(&v["ref"]);
         assert_eq!(leadhand_refs(&w, "leftovers"), [vref]);
+        // The ref keeps the worktree as the worker left it: README.md deleted.
         assert_eq!(
-            run_git(&w.repo, &["show", &format!("{vref}:README.md")]),
-            "uncommitted by the implementer"
+            run_git(
+                &w.repo,
+                &["diff", "--name-status", &format!("{vref}^1"), vref]
+            ),
+            "D\tREADME.md"
         );
         assert!(seq(&v) < seq(&requested(&w, "c1-a1-review-1")));
         assert_json_eq!(
