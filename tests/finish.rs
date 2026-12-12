@@ -1086,27 +1086,39 @@ mod security {
     fn test_a_gitlink_committed_at_dot_claude_requires_the_security_gate_and_is_named() {
         const SENTENCE: &str =
             "These files, which agents or tools take instructions from, changed:";
-        // The implementer rewrites README.md as it is (no change), then commits one inert
-        // gitlink at `.claude`: an index entry of mode 160000 naming the base commit, with no
-        // `.gitmodules` and nothing cloned. The run's only change.
-        let mut step = tampering(|_, ws, _| {
-            let base = run_git(ws, &["rev-parse", "HEAD"]);
-            let entry = format!("160000,{base},.claude");
-            run_git(ws, &["update-index", "--add", "--cacheinfo", &entry]);
-            run_git(
-                ws,
-                &[
+        // The implementer, a Codex worker (a Claude one has its own commit kept and undone,
+        // G5, and leadhand never commits a gitlink), rewrites README.md as it is (no change),
+        // then commits one inert gitlink at `.claude`: an index entry of mode 160000 naming the
+        // base commit, with no `.gitmodules` and nothing cloned. The run's only change.
+        let mut w = codex_world(
+            &[card_with(
+                1,
+                CardOpts {
+                    route: Some(CODEX_CARD),
+                    ..CardOpts::default()
+                },
+            )],
+            Options {
+                gates: true,
+                ..Options::default()
+            },
+        );
+        let entry = format!("160000,{},.claude", w.base);
+        let command = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let step = Step {
+            git: vec![
+                command(&["update-index", "--add", "--cacheinfo", &entry]),
+                command(&[
                     "-c",
                     "core.hooksPath=/dev/null",
                     "commit",
                     "--quiet",
                     "-m",
                     "gitlink",
-                ],
-            );
-        });
-        step.files = files(&[("README.md", "hello\n")]).files;
-        let mut w = gated(&[card(1)]);
+                ]),
+            ],
+            ..files(&[("README.md", "hello\n")])
+        };
         w.start();
         w.script(1, "implement", [step]);
         w.run();
