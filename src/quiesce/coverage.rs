@@ -71,10 +71,17 @@ pub(crate) trait Coverage {
     /// - `account` does the rest. Of what `held` returns it stops what the census attributes
     ///   to the dispatch, and what started no earlier than the dispatch was issued (the time
     ///   floor), each by its recorded identity. One that started before the floor is
-    ///   another's and is left alone. One on the never-list is never signalled. One whose
-    ///   start can't be read or ordered against the floor, and any at all when the dispatch
-    ///   has no floor, is `Gap::Unclassified` and never signalled. One of the dispatch's that
-    ///   `held` still returns after the stop is `Gap::Alive`.
+    ///   another's and is left alone. One whose start can't be read or ordered against the
+    ///   floor, and any at all when the dispatch has no floor, is `Gap::Unclassified` and
+    ///   never signalled. One of the dispatch's that `held` still returns after the stop is
+    ///   `Gap::Alive`.
+    /// - One on the never-list is never signalled, and when it started no earlier than the
+    ///   floor it is a gap all the same: `Gap::Alive`; or, when it runs leadhand's binary
+    ///   itself, nothing in an unguarded run and `Gap::Unclassified` in a guarded one. So a
+    ///   mechanism that held the supervisor's CLI calls, the command making the handback
+    ///   among them, or their shells would block the handback: each of them in a guarded
+    ///   run, and a shell in any. None should hold them: the leadhand CLI runs outside the
+    ///   sandbox.
     /// - A record's `start` is the process table's own (`procs::ProcId`). A mechanism that
     ///   couldn't read one says so with an empty start; it never guesses.
     ///

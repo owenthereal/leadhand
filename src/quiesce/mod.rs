@@ -28,6 +28,13 @@
 //! process running leadhand's own binary, or an ancestor of one (another command of the
 //! supervisor's, with its shell); nor a process group one of them is in.
 //!
+//! Being kept from a signal accounts for nothing: a writer can get itself there, as the parent
+//! of a process that runs leadhand's binary, say. So a process that is the dispatch's by one
+//! of the three proofs above, and is not signalled, is a gap that names it. The one exception
+//! is the supervisor's own CLI call. In an unguarded run that is a process that itself runs
+//! leadhand's binary. In a guarded run a worker can run that binary too, so there such a
+//! process can't be classified, until a used stamp says which calls are the supervisor's.
+//!
 //! Every input that can't be read is a gap or an error, never a pass: the transcript, a census
 //! line, `holder.json`, the process table, the file a process runs. Nothing is signalled once
 //! one of them couldn't be read. In an unguarded run a worker could have written the census,
@@ -94,15 +101,17 @@ pub enum Gap {
     NoResult { tool_use_id: String },
     /// The worker's transcript can't be read for the dispatch's calls: why, naming it.
     Transcript(String),
-    /// A process of the dispatch's is still alive: one the census attributes that must not be
-    /// signalled, or one the stop signalled that the process table still shows afterwards, or
-    /// one the mechanism still holds then.
+    /// A process of the dispatch's is still alive: one the census attributes, the mechanism
+    /// holds or the tag sweep finds that must not be signalled (it is on the never-list), or
+    /// one the stop signalled that the process table still shows afterwards, or one the
+    /// mechanism still holds then.
     Alive(ProcRecord),
     /// A process that can't be told to be the dispatch's or not, and so is never signalled:
     /// one the mechanism holds or the tag sweep finds when the dispatch has no time floor, or
-    /// whose start can't be ordered against it; a live one whose executable can't be read; one
-    /// below a recorded process that must not be signalled; or a malformed record (no start
-    /// time, or a pid no process can have).
+    /// whose start can't be ordered against it; one of theirs that runs leadhand's own binary
+    /// in a guarded run, where that shows nothing; a live one whose executable can't be read;
+    /// one below a recorded process that must not be signalled; or a malformed record (no
+    /// start time, or a pid no process can have).
     Unclassified(ProcRecord),
     /// The mechanism lived in the launcher, which is gone.
     LauncherGone,
@@ -395,7 +404,9 @@ fn whole(mine: &[&Line], tool_use_id: &str) -> bool {
 
 /// What is never signalled (D4): this process and its ancestors (the command making the
 /// handback, the supervisor's shell, `claude`), the session's `claude`, each process running
-/// leadhand's own binary with its ancestors, and each process group one of them is in.
+/// leadhand's own binary with its ancestors, and each process group one of them is in. It
+/// keeps a process from a signal and decides nothing else: whether one that is on it is a gap
+/// is `Stop::collect`'s to say.
 struct Never {
     pids: Vec<i32>,
     groups: Vec<i32>,
@@ -463,15 +474,36 @@ fn session_claude(paths: &RunPaths) -> Option<Option<ProcId>> {
     }
 }
 
-/// Whether the live process `pid` is one of leadhand's own, a command of the supervisor's or
-/// a runner, which no stop signals: by the binary it runs, in both modes. `None` when that
-/// can't be read.
+/// What a live process is to leadhand itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leadhands {
+    /// A CLI call of the supervisor's (D4), such as its `timer`: never signalled, and no gap.
+    Cli,
+    /// It runs leadhand's binary, and nothing shows the call to be the supervisor's: never
+    /// signalled, and not to be classified.
+    Unproven,
+    /// Not leadhand's.
+    No,
+}
+
+/// What the live process `pid` is to leadhand itself; `None` when the file it runs can't be
+/// read. No stop signals one that runs leadhand's binary, nor an ancestor of one.
 ///
-/// For Task 16: this is the one place a guarded run's used-stamp check replaces binary
-/// identity (`mode` is here for it); until then the binary decides, guarded or not.
-fn is_leadhands(pid: i32, mode: GuardMode, table: &Table) -> Option<bool> {
-    let _ = mode;
-    (table.runs_leadhand)(pid)
+/// - In an unguarded run the binary a process runs, by the file's identity, makes it the
+///   supervisor's CLI call (D4).
+/// - In a guarded run it shows nothing: a worker can run leadhand's binary itself, and keep
+///   it running, to put a writer above it out of a signal's reach. So there no process is
+///   the supervisor's CLI call yet.
+///
+/// For Task 16: this is the one place a guarded run's used-stamp check decides which
+/// processes are the supervisor's CLI calls. Those, and only those, are then `Cli` in a
+/// guarded run; until then a guarded run has none.
+fn is_leadhands(pid: i32, mode: GuardMode, table: &Table) -> Option<Leadhands> {
+    Some(match ((table.runs_leadhand)(pid)?, mode) {
+        (false, _) => Leadhands::No,
+        (true, GuardMode::Off) => Leadhands::Cli,
+        (true, GuardMode::On) => Leadhands::Unproven,
+    })
 }
 
 /// Why a process is a stop candidate.
@@ -501,7 +533,7 @@ fn add(candidates: &mut Vec<(ProcRecord, Proof)>, p: ProcRecord, proof: Proof) {
 enum Held {
     /// The dispatch's: it started no earlier than the dispatch was issued.
     Mine,
-    /// Another's: it is never signalled, or it started before the dispatch was issued.
+    /// Another's: it started before the dispatch was issued.
     Anothers,
     /// Not to be told: a malformed record, a dispatch with no floor, or a start that can't be
     /// ordered against it.
@@ -565,13 +597,11 @@ impl Stop<'_> {
     /// What `p`, which the mechanism holds and the census doesn't attribute, is to the
     /// dispatch: the time floor decides, strictly. The mechanism's finds are new with the
     /// guard, so one whose start can't be ordered is never signalled; the tag sweep keeps the
-    /// rule it was merged with (`sweep`).
-    fn judge(&self, p: &ProcRecord, never: &Never) -> Held {
+    /// rule it was merged with (`sweep`). The never-list has no say here: one of the
+    /// dispatch's that it keeps from a signal is still the dispatch's (`collect`).
+    fn judge(&self, p: &ProcRecord) -> Held {
         if malformed(p) {
             return Held::Unknown;
-        }
-        if never.pids.contains(&p.pid) {
-            return Held::Anothers;
         }
         let Some(floor) = self.floor else {
             return Held::Unknown;
@@ -630,7 +660,7 @@ impl Stop<'_> {
                         {
                             continue;
                         }
-                        match self.judge(&h, &never) {
+                        match self.judge(&h) {
                             Held::Mine => {
                                 if self.alive(&h)? {
                                     add(&mut candidates, h, Proof::Later);
@@ -651,11 +681,11 @@ impl Stop<'_> {
         }
 
         // The tag sweep: what carries the run's variable and has left the session's tree.
-        let tree = match &claude {
+        let below = match &claude {
             Some(claude) => self.read((self.table.descendants)(claude.pid))?,
             None => Vec::new(),
         };
-        for info in self.sweep(&tree, &never)? {
+        for info in self.sweep(claude.as_ref(), &below)? {
             let p = record_of(info);
             if candidates.iter().any(|(c, _)| same(c, &p)) {
                 continue;
@@ -669,15 +699,12 @@ impl Stop<'_> {
         // What runs leadhand's own binary is never signalled, nor is anything above it.
         let mut live = Vec::new();
         for (p, proof) in candidates {
-            if never.pids.contains(&p.pid) {
-                live.push((p, proof));
-                continue;
-            }
             match is_leadhands(p.pid, self.mode, self.table) {
-                Some(false) => live.push((p, proof)),
-                Some(true) => {
-                    self.read(never.add_chain(p.pid))?;
-                    live.push((p, proof));
+                Some(what) => {
+                    if what != Leadhands::No {
+                        self.read(never.add_chain(p.pid))?;
+                    }
+                    live.push((p, proof, what));
                 }
                 // One that is gone is no writer and needed no read; a live one whose
                 // executable can't be read can't be classified.
@@ -688,17 +715,25 @@ impl Stop<'_> {
                 }
             }
         }
+        // The never-list is whole now. What it keeps from a signal is named, never passed
+        // over: a writer could get itself onto it, as the parent of a process that runs
+        // leadhand's binary, say. The one exception is the supervisor's own CLI call.
         let mut targets = Vec::new();
-        for (p, proof) in live {
+        for (p, proof, what) in live {
             if !never.pids.contains(&p.pid) {
                 targets.push(p);
                 continue;
             }
-            match proof {
-                Proof::Recorded => self.gaps.push(Gap::Alive(p)),
-                Proof::Below => self.unclassified(p),
-                // Never the dispatch's: a command of the supervisor's, or its shell.
-                Proof::Later => {}
+            match (proof, what) {
+                (Proof::Recorded, _) => self.gaps.push(Gap::Alive(p)),
+                (Proof::Below, _) => self.unclassified(p),
+                (Proof::Later, Leadhands::Cli) => {}
+                (Proof::Later, Leadhands::Unproven) => self.unclassified(p),
+                (Proof::Later, Leadhands::No) => {
+                    if !self.gaps.iter().any(|gap| names(gap, &p)) {
+                        self.gaps.push(Gap::Alive(p));
+                    }
+                }
             }
         }
         self.never = Some(never);
@@ -706,15 +741,18 @@ impl Stop<'_> {
     }
 
     /// The tag sweep: the live processes that carry the run's variable, less the session's
-    /// tree (`tree`: what is in it is the session's own, or already the mechanism's to hold),
-    /// that the tag sweep's rules add (`tracker::screen_with`, as the Codex runner's sweep
-    /// applies them): not one that started before the dispatch was issued, nor one of the
-    /// never-list. A start that can't be ordered against the floor is not left out, which is
-    /// the rule as PR #14 merged it; with no floor nothing is, and the caller signals none of
-    /// them. `None` when the process table can't be read. A sweep the environment reader's
-    /// failed self-check keeps from being made finds nothing, as the runner's does; and a
-    /// process whose environment can't be read is the mechanism's to hold, not the sweep's.
-    fn sweep(&mut self, tree: &[ProcInfo], never: &Never) -> Option<Vec<ProcInfo>> {
+    /// tree (`claude` and all `below` it: what is in it is the session's own, or already the
+    /// mechanism's to hold), that the tag sweep's first rule adds (`tracker::screen_with`, as
+    /// the Codex runner's sweep applies it): not one that started before the dispatch was
+    /// issued. A start that can't be ordered against the floor is not left out, which is the
+    /// rule as PR #14 merged it; with no floor nothing is, and the caller signals none of
+    /// them. The sweep's second rule, the chain no sweep stops, is the never-list, and
+    /// `collect` applies it afterwards to every candidate alike, so that one it keeps from a
+    /// signal is named and not dropped here. `None` when the process table can't be read. A
+    /// sweep the environment reader's failed self-check keeps from being made finds nothing,
+    /// as the runner's does; and a process whose environment can't be read is the mechanism's
+    /// to hold, not the sweep's.
+    fn sweep(&mut self, claude: Option<&ProcId>, below: &[ProcInfo]) -> Option<Vec<ProcInfo>> {
         let root = self.paths.root.as_os_str().as_bytes();
         let entry = [b"LEADHAND_RUN_DIR=", root].concat();
         let found = match (self.table.tagged)(&entry) {
@@ -722,9 +760,12 @@ impl Stop<'_> {
             Err(NoSweep::Environments) => Vec::new(),
             Err(NoSweep::Table) => return self.read(None),
         };
-        let in_tree = |p: &ProcInfo| tree.iter().any(|t| t.pid == p.pid && t.start == p.start);
+        let in_tree = |p: &ProcInfo| {
+            claude.is_some_and(|c| c.pid == p.pid && c.start == p.start)
+                || below.iter().any(|t| t.pid == p.pid && t.start == p.start)
+        };
         let outside = found.into_iter().filter(|p| !in_tree(p)).collect();
-        let (added, _, _) = tracker::screen_with(outside, self.floor, Some(&never.pids));
+        let (added, _, _) = tracker::screen_with(outside, self.floor, Some(&[]));
         Some(added)
     }
 
@@ -776,21 +817,21 @@ impl Stop<'_> {
             if !(self.recorded.iter().any(known) || self.targets.iter().any(known)) {
                 // One the census doesn't attribute and the stop didn't signal. With no
                 // never-list a read couldn't say, which is a gap already.
-                let Some(never) = &self.never else {
+                if self.never.is_none() {
                     continue;
-                };
-                match self.judge(&h, never) {
+                }
+                match self.judge(&h) {
                     Held::Anothers => continue,
                     Held::Unknown => {
                         self.unclassified(h);
                         continue;
                     }
-                    // It turned up since the signals: the dispatch's, unless it is one of
-                    // leadhand's own.
+                    // The dispatch's, and alive: one the never-list kept from a signal, or
+                    // one that turned up since the signals. Unless it is leadhand's own.
                     Held::Mine => match is_leadhands(h.pid, self.mode, self.table) {
-                        Some(true) => continue,
-                        Some(false) => {}
-                        None => {
+                        Some(Leadhands::Cli) => continue,
+                        Some(Leadhands::No) => {}
+                        Some(Leadhands::Unproven) | None => {
                             self.unclassified(h);
                             continue;
                         }
@@ -982,7 +1023,18 @@ mod tests {
 
         /// The accounting at a guarded handback, reading the process table through `table`.
         fn handback_on(&self, coverage: &dyn Coverage, table: &Table) -> Accounting {
-            let (mode, when) = (GuardMode::On, When::Handback);
+            self.handback_in(GuardMode::On, coverage, table)
+        }
+
+        /// The accounting at a handback of a run in `mode`, reading the process table through
+        /// `table`.
+        fn handback_in(
+            &self,
+            mode: GuardMode,
+            coverage: &dyn Coverage,
+            table: &Table,
+        ) -> Accounting {
+            let when = When::Handback;
             account_on(
                 &self.paths,
                 Ok(&self.worker),
@@ -994,6 +1046,24 @@ mod tests {
             )
             .unwrap()
         }
+    }
+
+    /// `answer`, its gaps in a set order: a sweep finds processes in the table's.
+    fn sorted(answer: Accounting) -> Accounting {
+        match answer {
+            Accounting::Unaccounted { mut gaps } => {
+                gaps.sort_by_key(|gap| format!("{gap:?}"));
+                Accounting::Unaccounted { gaps }
+            }
+            accounted => accounted,
+        }
+    }
+
+    /// A start no later than that of any process a test can name: the oldest ancestor's own.
+    fn long_ago() -> String {
+        let chain = procs::ancestors(getpid().as_raw_pid()).expect("this process's ancestors");
+        let oldest = *chain.last().expect("an ancestor");
+        procs::identify(oldest).expect("a live ancestor").start
     }
 
     /// A mechanism that needs the census's records, and holds nothing.
@@ -2092,10 +2162,10 @@ mod tests {
             ..record_of(claude_kid.pid(), false)
         };
         w.names(&claude);
-        // The census names the leader, and the mechanism holds both (leaving `claude` out is
-        // its job; a mechanism that doesn't must not get it signalled).
+        // The census names the leader, and the mechanism holds it and leaves `claude` out, as
+        // its contract says.
         w.record(4, ended(Outcome::Succeeded), vec![leader.clone()]);
-        let holding = holds(Reach::Recorded, vec![leader.clone(), claude.clone()]);
+        let holding = holds(Reach::Recorded, vec![leader.clone()]);
         // The leader is stopped by its own identity, alone: its group is `claude`'s.
         let stopped = StoppedProc {
             pid: leader.pid,
@@ -2108,62 +2178,166 @@ mod tests {
         assert_eq!(w.handback(&holding), want);
         assert!(!alive(&leader));
         assert!(alive(&claude), "the session's claude was signalled");
+        // A mechanism that holds `claude` all the same doesn't get it signalled. But this one
+        // started after the dispatch was issued, as no session's `claude` does: what is kept
+        // from a signal is named, never passed over.
+        let holding = holds(Reach::Recorded, vec![claude.clone()]);
+        let named = unaccounted(&[Gap::Alive(claude.clone())]);
+        assert_eq!(w.handback(&holding), named);
+        assert!(alive(&claude), "the session's claude was signalled");
         // Named by the census, it is alive and can't be stopped: a gap, and still no signal.
         w.record(5, ended(Outcome::Succeeded), vec![claude.clone()]);
-        assert_eq!(
-            w.handback(&holding),
-            unaccounted(&[Gap::Alive(claude.clone())])
-        );
+        assert_eq!(w.handback(&holding), named);
         assert!(alive(&claude), "the session's claude was signalled");
     }
 
     #[test]
     fn a_process_running_leadhands_own_binary_is_never_signalled() {
-        let w = world();
-        w.record_whole(&ALL);
-        // This test binary run again is, to `account`, leadhand's own binary: a command of the
-        // supervisor's, as `next` or `status` is. The `sleep` it started is not.
-        let (_kid, cli, below, _stray) = parent_and_child(&[]);
-        let holding = holds(Reach::Recorded, vec![cli.clone(), below.clone()]);
-        // Held by the mechanism, it is left alone and is no gap; what it started is stopped.
-        assert_eq!(w.handback(&holding), accounted(&[&below]));
-        assert!(
-            alive(&cli),
-            "a process running leadhand's binary was signalled"
-        );
-        assert!(!alive(&below));
-        // Named by the census, it is alive and can't be stopped: a gap, and still no signal.
-        w.record(4, ended(Outcome::Succeeded), vec![cli.clone()]);
-        assert_eq!(
-            w.handback(&holding),
-            unaccounted(&[Gap::Alive(cli.clone())])
-        );
-        assert!(
-            alive(&cli),
-            "a process running leadhand's binary was signalled"
-        );
+        for mode in [GuardMode::Off, GuardMode::On] {
+            let w = world();
+            w.record_whole(&ALL);
+            // This test binary run again is, to `account`, leadhand's own binary. The `sleep`
+            // it started is not.
+            let (_kid, cli, below, _stray) = parent_and_child(&[]);
+            let holding = holds(Reach::Recorded, vec![cli.clone(), below.clone()]);
+            let want = match mode {
+                // Unguarded, the binary it runs makes it a command of the supervisor's, as
+                // `next` or `timer` is: left alone, and no gap.
+                GuardMode::Off => accounted(&[&below]),
+                // Guarded, a worker can run that binary too, so it shows nothing: left alone
+                // all the same, and a process that can't be classified.
+                GuardMode::On => unaccounted(&[Gap::Unclassified(cli.clone())]),
+            };
+            assert_eq!(w.account(&holding, mode, When::Handback), want, "{mode:?}");
+            assert!(
+                alive(&cli),
+                "{mode:?}: a process running leadhand's binary was signalled"
+            );
+            // What it started is stopped either way.
+            assert!(!alive(&below), "{mode:?}");
+            // Named by the census, it is alive and can't be stopped: a gap, and still no
+            // signal.
+            w.record(4, ended(Outcome::Succeeded), vec![cli.clone()]);
+            assert_eq!(
+                w.account(&holding, mode, When::Handback),
+                unaccounted(&[Gap::Alive(cli.clone())]),
+                "{mode:?}"
+            );
+            assert!(
+                alive(&cli),
+                "{mode:?}: a process running leadhand's binary was signalled"
+            );
+        }
     }
 
     #[test]
-    fn the_shell_of_a_process_running_leadhands_binary_is_never_signalled_either() {
+    fn a_held_process_above_one_running_leadhands_binary_is_a_gap_and_never_signalled() {
+        for mode in [GuardMode::On, GuardMode::Off] {
+            let w = world();
+            w.record_whole(&ALL);
+            // What a worker's call left writing, and below it a command the table says runs
+            // leadhand's binary, which the writer started so as to pass for the shell of a
+            // command of the supervisor's.
+            let (_kid, writer, cli, _stray) = parent_and_child(&[]);
+            let cli_pid = cli.pid;
+            let runs = move |pid: i32| Some(pid == cli_pid);
+            let table = table_where(&runs);
+            let holding = holds(Reach::Recorded, vec![writer.clone(), cli.clone()]);
+            // Nothing above such a command is signalled, and the writer is named: what the
+            // never-list keeps from a signal is never passed over.
+            let want = match mode {
+                GuardMode::On => {
+                    unaccounted(&[Gap::Alive(writer.clone()), Gap::Unclassified(cli.clone())])
+                }
+                GuardMode::Off => unaccounted(&[Gap::Alive(writer.clone())]),
+            };
+            assert_eq!(w.handback_in(mode, &holding, &table), want, "{mode:?}");
+            assert!(alive(&writer) && alive(&cli), "{mode:?}");
+            // The census names the writer: it is alive and can't be stopped, and the command
+            // below it, which the census's line reaches, can't be classified.
+            w.record(4, ended(Outcome::Succeeded), vec![writer.clone()]);
+            assert_eq!(
+                w.handback_in(mode, &holding, &table),
+                unaccounted(&[Gap::Alive(writer.clone()), Gap::Unclassified(cli.clone())]),
+                "{mode:?}"
+            );
+            assert!(alive(&writer) && alive(&cli), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_swept_process_above_one_running_leadhands_binary_is_a_gap_and_never_signalled() {
+        for mode in [GuardMode::On, GuardMode::Off] {
+            let w = world();
+            w.record_whole(&ALL);
+            // The session's `claude` is a process whose tree holds none of these.
+            let (_claude_kid, claude) = running();
+            w.names(&claude);
+            // Carrying the run's variable outside the session's tree: a writer, and below it a
+            // command the table says runs leadhand's binary.
+            let (_kid, writer, cli, _stray) = parent_and_child(&[w.tag()]);
+            let cli_pid = cli.pid;
+            let runs = move |pid: i32| Some(pid == cli_pid);
+            let table = table_where(&runs);
+            let want = match mode {
+                GuardMode::On => {
+                    unaccounted(&[Gap::Alive(writer.clone()), Gap::Unclassified(cli.clone())])
+                }
+                GuardMode::Off => unaccounted(&[Gap::Alive(writer.clone())]),
+            };
+            let got = w.handback_in(mode, &holds_nothing(), &table);
+            assert_eq!(sorted(got), sorted(want), "{mode:?}");
+            assert!(alive(&writer) && alive(&cli), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_or_swept_ancestor_of_this_command_is_a_gap_when_it_started_after_the_dispatch() {
+        // This process, which makes the handback and runs leadhand's binary, and its parent.
+        let me = record_of(getpid().as_raw_pid(), false);
+        let parent = record_of(getppid().unwrap().as_raw_pid(), false);
+        let me_pid = me.pid;
+        let runs = move |pid: i32| Some(pid == me_pid);
+        let table = table_where(&runs);
+        // A mechanism that holds both, which none should: the leadhand CLI runs outside what a
+        // mechanism holds.
+        let holding = holds(Reach::Recorded, vec![me.clone(), parent.clone()]);
+        // The parent started before this dispatch was issued: another's, and no gap.
         let w = world();
         w.record_whole(&ALL);
-        // A tool call's shell, and below it a command the table says runs leadhand's binary.
-        let (_kid, shell, cli, _stray) = parent_and_child(&[]);
-        let cli_pid = cli.pid;
-        let runs = move |pid: i32| Some(pid == cli_pid);
-        let table = table_where(&runs);
-        let holding = holds(Reach::Recorded, vec![shell.clone(), cli.clone()]);
-        assert_eq!(w.handback_on(&holding, &table), accounted(&[]));
-        assert!(alive(&shell) && alive(&cli));
-        // The census names the shell: it is alive and can't be stopped, and the command below
-        // it, which the census's line reaches, can't be classified.
-        w.record(4, ended(Outcome::Succeeded), vec![shell.clone()]);
         assert_eq!(
-            w.handback_on(&holding, &table),
-            unaccounted(&[Gap::Alive(shell.clone()), Gap::Unclassified(cli.clone())])
+            w.handback_in(GuardMode::Off, &holding, &table),
+            accounted(&[])
         );
-        assert!(alive(&shell) && alive(&cli));
+        // Under a dispatch issued before it started it is one the never-list keeps from a
+        // signal, and is named. This process is the supervisor's own command in an unguarded
+        // run, and one that can't be classified in a guarded one.
+        let w = world().issued_at(Some(&long_ago()));
+        w.record_whole(&ALL);
+        assert_eq!(
+            w.handback_in(GuardMode::Off, &holding, &table),
+            unaccounted(&[Gap::Alive(parent.clone())])
+        );
+        assert_eq!(
+            w.handback_in(GuardMode::On, &holding, &table),
+            unaccounted(&[Gap::Unclassified(me.clone()), Gap::Alive(parent.clone())])
+        );
+        // The same when it is the tag sweep that finds it: here the table says the parent
+        // carries the run's variable, and the session's `claude` is another process.
+        let (_claude_kid, claude) = running();
+        w.names(&claude);
+        let info = sys::proc_info(parent.pid).expect("this test's parent");
+        let swept = super::record_of(info.clone());
+        let carries = move |_: &[u8]| Ok((vec![info.clone()], Vec::new()));
+        let table = Table {
+            runs_leadhand: &runs,
+            tagged: &carries,
+            ..Table::live()
+        };
+        assert_eq!(
+            w.handback_in(GuardMode::On, &holds_nothing(), &table),
+            unaccounted(&[Gap::Alive(swept)])
+        );
     }
 
     #[test]
