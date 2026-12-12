@@ -5,13 +5,19 @@
 //!   `kp_proc.p_starttime` as `"<sec>.<usec:06>"`. A session's processes are the whole table's,
 //!   each asked `getsid(2)` (rustix; macOS has no `kern.proc.session`).
 //! - `KERN_PROCARGS2` gives a process's initial argv and environment.
+//! - `proc_pidpath` gives the path of the file a process runs.
 //!
-//! The `unsafe` blocks are the `sysctl(3)` call, whose output is parsed from bytes, and, in
-//! test builds only, the `proc_pidinfo` thread count.
+//! The `unsafe` blocks are the `sysctl(3)` call, whose output is parsed from bytes, the
+//! `proc_pidpath` call, which fills a byte buffer, and, in test builds only, the
+//! `proc_pidinfo` thread count.
 
+use std::ffi::OsStr;
+use std::fs;
 use std::io;
 #[cfg(test)]
 use std::mem::{self, MaybeUninit};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::ptr;
 
 use libc::{CTL_KERN, KERN_ARGMAX, KERN_PROC, KERN_PROC_ALL, KERN_PROC_PID, KERN_PROCARGS2, c_int};
@@ -229,6 +235,31 @@ fn environment(raw: &[u8]) -> Option<Vec<&[u8]>> {
             .take_while(|s| !s.is_empty())
             .collect(),
     )
+}
+
+/// The file `pid` runs: the path the kernel keeps of its executable (`exe_path`), and that
+/// file's device and inode. `None` when either cannot be read.
+pub(super) fn exe_file(pid: i32) -> Option<(u64, u64)> {
+    let meta = fs::metadata(OsStr::from_bytes(&exe_path(pid)?)).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// The path of the file `pid` runs, from `proc_pidpath` (<libproc.h>): the kernel's own path
+/// of the process's executable, not the one `KERN_PROCARGS2` begins with, which is read out
+/// of the process's memory. `None` when there is no such process, or it is a zombie or
+/// another user's.
+fn exe_path(pid: i32) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).ok()?];
+    let size = u32::try_from(buf.len()).ok()?;
+    // SAFETY: `buf` is `size` writable bytes, borrowed mutably for the call: the kernel
+    // writes the path there, `size` bytes at most, and returns its length, or 0 or less when
+    // it fails. Nothing is retained after the call.
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast::<libc::c_void>(), size) };
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&n| 0 < n && n <= buf.len())?;
+    buf.truncate(len);
+    Some(buf)
 }
 
 /// The number of threads in this process, from `proc_pidinfo(PROC_PIDTASKINFO)`

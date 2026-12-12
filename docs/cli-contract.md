@@ -23,8 +23,9 @@ folder.
 
 `src/sys` is the only source module with `unsafe` code. Its scope is:
 
-- the macOS process table and session listing (`sysctl`, `getsid`); Linux reads `/proc`
-  without `unsafe`, and neither platform runs `ps`;
+- the macOS process table and session listing (`sysctl`, `getsid`), and the file a process
+  runs (`proc_pidpath`); Linux reads `/proc` without `unsafe`, and neither platform runs
+  `ps`;
 - signal dispositions and forwarding: ignoring SIGHUP and installing and restoring the
   SIGINT/SIGTERM handlers, preserving the interrupted code's errno;
 - close-on-exec flags that keep inherited descriptors from children;

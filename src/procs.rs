@@ -190,6 +190,13 @@ impl Source<'_> {
     }
 }
 
+/// Whether the process `pid` runs the file `file` (its device and inode): what the kernel
+/// records of the process's executable (`sys::exe_file`), never what its arguments say.
+/// `None` when that cannot be read.
+pub fn runs_file(pid: i32, file: (u64, u64)) -> Option<bool> {
+    Some(sys::exe_file(pid)? == file)
+}
+
 /// Every live process below `root` in the ppid tree, not `root` itself (`procs.descendants`);
 /// `None` when the table cannot be read or does not read this process back as itself.
 /// Zombies are left out, though the walk still goes below them.
@@ -549,6 +556,21 @@ pub(crate) mod tests {
             .unwrap()
             .as_nanos();
         format!("LEADHAND_TEST_TAG=t-{}-{n}-{nanos}", me())
+    }
+
+    #[test]
+    fn a_process_runs_the_file_the_kernel_says_it_runs() {
+        let own = sys::exe_file(me()).expect("this process's file reads");
+        assert_eq!(runs_file(me(), own), Some(true));
+        let kid = sleeper(false);
+        let theirs = sys::exe_file(kid.pid()).expect("a child's file reads");
+        assert_eq!(runs_file(kid.pid(), theirs), Some(true));
+        assert_eq!(runs_file(kid.pid(), own), Some(false));
+        assert_eq!(runs_file(me(), theirs), Some(false));
+        // A process that is gone runs nothing that can be read.
+        let pid = kid.pid();
+        drop(kid);
+        assert_eq!(runs_file(pid, theirs), None);
     }
 
     #[test]

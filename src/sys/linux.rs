@@ -282,6 +282,18 @@ pub(super) fn env_has(pid: i32, entry: &[u8]) -> Option<bool> {
     Some(raw.split(|&b| b == 0).any(|e| e == entry))
 }
 
+/// The file `pid` runs: the device and inode of what `/proc/<pid>/exe` leads to. `None` when
+/// it cannot be read.
+pub(super) fn exe_file(pid: i32) -> Option<(u64, u64)> {
+    exe_file_in(Path::new(PROC), pid)
+}
+
+/// `exe_file`, under `root`.
+fn exe_file_in(root: &Path, pid: i32) -> Option<(u64, u64)> {
+    let meta = fs::metadata(root.join(pid.to_string()).join("exe")).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
 /// Test builds on Linux only: ends this process's main thread, the thread-group leader, and
 /// no other, as a program whose `main` ends with `pthread_exit` does: the leader then reads
 /// `Z` in `/proc/<pid>/stat` while the other threads go on. Called from a thread other than
@@ -521,6 +533,32 @@ mod tests {
             (info.pid, info.ppid, info.start.as_str()),
             (10, 1, "ticks:98765")
         );
+    }
+
+    #[test]
+    fn the_file_a_process_runs_is_what_its_exe_link_leads_to() {
+        let proc = FakeProc::new();
+        let file_of = |path: &Path| {
+            let meta = fs::metadata(path).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        let (binary, other) = (proc.root().join("binary"), proc.root().join("other"));
+        fs::write(&binary, b"one").unwrap();
+        fs::write(&other, b"another").unwrap();
+        let runs = |pid: i32, target: &Path| {
+            let dir = proc.root().join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(target, dir.join("exe")).unwrap();
+        };
+        runs(77, &binary);
+        runs(78, &other);
+        assert_eq!(exe_file_in(proc.root(), 77), Some(file_of(&binary)));
+        assert_eq!(exe_file_in(proc.root(), 78), Some(file_of(&other)));
+        assert_ne!(file_of(&binary), file_of(&other));
+        // No such process; and a link that leads nowhere, as a zombie's does.
+        assert_eq!(exe_file_in(proc.root(), 79), None);
+        runs(80, &proc.root().join("gone"));
+        assert_eq!(exe_file_in(proc.root(), 80), None);
     }
 
     #[test]

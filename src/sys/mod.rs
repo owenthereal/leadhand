@@ -1,8 +1,8 @@
 #![allow(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 //! The only module with `unsafe` code (spec, decision 5). It holds:
-//! - the macOS process table and session listing (`sysctl`, `getsid`); Linux reads `/proc`
-//!   without `unsafe`; neither runs `ps`;
+//! - the macOS process table and session listing (`sysctl`, `getsid`), and the file a
+//!   process runs (`proc_pidpath`); Linux reads `/proc` without `unsafe`; neither runs `ps`;
 //! - signal dispositions and forwarding: SIGHUP ignored, and SIGINT/SIGTERM handlers
 //!   installed and restored with `sigaction`, preserving the interrupted code's errno;
 //! - close-on-exec flags that keep inherited descriptors from children;
@@ -140,6 +140,19 @@ pub fn env_has(pid: i32, entry: &[u8]) -> Option<bool> {
         None
     } else {
         platform::env_has(pid, entry)
+    }
+}
+
+/// The file the process `pid` runs, as that file's device and inode: what the kernel records
+/// of the process's executable (`proc_pidpath` on macOS, `/proc/<pid>/exe` on Linux), never
+/// its argument area, which is the process's own memory and says what the process wrote
+/// there. `None` when it cannot be read: no such process, a zombie, another user's process, or
+/// a file that is no longer there.
+pub fn exe_file(pid: i32) -> Option<(u64, u64)> {
+    if pid <= 0 {
+        None
+    } else {
+        platform::exe_file(pid)
     }
 }
 
@@ -596,6 +609,33 @@ pub(crate) mod tests {
             ),
             "None"
         );
+    }
+
+    /// The device and inode of the file at `path`.
+    fn file_of(path: impl AsRef<std::path::Path>) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    }
+
+    #[test]
+    fn the_file_a_process_runs_is_the_kernels_record_whatever_its_arguments_say() {
+        let me = getpid().as_raw_pid();
+        let own = std::env::current_exe().unwrap();
+        assert_eq!(exe_file(me), Some(file_of(&own)));
+        // A child running `/bin/sleep` whose argument area names this binary: what it runs
+        // is `/bin/sleep` all the same.
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg0(&own).arg("30").stdin(Stdio::null());
+        let kid = Kid(cmd.spawn().expect("spawn /bin/sleep"));
+        assert_eq!(exe_file(kid.pid()), Some(file_of("/bin/sleep")));
+        assert_ne!(exe_file(kid.pid()), exe_file(me));
+        // Once it is gone there is nothing to read, nor is there of a pid no process has.
+        let pid = kid.pid();
+        drop(kid);
+        for pid in [pid, 0, -1, (1 << 22) + 12345] {
+            assert_eq!(exe_file(pid), None, "pid {pid}");
+        }
     }
 
     #[test]
