@@ -1415,8 +1415,8 @@ mod fix_round1 {
             run_git(&ws, &["ls-files", "-v", "--", "README.md"]),
             "H README.md"
         );
-        let kept = read_json(&run_dir(&w).join(format!("dispatches/{did}/sparse-removed.json")));
-        assert_json_eq!(kept, jv(r#"{"paths": ["README.md"]}"#));
+        let record = run_dir(&w).join(format!("dispatches/{did}/sparse-removed.json"));
+        assert_json_eq!(read_json(&record), jv(r#"{"paths": ["README.md"]}"#));
         let done = w.next();
         assert_json_eq!(
             pick(&done, &["outcome", "qualifier"]),
@@ -1433,6 +1433,8 @@ mod fix_round1 {
             run_git(&ws, &["ls-tree", "--name-only", &tip, "README.md"]),
             "README.md"
         );
+        // The span the record guards is over once the commit is made.
+        assert!(!record.exists());
     }
 
     #[test]

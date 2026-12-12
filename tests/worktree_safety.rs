@@ -423,11 +423,13 @@ mod sparse_checkouts {
         // The crash left README.md unmarked and out of the worktree: to Git, a deletion.
         assert!(!ws.join("README.md").exists());
         assert_empty!(flagged(&ws));
-        let kept = read_json(&run_dir(&w).join(format!("dispatches/{did}/sparse-removed.json")));
-        assert_json_eq!(kept, jv(r#"{"paths": ["README.md"]}"#));
+        let record = run_dir(&w).join(format!("dispatches/{did}/sparse-removed.json"));
+        assert_json_eq!(read_json(&record), jv(r#"{"paths": ["README.md"]}"#));
         let event = result(&w, &a, &worker, &reply, &[]);
         let tip = text(&event["committed"]).to_string();
         assert_eq!(w.branch_tip(CARD1), tip);
+        // The span the record guards is over once the commit is made.
+        assert!(!record.exists());
         assert_eq!(
             run_git(&ws, &["show", "--name-status", "--format=", &tip]),
             format!("A\t{CARD1_FILE}")

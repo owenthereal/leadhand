@@ -42,7 +42,7 @@ use super::shell::{charge_session, finish_accept};
 use crate::deck::dependency_order;
 use crate::dispatch::cancel::CANCEL_TIMEOUT;
 use crate::dispatch::cmd::reply_lines;
-use crate::dispatch::commit::{TRAILER, sparse_removed_kept};
+use crate::dispatch::commit::{TRAILER, sparse_removed_done, sparse_removed_kept};
 use crate::dispatch::{
     ExitReason, RunnerState, StoppedProc, load_result, read_json_object, runner_state, stop_strays,
     untracked_to_take,
@@ -567,7 +567,8 @@ fn partial_steps(
     // What the worker's sparse checkout took out of the worktree is no deletion of its: left
     // out, as the shared commit leaves it (`dispatch::commit`), and kept first beside the
     // dispatch's records, for a retry after a crash before it is marked again.
-    let removed = sparse_removed_kept(&git, &run.paths.dispatch_sparse_removed(d.id()))?;
+    let record = run.paths.dispatch_sparse_removed(d.id());
+    let removed = sparse_removed_kept(&git, &record)?;
     // An edit a worker hid behind an index flag is its work too.
     unhide_index_entries(&git)?;
     if !removed.is_empty() {
@@ -590,6 +591,7 @@ fn partial_steps(
     let (staged, gitlinks) = stage_work(&git, &new, &removed, None)?;
     hide_again(&git, &removed)?;
     if !staged {
+        sparse_removed_done(&record)?;
         return Ok(Partial {
             gitlinks,
             ..Partial::default()
@@ -612,8 +614,10 @@ fn partial_steps(
     ]
     .map(OsStr::new);
     git.run(&args)?;
+    let commit = head(&git, &branch_ref)?;
+    sparse_removed_done(&record)?;
     Ok(Partial {
-        commit: Some(head(&git, &branch_ref)?),
+        commit: Some(commit),
         gitlinks,
         error: None,
     })

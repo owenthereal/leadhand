@@ -169,8 +169,9 @@ struct Paths<'a> {
 /// in `record` before anything clears the marks, so that a retry after a crash between
 /// clearing them and marking them again (`hide_again`), which finds them unmarked, still leaves
 /// them out of the commit: those found now, and those `record` keeps that are still absent from
-/// the worktree. `record` (and its folder) is written only when there are any. A record that
-/// is there and can't be read whole is an error (`sparse_removed_record`).
+/// the worktree. `record` (and its folder) is written only when there are any, and removed by
+/// `sparse_removed_done` once the span it guards is over. A record that is there and can't be
+/// read whole is an error (`sparse_removed_record`).
 pub(crate) fn sparse_removed_kept(git: &Git, record: &Path) -> Result<Vec<Vec<u8>>> {
     let mut removed = sparse_removed_entries(git)?;
     if let Some(kept) = sparse_removed_record(record)? {
@@ -226,6 +227,18 @@ fn sparse_removed_record(record: &Path) -> Result<Option<Vec<PyStr>>> {
     serde_json::from_str(paths.get())
         .map(Some)
         .map_err(|_| damaged("paths is not a list of strings"))
+}
+
+/// Ends the span `sparse_removed_kept` guards: removes `record`, once the marks are set again
+/// (`hide_again`) and the commit's outcome is made, so that no later commit in the same folder
+/// leaves out a deletion its own worker made. A crash before the removal leaves a record whose
+/// paths are marked and absent again, which a retry finds the same either way.
+pub(crate) fn sparse_removed_done(record: &Path) -> Result<()> {
+    match std::fs::remove_file(record) {
+        Ok(()) => crate::store::fsync_dir(crate::store::parent(record)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io(record, e)),
+    }
 }
 
 /// `commit.json`: the intent, in the Python's key order.
@@ -563,6 +576,7 @@ fn commit_steps(
             if py_splitlines(&body).contains(&trailer.as_str()) {
                 // Committed before a restart.
                 hide_again(&calls.at()?, &removed)?;
+                sparse_removed_done(&records.sparse_removed)?;
                 return Ok(CommitOutcome {
                     committed: Some(head_now),
                     changes: *changes,
@@ -602,6 +616,7 @@ fn commit_steps(
             }
             why
         };
+        sparse_removed_done(&records.sparse_removed)?;
         return Ok(CommitOutcome {
             changes: false,
             commit_skipped: Some(why),
@@ -629,6 +644,7 @@ fn commit_steps(
         true,
     )?;
     let committed = stripped(&calls.run(&["rev-parse", "--verify", "HEAD"], true)?.stdout);
+    sparse_removed_done(&records.sparse_removed)?;
     Ok(CommitOutcome {
         committed: Some(committed),
         changes: true,
@@ -1063,6 +1079,44 @@ mod tests {
             assert!(!w.ws.join("README.md").exists());
             assert_eq!(fs::read(&record).unwrap(), damaged, "{why}");
         }
+    }
+
+    /// The record lives only for the span it guards: once the commit that used it is made, it
+    /// is gone, so a later attempt in the same worker folder (a runner that replaced this one)
+    /// that really deletes README.md has that deletion committed.
+    #[test]
+    fn a_later_attempts_real_deletion_of_a_path_a_sparse_checkout_removed_is_committed() {
+        let w = World::new();
+        let req = w.request();
+        w.f.git(&w.ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        w.f.write(&w.ws, &[("src/widget.py", "WIDGET = 1\n")]);
+        let first = commit_work(&w.wd(), &req, None);
+        assert_eq!(
+            w.f.git(&w.ws, &["show", "--name-status", "--format=", "HEAD"]),
+            "A\tsrc/widget.py",
+            "{first:?}"
+        );
+        // README.md is put back, as the engine's leftovers rule puts it back, and the next
+        // attempt, with the commit's intent moved aside as a replaced runner's is, deletes it.
+        w.f.git(
+            &w.ws,
+            &["update-index", "--no-skip-worktree", "--", "README.md"],
+        );
+        w.f.git(&w.ws, &["checkout", "--", "README.md"]);
+        fs::rename(w.wd().join(COMMIT_INTENT), w.wd().join("commit.json.1")).unwrap();
+        fs::remove_file(w.ws.join("README.md")).unwrap();
+        w.f.write(&w.ws, &[("src/other.py", "OTHER = 1\n")]);
+        let second = commit_work(&w.wd(), &req, None);
+        assert_eq!(
+            second.committed.as_deref(),
+            Some(w.head().as_str()),
+            "{second:?}"
+        );
+        assert_eq!(
+            w.f.git(&w.ws, &["show", "--name-status", "--format=", "HEAD"]),
+            "D\tREADME.md\nA\tsrc/other.py"
+        );
+        assert!(!w.wd().join(SPARSE_REMOVED).exists());
     }
 
     #[test]
