@@ -674,10 +674,21 @@ mod reconcile {
         resume(&mut w);
         w.run();
         assert_json_eq!(cards_of(&w.events("accepted")), jv("[1]"));
+        // Every message with a usage record; the prompt that opened a worker's dispatch, which
+        // its launch left in its transcript, has none.
         let messages: i64 = walk(&w.claude_home.join("projects"))
             .iter()
             .filter(|p| p.extension() == Some(OsStr::new("jsonl")))
-            .map(|p| read_text(p).lines().count() as i64)
+            .map(|p| {
+                read_text(p)
+                    .lines()
+                    .filter(|l| {
+                        jv(l)
+                            .get("message")
+                            .is_some_and(|m| m.get("usage").is_some())
+                    })
+                    .count() as i64
+            })
             .sum();
         let charges = w.charges();
         assert!(
@@ -1282,7 +1293,7 @@ mod fix_round1 {
     }
 
     #[test]
-    fn test_cancel_commits_partial_work_of_a_worker_that_died_with_its_session() {
+    fn test_unguarded_cancel_blocks_a_worker_that_died_with_its_session_committing_nothing() {
         let mut w = session_world(&[card(1)]);
         w.script(1, "implement", [crashing("before_commit")]);
         let a = w.next();
@@ -1309,10 +1320,11 @@ mod fix_round1 {
             ja![w.base.as_str(), "BLOCKED", "unaccounted"]
         );
         assert!(res.get("partial_commit").is_none(), "{res}");
-        assert!(
-            text(&res["commit_error"]).contains(
-                "the run is unguarded: no coverage mechanism holds its workers' processes"
-            ),
+        assert_eq!(
+            res["commit_error"],
+            "leadhand could not account for every process its worker could have left writing: \
+             the run is unguarded: no coverage mechanism holds its workers' processes; nothing \
+             was staged or committed",
             "{res}"
         );
     }

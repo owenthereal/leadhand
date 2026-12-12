@@ -2741,7 +2741,7 @@ mod run_head_check {
 
 mod engine_side {
     use super::*;
-    use crate::common::engine::{CODEX_CARD, codex_world};
+    use crate::common::engine::{CARD1, CODEX_CARD, codex_world};
     use crate::common::supervisor::{CardOpts, Options, card, card_with};
 
     #[test]
@@ -2803,47 +2803,37 @@ mod engine_side {
             &["diff", "--name-only", &w.base, &format!("refs/heads/{run}")],
         ));
         assert_eq!(landed, ["src/card2/c2-a1-implement-1.txt"]);
-        // The file is kept on a leftovers ref, and gone from the workspace.
-        let by_implementer = |stage: &str| -> Vec<Json> {
-            w.events("violation")
-                .into_iter()
-                .filter(|e| {
-                    e.get("by").is_some_and(|b| b == "implementer")
-                        && e.get("stage").is_some_and(|s| s == stage)
-                })
-                .collect()
-        };
-        let found = by_implementer("found");
-        assert!(
-            found.iter().any(|e| e
-                .get("untracked")
-                .filter(|u| truthy(u))
-                .is_some_and(|u| json_in("src/card1/half-done.py", u))),
-            "{found:?}"
-        );
-        let restored = by_implementer("restored");
-        let kept: Vec<String> = restored
-            .iter()
-            .filter_map(|e| e.get("saved").filter(|s| truthy(s)))
-            .map(|s| text(s).to_string())
-            .collect();
-        let has_blob = |sha: &str| {
-            run_git_unchecked(
+        // The file is in leadhand's commit of card 1's work at its handback, whatever its
+        // status (D18), on card 1's branch; nothing is set aside as leftovers; and it is gone
+        // from the workspace.
+        let card1 = w.branch_tip(CARD1);
+        assert_eq!(
+            lines(&run_git(
                 &w.repo,
-                &["cat-file", "-t", &format!("{sha}:src/card1/half-done.py")],
-            ) == "blob"
-        };
-        assert!(kept.iter().any(|sha| has_blob(sha)), "{kept:?}");
-        let run_id = text(&w.meta()["run_id"]).to_string();
-        let leftovers = lines(&run_git(
+                &["rev-list", &format!("{}..{card1}", w.base)]
+            )),
+            [card1.as_str()]
+        );
+        let body = run_git(&w.repo, &["log", "-1", "--format=%B", &card1]);
+        assert!(
+            lines(&body).contains(&"Leadhand-Dispatch: c1-a1-implement-1".to_string()),
+            "{body}"
+        );
+        let mut committed = lines(&run_git(
             &w.repo,
-            &[
-                "for-each-ref",
-                "--format=%(objectname)",
-                &format!("refs/leadhand/{run_id}/leftovers/"),
-            ],
+            &["show", "--name-only", "--format=", "--no-renames", &card1],
         ));
-        assert!(leftovers.iter().any(|sha| has_blob(sha)), "{leftovers:?}");
+        committed.sort();
+        assert_eq!(
+            committed,
+            ["src/card1/c1-a1-implement-1.txt", "src/card1/half-done.py"]
+        );
+        let leftovers: Vec<Json> = w
+            .events("violation")
+            .into_iter()
+            .filter(|e| e.get("by").is_some_and(|b| b == "implementer"))
+            .collect();
+        assert_empty!(leftovers);
         assert!(!w.workspace().join("src/card1/half-done.py").exists());
     }
 

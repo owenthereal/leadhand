@@ -4790,9 +4790,10 @@ mod h3_filter_drivers {
     fn test_checkouts_resets_and_stashes_fetch_nothing() {
         // Covers R50.
         // Card 1's worker commits a pointer to an object nobody has and an .lfsconfig naming
-        // its URL; card 2's worker deletes that file and leaves the deletion uncommitted, so
-        // before its review leadhand saves the leftovers (stash create) and resets the
-        // workspace, which writes the pointer file back through the smudge filter.
+        // its URL; card 2's worker marks that file skip-worktree and deletes it, as a sparse
+        // checkout would, a deletion leadhand's commit leaves out, so before its review
+        // leadhand saves the leftovers (stash create) and resets the workspace, which writes
+        // the pointer file back through the smudge filter.
         let plant = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
             let lfsconfig = format!("[lfs]\n\turl = http://{EXFIL}\n");
             let pointer = format!("{POINTER}oid sha256:{}\nsize 12\n", "ab".repeat(32));
@@ -4801,6 +4802,7 @@ mod h3_filter_drivers {
             run_git(ws, &["commit", "--quiet", "-m", "worker's lfs files"]);
         };
         let delete = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
+            run_git(ws, &["update-index", "--skip-worktree", "--", "p.bin"]);
             fs::remove_file(ws.join("p.bin")).expect("removing p.bin");
         };
         let (mut w, lfs) = world(&[card(1), card(2)], false);

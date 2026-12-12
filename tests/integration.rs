@@ -1407,8 +1407,11 @@ mod fix_round1 {
     /// A run's implementer leftovers are numbered 1, 2, ... in the order they were found.
     #[test]
     fn test_each_implementer_leftovers_gets_the_next_number() {
+        // What leadhand leaves out of its commit is left over: README.md marked skip-worktree
+        // and removed, as a sparse checkout removes it, is no deletion of the worker's.
         let leave_dirty = |_w: &FakeSupervisor, ws: &Path, _a: &Json| {
-            git::write(ws, &[("README.md", "uncommitted by the implementer\n")]);
+            run_git(ws, &["update-index", "--skip-worktree", "--", "README.md"]);
+            std::fs::remove_file(ws.join("README.md")).expect("removing README.md");
         };
         let mut w = FakeSupervisor::new(&[card(1), card(2)]);
         w.start();
