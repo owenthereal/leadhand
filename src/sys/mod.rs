@@ -784,7 +784,7 @@ pub(crate) mod tests {
     /// which fails inside a sandbox before it runs anything. It is what `sandboxed`'s answer
     /// about this process is checked against, and takes no part in that answer.
     #[cfg(target_os = "macos")]
-    fn a_sandbox_can_be_started_here() -> bool {
+    pub(crate) fn a_sandbox_can_be_started_here() -> bool {
         let out = Command::new("/usr/bin/sandbox-exec")
             .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
             .stdin(Stdio::null())

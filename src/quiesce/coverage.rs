@@ -1515,6 +1515,107 @@ pub(crate) mod tests {
         assert_eq!(live.held(&[]), want);
     }
 
+    /// The rule against real processes under real profiles, each put under its own by the
+    /// system's tool: a launch's, one of a session started in the same repository, one of a
+    /// session whose sandbox grants the folder above the launch's, another launch's, and one
+    /// in no sandbox. Each left its group and session, as an escaped writer does.
+    ///
+    /// No sandbox lets another be started inside it, so this test can run only outside one.
+    /// It is ignored in an ordinary run, and CI's macOS job runs it by name. Where it can't
+    /// start a sandbox it fails, and says how to run it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "starts sandboxes, which no sandbox allows: CI's macOS job runs it by name"]
+    fn the_real_sandbox_tells_a_launchs_processes_from_every_other_sessions() {
+        use crate::sys::detach_session;
+        use crate::sys::tests::{Kid, a_sandbox_can_be_started_here};
+
+        let me = getpid().as_raw_pid();
+        assert!(
+            a_sandbox_can_be_started_here(),
+            "no sandbox can be started here, as none can from inside one (this process is in \
+             a sandbox: {:?}). Run this test outside any sandbox:\n\
+             cargo test --locked --features testing --lib -- --ignored --exact \
+             quiesce::coverage::tests::\
+             the_real_sandbox_tells_a_launchs_processes_from_every_other_sessions",
+            sys::sandboxed(me).ok()
+        );
+        let real = |dir: &tempfile::TempDir| fs::canonicalize(dir.path()).unwrap();
+        let made = a_launch();
+        let other = a_launch();
+        let (repo_dir, tmp_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (repo, tmp) = (real(&repo_dir), real(&tmp_dir));
+        let workspace = repo.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let above = made.root().parent().unwrap().to_path_buf();
+        // A profile as a session's is: every write refused but those under the folders it
+        // grants.
+        let profile = |grants: &[&Path]| {
+            let allowed: String = grants
+                .iter()
+                .map(|g| format!(" (subpath {:?})", g.to_str().unwrap()))
+                .collect();
+            format!("(version 1)(allow default)(deny file-write*)(allow file-write*{allowed})")
+        };
+        // `sleep 30` in a session of its own, under the profile `under` or in no sandbox.
+        let started = |under: Option<String>| {
+            let mut cmd = match &under {
+                Some(profile) => {
+                    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+                    cmd.args(["-p", profile, "/bin/sleep", "30"]);
+                    cmd
+                }
+                None => {
+                    let mut cmd = Command::new("/bin/sleep");
+                    cmd.arg("30");
+                    cmd
+                }
+            };
+            cmd.stdin(Stdio::null());
+            detach_session(&mut cmd);
+            let mut kid = Kid(cmd.spawn().expect("spawn"));
+            // The system's tool puts itself in the sandbox, and then runs the command.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while sys::sandboxed(kid.pid()).ok() != Some(under.is_some()) {
+                let ended = kid.0.try_wait().expect("wait");
+                assert_eq!(ended, None, "ended before it was in its sandbox: {under:?}");
+                assert!(std::time::Instant::now() < deadline, "never in its sandbox");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            kid
+        };
+        let granted = made.folders.granted();
+        let theirs = other.folders.granted();
+        let launchs = started(Some(profile(&[&granted, &workspace, &tmp])));
+        let same_repo = started(Some(profile(&[&repo, &tmp])));
+        let from_above = started(Some(profile(&[&above, &repo])));
+        let another = started(Some(profile(&[&theirs, &workspace, &tmp])));
+        let operators = started(None);
+        // What the sandbox says of each about the launch's two folders: whether it is in a
+        // sandbox, may write the granted folder, and may write the control.
+        let live = Sandbox::new(made.folders.clone(), Asks::live());
+        let says = |kid: &Kid| match sys::proc_life(kid.pid()) {
+            Life::Running(info) => live
+                .answers(&info)
+                .map(|a| (a.sandboxed, a.granted, a.control)),
+            _ => None,
+        };
+        let (yes, no) = (true, false);
+        assert_eq!(says(&launchs), Some((yes, yes, no)));
+        assert_eq!(says(&same_repo), Some((yes, no, no)));
+        assert_eq!(says(&from_above), Some((yes, yes, yes)));
+        assert_eq!(says(&another), Some((yes, no, no)));
+        assert_eq!(says(&operators), Some((no, yes, yes)));
+        // Each launch's mechanism holds its own process, and nothing else on the machine.
+        let held = |folders: &SandboxFolders| -> Vec<i32> {
+            let live = Sandbox::new(folders.clone(), Asks::live());
+            let held = live.held(&[]).expect("the mechanism can say");
+            held.iter().map(|p| p.pid).collect()
+        };
+        assert_eq!(held(&made.folders), [launchs.pid()]);
+        assert_eq!(held(&other.folders), [another.pid()]);
+    }
+
     #[test]
     fn a_mechanism_that_is_not_built_holds_nothing() {
         let unbuilt = [
