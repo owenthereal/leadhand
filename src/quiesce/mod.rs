@@ -323,7 +323,7 @@ fn account_on(
     // be read and a call with no result still block (either may name a writer), but a call
     // that returned is owed no record: an unguarded launch carries no hook, so it keeps no
     // census.
-    if matches!(reach, Some(Reach::Recorded | Reach::Attributed)) {
+    if reach == Some(Reach::Recorded) || reach == Some(Reach::Attributed) {
         gaps.extend(census.losses.iter().map(|loss| Gap::CensusLine(loss.line)));
         for call in calls.iter().filter(|c| c.tool == "Bash") {
             let tool_use_id = call.call.tool_use_id.clone();
