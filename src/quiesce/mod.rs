@@ -84,7 +84,8 @@ pub enum Gap {
     /// still shows it after the stop, or the mechanism still holds it then.
     Alive(ProcRecord),
     /// A process that can't be told to be the worker's or not: one the mechanism holds and
-    /// the census doesn't attribute, or a record with no start time.
+    /// the census doesn't attribute, or a malformed record (no start time, or a pid no process
+    /// can have).
     Unclassified(ProcRecord),
     /// The mechanism lived in the launcher, which is gone.
     LauncherGone,
@@ -394,8 +395,10 @@ fn stop_recorded(
 ) -> Vec<StoppedProc> {
     let mut targets: Vec<ProcRecord> = Vec::new();
     for p in recorded {
-        // A record with no start time names no process that can be told from another.
-        if p.start.is_empty() {
+        // A malformed record is never a process that is gone: one with no start time names no
+        // process that can be told from another, and one with a pid no process can have
+        // names none to look for.
+        if p.start.is_empty() || p.pid <= 0 {
             gaps.push(Gap::Unclassified(p.clone()));
             continue;
         }
@@ -974,6 +977,38 @@ mod tests {
             w.handback(&covers()),
             unaccounted(&[Gap::Unclassified(unnamed)])
         );
+        assert!(alive(&sleeping), "a stranger was signalled");
+        drop(kid);
+    }
+
+    #[test]
+    fn a_record_with_a_pid_no_process_can_have_is_unclassified_never_gone() {
+        let w = world();
+        w.record_whole(&ALL);
+        // A census record whose pid is none a process can have names nothing to look for,
+        // which is not a process that is gone: the record is malformed, like one with no
+        // start time.
+        let (kid, sleeping) = running();
+        let zero = ProcRecord {
+            pid: 0,
+            ..sleeping.clone()
+        };
+        let negative = ProcRecord {
+            pid: -1,
+            ..sleeping.clone()
+        };
+        let both = vec![zero.clone(), negative.clone()];
+        w.record(4, ended(Outcome::Succeeded), both);
+        for double in [covers(), session(vec![])] {
+            assert_eq!(
+                w.handback(&double),
+                unaccounted(&[
+                    Gap::Unclassified(zero.clone()),
+                    Gap::Unclassified(negative.clone())
+                ])
+            );
+        }
+        // Nor is the group or session such a record names signalled.
         assert!(alive(&sleeping), "a stranger was signalled");
         drop(kid);
     }
