@@ -214,6 +214,12 @@ struct FoldersRecord {
 /// Records `folders` as those of the run's launch `launch` (its nonce), in the run's guard
 /// folder, which no worker can write. Refused for folders that are not as `create` made
 /// them. A launch whose folders are not recorded has no mechanism (`of_launch`).
+///
+/// The record is the launcher's word that the launch's sandbox was seen to do both: let a
+/// call write `granted`, and refuse it `control` (the launch probe). Nothing here can see
+/// that. A launch whose settings failed to grant the one, or granted a folder above both,
+/// would have every process of its own taken for another's, and its handbacks accounted for
+/// with nothing held.
 pub fn record_folders(
     paths: &RunPaths,
     launch: &str,
