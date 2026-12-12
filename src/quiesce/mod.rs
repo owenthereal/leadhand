@@ -342,6 +342,10 @@ fn account_on(
 /// against it (`procs::started_before`). One that is no start time, or is in the format of
 /// another system's process table, is no floor, and neither is any when this process's start
 /// can't be read.
+///
+/// The check is of the format, not of the boot: on Linux a floor recorded before a reboot
+/// (ticks since that boot) orders against starts counted since this one, and wrongly. That is
+/// harmless, since no process of the dispatch's outlives a reboot.
 fn orders(floor: &str) -> bool {
     procs::identify(getpid().as_raw_pid())
         .is_some_and(|me| procs::started_before(floor, &me.start).is_some())
