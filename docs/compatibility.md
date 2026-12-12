@@ -391,10 +391,19 @@ them all, which a launch has or lacks by its mode and platform (`quiesce::covera
 | macOS, unguarded | None |
 | Linux, guarded or unguarded | None yet |
 
-- Decision: where a launch has no mechanism, no worker's processes are accounted for. Every
-  Claude worker's handback in it is blocked, with nothing staged or committed, until the
-  operator acknowledges the dispatch. That is so for every unguarded launch, for every launch
-  on Linux, and for a guarded launch on macOS whose folders are not recorded.
+- Decision (2026-12-12): where a launch has no mechanism by rule (every unguarded launch on
+  macOS, and every launch on Linux), the missing mechanism is a named limit, not a block. At
+  a live handback leadhand stops every process it can attribute to the worker (what the
+  census records, with its descendants, and what the tag sweep finds), and then commits. A
+  transcript or a census line it can't read, a Bash call with no result, and a process still
+  alive after the stop block the handback as before, with nothing staged or committed; a
+  call that returned with no census record does not. The limit: a process that left its
+  call's tree can still be writing after the commit. Recovery after a crash still blocks the
+  dispatch. Leadhand's guarantee that no process of the worker's is writing when its work is
+  committed holds for guarded launches only.
+- A guarded launch on macOS whose folders are not recorded was promised the sandbox and has
+  no mechanism: each Claude worker's handback in it is blocked, with nothing staged or
+  committed, named "the launch's sandbox folders are not recorded".
 - macOS, unguarded: a call there can run outside the sandbox (the sandbox off, a command the
   operator's settings exclude from it, a call that asks to) and leave a process no sandbox
   marks, and nothing records which calls did. The tag sweep can't stand in: it can't read the
@@ -1027,7 +1036,8 @@ These behaviours have not been observed in a live run on Linux:
 - The runner as a child subreaper, and the walk below it and the session sweep, under the
   real Codex (Plan 2's 1.11; CI's tests run them with the fake).
 - A mechanism that holds a Claude worker's processes (Writer coverage for Claude workers,
-  above): none is built for Linux, so every Claude worker's handback there is blocked until
-  the operator acknowledges it.
+  above): none is built for Linux, so a Claude worker's handback there is accounted for by
+  what leadhand can attribute to the worker, and a process that left its call's tree can
+  still be writing after the commit.
 
 A live Linux run is a prerequisite for Plan 2's unattended mode.
