@@ -84,7 +84,8 @@ Tested with Claude Code 2.1.322, print mode and interactive (`--permission-mode 
 
 ## Guard rules adjusted to real workers (0.4.0)
 
-From hook inputs saved with Claude Code 2.1.334 (`tests/fixtures/guard/hook-input/`):
+From hook inputs saved with Claude Code 2.1.334, 2.1.341 and 2.1.346
+(`tests/fixtures/guard/hook-input/`):
 
 - The guard reads four hook events: PreToolUse, PostToolUse, PostToolUseFailure (with
   `error`, `duration_ms` and, where present, `is_interrupt`) and PermissionDenied. A

@@ -39,7 +39,9 @@ pub struct HookInput {
     /// one, and then says of no call that it ended.
     pub tool_use_id: Option<String>,
     pub session_id: String,
-    /// `cwd`: the session's working folder, where the input names one.
+    /// `cwd`: the session's working folder, where the input names one. It is still parsed and
+    /// type-checked (a `cwd` that isn't text is refused), though no rule reads it since the
+    /// search rules went.
     pub cwd: Option<String>,
     /// Present for a call a subagent makes, absent for the main session's.
     pub agent_id: Option<String>,
@@ -324,11 +326,14 @@ mod tests {
 
     use super::*;
 
-    /// A recorded hook input, `tests/fixtures/guard/hook-input/<name>.json`: what a
-    /// PreToolUse or PostToolUse hook of Claude Code 2.1.334 was given, with every path and
-    /// ID replaced by a made-up one of the same shape and nothing else changed. The agent
-    /// types are the recording's own (`lhfacts:probe` for the main session, `lhfacts:worker`
-    /// for its subagent): a test that needs leadhand's sets them with `as_type`.
+    /// A recorded hook input, `tests/fixtures/guard/hook-input/<name>.json`: what a hook of
+    /// Claude Code was given, with every path and ID replaced by a made-up one of the same
+    /// shape and nothing else changed. The PreToolUse and PostToolUse inputs are from 2.1.334,
+    /// `worker-post-bash-failure` (PostToolUseFailure) from 2.1.346 and
+    /// `main-permission-denied` (PermissionDenied) from 2.1.341. The agent types are the
+    /// recording's own (`lhfacts:probe` for the main session and `lhfacts:worker` for its
+    /// subagent in the 2.1.334 inputs, `leadhand:implementer` and `lhreprobe:supervisor` in
+    /// the two later ones): a test that needs leadhand's sets them with `as_type`.
     fn recorded(name: &str) -> Vec<u8> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/guard/hook-input")
@@ -903,7 +908,8 @@ mod tests {
 
     /// The two events at the end of a call the guard is registered for beside PostToolUse
     /// (design B, E2). These inputs are built here from the fields Claude Code's documentation
-    /// names for each: no saved input of either is recorded yet.
+    /// names for each, to reach shapes the saved inputs don't show; a saved input of each is
+    /// parsed by `a_saved_post_tool_use_failure_parses` and `a_saved_permission_denied_parses`.
     #[test]
     fn the_end_events_of_a_call_parse_from_built_inputs() {
         let failed = json!({"error": "Exit code 1", "is_interrupt": false, "duration_ms": 12});
@@ -1050,7 +1056,8 @@ mod tests {
         }
     }
 
-    /// The working folder a Grep or a Glob with no absolute path starts in (design F).
+    /// The session's working folder, as the input names it. No rule reads it since a worker's
+    /// Grep and Glob are refused (the ruling on I1), but it is still parsed and type-checked.
     #[test]
     fn the_working_folder_is_read_where_the_input_names_one() {
         let ws = "/private/var/folders/xy/0123456789abcdefghijklmnopqrst/T/lhfacts-f1-Bbbbb2/repo\

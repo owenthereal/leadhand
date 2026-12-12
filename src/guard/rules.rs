@@ -914,8 +914,9 @@ fn in_workspace(path: &str, workspace: &Path) -> Result<(), String> {
 }
 
 /// The devices that hold nothing a worker may not see or write: `/dev/null` and the
-/// standard streams. Each passes for every file tool, by this name and by no other (design F,
-/// D11); the rest of `/dev` and `/proc` stays refused.
+/// standard streams. Each passes for a Read, a Write and an Edit, by this name and by no
+/// other (design F, D11); the rest of `/dev` and `/proc` stays refused. A worker's Grep or
+/// Glob is refused whatever it names.
 const HOLD_NOTHING: [&str; 4] = ["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"];
 
 fn holds_nothing(path: &str) -> bool {
@@ -1407,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_has_the_tools_of_its_agent_file_and_no_other() {
+    fn a_worker_has_the_tools_of_its_agent_file_but_grep_and_glob_and_no_other() {
         let w = World::new();
         let file = w.at("ws/src/a.rs");
         let ws = w.at("ws");
@@ -1438,6 +1439,7 @@ mod tests {
             for (tool, input) in &calls {
                 let got = decide(&call(tool, input.clone()), &worker(agent), &w.facts);
                 let what = format!("{agent:?} {tool}");
+                // A Grep or a Glob is refused, whatever the agent file lists (the ruling on I1).
                 if SEARCHES.contains(tool) {
                     refused_as_a_search(got, &what);
                 } else if tools.contains(tool) {
@@ -2132,7 +2134,8 @@ mod tests {
         for path in ["src/a.rs", "", "~/x", "./x", "/tmp/a\0b"] {
             refused(read(path, &w.facts), "worker.read.denied", path);
         }
-        // A search reads everything below where it starts.
+        // A search is refused wherever it starts: in a folder a Read may read in, and above
+        // a denied path.
         for rel in [
             "ws",
             "ws/src",
@@ -2190,7 +2193,8 @@ mod tests {
                 "Read",
                 json!({"file_path": file, "path": w.at("run/guard/stamp")}),
             ),
-            // The folder a search starts in when it names none is not among the facts.
+            // A search is refused whatever its input: with no path, and with a key or a value
+            // the guard doesn't know.
             ("Grep", json!({"pattern": "x"})),
             ("Glob", json!({"pattern": "*.rs"})),
             ("Grep", json!({"pattern": "x", "path": null})),
@@ -2237,13 +2241,15 @@ mod tests {
             "worker.read.denied",
             "an entry in a loop",
         );
-        // So does a pattern, which is no path: read as one it would deny nothing.
+        // So does a pattern, which is no path: read as one it would deny nothing. A search is
+        // refused in any case.
         for pattern in ["run/guard/**", "run/gu?rd", "run/[g]uard", "run/{guard,x}"] {
             facts.deny_read = vec![w.dir.path().join(pattern)];
             refused(read(&file, &facts), "worker.read.denied", pattern);
             refused_as_a_search(searched(&ws, &facts), pattern);
         }
-        // With nothing denied, nothing is refused that the guard can place.
+        // With nothing denied, no Read is refused that the guard can place; a search still
+        // is.
         facts.deny_read = Vec::new();
         passes(read(&w.at("run/guard/stamp"), &facts), "nothing denied");
         refused_as_a_search(searched("/", &facts), "nothing denied");
@@ -2317,7 +2323,7 @@ mod tests {
             (t.join("outside"), names(&["new", "folder"]))
         );
         // So a worker still writes a new file in a new folder of its workspace, and reads
-        // and searches what isn't there yet.
+        // what isn't there yet; a search of it is refused.
         for rel in ["ws/new/folder/b.rs", "ws/a/b/c/d/e.rs", "ws/inner/new/c.rs"] {
             passes(written(&w.at(rel), &w.facts), rel);
             passes(read(&w.at(rel), &w.facts), rel);
@@ -2336,7 +2342,8 @@ mod tests {
     }
 
     /// A path by volume and inode goes past every folder above the file, a denied one too.
-    /// The guard can't place it, so it reads and searches nothing through one.
+    /// The guard can't place it, so a worker reads nothing through one. A search is refused in
+    /// any case.
     #[test]
     fn a_path_by_volume_and_inode_reads_nothing() {
         let w = World::new();
@@ -2466,9 +2473,10 @@ mod tests {
 
     /// A name in `/dev` or `/proc` leads to one file in the guard's process and to another
     /// in the session's: a descriptor by its number, `self`. The guard can't place a path
-    /// there, so a worker reads and searches nothing in them, by any spelling.
+    /// there, so a worker reads nothing in them, by any spelling. A search is refused in any
+    /// case.
     #[test]
-    fn a_worker_reads_and_searches_nothing_in_dev_or_proc() {
+    fn a_worker_reads_nothing_in_dev_or_proc_and_searches_nothing() {
         let w = World::new();
         let t = w.dir.path();
         // A descriptor this process is sure to hold, on a file a worker may read.
@@ -2599,7 +2607,8 @@ mod tests {
     }
 
     /// A folder elsewhere that is only named `dev` or `proc`, and a name at the root that
-    /// only starts with those letters, is no concern of the rule.
+    /// only starts with those letters, is no concern of the rule: a Read there passes. A
+    /// search is refused, as any worker's search is.
     #[test]
     fn a_folder_that_only_shares_a_name_with_dev_or_proc_is_read() {
         let w = World::new();
@@ -2902,7 +2911,8 @@ mod tests {
         drop((file, folder));
     }
 
-    // ---- A second road to a denied folder (ruling S1-R82) ----
+    // ---- Searches with a second road to a denied folder (ruling S1-R82), now refused like
+    // any worker's search (the ruling on I1) ----
 
     /// What a scout is told for a Grep with the glob `pattern` below `path` and for a Glob
     /// of that pattern there, which are the same.
@@ -2939,9 +2949,9 @@ mod tests {
 
     /// The folders above the place a denied folder's file system is mounted are on no chain
     /// of the denied folder, and a plain walk down from one reaches it all the same. A
-    /// search from one is refused, whatever its pattern.
+    /// search from one is refused, whatever its pattern, as any worker's search is.
     #[test]
-    fn a_search_from_above_a_denied_folders_mount_point_is_refused() {
+    fn a_search_from_above_a_denied_folders_mount_point_is_refused_like_any_workers_search() {
         let w = World::new();
         let Some(t) = on_the_data_volume(&w) else {
             eprintln!("{NOT_ON_DATA}");
@@ -2994,9 +3004,9 @@ mod tests {
     /// macOS has roots below which a name leads to a file by another road than the folders
     /// above it: by volume and inode, or with links not followed. A search that starts at
     /// one, or in one, is refused whatever its pattern, by any spelling of the root and
-    /// through a link to it.
+    /// through a link to it, as any worker's search is.
     #[test]
-    fn a_search_in_a_lookup_root_is_refused() {
+    fn a_search_in_a_lookup_root_is_refused_like_any_workers_search() {
         let w = World::new();
         let t = fs::canonicalize(w.dir.path()).unwrap();
         let t = t.to_str().unwrap();
@@ -3021,13 +3031,12 @@ mod tests {
                 }
             }
         }
-        // In one: folders a worker may search by their own paths.
+        // In one: folders a worker may read by their own paths.
         for rel in ["ws", "ws/src", "outside", "ws/new/folder"] {
             let path = format!("/.nofollow{t}/{rel}");
             refused_as_a_search(searched(&path, &w.facts), &path);
         }
-        // As placed: links a worker could have made with its shell, to a root and through
-        // one. A link to a root that isn't there leads nowhere, and is refused for that.
+        // Links a worker could have made with its shell, to a root and through one.
         for (root, _, _) in &roots {
             if !Path::new(root).is_dir() {
                 eprintln!("skipped: this system has no {root}, so no link to it");
@@ -3047,11 +3056,11 @@ mod tests {
         }
     }
 
-    /// Pins, not tests that failed first: a search with no second road to a denied folder
-    /// passes as it did. The workspace, folders beside the denied one, folders of the same
+    /// A search with no second road to a denied folder passed before the ruling on I1, and is
+    /// refused now: from the workspace, folders beside the denied one, folders of the same
     /// file system that are not above it, and with nothing denied every root there is.
     #[test]
-    fn a_search_with_no_second_road_passes_as_it_did() {
+    fn a_search_with_no_second_road_is_refused_like_any_workers_search() {
         let w = World::new();
         for rel in [
             "ws",
@@ -3081,7 +3090,7 @@ mod tests {
         } else {
             eprintln!("{NOT_ON_DATA}");
         }
-        // With nothing denied there is no folder to have a second road to.
+        // With nothing denied, too.
         let mut open = w.facts.clone();
         open.deny_read = Vec::new();
         for path in [
@@ -3099,10 +3108,10 @@ mod tests {
         }
     }
 
-    /// A pin, not a test that failed first: a search from above a denied folder by the
-    /// folder's own chain was refused before, and is refused still, for the reason it was.
+    /// A search from above a denied folder by the folder's own chain was refused before as
+    /// `worker.read.denied`, and is refused now as any worker's search is.
     #[test]
-    fn a_search_from_above_a_denied_folder_by_its_own_chain_is_refused_as_it_was() {
+    fn a_search_from_above_a_denied_folder_by_its_own_chain_is_refused_like_any_workers_search() {
         let w = World::new();
         let t = fs::canonicalize(w.dir.path()).unwrap();
         // `run`, the temp folder, and every folder above it up to the root.
@@ -3112,7 +3121,8 @@ mod tests {
         }
     }
 
-    // ---- Another road to a denied folder (ruling S1-R83) ----
+    // ---- Searches by another road to a denied folder (ruling S1-R83), now refused like any
+    // worker's search ----
 
     /// A folder macOS keeps on its data volume and shows from the root too, two names deep:
     /// `/usr/local` and `/System/Volumes/Data/usr/local` are one folder, and the `usr`
@@ -3151,9 +3161,10 @@ mod tests {
     }
 
     /// A denied folder that is shared two names deep: a search from the folder above it on
-    /// its other road reaches it, and is refused, whichever road the settings spell.
+    /// its other road would reach it. It is refused, as any worker's search is, whichever
+    /// road the settings spell.
     #[test]
-    fn a_search_from_above_a_denied_folder_by_its_other_road_is_refused() {
+    fn a_search_from_above_a_denied_folder_by_its_other_road_is_refused_like_any_workers_search() {
         if let Some(why) = no_shared_folder() {
             eprintln!("{why}");
             return;
@@ -3174,9 +3185,10 @@ mod tests {
     }
 
     /// A denied folder that isn't there yet, below one shared two names deep: its other
-    /// road is the shared folder's, with the missing names below it.
+    /// road is the shared folder's, with the missing names below it. A search from above it
+    /// is refused, as any worker's search is.
     #[test]
-    fn a_search_from_above_a_denied_folder_still_to_be_made_by_its_other_road_is_refused() {
+    fn a_search_above_a_folder_to_be_made_by_its_other_road_is_refused_like_any_workers_search() {
         if let Some(why) = no_shared_folder() {
             eprintln!("{why}");
             return;
@@ -3208,11 +3220,11 @@ mod tests {
         }
     }
 
-    /// Pins, not tests that failed first: with a folder shared two names deep denied, by
-    /// either spelling, there or still to be made, a search beside it passes as it did, on
-    /// the system volume and on the data volume.
+    /// With a folder shared two names deep denied, by either spelling, there or still to be
+    /// made, a search beside it passed before the ruling on I1, and is refused now, on the
+    /// system volume and on the data volume.
     #[test]
-    fn a_search_beside_a_denied_folder_with_two_roads_passes_as_it_did() {
+    fn a_search_beside_a_denied_folder_with_two_roads_is_refused_like_any_workers_search() {
         if let Some(why) = no_shared_folder() {
             eprintln!("{why}");
             return;
@@ -3275,14 +3287,14 @@ mod tests {
         }
     }
 
-    // ---- A denied path spelled in other letters (ruling S1-R84, the second finding) ----
+    // ---- A denied path spelled in other letters (ruling S1-R84, the second finding): its
+    // searches, now refused like any worker's search ----
 
     /// The data volume takes a name in any letter case, so the settings may spell its mount
-    /// point otherwise than the system does. The denied folder's road from the root is
-    /// found all the same, and a search from above it by that road is refused.
+    /// point otherwise than the system does. A search from above the denied folder by its
+    /// road from the root is refused, as any worker's search is.
     #[test]
-    fn a_denied_folder_spelled_through_the_data_volume_in_other_letters_has_its_road_from_the_root()
-    {
+    fn a_search_above_a_folder_denied_in_other_letters_is_refused_like_any_workers_search() {
         if let Some(why) = no_shared_folder() {
             eprintln!("{why}");
             return;
@@ -3313,11 +3325,11 @@ mod tests {
         }
     }
 
-    /// A pin, not a test that failed first: with the shared folder denied by a spelling in
-    /// other letters, a search beside it passes as it did, and so does a Read of the folder
-    /// above it.
+    /// With the shared folder denied by a spelling in other letters, a search beside it passed
+    /// before the ruling on I1, and is refused now. A Read of the folder above it passes as
+    /// it did.
     #[test]
-    fn a_search_beside_a_denied_folder_spelled_in_other_letters_passes_as_it_did() {
+    fn a_search_beside_a_folder_denied_in_other_letters_is_refused_like_any_workers_search() {
         if let Some(why) = no_shared_folder() {
             eprintln!("{why}");
             return;
@@ -3344,7 +3356,8 @@ mod tests {
         passes(read("/usr", &facts), &what);
     }
 
-    // ---- Another road to a mount point (ruling S1-R86) ----
+    // ---- Searches by another road to a mount point (ruling S1-R86), now refused like any
+    // worker's search ----
 
     const NO_VOLUME: &str = "skipped: no volume is mounted in /Volumes that is found below \
                              /System/Volumes/Data/Volumes too";
@@ -3375,9 +3388,9 @@ mod tests {
     /// `/Volumes` is a folder of the data volume, so a volume mounted in it is found below
     /// the data volume's mount point too. A search from that mount point, or from above it,
     /// reaches a denied path on such a volume by a road that is on no chain of the path,
-    /// nor of the place its volume is mounted.
+    /// nor of the place its volume is mounted. It is refused, as any worker's search is.
     #[test]
-    fn a_search_from_above_a_denied_folder_on_a_volume_in_volumes_is_refused() {
+    fn a_search_above_a_denied_folder_on_a_volume_in_volumes_is_refused_like_any_workers_search() {
         let Some(volume) = a_volume_in_volumes() else {
             eprintln!("{NO_VOLUME}");
             return;
@@ -3393,12 +3406,12 @@ mod tests {
         }
     }
 
-    /// Pins, not tests that failed first: with a path on a volume in `/Volumes` denied, a
-    /// search beside every road to that volume passes as it did, on the system volume and
-    /// on the data volume, and so does a Read of a folder above the volume by its other
-    /// road: a Read is no search.
+    /// With a path on a volume in `/Volumes` denied, a search beside every road to that
+    /// volume passed before the ruling on I1, and is refused now, on the system volume and on
+    /// the data volume. A Read of a folder above the volume by its other road passes as it
+    /// did: a Read is no search.
     #[test]
-    fn a_search_beside_the_roads_to_a_volume_in_volumes_passes_as_it_did() {
+    fn a_search_beside_the_roads_to_a_volume_in_volumes_is_refused_like_any_workers_search() {
         let Some(volume) = a_volume_in_volumes() else {
             eprintln!("{NO_VOLUME}");
             return;
@@ -3428,11 +3441,11 @@ mod tests {
         }
     }
 
-    /// Pins, not tests that failed first: a folder of `/System` beside the place the data
-    /// volume is mounted is searched as it was, with something denied in the temp folder,
+    /// A search of a folder of `/System` beside the place the data volume is mounted passed
+    /// before the ruling on I1, and is refused now, with something denied in the temp folder,
     /// on the system volume or on a volume in `/Volumes`.
     #[test]
-    fn a_search_of_a_folder_of_system_beside_its_volumes_passes_as_it_did() {
+    fn a_search_of_a_folder_of_system_beside_its_volumes_is_refused_like_any_workers_search() {
         if !Path::new("/System/Library").is_dir() {
             eprintln!("skipped: this system has no /System/Library");
             return;
@@ -3457,8 +3470,6 @@ mod tests {
             }
         }
     }
-
-    // ---- A mount point above a denied path's own (ruling S1-R87) ----
 
     // ---- The supervisor (spec 1.5) ----
 
@@ -4358,12 +4369,12 @@ mod tests {
         got
     }
 
-    /// A Grep or a Glob with no `path` searches the session's working folder, and a relative
-    /// one is read from it: the hook input's `cwd`, taken only when it is in the workspace.
+    /// A Grep or a Glob with no `path`, or with a relative one, is refused from any working
+    /// folder, as any worker's search is. A Read's path is still absolute.
     #[test]
-    fn a_search_with_no_path_or_a_relative_one_starts_in_a_working_folder_in_the_workspace() {
+    fn a_search_with_no_path_or_a_relative_one_is_refused_like_any_workers_search() {
         let w = World::new();
-        // No path: the working folder, there and in the workspace, by any name.
+        // No path, from a working folder in the workspace, by any name.
         for rel in ["ws", "ws/src", "ws/inner", "wslink", "ws//src/."] {
             refused_as_a_search(searched_from(Some(&w.at(rel)), None, &w.facts), rel);
         }
@@ -4392,8 +4403,7 @@ mod tests {
         for path in ["src", ".", "inner", "src/new", "link"] {
             refused_as_a_search(searched_from(Some(&ws), Some(path), &w.facts), path);
         }
-        // Where it leads is judged as an absolute path's would be: the same answer, reason
-        // and all, as for the path spelled from the root.
+        // The same answer, reason and all, as for the path spelled from the root.
         for path in ["peek", "peekrun/guard", "../run/guard", "src/../../outside"] {
             let got = searched_from(Some(&ws), Some(path), &w.facts);
             let absolute = searched_from(None, Some(&format!("{ws}/{path}")), &w.facts);
@@ -4404,12 +4414,12 @@ mod tests {
         for path in ["~", "~/x", "~root"] {
             refused_as_a_search(searched_from(Some(&ws), Some(path), &w.facts), path);
         }
-        // From a working folder that isn't in the workspace, nothing relative is read.
+        // A relative path, from a working folder that isn't in the workspace.
         for cwd in &outside {
             let got = searched_from(cwd.as_deref(), Some("src"), &w.facts);
             refused_as_a_search(got, &format!("src from {cwd:?}"));
         }
-        // An absolute path is read as before, whatever the working folder.
+        // An absolute path, whatever the working folder.
         let other = w.at("outside");
         for cwd in [Some(other.as_str()), Some(ws.as_str()), None] {
             refused_as_a_search(
@@ -4428,10 +4438,11 @@ mod tests {
     }
 
     /// `/dev/null` and the standard streams hold nothing a worker may not see or write, and
-    /// pass for every file tool by those names. The rest of `/dev` and `/proc` stays refused
-    /// (rulings S1-R80 and S1-R81), and so does any other spelling of the four.
+    /// pass for a Read, a Write and an Edit by those names. The rest of `/dev` and `/proc`
+    /// stays refused (rulings S1-R80 and S1-R81), and so does any other spelling of the four.
+    /// A search of any of them is refused, as any worker's search is.
     #[test]
-    fn the_devices_that_hold_nothing_pass_for_every_file_tool() {
+    fn the_devices_that_hold_nothing_pass_for_every_file_tool_but_a_search() {
         let w = World::new();
         let t = w.dir.path();
         symlink("/dev/null", t.join("ws/null")).unwrap();
