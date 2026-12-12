@@ -1260,6 +1260,26 @@ mod codex_charges {
     }
 
     #[test]
+    fn test_a_roles_totals_sum_its_known_charge_and_count_only_its_unknown_one() {
+        // One role with a known charge and an unknown one: its row sums the known charge's
+        // tokens and counts one unknown charge, not two.
+        let mut w = World::new();
+        append(&session_file(&w, THREAD), &[codex_line(300, 100, 25, 8)]);
+        let known = codex_charge(&mut w, "d1", THREAD, &[stream_turn()]);
+        assert!(truthy(&known["usage"]["known"]), "{known}");
+        let unknown = codex_charge(&mut w, "d2", "22222222-2222-4222-8222-222222222222", &[]);
+        assert!(!truthy(&unknown["usage"]["known"]), "{unknown}");
+        let usage = world_usage(&w);
+        assert_json_eq!(
+            usage["by_role"],
+            jv(
+                r#"{"implementer": {"input": 200, "output": 25, "cached": 100,
+                                    "estimated_usd": null, "unknown_charges": 1}}"#
+            )
+        );
+    }
+
+    #[test]
     fn test_charge_none_thread_is_unknown() {
         let mut w = World::new();
         // the stream never names its thread
