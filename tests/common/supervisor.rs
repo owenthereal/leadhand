@@ -214,6 +214,9 @@ pub struct Step {
     pub sleep: Option<f64>,
     /// A Codex implementer commits its files (default true; false leaves it to the runner).
     pub commit: Option<bool>,
+    /// The Git commands a Codex implementer runs in its workspace after its files and its
+    /// commit, each the arguments after `git`.
+    pub git: Vec<Vec<OsString>>,
 }
 
 // --------------------------------------------------------------------------
@@ -1304,6 +1307,13 @@ impl FakeSupervisor {
                         "message",
                         Json::from(format!("work for {}", self.work_label(a))),
                     ),
+                ]));
+            }
+            for args in &step.git {
+                let args = args.iter().map(|a| Json::Str(json::from_os(a.as_bytes())));
+                lines.push(Json::object([
+                    ("action", Json::from("git")),
+                    ("args", Json::Arr(args.collect())),
                 ]));
             }
         }
