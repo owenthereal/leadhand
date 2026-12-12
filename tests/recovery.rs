@@ -471,10 +471,11 @@ mod reconcile {
     #[test]
     fn test_a_result_the_reconciliation_records_is_marked_reconciled() {
         let mut w = session_world(&[card(1)]);
+        w.guarded();
         let a = w.next();
         let worker = w.launch(&a);
         w.perform(&a, &worker);
-        resume(&mut w);
+        resume_guarded(&mut w);
         let nxt = w.next();
         let res = one(w.events("result_recorded"));
         assert_eq!(
@@ -542,9 +543,10 @@ mod reconcile {
     fn test_nothing_on_the_branch_requests_the_same_attempt_again() {
         // Covers P9: a Claude worker without a recorded result counts as interrupted.
         let mut w = session_world(&[card(1)]);
+        w.guarded();
         let a = w.next();
         w.launch(&a); // the worker died before doing anything
-        resume(&mut w);
+        resume_guarded(&mut w);
         let nxt = w.next();
         assert_json_eq!(
             pick(&nxt, &["kind", "dispatch_id", "attempt", "resume"]),
@@ -574,6 +576,17 @@ mod reconcile {
             jv(r#"["fix", true]"#)
         );
         resume(&mut w); // the fix was requested, never started
+        // Its worker is unknown, so recovery blocks it until the operator acknowledges it
+        // (D19, D27); then the run is relaunched.
+        w.next();
+        w.cli(&os_args![
+            "acknowledge",
+            run_dir(&w),
+            "--dispatch",
+            text(&fix["dispatch_id"])
+        ])
+        .ok();
+        resume(&mut w);
         let nxt = w.next();
         assert_json_eq!(
             pick(&nxt, &["kind", "dispatch_id", "resume"]),
@@ -661,6 +674,7 @@ mod reconcile {
         let mut w = FakeSupervisor::new(&[card(1)]);
         w.session_with("supervisor-1", 2);
         w.start();
+        w.guarded();
         w.script(1, "implement", [crashing("before_commit")]);
         let a = w.next();
         let worker = w.launch(&a);
@@ -671,7 +685,7 @@ mod reconcile {
             w.append_message(&transcript, "claude-sonnet-4");
         }
         w.session_with("supervisor-1", 2); // supervisor turns after its last charge
-        resume(&mut w);
+        resume_guarded(&mut w);
         w.run();
         assert_json_eq!(cards_of(&w.events("accepted")), jv("[1]"));
         // Every message with a usage record; the prompt that opened a worker's dispatch, which
@@ -1643,6 +1657,7 @@ mod fix_round1 {
             let mut w = gated(&[card(1)]);
             w.session("supervisor-1");
             w.start();
+            w.guarded();
             let mut a = Json::Null;
             for _ in 0..50 {
                 a = w.next();
@@ -1654,7 +1669,7 @@ mod fix_round1 {
                 w.act(&a);
             }
             w.launch(&a); // the worker dies without a report
-            resume(&mut w);
+            resume_guarded(&mut w);
             let nxt = w.next();
             let done = w.run().pop().unwrap();
             assert_eq!(done["outcome"], "complete");
@@ -1715,6 +1730,7 @@ mod fix_round1 {
             );
             w.session("supervisor-1");
             w.start();
+            w.guarded();
             let mut a = Json::Null;
             for _ in 0..50 {
                 a = w.next();
@@ -1727,7 +1743,7 @@ mod fix_round1 {
             if crash.is_some() {
                 assert!(w.perform(&a, &worker).is_none());
             }
-            resume(&mut w);
+            resume_guarded(&mut w);
             let nxt = w.next();
             assert_json_eq!(
                 pick(&nxt, &["kind", "dispatch_id", "wave"]),

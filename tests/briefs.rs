@@ -244,8 +244,7 @@ macro_rules! assert_filled {
 mod briefs {
     use super::*;
     use crate::common::dispatch_world::{World as DispatchWorld, implementer_prompt};
-    use crate::common::engine::{card_section, relaunch_env};
-    use crate::common::supervisor::CliOpts;
+    use crate::common::engine::card_section;
     use crate::common::{index, names_bin, pick, shlex_split};
 
     // -- the card, verbatim -------------------------------------------------------
@@ -488,6 +487,7 @@ mod briefs {
         let mut w = BriefWorld::new(&[card(1)], Options::default());
         w.session("supervisor-1");
         w.start();
+        w.guarded();
         w.script(
             1,
             "implement",
@@ -502,15 +502,7 @@ mod briefs {
         assert!(reply.is_none(), "{reply:?}");
         let tip = w.branch_tip(CARD1);
         assert_ne!(tip, w.base);
-        w.session("supervisor-2");
-        w.cli_with(
-            &os_args!["run", run_dir(&w), "--unguarded"],
-            CliOpts {
-                env: relaunch_env(&w),
-                ..CliOpts::default()
-            },
-        )
-        .ok();
+        common::recovery::resume_guarded(&mut w);
         let nxt = w.next();
         assert_json_eq!(
             pick(&nxt, &["action", "kind", "dispatch_id"]),
