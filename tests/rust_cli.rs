@@ -370,7 +370,7 @@ mod release_build {
     use crate::common::supervisor::{FakeSupervisor, run_dir};
     use crate::common::{Env, TIMEOUT, TempRoot, cli, jv, patch_env, py_str, run_argv};
 
-    pub(super) const HOOKS: [&str; 15] = [
+    pub(super) const HOOKS: [&str; 16] = [
         "LEADHAND_TESTING",
         "LEADHAND_CRASH_AT",
         "LEADHAND_CRASH_LOG",
@@ -386,6 +386,7 @@ mod release_build {
         "LEADHAND_TEST_FOREGROUND_WAIT",
         "LEADHAND_TEST_PROC_TABLE",
         "LEADHAND_TEST_SUBREAPER",
+        "LEADHAND_TEST_COVERAGE",
     ];
 
     /// The crash points `next` itself passes: the rest are a runner's
@@ -503,7 +504,8 @@ mod release_build {
             .set("LEADHAND_TEST_CLI", "/x/router")
             .set("LEADHAND_TEST_FOREGROUND_WAIT", "1")
             .set("LEADHAND_TEST_PROC_TABLE", "unreadable")
-            .set("LEADHAND_TEST_SUBREAPER", "fails");
+            .set("LEADHAND_TEST_SUBREAPER", "fails")
+            .set("LEADHAND_TEST_COVERAGE", "none");
         let unset: Vec<&str> = HOOKS
             .iter()
             .copied()
@@ -1070,7 +1072,8 @@ mod release_build_commands {
                     .set("LEADHAND_TEST_CLI", ROUTER)
                     .set("LEADHAND_TEST_FOREGROUND_WAIT", "1")
                     .set("LEADHAND_TEST_PROC_TABLE", "unreadable")
-                    .set("LEADHAND_TEST_SUBREAPER", "fails");
+                    .set("LEADHAND_TEST_SUBREAPER", "fails")
+                    .set("LEADHAND_TEST_COVERAGE", "none");
                 let unset: Vec<&str> = HOOKS.into_iter().filter(|k| env.get(k).is_none()).collect();
                 assert_eq!(unset, Vec::<&str>::new());
             }
