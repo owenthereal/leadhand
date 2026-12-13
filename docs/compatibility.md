@@ -143,6 +143,14 @@ What the trusted list rests on (`launch::trusted`):
 - A `denyWrite` entry inside an `allowWrite` folder still denies; a path in either that does
   not exist has no effect on Linux. So the evidence base worktree's folder is made before
   `claude` starts.
+- A protected path that doesn't exist yet (one of Git's named entries, say) is covered by its
+  parent's denial, which refuses a new entry there. The evidence base worktree's `.git`, absent
+  until the evidence gate adds the worktree, is the exception: its parent is granted. The
+  trusted list names it apart (`Trusted::absent_in_grant`), still denied. On macOS the
+  sandbox's denial is a path rule, which holds a path that doesn't exist yet, but that is not
+  observed for one inside a granted folder, so the launch probe creates it, expecting a
+  refusal, rather than counting it covered by its parent. On Linux, where the denial would
+  have no effect, no guarded session runs yet (D14).
 - The exclusion `<cli> *` is not established to match a call whose CLI path the supervisor
   has to quote (Supervisor launch, above), so a guarded launch refuses a CLI path holding a
   character a shell command must quote, naming it.

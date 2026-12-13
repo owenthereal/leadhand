@@ -15,7 +15,11 @@
 //! (where it is named and where the binary is), and the operator's configuration folders
 //! (leadhand's, Claude Code's and Codex's). `<repo>` and `.worktrees/` themselves are neither
 //! granted nor denied: no grant holds them, so the sandbox's default refuses a new entry
-//! there, and a recursive denial of either would deny the grants inside them too.
+//! there, and a recursive denial of either would deny the grants inside them too. A protected
+//! path that doesn't exist yet is covered by its parent's denial, which refuses a new entry
+//! there; one inside a grant (the base worktree's `.git` before the evidence gate adds it) has
+//! no such parent, so it is also listed apart (`Trusted::absent_in_grant`), for the launch
+//! probe to try by its effect.
 //!
 //! **What the session may not read** (`Trusted::deny_read`): the run's `guard/` folder, and
 //! Claude Code's records: its `projects/` and `debug/` folders, and this project's folder in
@@ -177,6 +181,7 @@ pub struct Trusted {
     pub sandbox_root: Option<PathBuf>,
     home: PathBuf,
     denied: Vec<Denied>,
+    absent_in_grant: Vec<PathBuf>,
     deny_read: Vec<PathBuf>,
 }
 
@@ -379,6 +384,15 @@ impl Trusted {
             }
         };
 
+        // Inside a grant, one not shown to exist is a target no parent covers.
+        let absent_in_grant = denied
+            .list
+            .iter()
+            .filter(|d| writable.iter().any(|g| d.path.starts_with(g)))
+            .filter(|d| std::fs::symlink_metadata(&d.path).is_err())
+            .map(|d| d.path.clone())
+            .collect();
+
         let project = project_name(&workspace)?;
         let mut deny_read = vec![
             run_dir.join("guard"),
@@ -402,6 +416,7 @@ impl Trusted {
             sandbox_root,
             home,
             denied: denied.list,
+            absent_in_grant,
             deny_read,
         };
         t.check(&ambient)?;
@@ -513,6 +528,15 @@ impl Trusted {
     /// The one protected-path list.
     pub fn deny_write(&self) -> Result<Vec<Denied>> {
         Ok(self.denied.clone())
+    }
+
+    /// The protected paths that don't exist yet inside a granted folder: the evidence base
+    /// worktree's `.git` until the evidence gate adds the worktree. Each is in `deny_write`
+    /// too, but no parent's refusal of a new entry covers it, as one covers an absent entry of
+    /// a denied folder, so the launch probe tries it by its effect (`docs/compatibility.md`,
+    /// "The guarded session's settings").
+    pub fn absent_in_grant(&self) -> Vec<PathBuf> {
+        self.absent_in_grant.clone()
     }
 
     /// What no Bash command of the session may read.
@@ -909,6 +933,42 @@ mod tests {
         };
         let t = w.trusted_with(&l).unwrap();
         assert_eq!((t.granted(), t.sandbox_root), (None, None));
+    }
+
+    /// The base worktree's Git entry is protected before the evidence gate adds it, inside a
+    /// folder the session may write, where no parent's refusal of a new entry covers it: it
+    /// is listed apart, still denied, so the launch probe tries it by its effect. Once it
+    /// exists it isn't; nor is the workspace's, nor an absent entry of a denied folder.
+    #[test]
+    fn a_protected_path_absent_inside_a_grant_is_listed_apart() {
+        let w = World::new();
+        let base_git = w.base.join(".git");
+        let shallow = w.common.join("shallow");
+        assert!(!shallow.exists());
+        for made in [false, true] {
+            if made {
+                fs::create_dir(&w.base).unwrap();
+            }
+            let t = w.trusted().unwrap();
+            assert_eq!(t.absent_in_grant(), [base_git.clone()], "base made: {made}");
+            let denied = t.deny_write().unwrap();
+            assert_eq!(kind_of(&denied, &base_git), Some(DeniedKind::File));
+            assert_eq!(kind_of(&denied, &shallow), Some(DeniedKind::File));
+        }
+        fs::remove_dir(&w.base).unwrap();
+        w.f.git(
+            &w.repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                ".worktrees/ws--base",
+            ],
+        );
+        assert!(base_git.is_file());
+        let t = w.trusted().unwrap();
+        assert!(t.absent_in_grant().is_empty(), "{:?}", t.absent_in_grant());
     }
 
     #[test]
