@@ -132,10 +132,11 @@ pub enum Gap {
     /// stopped.
     TableUnreadable,
     /// Nothing vouches for what the launch's sandbox says (`coverage::Sandbox`), though the
-    /// process table could be read: its folders are not as they were made (one gone, say, which
-    /// never comes back), or leadhand runs in a sandbox itself; why. Only the acknowledgment's
-    /// second look names it, among what it could not cover (`look_again`); `account` takes it
-    /// for `TableUnreadable`.
+    /// process table could be read: its folders are not as they were made (one gone, say,
+    /// which never comes back); why. Only the acknowledgment's second look names it, among
+    /// what it could not cover (`look_again`); `account` takes it for `TableUnreadable`. A
+    /// leadhand that runs in a sandbox itself is no such gap: the look can't be made
+    /// (`Gap::Error`).
     Unvouched(String),
     /// The accounting itself failed (`account`'s error: a census file or a record of a launch's
     /// sandbox folders that can't be read, say): the error, naming what. Nothing is known to be
@@ -914,7 +915,8 @@ pub struct SecondLook {
 /// operator's word covers: it looks at the rest, and names the gaps (`SecondLook::uncovered`).
 /// Evidence that is there and can't be read now is another matter: a census file or a record
 /// of the launch's sandbox folders that can't be read, or a process table, is the error, never
-/// a look that found nothing.
+/// a look that found nothing. So is a look that can't be made now: a leadhand that runs in a
+/// sandbox itself is no judge of the launch's (`coverage::Sandbox`).
 pub fn look_again(run: &Run, d: &Dispatch) -> Result<SecondLook> {
     let log = Log::read(&run.paths)?;
     let mode = crate::launch::history::run_mode(&log.events);
@@ -998,7 +1000,8 @@ pub fn look_again(run: &Run, d: &Dispatch) -> Result<SecondLook> {
 
 /// What the mechanism holds now, for the second look: a mechanism that answers nothing, or
 /// that nothing vouches for (`Coverage::vouched`, which says why), is a gap in what the look
-/// covers (`uncovered`); a table it can't read, the error.
+/// covers (`uncovered`). A table it can't read, and a mechanism that can't be asked now
+/// (`Gap::Error`: leadhand itself in a sandbox), are the error.
 fn held_now(
     mechanism: &dyn Coverage,
     recorded: &[ProcRecord],
@@ -1007,6 +1010,7 @@ fn held_now(
     match mechanism.vouched().and_then(|()| mechanism.held(recorded)) {
         Ok(held) => Ok(held),
         Err(Gap::TableUnreadable) => Err(unreadable_table()),
+        Err(Gap::Error(why)) => Err(crate::error::Error::msg(why)),
         Err(gap) => {
             uncovered.push(gap);
             Ok(Vec::new())

@@ -300,11 +300,12 @@ pub(crate) trait Coverage {
     /// What it covers at `when`; or the gap that says it covers nothing.
     fn reach(&self, when: When) -> Result<Reach, Gap>;
 
-    /// Whether what it says can be vouched for now: or why not (`Gap::Unvouched`), when the
-    /// process table could be read, and `Gap::TableUnreadable` when it can't. Only the
-    /// acknowledgment's second look asks (`look_again`), to name why; `held` takes a mechanism
-    /// it can't vouch for as a table it can't read, as `account` does. One with nothing to
-    /// vouch for always can be.
+    /// Whether what it says can be vouched for now: or why not. `Gap::Unvouched` for a gap in
+    /// what was recorded (a launch's folders gone or changed); `Gap::Error` when it can't be
+    /// asked now (leadhand itself in a sandbox); `Gap::TableUnreadable` when the process table
+    /// can't be read. Only the acknowledgment's second look asks (`look_again`): it names the
+    /// first, and the other two are its errors. `held` takes a mechanism it can't vouch for as
+    /// a table it can't read, as `account` does. One with nothing to vouch for always can be.
     fn vouched(&self) -> Result<(), Gap> {
         Ok(())
     }
@@ -432,6 +433,11 @@ impl Asks<'static> {
 /// what is new, so that even a busy machine leaves one of them alone for long enough.
 const ROUNDS: usize = 256;
 
+/// Why the mechanism of a launch's sandbox can say nothing when leadhand runs in a sandbox
+/// itself, the launch's or another: an error, never a gap (`Sandbox::vouch`).
+const IN_A_SANDBOX: &str = "leadhand runs in a sandbox itself, so it is no judge of the \
+                            launch's folders: run it from a shell outside any sandbox";
+
 /// The mechanism of a guarded launch on macOS (F6's `sandbox_profile_macos`): the launch's
 /// processes are those the sandbox puts under the launch's own profile (`is_launchs`). The
 /// wrapper Claude Code starts for a tool call enters that sandbox before the call's command
@@ -474,8 +480,10 @@ impl<'a> Sandbox<'a> {
     /// and that it may write both. A folder that is gone is one the sandbox says no process
     /// may write, and one that leads elsewhere is another folder's answer: either would put a
     /// process of the launch's outside it. And a leadhand that runs in a sandbox itself is no
-    /// judge of the folders. Without all of it the mechanism can say nothing: why
-    /// (`Gap::Unvouched`), or `Gap::TableUnreadable` when the table can't say of this process.
+    /// judge of the folders. Without all of it the mechanism can say nothing: why. Folders
+    /// not as they were made are `Gap::Unvouched`, a gap in the evidence; leadhand in a
+    /// sandbox, the launch's own among them, is `Gap::Error` (`IN_A_SANDBOX`), a look that
+    /// can't be made now; and `Gap::TableUnreadable` when the table can't say of this process.
     fn vouch(&self) -> Result<(), Gap> {
         let free = Answers {
             sandboxed: false,
@@ -493,10 +501,7 @@ impl<'a> Sandbox<'a> {
         }
         match self.answers(&me) {
             Some(answers) if answers == free => Ok(()),
-            Some(_) => Err(Gap::Unvouched(
-                "leadhand runs in a sandbox itself, so it is no judge of the launch's folders"
-                    .into(),
-            )),
+            Some(_) => Err(Gap::Error(IN_A_SANDBOX.into())),
             None => Err(Gap::TableUnreadable),
         }
     }
@@ -1708,9 +1713,10 @@ pub(crate) mod tests {
     }
 
     /// What the acknowledgment's second look is told of a sandbox it can't vouch for: why,
-    /// when the table could be read (folders not as they were made, which gone ones never are
-    /// again; leadhand in a sandbox), and `TableUnreadable` only when the table can't say. What
-    /// `held` answers is `TableUnreadable` all the same (the tests above).
+    /// when the table could be read. Folders not as they were made (which gone ones never are
+    /// again) are a gap (`Gap::Unvouched`); leadhand in a sandbox is an error, saying where to
+    /// run it (`Gap::Error`, round 3's I-1); and `TableUnreadable` only when the table can't
+    /// say. What `held` answers is `TableUnreadable` all the same (the tests above).
     #[test]
     fn a_sandbox_that_cant_vouch_says_why_unless_the_table_cant_say() {
         let made = a_launch();
@@ -1731,16 +1737,46 @@ pub(crate) mod tests {
         made.chmod(0o500);
         let mine = of_the_launch(1, 2, folders);
         let world = World::of(vec![mine, of_the_launch(10, 2, folders)]);
-        assert_eq!(
-            vouched(&world),
-            Err(Gap::Unvouched(
-                "leadhand runs in a sandbox itself, so it is no judge of the launch's folders"
-                    .into()
-            ))
-        );
+        assert_eq!(vouched(&world), Err(Gap::Error(IN_A_SANDBOX.into())));
         let (world, _) = beside(folders, &fake(20, 0));
         world.unreadable.set(Some(ME));
         assert_eq!(vouched(&world), Err(Gap::TableUnreadable));
+    }
+
+    /// The second look with a launch's sandbox as its mechanism (round 3, I-1): folders not as
+    /// they were made are a gap it names and looks past, holding nothing; a leadhand that runs
+    /// in a sandbox itself, the launch's own here, can't make the look at all, and that is the
+    /// error, naming where to run it, never a gap the operator's word covers.
+    #[test]
+    fn the_second_look_errs_when_leadhand_runs_in_a_sandbox_and_names_changed_folders() {
+        let made = a_launch();
+        let folders = &made.folders;
+        let look = |world: &World| {
+            world.asked_by(|asks| {
+                let mut uncovered = Vec::new();
+                let held = super::super::held_now(
+                    &Sandbox::new(folders.clone(), asks),
+                    &[],
+                    &mut uncovered,
+                );
+                (held.map_err(|e| e.message), uncovered)
+            })
+        };
+        let (world, ours) = beside(folders, &fake(20, 0));
+        assert_eq!(look(&world), (Ok(vec![ours]), Vec::new()));
+        made.chmod(0o700);
+        let changed = Gap::Unvouched(format!(
+            "its folders are not as they were made: {} can be written, so what is in it could \
+             be replaced",
+            made.root().display()
+        ));
+        assert_eq!(look(&world), (Ok(Vec::new()), vec![changed]));
+        made.chmod(0o500);
+        let world = World::of(vec![
+            of_the_launch(1, 2, folders),
+            of_the_launch(10, 2, folders),
+        ]);
+        assert_eq!(look(&world), (Err(IN_A_SANDBOX.to_string()), Vec::new()));
     }
 
     #[test]
