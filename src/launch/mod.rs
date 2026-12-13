@@ -47,6 +47,7 @@
 
 pub mod argv;
 pub mod awake;
+pub mod checks;
 pub mod history;
 pub mod lock;
 pub mod settings;
