@@ -2235,6 +2235,20 @@ mod replay {
         );
     }
 
+    /// The tree of the index a void found, as its saved commit `kept` keeps it: the second
+    /// parent of the stash-shaped commit (`git stash create`'s), which is `kept` itself, or its
+    /// parent when the untracked files were kept with it.
+    #[track_caller]
+    fn found_index_tree(w: &FakeSupervisor, kept: &str) -> String {
+        let commit = run_git(&w.repo, &["rev-list", "--parents", "-n", "1", kept]);
+        let stash = if commit.split_whitespace().count() == 3 {
+            kept.to_string()
+        } else {
+            format!("{kept}^")
+        };
+        run_git(&w.repo, &["rev-parse", &format!("{stash}^2^{{tree}}")])
+    }
+
     /// One refusal: the integrate step, then what the handback left.
     struct Refusal {
         name: &'static str,
@@ -2321,6 +2335,14 @@ mod replay {
                 let kept = text(&v["ref"]);
                 assert!(
                     !run_git(&w.repo, &["show", &format!("{kept}:{}", case.path)]).is_empty(),
+                    "{name}"
+                );
+                // nothing was staged when the void found the checkout, before anything was put
+                // back: the index its saved commit keeps holds the run tip's tree
+                assert_eq!(v["index_dirty"], jv("false"), "{name}");
+                assert_eq!(
+                    found_index_tree(&w, kept),
+                    run_git(&w.repo, &["rev-parse", &format!("{run_tip}^{{tree}}")]),
                     "{name}"
                 );
                 assert_eq!(
@@ -2790,6 +2812,10 @@ mod replay {
     #[test]
     fn test_a_conflict_reported_only_by_the_exit_status_is_closed_only_by_the_acknowledgment() {
         let mut w = shared();
+        // The hook's record of a conflict Git reported by its exit status alone (`EXIT_ONLY`).
+        // It empties the conflicted-file list too, so src/shared.txt counts as replayed and is
+        // committed as the replay wrote it, Git's markers included: the hook's artifact, never
+        // an integration's result.
         merge_hook(&mut w, r#"{"exit": 1, "conflicted": [], "messages": []}"#);
         let run_tip = w.branch_tip(RUN);
         // the integrator has no conflict to name; its question's answer closes nothing either
@@ -3487,6 +3513,38 @@ mod replay {
         assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
     }
 
+    /// The event kinds 0.4.0 added: the launch history's two (D20), recovery's block and the
+    /// acknowledgment (D19, D27), and the integration's four.
+    const SINCE_0_3_0: [&str; 8] = [
+        "requires_leadhand_0_4",
+        "launched",
+        "recovery_blocked",
+        "acknowledged",
+        "integration_recorded",
+        "replay_written",
+        "integration_resolved",
+        "integration_open",
+    ];
+
+    /// The run's log as 0.3.0 writes it: every event of a kind 0.4.0 added left out, the 0.4.0
+    /// requirement marker among them.
+    #[track_caller]
+    fn as_0_3_0_wrote_it(w: &FakeSupervisor) {
+        let path = w.paths().events;
+        let held = read_text(&path);
+        let kept: String = held
+            .lines()
+            .filter(|line| !SINCE_0_3_0.iter().any(|kind| jv(line)["kind"] == *kind))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(
+            held.lines()
+                .any(|line| jv(line)["kind"] == "requires_leadhand_0_4"),
+            "no mark to drop"
+        );
+        std::fs::write(&path, kept).unwrap();
+    }
+
     #[test]
     fn test_a_conflict_recorded_by_0_3_0_with_nothing_dispatched_is_recorded_and_replayed() {
         // 0.3.0 recorded `conflict` and stopped before it dispatched the integrate: the log
@@ -3494,6 +3552,7 @@ mod replay {
         let mut w = shared();
         let run_tip = w.branch_tip(RUN);
         crash_next(&mut w, "before_integration_record");
+        as_0_3_0_wrote_it(&w);
         assert_eq!(w.events("conflict").len(), 1);
         assert_empty!(w.events("integration_recorded"));
         assert_ne!(w.branch_tip(CARD1), run_tip);
@@ -3614,6 +3673,9 @@ mod replay {
     #[test]
     fn test_an_ended_run_keeps_its_copy_while_an_integration_waits_on_its_acknowledgment() {
         let mut w = shared();
+        // The hook's record of a conflict Git reported by its exit status alone (`EXIT_ONLY`):
+        // with the conflicted-file list emptied too, the tree acknowledged holds src/shared.txt
+        // as the replay wrote it, Git's markers included, the hook's artifact.
         merge_hook(&mut w, r#"{"exit": 1, "conflicted": [], "messages": []}"#);
         w.script(1, "integrate", [resolving(&[], &[])]);
         w.run();
@@ -3647,5 +3709,234 @@ mod replay {
         assert_empty!(w.events("integration_resolved"));
         assert_eq!(w.events("report_written").len(), 3);
         assert!(!copy.exists(), "{} is still there", copy.display());
+    }
+
+    #[test]
+    fn test_a_card_parked_with_its_integration_open_holds_the_workspace_while_a_third_waits() {
+        let mut w = FakeSupervisor::with_options(&[card(1), card(2), card(3)], Options::default());
+        w.session("supervisor-1");
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [Step {
+                status: Some("QUESTION".into()),
+                ..files(&SHARED_ONE)
+            }],
+        );
+        w.script(2, "implement", [files(&SHARED_TWO)]);
+        w.parks
+            .insert(1, "product decision: storage format".to_string());
+        // card 1 parks on its question and card 2 is reviewed; card 1 is unparked before card
+        // 2's acceptance, so card 1 is integrated next, card 3 still pending
+        let review = drive_to(&mut w, "review", 2);
+        w.act(&review);
+        w.parks.remove(&1).expect("card 1's park");
+        unpark(&w, 1, NOTE);
+        // its integrator settles part of the conflict and asks, and the supervisor parks the
+        // card on the question, its integration open
+        w.script(
+            1,
+            "integrate",
+            [Step {
+                status: Some("QUESTION".into()),
+                ..resolving(&[("src/shared.txt", "card one, in part\n")], &[])
+            }],
+        );
+        w.parks.insert(1, "which side".to_string());
+        let integrate = drive_to(&mut w, "integrate", 1);
+        assert_eq!(integrate["dispatch_id"], INTEGRATE);
+        let run_tip = w.branch_tip(RUN);
+        w.act(&integrate);
+        w.run();
+        // no other card takes the workspace: card 3 is never cut or started
+        let ids = w.dispatch_ids();
+        assert!(!ids.iter().any(|id| id.starts_with("c3-")), "{ids:?}");
+        assert!(w.events("card_cut").iter().all(|e| e["card"] != 3));
+        // the run ends blocked (decision needed) on card 1, naming the unpark
+        let why = reasons(&w);
+        assert!(
+            why.contains("card 1 is parked (which side) while its integration c1-i1 is open"),
+            "{why}"
+        );
+        assert!(why.contains(" unpark "), "{why}");
+        // and the checkout is as the integrator left it
+        assert_untouched(&w, &run_tip);
+        assert_eq!(current_branch(&w.workspace()).as_deref(), Some(CARD1));
+        assert_eq!(ws_text(&w, "src/shared.txt"), "card one, in part\n");
+        assert!(w.workspace().join("src/card1/c1-a1-answer-1.txt").exists());
+    }
+
+    #[test]
+    fn test_a_cancel_that_finds_a_dead_integrator_commits_nothing_and_its_integration_stays_open() {
+        let mut w = two_conflicts();
+        w.guarded();
+        let run_tip = w.branch_tip(RUN);
+        // the integrator settles one conflict in the files and dies with no report
+        w.script(
+            1,
+            "integrate",
+            [Step {
+                crash: Some("before_commit".into()),
+                ..resolving(&[("src/a.txt", "both a\n")], &[])
+            }],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        w.act(&integrate);
+        // the operator cancels the run, whose supervisor died with it: the relaunch finds the
+        // worker dead and accounted for, records its result as interrupted, and the cancel ends
+        // the run
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        resume_guarded(&mut w);
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome", "qualifier"]),
+            jv(r#"["done", "incomplete", "cancelled"]"#),
+            "{done}"
+        );
+        let result = w
+            .events("result_recorded")
+            .into_iter()
+            .find(|e| e["dispatch_id"] == INTEGRATE)
+            .expect("the integrate's result");
+        assert_eq!(result["source"], "interrupted", "{result}");
+        // nothing of the integration is committed partially (ruling 2): the branch at the run
+        // tip, nothing staged, the integration open, the checkout as the worker left it
+        assert!(
+            result.get("partial_commit").is_none_or(Json::is_null),
+            "{result}"
+        );
+        assert_untouched(&w, &run_tip);
+        assert_eq!(current_branch(&w.workspace()).as_deref(), Some(CARD1));
+        assert_eq!(ws_text(&w, "src/a.txt"), "both a\n");
+        assert!(ws_text(&w, "src/b.txt").contains("<<<<<<<"));
+    }
+
+    /// `worker`'s Bash call in the census, its start and its end with `procs`, the processes it
+    /// had then, as the guard records one.
+    fn census_call(w: &FakeSupervisor, worker: &str, id: &str, procs: &[Json]) {
+        let census = run_dir(w).join("guard").join("census.jsonl");
+        std::fs::create_dir_all(census.parent().unwrap()).unwrap();
+        let held = std::fs::read_to_string(&census).unwrap_or_default();
+        let seq = held.lines().count() as i64;
+        let line = |seq: i64, event: Json, procs: &[Json]| {
+            let line = Json::object([
+                ("seq", Json::from(seq)),
+                ("at", Json::from(1.0)),
+                ("launch", Json::from(common::supervisor::GUARDED_LAUNCH)),
+                ("agent_id", Json::from(worker)),
+                ("tool_use_id", Json::from(id)),
+                ("tool", Json::from("Bash")),
+                ("event", event),
+                ("procs", Json::Arr(procs.to_vec())),
+            ]);
+            format!("{}\n", common::json::dumps(&line))
+        };
+        let started = jv(r#"{"kind": "start"}"#);
+        let ended = jv(r#"{"kind": "ended", "outcome": {"kind": "succeeded"}}"#);
+        let text = held + &line(seq + 1, started, &[]) + &line(seq + 2, ended, procs);
+        std::fs::write(&census, text).unwrap();
+    }
+
+    #[test]
+    fn test_acknowledging_an_integrations_tree_changes_nothing_while_a_writer_of_its_chain_lives() {
+        let mut w = shared();
+        merge_hook(&mut w, EXIT_ONLY);
+        w.script(1, "integrate", [resolving(&[], &[])]);
+        w.run();
+        let tree = text(&open(&w)["tree"]).to_string();
+        // a process the census records for the integrator is still alive
+        let mut writer = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(writer.id()).unwrap();
+        let start = common::start_time(pid).unwrap();
+        let worker = text(&worker_of(&w, INTEGRATE)).to_string();
+        let process = Json::object([
+            ("pid", Json::from(pid)),
+            ("start", Json::from(start.as_str())),
+            ("ppid", Json::from(1)),
+            ("pgid", Json::from(pid)),
+            ("sid", Json::from(pid)),
+        ]);
+        census_call(&w, &worker, "toolu_alive", &[process]);
+        let events = || std::fs::read_to_string(&w.paths().events).unwrap();
+        let before = events();
+        let r = acknowledge(&w, &tree);
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text().starts_with(&format!(
+                "error: dispatch {INTEGRATE} may still have a writer: pid {pid} (started {start}) \
+                 still alive; nothing was changed. Stop it, then acknowledge the integration again"
+            )),
+            "{r}"
+        );
+        assert_eq!(events(), before);
+        // once it is gone, the acknowledgment is taken
+        acknowledge(&w, &tree).ok();
+        assert_eq!(w.events("acknowledged").len(), 1);
+    }
+
+    #[test]
+    fn test_acknowledging_an_integrations_tree_is_refused_while_a_dispatch_of_its_chain_is_blocked()
+    {
+        // an unguarded run: recovery can't account for a dead worker (D19)
+        let mut w = shared();
+        merge_hook(&mut w, EXIT_ONLY);
+        // the integrator asks, with every path classified: the integration waits; the answer's
+        // worker dies
+        w.script(
+            1,
+            "integrate",
+            [Step {
+                status: Some("QUESTION".into()),
+                ..resolving(&[], &[])
+            }],
+        );
+        w.script(
+            1,
+            "answer",
+            [
+                Step::default(),
+                Step {
+                    crash: Some("before_commit".into()),
+                    ..resolving(&[], &[])
+                },
+            ],
+        );
+        w.rulings.insert(1, vec!["Go on.".to_string()]);
+        let integrate = drive_to(&mut w, "integrate", 1);
+        w.act(&integrate);
+        let tree = text(&open(&w)["tree"]).to_string();
+        let answer = drive_to(&mut w, "answer", 1);
+        assert_eq!(answer["dispatch_id"], "c1-a2-answer-1");
+        w.act(&answer);
+        resume(&mut w);
+        w.run();
+        let out = w.events("outcome").pop().unwrap();
+        assert_json_eq!(
+            pick(&out, &["outcome", "qualifier"]),
+            jv(r#"["blocked", "environment"]"#)
+        );
+        // the acknowledgment of the tree is refused, nothing recorded: the blocked dispatch is
+        // acknowledged first
+        let events = || std::fs::read_to_string(&w.paths().events).unwrap();
+        let before = events();
+        let r = acknowledge(&w, &tree);
+        assert_eq!(r.code, 1, "{r}");
+        let stderr = r.stderr_text();
+        assert!(
+            stderr.starts_with(&format!(
+                "error: dispatch c1-a2-answer-1 of integration {ID} is blocked and not \
+                 acknowledged; nothing was changed. Acknowledge it first: "
+            )),
+            "{r}"
+        );
+        assert!(stderr.contains(" --dispatch c1-a2-answer-1"), "{r}");
+        assert_eq!(events(), before);
+        assert_empty!(w.events("acknowledged"));
     }
 }
