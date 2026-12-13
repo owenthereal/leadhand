@@ -131,6 +131,12 @@ pub enum Gap {
     /// says (`coverage::Sandbox`): nothing more is signalled, and nothing is known to be
     /// stopped.
     TableUnreadable,
+    /// Nothing vouches for what the launch's sandbox says (`coverage::Sandbox`), though the
+    /// process table could be read: its folders are not as they were made (one gone, say, which
+    /// never comes back), or leadhand runs in a sandbox itself; why. Only the acknowledgment's
+    /// second look names it, among what it could not cover (`look_again`); `account` takes it
+    /// for `TableUnreadable`.
+    Unvouched(String),
     /// The accounting itself failed (`account`'s error: a census file or a record of a launch's
     /// sandbox folders that can't be read, say): the error, naming what. Nothing is known to be
     /// stopped. `account` never answers it; a caller that blocks on the error does.
@@ -878,8 +884,9 @@ pub struct SecondLook {
     /// The live processes it can see that may be the dispatch's writers.
     pub alive: Vec<ProcRecord>,
     /// What it could not cover of the evidence recorded before the crash, which the operator's
-    /// word covers: a census line lost (`Gap::CensusLine`), a mechanism that answers nothing
-    /// (its gap).
+    /// word covers: a census line lost (`Gap::CensusLine`), a mechanism that answers nothing or
+    /// can't be vouched for (its gap), a process recorded or held that can't be looked for
+    /// (`Gap::Unclassified`).
     pub uncovered: Vec<Gap>,
 }
 
@@ -901,7 +908,9 @@ pub struct SecondLook {
 /// ancestor (the operator's shell may share a recorded session).
 ///
 /// It needs no `holder.json` and no live supervisor. What is lost of the evidence (a census
-/// line that can't be read, a mechanism that answers nothing) is a gap in it, which the
+/// line that can't be read, a mechanism that answers nothing or that nothing vouches for, its
+/// sandbox's folders not as they were made, say, and a process recorded or held with no start
+/// time or a pid no process can have, which can't be looked for) is a gap in it, which the
 /// operator's word covers: it looks at the rest, and names the gaps (`SecondLook::uncovered`).
 /// Evidence that is there and can't be read now is another matter: a census file or a record
 /// of the launch's sandbox folders that can't be read, or a process table, is the error, never
@@ -968,16 +977,14 @@ pub fn look_again(run: &Run, d: &Dispatch) -> Result<SecondLook> {
         .filter(|l| l.seq < began)
         .last()
         .and_then(|l| l.launch.clone());
-    // A mechanism that answers nothing is a gap too; a table it can't read, the error.
     let mechanism = coverage::of_launch(coverage::for_mode(mode), &run.paths, launch.as_deref())?;
-    let held = match mechanism.held(&recorded) {
-        Ok(held) => held,
-        Err(Gap::TableUnreadable) => return Err(unreadable_table()),
-        Err(gap) => {
-            uncovered.push(gap);
-            Vec::new()
+    let held = held_now(mechanism.as_ref(), &recorded, &mut uncovered)?;
+    // A record that names no process that can be told from another can't be looked for.
+    for p in recorded.iter().chain(&held).filter(|p| malformed(p)) {
+        if !uncovered.iter().any(|gap| names(gap, p)) {
+            uncovered.push(Gap::Unclassified(p.clone()));
         }
-    };
+    }
     let floor = given(&d.req.issuer_start).filter(|floor| orders(floor));
     let alive = look_on(
         &run.paths.root,
@@ -987,6 +994,24 @@ pub fn look_again(run: &Run, d: &Dispatch) -> Result<SecondLook> {
         &LookTable::live(),
     )?;
     Ok(SecondLook { alive, uncovered })
+}
+
+/// What the mechanism holds now, for the second look: a mechanism that answers nothing, or
+/// that nothing vouches for (`Coverage::vouched`, which says why), is a gap in what the look
+/// covers (`uncovered`); a table it can't read, the error.
+fn held_now(
+    mechanism: &dyn Coverage,
+    recorded: &[ProcRecord],
+    uncovered: &mut Vec<Gap>,
+) -> Result<Vec<ProcRecord>> {
+    match mechanism.vouched().and_then(|()| mechanism.held(recorded)) {
+        Ok(held) => Ok(held),
+        Err(Gap::TableUnreadable) => Err(unreadable_table()),
+        Err(gap) => {
+            uncovered.push(gap);
+            Ok(Vec::new())
+        }
+    }
 }
 
 /// The process table as the second look reads it: the live one (`LookTable::live`), or a
@@ -3437,6 +3462,99 @@ mod tests {
                 look_on(Path::new("/r"), std::slice::from_ref(&p), &[], None, table).unwrap_err();
             assert_eq!(e.message, unreadable_table().message, "table {n}");
         }
+    }
+
+    /// A mechanism made up for the second look: what it says of its vouching and holdings.
+    struct Says {
+        vouched: std::result::Result<(), Gap>,
+        held: std::result::Result<Vec<ProcRecord>, Gap>,
+    }
+
+    impl Coverage for Says {
+        fn reach(&self, _when: When) -> std::result::Result<Reach, Gap> {
+            Ok(Reach::Session)
+        }
+
+        fn vouched(&self) -> std::result::Result<(), Gap> {
+            self.vouched.clone()
+        }
+
+        fn held(&self, _recorded: &[ProcRecord]) -> std::result::Result<Vec<ProcRecord>, Gap> {
+            self.held.clone()
+        }
+    }
+
+    /// Round 2, C: a mechanism that can't vouch for what it says (its launch's sandbox
+    /// folders gone, say, which never come back) is a gap in what the second look covers,
+    /// named, so the operator's word can cover it; one that answers nothing is too. A table
+    /// it can't read stays the error, vouched for or not.
+    #[test]
+    fn the_second_look_names_a_mechanism_it_cant_vouch_for_and_errs_on_a_table_it_cant_read() {
+        let (_kid, p) = running();
+        let unvouched = Gap::Unvouched("its folders are not as they were made".into());
+        let says = |vouched, held| Says { vouched, held };
+        let mut uncovered = Vec::new();
+        let mechanism = says(Err(unvouched.clone()), Ok(vec![p.clone()]));
+        let none: Vec<ProcRecord> = Vec::new();
+        assert_eq!(held_now(&mechanism, &[], &mut uncovered).unwrap(), none);
+        assert_eq!(uncovered, [unvouched]);
+        let mut uncovered = Vec::new();
+        let mechanism = says(Ok(()), Err(Gap::NoMechanism));
+        assert_eq!(held_now(&mechanism, &[], &mut uncovered).unwrap(), none);
+        assert_eq!(uncovered, [Gap::NoMechanism]);
+        for vouched in [Ok(()), Err(Gap::TableUnreadable)] {
+            let mut uncovered = Vec::new();
+            let mechanism = says(vouched.clone(), Err(Gap::TableUnreadable));
+            let e = held_now(&mechanism, &[], &mut uncovered).unwrap_err();
+            assert_eq!(e.message, unreadable_table().message, "{vouched:?}");
+            assert_eq!(uncovered, Vec::<Gap>::new(), "{vouched:?}");
+        }
+        let mut uncovered = Vec::new();
+        let mechanism = says(Ok(()), Ok(vec![p.clone()]));
+        assert_eq!(held_now(&mechanism, &[], &mut uncovered).unwrap(), [p]);
+        assert_eq!(uncovered, Vec::<Gap>::new());
+    }
+
+    /// The whole second look on macOS, where a guarded launch's mechanism is its sandbox:
+    /// once that launch's folders are recorded and then changed (here made writable), it
+    /// names them among what it could not cover, and looks at the rest.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_second_look_names_a_launchs_sandbox_folders_that_are_not_as_they_were_made() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::coverage::record_folders;
+        use super::coverage::tests::{NONCE, a_launch, proven};
+
+        let brief = format!("\"{}\"", handback_brief());
+        let (tmp, paths) = events(&brief, &started(4, &format!("\"{AGENT}\"")));
+        loadable(tmp.path());
+        let text = std::fs::read_to_string(&paths.events).unwrap();
+        let launched = text.replace(r#""launch":"n2""#, &format!(r#""launch":"{NONCE}""#));
+        std::fs::write(&paths.events, launched).unwrap();
+        let made = a_launch();
+        record_folders(&paths, NONCE, &proven(&made.folders)).unwrap();
+        std::fs::set_permissions(
+            made.folders.granted().parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let run = Run::load(tmp.path()).unwrap();
+        let log = Log::read(&paths).unwrap();
+        let d = log.dispatch(Some(ID)).unwrap();
+        let look = look_again(&run, &d).unwrap();
+        let root = made.folders.granted().parent().unwrap().to_path_buf();
+        assert_eq!(
+            look,
+            SecondLook {
+                alive: Vec::new(),
+                uncovered: vec![Gap::Unvouched(format!(
+                    "its folders are not as they were made: {} can be written, so what is in \
+                     it could be replaced",
+                    root.display()
+                ))],
+            }
+        );
     }
 
     /// The brief's "unless the mechanism accounts for it", in recovery: a call with no result

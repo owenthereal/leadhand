@@ -19,6 +19,10 @@
 //!
 //! Each step is two-phase and safe to repeat: a retry after a crash past the commit finds the
 //! commit by the dispatch's trailer and intent, and commits nothing more.
+//!
+//! Recovery makes the same commit (`accounted`) for a Claude dispatch it finds dead that wrote
+//! its report, once its own accounting holds (the owner's ruling of 2026-12-13): a finished
+//! dispatch is no partial work, and E1 has one commit path.
 
 use super::cards::{Dispatch, Log, Run, by, os, work_branch};
 use super::violations::{self, KEPT, run_id};
@@ -70,6 +74,15 @@ pub fn claude(run: &Run, d: &Dispatch, mode: GuardMode) -> Result<Handback> {
     if !gaps.is_empty() {
         return Ok(Handback::Blocked(gaps));
     }
+    accounted(run, d)
+}
+
+/// What the handback makes of dispatch `d`'s workspace once every process its worker could
+/// have left writing is accounted for: by a live handback (`claude`), or by recovery's own
+/// accounting for a dispatch it found dead that wrote its report (`record::store_result`). So
+/// both make the one commit (E1), and a crash past it is reconciled the same way. Never
+/// `Handback::Blocked`.
+pub(crate) fn accounted(run: &Run, d: &Dispatch) -> Result<Handback> {
     if !COMMIT_KINDS.contains(&d.kind()) {
         return Ok(Handback::NoChange);
     }
@@ -352,6 +365,7 @@ fn describe(gap: &Gap, mode: GuardMode) -> String {
         Gap::TableUnreadable => "the process table, or the record of which process is the \
                                  session's claude, can't be read"
             .to_string(),
+        Gap::Unvouched(why) => format!("nothing vouches for what the launch's sandbox says: {why}"),
         Gap::Error(why) => format!("the accounting failed: {why}"),
     }
 }

@@ -535,8 +535,9 @@ pub struct Partial {
 /// dispatched (I3), unsigned and without hooks, with the `Leadhand-Dispatch` trailer, after a
 /// `reconciled{stage: partial_work}` intent. Repeat-safe: after a crash past the commit the
 /// workspace is clean and nothing more is committed. A Git failure is reported in `error`;
-/// only the intent's own failure is an error. Recovery reaches it only through
-/// `commit_partial_accounted`.
+/// only the intent's own failure is an error. Recovery reaches it only once its own accounting
+/// holds (`recovery_accounted`), and only for a dispatch that left no report: one that wrote
+/// its report gets the commit its handback would have made (`handback::accounted`).
 pub(crate) fn commit_partial(run: &Run, d: &Dispatch) -> Result<Partial> {
     let branch = match &d.req.card {
         None => final_branch(run),
@@ -556,20 +557,6 @@ pub(crate) fn commit_partial(run: &Run, d: &Dispatch) -> Result<Partial> {
         error: Some(PyStr::from(e.message)),
         ..Partial::default()
     }))
-}
-
-/// `commit_partial`, only once every process its worker could have left writing is accounted
-/// for, as recovery accounts for it (`quiesce::account`, `When::Recovery`; design D19): else
-/// the gaps (an error making the accounting among them, `Gap::Error`), with nothing staged or
-/// committed. An unguarded run's recovery never accounts for it.
-pub(crate) fn commit_partial_accounted(
-    run: &Run,
-    d: &Dispatch,
-) -> Result<std::result::Result<Partial, Vec<Gap>>> {
-    match recovery_accounted(run, d) {
-        Ok(()) => commit_partial(run, d).map(Ok),
-        Err(gaps) => Ok(Err(gaps)),
-    }
 }
 
 /// Recovery's accounting of Claude dispatch `d`, found without a result after its supervisor's

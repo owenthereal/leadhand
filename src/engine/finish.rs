@@ -258,7 +258,7 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
             }),
         )?;
     }
-    remove_copy(run, &ended)?;
+    remove_copy(run, &log, &ended)?;
     let log = Log::read(&run.paths)?;
     let cards = log.cards(&run.numbers());
     let report = run
@@ -278,17 +278,21 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
 
 /// After `report_written`, leadhand's own copy of the run's commits (`git::copy`) is removed
 /// once the run has ended complete, failed or cancelled; a blocked run keeps it, to resume with.
-/// Two-phase and repeat-safe: the copy leaves its path in one rename and is then deleted, and
-/// every wrap-up finishes a removal a crash interrupted. A run with no copy (one that recorded
-/// no Git common folder, started before leadhand kept copies, or whose copy is gone) has
-/// nothing removed and nothing said.
-fn remove_copy(run: &Run, ended: &Outcome) -> Result<()> {
+/// So does any run while a dispatch is blocked until the operator acknowledges it (D19, as the
+/// release keeps its checkout): the acknowledgment compares a check's workspace with it (H4),
+/// and the wrap-up it opens again removes it (`log`, read after the acknowledgment). Two-phase
+/// and repeat-safe: the copy leaves its path in one rename and is then deleted, and every
+/// wrap-up finishes a removal a crash interrupted. A run with no copy (one that recorded no Git
+/// common folder, started before leadhand kept copies, or whose copy is gone) has nothing
+/// removed and nothing said.
+fn remove_copy(run: &Run, log: &Log, ended: &Outcome) -> Result<()> {
     let cancelled = ended.qualifier.as_deref() == Some("cancelled");
     let over = match ended.outcome.as_deref() {
         Some("complete" | "failed") => true,
         Some("incomplete") => cancelled,
         _ => false,
     };
+    let over = over && log.unaccounted_handbacks().next().is_none();
     let common = field::<PyStr>(&run.meta, "git_common");
     match (over, common, run.run_id.as_deref()) {
         (true, Some(common), Some(run_id)) => Copy::remove_at(Path::new(&common.to_os()?), run_id),

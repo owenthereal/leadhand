@@ -991,6 +991,37 @@ fn finish_unattributed(run: &Run) -> Result<()> {
     Ok(())
 }
 
+/// What the operator's acknowledgment (D27) does for a check it lets go on, whatever the run's
+/// ending: what `next` does at any handback (H4, R14'), done now. A change of its worker's to
+/// what dispatch `d` guards, found now (`find_violation`, and for evidence `base_violation`),
+/// or recorded and not restored yet, is recorded, kept and undone (`void`), so the result is
+/// void as `next` would make it. Nothing for a dispatch that guards nothing, or whose change is
+/// restored already.
+pub(super) fn restore_check(run: &Run, log: &Log, d: &Dispatch) -> Result<()> {
+    if d.req.refs.is_none() {
+        return Ok(());
+    }
+    let mine: Vec<&events::Violation> = log
+        .check_violations()
+        .filter(|v| given(&v.dispatch_id).map(String::as_str) == Some(d.id()))
+        .collect();
+    if mine.is_empty() {
+        let found = match find_violation(run, log, d)? {
+            None if d.kind() == "evidence" => base_violation(run, log, d)?,
+            found => found,
+        };
+        return match found {
+            Some(found) => void(run, d.id(), Some(found)),
+            None => Ok(()),
+        };
+    }
+    let stage = |s: &str| mine.iter().any(|v| v.stage.as_deref() == Some(s));
+    if stage("found") && !stage("restored") {
+        return void(run, d.id(), None);
+    }
+    Ok(())
+}
+
 // --------------------------------------------------------------------------
 // The evidence base worktree
 

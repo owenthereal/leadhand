@@ -21,7 +21,7 @@ use super::protocol::{
     Action, IMPLEMENTER_KINDS, REPLY_FILE, RecordOutput, WaitAction, budget_seconds, format_time,
     now, tag,
 };
-use super::recover::{Partial, commit_partial_accounted, record_blocked, recovery_accounted};
+use super::recover::{Partial, commit_partial, record_blocked, recovery_accounted};
 use super::report_text::{Head, head_of, read_text};
 use crate::briefs::{CODEX_AGENT, agent_for, scratch_dir};
 use crate::briefs_write::{ScratchError, read_scratch_file, strip_pystr};
@@ -445,7 +445,8 @@ fn read_scratch(d: &Dispatch, path: &PyStr) -> std::result::Result<Option<Vec<u8
 /// launched in that mode (`handback::claude`), made once the head is read and before the tip
 /// is: a handback that blocks, or fails after its worker is accounted for, makes the result
 /// BLOCKED (environment), naming why. A Claude worker found dead (`interrupted`, no handback)
-/// goes through recovery's accounting instead (D19): blocked the same way when it fails.
+/// goes through recovery's accounting instead (D19): blocked the same way when it fails, and
+/// once it holds, the handback's own commit when the worker wrote its report.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn store_result(
     run: &Run,
@@ -496,40 +497,29 @@ pub(crate) fn store_result(
     }
     let mut commit = ClaudeCommit::default();
     if let Some(mode) = handback {
-        match handback::claude(run, d, mode) {
-            Ok(Handback::Committed(sha, gitlinks)) => {
-                commit.committed = Some(sha);
-                commit.gitlinks_skipped = (!gitlinks.is_empty()).then_some(gitlinks);
-            }
-            Ok(Handback::NoChange | Handback::Void(_)) => {}
-            Ok(Handback::Blocked(gaps)) => {
-                head.block(UNACCOUNTED_SOURCE);
-                commit.commit_error = Some(unaccounted(&gaps, mode));
-                commit.gaps = Some(gap_records(&gaps, mode));
-            }
-            Err(e) => {
-                head.block("leadhand commit");
-                commit.commit_error = Some(PyStr::from(e.message));
-            }
-        }
+        commit.took(handback::claude(run, d, mode), mode, &mut head);
     }
     let implementer_side = IMPLEMENTER_KINDS.contains(&d.kind()) || d.kind() == "final_fix";
     let mut partial = Partial::default();
     if d.vendor() == "claude" && handback.is_none() && interrupted {
-        // Recovery (D19; R42 when a cancel finds it): a Claude worker found dead, with a report
-        // or none, has what it left uncommitted committed on its branch (a Codex runner does
-        // this itself, R39), and a read-only kind's result stands, only when every process its
-        // worker could have left writing is accounted for from what was recorded before
-        // (`commit_partial_accounted`, `recovery_accounted`). Otherwise the dispatch is blocked
-        // (`recovery_blocked`), nothing staged or committed and its checkout as found, until
-        // the operator acknowledges it (D27). A live handback commits through `handback`.
-        let accounted = if implementer_side {
-            commit_partial_accounted(run, d)?
-        } else {
-            recovery_accounted(run, d).map(|()| Partial::default())
-        };
-        match accounted {
-            Ok(made) => partial = made,
+        // Recovery (D19; R42 when a cancel finds it): a Claude worker found dead has its work
+        // committed (a Codex runner does this itself, R39), and a read-only kind's result
+        // stands, only when every process its worker could have left writing is accounted for
+        // from what was recorded before (`recovery_accounted`). Then one that wrote its report
+        // finished: it gets the commit its handback would have made, with the step's own
+        // subject, through the handback's own path (`handback::accounted`, the owner's ruling
+        // of 2026-12-13); one that left none has what it left uncommitted committed as partial
+        // work (`commit_partial`). Otherwise the dispatch is blocked (`recovery_blocked`),
+        // nothing staged or committed and its checkout as found, until the operator
+        // acknowledges it (D27). A live handback commits through `handback::claude`.
+        let reported = head.source == "report";
+        match recovery_accounted(run, d) {
+            Ok(()) if reported => {
+                let mode = run_mode(&Log::read(&run.paths)?.events);
+                commit.took(handback::accounted(run, d), mode, &mut head);
+            }
+            Ok(()) if implementer_side => partial = commit_partial(run, d)?,
+            Ok(()) => {}
             Err(gaps) => {
                 // Blocked, and still the interruption it was: reconciliation goes on to
                 // compare the branch with where the dispatch started, so a rewritten branch
@@ -695,8 +685,9 @@ fn commit_failed(result: &DispatchResult) -> bool {
     reason(&result.commit_error) || reason(&result.commit_skipped)
 }
 
-/// What a live Claude handback recorded on the result: leadhand's commit of the work, or why
-/// the handback blocked or failed. Neither when nothing was committed and nothing went wrong.
+/// What a Claude handback recorded on the result, a live one's or the one recovery makes for a
+/// dispatch that reported: leadhand's commit of the work, or why the handback blocked or
+/// failed. Neither when nothing was committed and nothing went wrong.
 #[derive(Default)]
 struct ClaudeCommit {
     committed: Option<String>,
@@ -706,6 +697,29 @@ struct ClaudeCommit {
     gitlinks_skipped: Option<Vec<PyStr>>,
     /// The gaps that blocked it, at its handback or in recovery (D19).
     gaps: Option<Vec<events::GapRecord>>,
+}
+
+impl ClaudeCommit {
+    /// Takes what the handback came to, in a run of `mode`: a handback that blocks, or fails
+    /// once its worker is accounted for, makes the result BLOCKED (environment), naming why.
+    fn took(&mut self, made: Result<Handback>, mode: GuardMode, head: &mut Head) {
+        match made {
+            Ok(Handback::Committed(sha, gitlinks)) => {
+                self.committed = Some(sha);
+                self.gitlinks_skipped = (!gitlinks.is_empty()).then_some(gitlinks);
+            }
+            Ok(Handback::NoChange | Handback::Void(_)) => {}
+            Ok(Handback::Blocked(gaps)) => {
+                head.block(UNACCOUNTED_SOURCE);
+                self.commit_error = Some(unaccounted(&gaps, mode));
+                self.gaps = Some(gap_records(&gaps, mode));
+            }
+            Err(e) => {
+                head.block("leadhand commit");
+                self.commit_error = Some(PyStr::from(e.message));
+            }
+        }
+    }
 }
 
 /// The `commit_error` of a Claude dispatch blocked because not every process its worker could

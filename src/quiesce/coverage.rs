@@ -300,6 +300,15 @@ pub(crate) trait Coverage {
     /// What it covers at `when`; or the gap that says it covers nothing.
     fn reach(&self, when: When) -> Result<Reach, Gap>;
 
+    /// Whether what it says can be vouched for now: or why not (`Gap::Unvouched`), when the
+    /// process table could be read, and `Gap::TableUnreadable` when it can't. Only the
+    /// acknowledgment's second look asks (`look_again`), to name why; `held` takes a mechanism
+    /// it can't vouch for as a table it can't read, as `account` does. One with nothing to
+    /// vouch for always can be.
+    fn vouched(&self) -> Result<(), Gap> {
+        Ok(())
+    }
+
     /// The live processes it holds now as descendants of tool-call shells, wherever they
     /// moved, given the processes the census records for the dispatch; or the gap that says
     /// it can't tell. `account` asks before its stop and again after it.
@@ -465,7 +474,8 @@ impl<'a> Sandbox<'a> {
     /// and that it may write both. A folder that is gone is one the sandbox says no process
     /// may write, and one that leads elsewhere is another folder's answer: either would put a
     /// process of the launch's outside it. And a leadhand that runs in a sandbox itself is no
-    /// judge of the folders. Without all of it the mechanism can say nothing.
+    /// judge of the folders. Without all of it the mechanism can say nothing: why
+    /// (`Gap::Unvouched`), or `Gap::TableUnreadable` when the table can't say of this process.
     fn vouch(&self) -> Result<(), Gap> {
         let free = Answers {
             sandboxed: false,
@@ -476,10 +486,18 @@ impl<'a> Sandbox<'a> {
             Life::Running(me) => me,
             _ => return Err(Gap::TableUnreadable),
         };
-        if self.folders.fixed().is_ok() && self.answers(&me) == Some(free) {
-            Ok(())
-        } else {
-            Err(Gap::TableUnreadable)
+        if let Err(why) = self.folders.fixed() {
+            return Err(Gap::Unvouched(format!(
+                "its folders are not as they were made: {why}"
+            )));
+        }
+        match self.answers(&me) {
+            Some(answers) if answers == free => Ok(()),
+            Some(_) => Err(Gap::Unvouched(
+                "leadhand runs in a sandbox itself, so it is no judge of the launch's folders"
+                    .into(),
+            )),
+            None => Err(Gap::TableUnreadable),
         }
     }
 
@@ -560,15 +578,20 @@ impl Coverage for Sandbox<'_> {
         Ok(Reach::Session)
     }
 
+    fn vouched(&self) -> Result<(), Gap> {
+        self.vouch()
+    }
+
     /// The launch's processes that run now. `Gap::TableUnreadable` when the mechanism can't
     /// vouch for the sandbox's answers, before the table is read or after it, or the table
     /// never holds still. `Gap::Unclassified` for a running process the sandbox gives no
     /// answer about, and for a recorded one that the sandbox puts outside the launch: the
     /// census says a worker's call had it, so the rule or the record is wrong about it.
     fn held(&self, recorded: &[ProcRecord]) -> Result<Vec<ProcRecord>, Gap> {
-        self.vouch()?;
+        let vouch = || self.vouch().map_err(|_| Gap::TableUnreadable);
+        vouch()?;
         let running = self.scan()?;
-        self.vouch()?;
+        vouch()?;
         let outside = |p: &&ProcRecord| {
             let found = running
                 .iter()
@@ -1682,6 +1705,42 @@ pub(crate) mod tests {
         world.when_asked.borrow_mut().push((ours.pid, changes));
         assert_eq!(world.held(&made.folders, &[]), Err(Gap::TableUnreadable));
         assert_eq!(world.listings.get(), 1);
+    }
+
+    /// What the acknowledgment's second look is told of a sandbox it can't vouch for: why,
+    /// when the table could be read (folders not as they were made, which gone ones never are
+    /// again; leadhand in a sandbox), and `TableUnreadable` only when the table can't say. What
+    /// `held` answers is `TableUnreadable` all the same (the tests above).
+    #[test]
+    fn a_sandbox_that_cant_vouch_says_why_unless_the_table_cant_say() {
+        let made = a_launch();
+        let folders = &made.folders;
+        let vouched =
+            |world: &World| world.asked_by(|asks| Sandbox::new(folders.clone(), asks).vouched());
+        let (world, _) = beside(folders, &fake(20, 0));
+        assert_eq!(vouched(&world), Ok(()));
+        made.chmod(0o700);
+        assert_eq!(
+            vouched(&world),
+            Err(Gap::Unvouched(format!(
+                "its folders are not as they were made: {} can be written, so what is in it \
+                 could be replaced",
+                made.root().display()
+            )))
+        );
+        made.chmod(0o500);
+        let mine = of_the_launch(1, 2, folders);
+        let world = World::of(vec![mine, of_the_launch(10, 2, folders)]);
+        assert_eq!(
+            vouched(&world),
+            Err(Gap::Unvouched(
+                "leadhand runs in a sandbox itself, so it is no judge of the launch's folders"
+                    .into()
+            ))
+        );
+        let (world, _) = beside(folders, &fake(20, 0));
+        world.unreadable.set(Some(ME));
+        assert_eq!(vouched(&world), Err(Gap::TableUnreadable));
     }
 
     #[test]

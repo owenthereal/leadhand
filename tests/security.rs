@@ -6765,9 +6765,10 @@ mod d27_recovery_and_acknowledgment {
 
     // -- recovery ---------------------------------------------------------------
 
-    /// Recovery accounts for every process the dead worker could have left writing: what it
-    /// left uncommitted is committed on its branch, once, with its dispatch's trailer, and its
-    /// report stands.
+    /// Recovery accounts for every process the dead worker could have left writing, and the
+    /// worker wrote its report: the commit its handback would have made is made (the owner's
+    /// ruling of 2026-12-13), on its branch, once, with the step's own subject and its
+    /// dispatch's trailer, and its report stands.
     #[test]
     fn test_a_found_dead_dispatch_recovery_accounts_for_is_committed_once() {
         let Dead { mut w, a, did, .. } = dead(true);
@@ -6781,16 +6782,17 @@ mod d27_recovery_and_acknowledgment {
         let res = result_of(&w, &did);
         assert_eq!(res["status"], "READY", "{res}");
         let tip = w.branch_tip(CARD1);
-        assert_eq!(res["partial_commit"], tip.as_str(), "{res}");
+        assert_eq!(res["committed"], tip.as_str(), "{res}");
+        assert!(res.get("partial_commit").is_none(), "{res}");
         assert_eq!(res["tip"], tip.as_str(), "{res}");
         assert_eq!(
             run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
             start_tip
         );
         let body = run_git(&w.repo, &["log", "-1", "--format=%B", &tip]);
-        assert!(
-            lines(&body).contains(&format!("Leadhand-Dispatch: {did}")),
-            "{body}"
+        assert_eq!(
+            body,
+            format!("implement card 1: Fake work for {did}.\n\nLeadhand-Dispatch: {did}")
         );
         let mut changed = lines(&run_git(
             &w.repo,
@@ -7277,9 +7279,9 @@ mod d27_recovery_and_acknowledgment {
     }
 
     /// A read-only kind, a card's review and the run-level evidence and final review: the
-    /// acknowledgment saves nothing and leaves the workspace to the next `next`, which compares
-    /// and restores it as at any handback (H4); the evidence base worktree is reset before its
-    /// next use; the same step is issued again, and the run completes.
+    /// acknowledgment saves nothing, and compares and restores the workspace (an evidence
+    /// worker's base worktree) as at any handback (H4); the same step is issued again, and the
+    /// run completes.
     #[test]
     fn test_acknowledging_a_read_only_kind_restores_its_workspace_and_issues_the_step_again() {
         for (kind, again) in [
@@ -7313,7 +7315,7 @@ mod d27_recovery_and_acknowledgment {
                     .all(|v| v["by"] != "implementer"),
                 "{kind}"
             );
-            assert_eq!(read_text(&where_.join("README.md")), before, "{kind}");
+            assert_eq!(run_git(&where_, &["status", "--porcelain"]), "", "{kind}");
             resume(&mut w);
             let nxt = w.next();
             assert_json_eq!(
@@ -7621,25 +7623,57 @@ mod d27_recovery_and_acknowledgment {
     fn test_acknowledging_a_dispatch_of_a_failed_run_saves_its_edits_and_does_the_skipped_release()
     {
         let (w, did, start_tip) = failed_with_a_block();
-        let skipped = release_skipped(&did);
         let requests = w.events("dispatch_requested").len();
         let r = acknowledge(&w, &did).ok();
         let saved = format!("refs/leadhand/{}/leftovers/1", run_id(&w));
-        let stdout = r.stdout_text();
-        assert!(
-            stdout.starts_with(&format!(
+        // The run worktree is on card 1's branch, not the run's: the release detaches nothing.
+        let on_card = format!("the run worktree is on {CARD1}");
+        assert_eq!(
+            r.stdout_text(),
+            format!(
                 "dispatch {did} acknowledged: its worker's edits are saved at {saved}, never \
                  committed, and its checkout is back where it started; the run had ended \
-                 failed, so nothing is issued again. "
-            )) && !stdout.contains(" run '"),
+                 failed, so nothing is issued again. The branch release its ending skipped is \
+                 made, detaching nothing: {on_card}. Its second look could not cover what \
+                 follows, which the operator's word covers: the run is unguarded: no coverage \
+                 mechanism holds its workers' processes.\n"
+            ),
             "{r}"
         );
         assert_eq!(w.branch_tip(CARD1), start_tip);
-        let ack = one(w.events("acknowledged"));
-        let released = w.events("branch_released").pop().unwrap();
-        assert!(seq(&released) > seq(&ack), "{released}");
-        assert_ne!(released["reason"], skipped.as_str(), "{released}");
-        assert!(w.events("branch_release_started").len() == 2);
+        let ws = w.workspace();
+        assert_eq!(run_git(&ws, &["symbolic-ref", "--short", "HEAD"]), CARD1);
+        assert_eq!(run_git(&ws, &["rev-parse", "HEAD"]), start_tip);
+        let ack = seq(&one(w.events("acknowledged")));
+        let head = w.events("outcome").pop().unwrap()["head"].clone();
+        let worktree = w.meta()["workspace"].clone();
+        let after = |kind: &str| -> Json {
+            one(w
+                .events(kind)
+                .into_iter()
+                .filter(|e| seq(e) > ack)
+                .collect())
+        };
+        assert_json_eq!(
+            pick(
+                &after("branch_release_started"),
+                &["worktree", "branch", "sha"]
+            ),
+            Json::Arr(vec![worktree.clone(), Json::from(RUN), head.clone()])
+        );
+        assert_json_eq!(
+            pick(
+                &after("branch_released"),
+                &["worktree", "branch", "sha", "skipped", "reason"]
+            ),
+            Json::Arr(vec![
+                worktree,
+                Json::from(RUN),
+                head,
+                Json::from(true),
+                Json::from(on_card.as_str()),
+            ])
+        );
         let command = format!("acknowledge '{}' --dispatch {did}", path_str(&run_dir(&w)));
         let status = status_lines(&w);
         assert!(status.iter().all(|l| !l.contains(&command)), "{status:?}");
@@ -7698,6 +7732,286 @@ mod d27_recovery_and_acknowledgment {
                 .stderr_text()
                 .contains(&format!("dispatch {did} is acknowledged already")),
             "{again}"
+        );
+    }
+
+    // -- round 2 ------------------------------------------------------------------
+
+    /// Card 1's implement in a guarded run, its worker run to its end (its file written, and
+    /// its report unless `step` scripts otherwise), then its supervisor's session died before
+    /// its result was recorded. The world, the dispatch and the tip it started from.
+    #[track_caller]
+    fn guarded_dead_with(step: Step) -> (FakeSupervisor, String, String) {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.session("supervisor-1");
+        w.start();
+        w.guarded();
+        w.script(1, "implement", [step]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        w.perform(&a, &worker);
+        let start_tip = text(&requested(&w, &did)["start_tip"]).to_string();
+        (w, did, start_tip)
+    }
+
+    /// The commit a handback of card 1's implement makes, as `git log --format=%B` shows it.
+    fn handback_commit(did: &str) -> String {
+        format!("implement card 1: Fake work for {did}.\n\nLeadhand-Dispatch: {did}")
+    }
+
+    /// Recovery of a dispatch whose worker wrote its report, every process it could have left
+    /// writing accounted for: the commit its handback would have made (E1), not a partial-work
+    /// one: once, with the step's own subject, the trailer and the intent; the result as the
+    /// report has it; one `reconciled` event, the summary (the owner's ruling of 2026-12-13).
+    #[test]
+    fn test_recovery_of_a_dispatch_that_reported_makes_the_commit_its_handback_would_have() {
+        let (mut w, did, start_tip) = guarded_dead_with(Step::default());
+        resume_guarded(&mut w);
+        let nxt = w.next();
+        assert_json_eq!(
+            pick(&nxt, &["action", "kind", "dispatch_id"]),
+            jv(r#"["dispatch", "review", "c1-a1-review-1"]"#)
+        );
+        let tip = w.branch_tip(CARD1);
+        let res = result_of(&w, &did);
+        assert_json_eq!(
+            pick(&res, &["status", "source", "committed", "tip"]),
+            Json::Arr(["READY", "report", &tip, &tip].map(Json::from).to_vec())
+        );
+        assert!(res.get("partial_commit").is_none(), "{res}");
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            start_tip
+        );
+        assert_eq!(
+            run_git(&w.repo, &["log", "-1", "--format=%B", &tip]),
+            handback_commit(&did)
+        );
+        let intent = read_json(&run_dir(&w).join(format!("dispatches/{did}/commit.json")));
+        assert_eq!(intent["head_before"], start_tip.as_str());
+        let reconciled = one(w.events("reconciled"));
+        assert_eq!(
+            reconciled["headline"],
+            "Resumed at card 1; card 1's report was found and recorded"
+        );
+        assert_eq!(run_git(&w.workspace(), &["status", "--porcelain"]), "");
+    }
+
+    /// A crash past that commit, before the result is recorded (`after_result_files`): the
+    /// next recovery finds the commit by the dispatch's intent and trailer, as a retried
+    /// handback does, makes no other, and records it as the result's.
+    #[test]
+    fn test_a_crash_past_the_commit_recovery_made_for_a_reported_dispatch_is_reconciled() {
+        let (mut w, did, start_tip) = guarded_dead_with(Step::default());
+        resume_guarded(&mut w);
+        let r = w.cli_with(
+            &os_args!["next", run_dir(&w)],
+            CliOpts {
+                crash: Some("after_result_files"),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        let tip = w.branch_tip(CARD1);
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            start_tip
+        );
+        assert!(w.events("result_recorded").is_empty());
+        assert_eq!(w.next()["dispatch_id"], "c1-a1-review-1");
+        assert_eq!(w.branch_tip(CARD1), tip);
+        let res = result_of(&w, &did);
+        assert_json_eq!(
+            pick(&res, &["status", "committed", "tip"]),
+            Json::Arr(["READY", &tip, &tip].map(Json::from).to_vec())
+        );
+        assert_eq!(
+            run_git(&w.repo, &["log", "-1", "--format=%B", &tip]),
+            handback_commit(&did)
+        );
+        assert_eq!(w.events("reconciled").len(), 1);
+    }
+
+    /// Recovery of a dispatch whose worker died before its report, every process it could
+    /// have left writing accounted for: what it left uncommitted is committed as partial work
+    /// (R42), as before the ruling, after its `partial_work` intent, and the card goes on
+    /// from that commit.
+    #[test]
+    fn test_recovery_of_a_dispatch_that_left_no_report_commits_its_partial_work() {
+        let (mut w, did, start_tip) = guarded_dead_with(Step {
+            crash: Some("before_commit".into()),
+            ..Step::default()
+        });
+        resume_guarded(&mut w);
+        let nxt = w.next();
+        assert_json_eq!(
+            pick(&nxt, &["action", "kind", "dispatch_id"]),
+            jv(r#"["dispatch", "continue", "c1-a1-continue-1"]"#)
+        );
+        let tip = w.branch_tip(CARD1);
+        let res = result_of(&w, &did);
+        assert_json_eq!(
+            pick(&res, &["partial_commit", "tip", "interrupted"]),
+            Json::Arr(vec![
+                Json::from(tip.as_str()),
+                Json::from(tip.as_str()),
+                Json::from(true)
+            ])
+        );
+        assert!(res.get("committed").is_none(), "{res}");
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            start_tip
+        );
+        assert_eq!(
+            run_git(&w.repo, &["log", "-1", "--format=%B", &tip]),
+            format!("{did}: partial work (stopped)\n\nLeadhand-Dispatch: {did}")
+        );
+        let intents: Vec<Json> = w
+            .events("reconciled")
+            .into_iter()
+            .filter(|e| e.get("stage").is_some_and(|s| s == "partial_work"))
+            .collect();
+        assert_eq!(one(intents)["dispatch_id"], did.as_str());
+    }
+
+    /// The events after the acknowledgment of `did` cut away: a crash right after
+    /// `acknowledged` was appended. Its seq.
+    fn cut_after_the_acknowledgment(w: &FakeSupervisor) -> i64 {
+        let ack = seq(&one(w.events("acknowledged")));
+        let events = fs::read_to_string(&w.paths().events).unwrap();
+        let kept: String = events
+            .lines()
+            .take(usize::try_from(ack).unwrap())
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&w.paths().events, kept).unwrap();
+        ack
+    }
+
+    /// After a crash past `acknowledged` on an ending `run` won't resume, before the wrap-up
+    /// it opened was made, status says the branch release the ending skipped is still owed,
+    /// and names the command that makes it: the same acknowledgment. Once that has run, status
+    /// says what it says after any acknowledgment (round 2, D2).
+    #[test]
+    fn test_status_names_the_release_a_cut_short_acknowledgment_owes_and_the_command_that_makes_it()
+    {
+        let (w, did, _) = failed_with_a_block();
+        acknowledge(&w, &did).ok();
+        cut_after_the_acknowledgment(&w);
+        let saved = format!("refs/leadhand/{}/leftovers/1", run_id(&w));
+        let owed = format!(
+            "dispatch {did} was acknowledged by the operator: its worker's edits are saved at \
+             {saved}, never committed; the run had ended failed, so nothing is issued again; the \
+             branch release its ending skipped is still owed, as the acknowledgment was cut short \
+             before it — next: "
+        );
+        let command = format!(" acknowledge '{}' --dispatch {did}", path_str(&run_dir(&w)));
+        let status = status_lines(&w);
+        assert!(
+            status
+                .iter()
+                .any(|l| l.starts_with(&owed) && l.ends_with(&command)),
+            "{owed:?} in {status:?}"
+        );
+        acknowledge(&w, &did).ok();
+        let status = status_lines(&w);
+        assert!(status.iter().all(|l| !l.contains(&command)), "{status:?}");
+        assert!(
+            status.iter().any(|l| l
+                == &format!(
+                    "dispatch {did} was acknowledged by the operator: its worker's edits are \
+                     saved at {saved}, never committed; the run had ended failed, so nothing is \
+                     issued again — next: inspect {saved}"
+                )),
+            "{status:?}"
+        );
+    }
+
+    /// A card's review blocked in recovery, its worker having written in the workspace, and
+    /// the run then ended failed (the run branch deleted by hand: the relaunch's reconciliation
+    /// fails): the acknowledgment compares what the review was given with what it left and
+    /// restores it as at any handback (H4, R14'), the workspace and the run's refs alike,
+    /// voiding the attempt, before the branch release the ending skipped; nothing is issued
+    /// again (round 2, D3).
+    #[test]
+    fn test_acknowledging_a_read_only_kind_of_a_failed_run_restores_its_workspace_before_the_release()
+     {
+        let tamper: Tamper = Box::new(|_w: &FakeSupervisor, ws: &Path, _a: &Json| {
+            write(ws, &[("README.md", "written by a read-only worker\n")]);
+        });
+        let (mut w, a) = blocked_at("review", Some(tamper));
+        let did = text(&a["dispatch_id"]).to_string();
+        let run_ref = format!("refs/heads/{RUN}");
+        let run_tip = w.branch_tip(RUN);
+        run_git(&w.repo, &["update-ref", "-d", &run_ref]);
+        resume(&mut w);
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome"]),
+            jv(r#"["done", "failed"]"#),
+            "{done}"
+        );
+        assert_eq!(
+            w.events("branch_released").pop().unwrap()["reason"],
+            release_skipped(&did).as_str()
+        );
+        let ws = w.workspace();
+        assert_eq!(
+            read_text(&ws.join("README.md")),
+            "written by a read-only worker\n"
+        );
+        let requests = w.events("dispatch_requested").len();
+        acknowledge(&w, &did).ok();
+        assert_eq!(run_git(&ws, &["status", "--porcelain"]), "");
+        let mine: Vec<Json> = w
+            .events("violation")
+            .into_iter()
+            .filter(|v| v["dispatch_id"] == did.as_str())
+            .collect();
+        assert_json_eq!(
+            field(&mine, "stage"),
+            jv(r#"["found", "restored"]"#),
+            "{mine:?}"
+        );
+        assert_eq!(mine[0]["by"], "check");
+        assert!(common::json_in("README.md", &mine[0]["paths"]), "{mine:?}");
+        assert_json_eq!(
+            mine[0]["refs"][run_ref.as_str()],
+            Json::object([("old", Json::from(run_tip.as_str())), ("new", Json::Null)])
+        );
+        assert_eq!(w.branch_tip(RUN), run_tip);
+        let started = w.events("branch_release_started").pop().unwrap();
+        assert!(seq(&mine[1]) < seq(&started), "{started}");
+        assert_eq!(w.next()["action"], "done");
+        assert_eq!(w.events("dispatch_requested").len(), requests);
+    }
+
+    /// A process recorded for the dispatch that is no record of one (here its census record
+    /// has no start time) can't be looked for: the acknowledgment names it among what its
+    /// second look could not cover, never passing over it in silence (round 2, D4).
+    #[test]
+    fn test_the_acknowledgment_names_a_recorded_process_it_cant_look_for() {
+        let d = blocked_unguarded();
+        let odd = Json::object([
+            ("pid", Json::from(4242)),
+            ("start", Json::from("")),
+            ("ppid", Json::from(1)),
+            ("pgid", Json::from(1)),
+            ("sid", Json::from(1)),
+        ]);
+        record_call(&d.w, &d.worker, "toolu_odd", &[odd]);
+        let r = acknowledge(&d.w, &d.did).ok();
+        let stdout = r.stdout_text();
+        assert!(
+            stdout.contains(
+                " Its second look could not cover what follows, which the operator's word \
+                 covers: the run is unguarded: no coverage mechanism holds its workers' \
+                 processes; a process can't be told to be the worker's or not: pid 4242 \
+                 (started )."
+            ),
+            "{r}"
         );
     }
 }

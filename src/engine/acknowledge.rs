@@ -18,8 +18,9 @@
 //!   leftovers, `leftovers/<n>` (stash-shaped, never on the branch), numbered and kept in one
 //!   hold of the state lock as every such record is (`violations::keep_acknowledged`), and the
 //!   checkout goes back to the tip the dispatch started from; `status` names the saved commit;
-//! - a read-only kind's workspace is left to the next `next`, which compares and restores it as
-//!   at any handback (H4); the evidence base worktree is reset before its next use, as always.
+//! - a read-only kind's workspace (an evidence worker's base worktree) and the run's refs are
+//!   compared and restored as at any handback (H4, R14'), whatever the run's ending, voiding the
+//!   attempt when its worker changed them (`violations::restore_check`).
 //!
 //! Then `acknowledged` is appended, and the next `next` issues the same step again, for the same
 //! card or the same run-level step, as for an interrupted one (`Log::interrupted`). So a crash
@@ -45,7 +46,7 @@ use std::process::ExitCode;
 use super::cards::{Log, Run, py_absolute, work_branch};
 use super::handback::{UNACCOUNTED_SOURCE, described};
 use super::record::read_stdin;
-use super::violations::{is_acknowledged_save, keep_acknowledged, run_id};
+use super::violations::{is_acknowledged_save, keep_acknowledged, restore_check, run_id};
 use crate::briefs_write::strip_pystr;
 use crate::cli::human::shell_quote;
 use crate::dispatch::COMMIT_KINDS;
@@ -108,15 +109,7 @@ pub fn acknowledge(run_dir: &Path, id: &str, note: Option<&PyStr>) -> Result<Ack
         }
         _ => None,
     });
-    let unfinished = |at: u64| {
-        log.ended().is_some_and(|o| {
-            at > o.seq
-                && !log
-                    .events
-                    .iter()
-                    .any(|e| matches!(e, Event::ReportWritten(r) if r.seq > at))
-        })
-    };
+    let unfinished = |at: u64| log.ended().is_some_and(|o| cut_short(&log.events, o, at));
     if acknowledged.is_some_and(|at| !unfinished(at)) {
         return Err(Error::msg(format!("dispatch {id} is acknowledged already")));
     }
@@ -159,6 +152,8 @@ pub fn acknowledge(run_dir: &Path, id: &str, note: Option<&PyStr>) -> Result<Ack
             )));
         };
         saved = keep_acknowledged(&run, &d, &branch, tip, &PyStr::from(WHY))?;
+    } else {
+        restore_check(&run, &log, &d)?;
     }
     if acknowledged.is_none() {
         append_event(
@@ -203,10 +198,29 @@ fn label(o: &Outcome) -> String {
     }
 }
 
+/// Whether the wrap-up an acknowledgment recorded at `at` opened again on the run's ending
+/// `ended` was cut short: no report was written after it.
+fn cut_short(events: &[Event], ended: &Outcome, at: u64) -> bool {
+    at > ended.seq
+        && !events
+            .iter()
+            .any(|e| matches!(e, Event::ReportWritten(r) if r.seq > at))
+}
+
+/// How `blocked_reason` begins, for dispatch `id`.
+fn blocked_prefix(id: &str) -> String {
+    format!("dispatch {id} is blocked: ")
+}
+
+/// How `acknowledge_reason` begins, for dispatch `id`.
+fn acknowledge_prefix(id: &str) -> String {
+    format!("next, once nothing of dispatch {id}'s worker runs: ")
+}
+
 /// The reason naming dispatch `id` blocked, with what its result records was not accounted
 /// for (its `commit_error`): the outcome's and `status`'s.
 pub fn blocked_reason(id: &str, recorded: Option<&PyStr>) -> PyStr {
-    let mut line = PyStr::from(format!("dispatch {id} is blocked: "));
+    let mut line = PyStr::from(blocked_prefix(id));
     line.push(&recorded.cloned().unwrap_or_default());
     line.push_str("; it stays blocked until the operator acknowledges it");
     line
@@ -215,9 +229,7 @@ pub fn blocked_reason(id: &str, recorded: Option<&PyStr>) -> PyStr {
 /// The outcome's reason giving the command that acknowledges dispatch `id` of the run at
 /// `root`.
 pub fn acknowledge_reason(root: &Path, id: &str) -> PyStr {
-    let mut line = PyStr::from(format!(
-        "next, once nothing of dispatch {id}'s worker runs: "
-    ));
+    let mut line = PyStr::from(acknowledge_prefix(id));
     line.push(&PyStr::from_os(&command_line(root, id)));
     line
 }
@@ -233,10 +245,7 @@ pub fn shown_reasons(events: &[Event], ended: &Outcome, root: &Path) -> Vec<PySt
     for reason in ended.reasons.iter().flatten() {
         let text = reason.lossy();
         let names = acknowledged.iter().copied().find(|id| {
-            text.starts_with(&format!("dispatch {id} is blocked: "))
-                || text.starts_with(&format!(
-                    "next, once nothing of dispatch {id}'s worker runs: "
-                ))
+            text.starts_with(&blocked_prefix(id)) || text.starts_with(&acknowledge_prefix(id))
         });
         let Some(id) = names else {
             out.push(reason.clone());
@@ -250,7 +259,10 @@ pub fn shown_reasons(events: &[Event], ended: &Outcome, root: &Path) -> Vec<PySt
     out
 }
 
-/// The line `shown_reasons` gives dispatch `id`, acknowledged after its block.
+/// The line `shown_reasons` gives dispatch `id`, acknowledged after its block. After an ending
+/// `run` won't resume, while the wrap-up its acknowledgment opened again is cut short
+/// (`cut_short`), it names what is still owed and the command that makes it: the same
+/// acknowledgment.
 fn acknowledged_reason(events: &[Event], ended: &Outcome, root: &Path, id: &str) -> PyStr {
     let saved = events.iter().find_map(|e| match e {
         Event::Violation(v)
@@ -281,9 +293,32 @@ fn acknowledged_reason(events: &[Event], ended: &Outcome, root: &Path, id: &str)
             "; the run had ended {}, so nothing is issued again",
             label(ended)
         ));
-        if let Some(saved) = &saved {
-            line.push_str(" — next: inspect ");
-            line.push(saved);
+        let at = events.iter().find_map(|e| match e {
+            Event::Acknowledged(a) if given(&a.dispatch_id).map(String::as_str) == Some(id) => {
+                Some(e.seq())
+            }
+            _ => None,
+        });
+        match at.filter(|at| cut_short(events, ended, *at)) {
+            Some(at) => {
+                let released = events
+                    .iter()
+                    .any(|e| matches!(e, Event::BranchReleased(_)) && e.seq() > at);
+                line.push_str(if released {
+                    "; the acknowledgment was cut short before the run's report was written again"
+                } else {
+                    "; the branch release its ending skipped is still owed, as the acknowledgment \
+                     was cut short before it"
+                });
+                line.push_str(" — next: ");
+                line.push(&PyStr::from_os(&command_line(root, id)));
+            }
+            None => {
+                if let Some(saved) = &saved {
+                    line.push_str(" — next: inspect ");
+                    line.push(saved);
+                }
+            }
         }
     }
     line
