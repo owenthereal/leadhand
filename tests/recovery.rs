@@ -2026,8 +2026,10 @@ mod every_crash_point {
     //! names it, so a point a binary adds is crash-tested too. "The same final state" is the
     //! reference run's of the same pass, by the same binary (`final_shape`): the outcome, every
     //! card's state, the run branch's tree, each accepted card's tree, and each commit's
-    //! message on the run branch and on each accepted card with its dispatch ID left out. No
-    //! SHA: a step a restart issues again takes a new dispatch ID, which its commits carry.
+    //! message on the run branch and on each accepted card with its dispatch ID left out, and
+    //! for a card's answer or implement step its step word (a restart issues an answer again
+    //! as a fresh implement step). No SHA: a step a restart issues again takes a new dispatch
+    //! ID, which its commits carry.
     //!
     //! Three processes take part, each its own process group (the drive helper's
     //! `process_group(0)`): the test; a worker per crash run (a drive child of the test,

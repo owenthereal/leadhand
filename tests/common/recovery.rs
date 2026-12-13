@@ -13,7 +13,7 @@
 //!
 //! `final_state` is a JSON object, compared with `assert_json_eq!` (Python's dict equality).
 //! Its card keys are the cards as JSON text (`1`, or `"final"`), as Python's dict keys are the
-//! card values. The crash matrix compares `final_shape` instead (the owner's ruling of
+//! card values. The crash matrix compares `final_shape` instead (the owner's rulings of
 //! 2026-12-13), the same kind of object without the SHAs, handing the reference run's to its
 //! workers, and names a row's `differences` field by field.
 
@@ -356,13 +356,17 @@ pub fn final_state(w: &FakeSupervisor) -> Json {
     ])
 }
 
-/// The run's final state as the crash matrix compares it (the owner's ruling of 2026-12-13):
+/// The run's final state as the crash matrix compares it (the owner's rulings of 2026-12-13):
 /// the last outcome's `[outcome, qualifier]`, every card's state, the run branch's tree, each
 /// accepted card's tree (`<sha>^{tree}`) by card, and the messages of the commits since the
 /// base on the run branch (`messages.run`) and on each accepted card (`messages.accepted`, by
 /// card), newest first, with each dispatch ID the run requested left out (`<dispatch>`), in the
-/// subject and in the `Leadhand-Dispatch` trailer alike. No SHA and no `head`: a step a restart
-/// issues again takes a new dispatch ID, which its commits' messages, and so their SHAs, carry.
+/// subject and in the `Leadhand-Dispatch` trailer alike, and, for a card's answer or implement
+/// step only, the subject's leading step word left out (`card 1: …` for `answer card 1: …` and
+/// `implement card 1: …` alike): a restart issues a card's answer again as a fresh implement
+/// step, by design. Everything else in a message stays exact. No SHA and no `head`: a step a
+/// restart issues again takes a new dispatch ID, which its commits' messages, and so their
+/// SHAs, carry.
 #[track_caller]
 pub fn final_shape(w: &FakeSupervisor) -> Json {
     let out = w.events("outcome").pop().expect("no outcome event");
@@ -389,7 +393,12 @@ pub fn final_shape(w: &FakeSupervisor) -> Json {
             for id in &ids {
                 m = m.replace(id.as_str(), "<dispatch>");
             }
-            Json::from(m)
+            let step = ["answer ", "implement "].iter().find_map(|word| {
+                m.strip_prefix(word)
+                    .filter(|rest| rest.starts_with("card "))
+                    .map(str::to_string)
+            });
+            Json::from(step.unwrap_or(m))
         });
         Json::Arr(each.collect())
     };
