@@ -280,6 +280,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `handoff.md` | a blocked end (pause and others) | Markdown. |
 | `run.lock` | `run` | A lock file, held by the launcher for its own life (see "Locks"). |
 | `holder.json` | `run` | JSON: `run_id`, `launcher_pid`, `launcher_start`, `supervisor_pid`, `supervisor_start`, `started_at`, `launch` (the launch's nonce: 32 hex digits, new at each launch), and `plugin_dir` when given. The two `*_start` fields use the process start-time format; `supervisor_start` is never null. |
+| `guard/` | a guarded `run` | A folder of mode 0700: `settings.json` (mode 0600), the session's settings, and `stamps/`, emptied at each guarded launch (section 11, "A guarded launch"). |
 | `pause`, `cancel` | `pause`, `cancel` | Flag files, JSON `{requested_at, by_pid}`. Their existence is the request. |
 | `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. `fix.diff` is Git's diff of the fix's two commits read from leadhand's copy of the run's commits, with no external diff or textconv driver run (`--no-ext-diff --no-textconv`). Attributes from outside the commits still apply, though no diff driver they name runs: the operator's own attributes files (the global `core.attributesFile`, or, when none is set, the default `$XDG_CONFIG_HOME/git/attributes`, and the system one); a tree the operator's own `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it (a `GIT_ATTR_SOURCE` the copy lacks fails the diff: `fatal: bad --attr-source or GIT_ATTR_SOURCE`); and any planted in the copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree` names (on Git 2.43.0 to 2.45.2, the 2.43 and 2.44 maintenance releases included, also the tree of a `HEAD` planted in the copy). The commits' own attributes apply only through such a tree, so a `.gitattributes` in a worker's commit (`-diff`, `binary`, a diff driver) shortens it only when such a tree is that commit's: a planted `attr.tree` can name a taken commit (`docs/compatibility.md`, the copy under the known limits). Run-level dispatches use `cards/run/<dispatch id>/`. |
 | `workers/<dispatch id>/` | `dispatch` and the runner | The Codex worker folder. See item 5. |
@@ -940,6 +941,7 @@ Set by leadhand:
 | `LEADHAND_DISPATCH_TAG` | Codex and its tool shells | `<run id>:<dispatch id>:<generation>`, which finds processes that left Codex's tree. |
 | The blocking set | Codex | `GIT_SSH_COMMAND=false`, `GIT_TERMINAL_PROMPT=0`, `GH_CONFIG_DIR=<worker>/gh-config`. The parent's `GIT_CONFIG_KEY_<i>`/`GIT_CONFIG_VALUE_<i>` entries are kept in order, then `credential.helper` reset to empty is appended, and `GIT_CONFIG_COUNT` is raised by one. `GIT_CONFIG_PARAMETERS` gets the parent's entries plus `'core.askPass='`. |
 | `GIT_NO_REPLACE_OBJECTS` | Codex and its tool shells | `1`: their Git ignores replacement refs, as leadhand's own Git calls do. |
+| `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`, `GIT_NO_REPLACE_OBJECTS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>` | the supervisor of a guarded `run` | `1`, `1`, and Git's commit and tag signing off after the entries the environment already has (section 11, "A guarded launch"), over the operator's user settings' `env`, which is set too. |
 
 The Codex worker's environment is the parent's, minus `GH_TOKEN`, `GITHUB_TOKEN`,
 `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `SSH_AUTH_SOCK`, `GIT_ASKPASS` and
@@ -951,7 +953,8 @@ Read by leadhand:
 |---|---|---|
 | `LEADHAND_CONFIG` | every command that loads configuration | The user config file. |
 | `CODEX_HOME` | usage | Codex sessions: `$CODEX_HOME/sessions`, else `~/.codex/sessions`. |
-| `CLAUDE_CONFIG_DIR` | usage | Claude transcripts: `$CLAUDE_CONFIG_DIR/projects`. A relative value makes `record result` fail with `error: transcript path must be absolute: …` (S1-R13). |
+| `CLAUDE_CONFIG_DIR` | usage; a guarded `run` | Claude transcripts: `$CLAUDE_CONFIG_DIR/projects`. A relative value makes `record result` fail with `error: transcript path must be absolute: …` (S1-R13). A guarded `run` reads the operator's user settings from `settings.json` there (else `~/.claude/settings.json`). |
+| `XDG_STATE_HOME` | a guarded `run` on macOS | Where the launch's sandbox folders go, when absolute; else `~/.local/state` (section 11, "A guarded launch"). |
 | `CLAUDE_CODE_SESSION_ID` | `next`, `record` | The supervisor's session, recorded in run.json and charged. |
 | `LEADHAND_RUN_DIR` | every command but `version` and `dispatch-runner`, first | Whether the caller is a command of the session the launcher recorded. See "Locks". |
 | `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` | `dispatch`, `stop-dispatch`, `dispatch-runner` | The run anchor (H2, M1). See below. |
@@ -1054,8 +1057,10 @@ restore, the copy's pins and the run variables (`docs/compatibility.md`). It is 
 whenever the run is attended, a guarded run included, and the run is unguarded from then on.
 Until every layer of the run guard exists, a guarded launch that its history admits is refused
 too: `error: the run guard is not built yet`, with the line that launches the run unguarded.
+Only a testing build under `LEADHAND_TEST_GUARD_BUILT=1` (section 9) goes past that refusal,
+to the guarded launch below ("A guarded launch").
 
-`run` starts the supervisor in the run's worktree:
+An unguarded `run` starts the supervisor in the run's worktree:
 
 ```
 claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor [--model <model>] [--effort <effort>] --permission-mode auto [-p --output-format stream-json --verbose] <first message>
@@ -1096,6 +1101,66 @@ claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor
   - Linux with `systemd-inhibit`: `systemd-inhibit --what=idle --why=leadhand run tail
     --pid=<pid> -f /dev/null`.
 - **Signals.** SIGINT and SIGTERM are forwarded to the supervisor.
+
+### A guarded launch
+
+A guarded launch (spec 1.2) starts the supervisor with no settings file but its own:
+
+```
+claude --setting-sources "" --strict-mcp-config --plugin-dir <abs dir> --settings <run>/guard/settings.json --agent leadhand:supervisor [--model <model>] [--effort <effort>] --permission-mode auto [-p --output-format stream-json --verbose] <first message>
+```
+
+`--setting-sources` is followed by an empty argument. The rest is as above, with these
+differences:
+
+- **The plugin folder** is `--plugin-dir`'s, else the nearest folder above the CLI that holds
+  `.claude-plugin/plugin.json`. A CLI in none fails with `error: cannot find the leadhand
+  plugin folder; pass --plugin-dir` (exit 1), before `launched`. holder.json's `plugin_dir`
+  is still the one given.
+- **The settings file**, `<run>/guard/settings.json`, holds the session's policy and nothing
+  from the operator's environment, every path by its real path:
+  - `sandbox`: `enabled`, `failIfUnavailable` and `autoAllowBashIfSandboxed` true,
+    `allowUnsandboxedCommands` false, `excludedCommands` exactly `["<cli> *"]` with the CLI the
+    first message names; `network`: `strictAllowlist` true and the operator's carried network
+    keys; `filesystem`: `denyWrite`, every protected path of the trusted list, then the
+    operator's carried ones; `allowWrite`, the workspace, the evidence base worktree and, on
+    macOS, the launch's `granted` folder; `denyRead`, `<run>/guard`, Claude Code's `projects`
+    and `debug` folders and this project's folder in its temporary folders, then the
+    operator's carried ones.
+  - `permissions`: `blockWritesOutsideWorkingDirectories` true, and `deny`: `Edit(//<path>)`
+    and `Edit(//<path>/**)` for each protected path, then the operator's carried rules.
+  - `disableAllHooks` false, and `hooks`: `<cli> guard` (`timeout` 10, `onFailure: "block"`)
+    for PreToolUse on every tool (`*`), PostToolUse and PostToolUseFailure on `Bash`, and
+    PermissionDenied on every tool.
+  - The operator's carried provider and login keys (`docs/compatibility.md`, "The guarded
+    session's settings", lists every carried key).
+- **What it makes, after `launched` and before `claude` starts:** the evidence base
+  worktree's folder, empty, when it is missing, so the settings grant it by its real path
+  (`next` later adds the worktree there); on macOS, the launch's sandbox folders,
+  `<state>/leadhand/sandbox/<run id>/<launch nonce>/` with `granted/` and `control/` in it,
+  where `<state>` is the launcher's `XDG_STATE_HOME` when it is absolute, else
+  `~/.local/state` (outside the operator's `$TMPDIR`, which macOS cleans), the folders above
+  it made with mode 0700 and the folder itself left unwritable; `guard/` with mode 0700 and
+  the settings file with mode 0600, written atomically; and `guard/stamps/`, empty. Nothing
+  removes the sandbox folders.
+- **The environment** is the launcher's, then each variable of the operator's user settings'
+  `env` (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`), then
+  `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`, `GIT_NO_REPLACE_OBJECTS=1`, Git's
+  `commit.gpgsign` and `tag.gpgsign` set to `false` as `GIT_CONFIG_KEY_<n>` and
+  `GIT_CONFIG_VALUE_<n>` after the entries `GIT_CONFIG_COUNT` already counts, with
+  `GIT_CONFIG_COUNT` raised by two, then `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and
+  `LEADHAND_CLI`.
+- **No attended-use warning** is printed: it describes the unguarded launch's overlay.
+- **`launched`** records `guard: "on"` and an empty `passed`.
+- **The guard's own refusals** (exit 1, before `launched`, ending with the line that launches
+  the run unguarded): the operator's user settings unreadable, not JSON, not an object, or
+  holding a carried key of a type Claude Code doesn't read it as (naming the key); a carried
+  denial that would deny a folder the run's workers must write, or one above it (naming
+  both); a CLI path holding a character a shell command must quote (naming it); a trusted
+  path that isn't UTF-8 or holds a control character or a pattern character, a link where a
+  boundary is drawn, or grants and denials that overlap where the sandbox can't be relied on
+  (naming the path); `CLAUDE_CODE_PROJECT_DIR_NAME` set; a `GIT_CONFIG_COUNT` that isn't
+  plain digits.
 
 ### The launch history
 

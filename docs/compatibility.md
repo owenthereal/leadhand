@@ -82,6 +82,71 @@ Tested with Claude Code 2.1.322, print mode and interactive (`--permission-mode 
   `agent_type` is `leadhand:supervisor`. A call with `agent_id` is a worker. A call without
   `agent_type` is not a leadhand supervisor. The run is identified by `LEADHAND_RUN_ID`.
 
+## The guarded session's settings (0.4.0)
+
+From Claude Code's documentation, read on 2026-12-13: the settings reference
+(`https://code.claude.com/docs/en/settings-reference`), the settings page
+(`https://code.claude.com/docs/en/settings`), the sandbox reference
+(`https://code.claude.com/docs/en/sandbox-reference`), the environment variables page
+(`https://code.claude.com/docs/en/env-vars`) and the hooks page
+(`https://code.claude.com/docs/en/hooks`). Not yet observed live: the launch probe (Task 19)
+proves the denials target by target.
+
+A guarded launch loads no settings file but its own (`--setting-sources ""`, cli-contract
+section 11), so nothing of the operator's user settings applies unless leadhand carries it
+into `<run>/guard/settings.json`. It carries these keys by name (`launch::settings::CARRIED`),
+each one the settings reference says a settings file of any scope sets, and nothing else. A
+key whose value is not of the type the reference gives refuses the launch, naming it, so a
+value Claude Code would read otherwise is never passed on.
+
+| Key | Why it widens nothing |
+|---|---|
+| `apiKeyHelper` | The operator's own command that makes the model credential, which Claude Code runs itself, as in the operator's sessions. It comes from the operator's settings file, which no worker can write (the trusted list denies Claude Code's folder), and is written to a settings file in `<run>/guard/`, which no worker can write either. |
+| `awsAuthRefresh`, `awsCredentialExport` | The operator's own commands that refresh or print Bedrock credentials, run by Claude Code itself, as above. |
+| `gcpAuthRefresh` | The operator's own command that refreshes Google Cloud credentials, as above. |
+| `forceLoginMethod`, `forceLoginOrgUUID` | Restrict which login the session accepts; they narrow, never widen. |
+| `sandbox.network.allowedDomains` | The hosts the operator already lets a sandboxed command reach without approval; with `strictAllowlist`, which leadhand sets, no call adds another. |
+| `sandbox.network.deniedDomains` | Narrows: a denied domain stays blocked even when an allowed one matches it. |
+| `sandbox.network.httpProxyPort`, `sandbox.network.socksProxyPort` | The operator's own proxy in place of Claude Code's built-in one, as in the operator's sessions. Traffic through it is held by that proxy's rules, not the domain lists: the guard's `strictAllowlist` binds no more than the operator's proxy lets through. |
+| `sandbox.network.allowLocalBinding` | On macOS, lets a sandboxed command listen on and connect to local ports, as the operator's own sandboxed commands may. |
+| `permissions.deny` | Narrows. A rule of a file-editing tool (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) that would deny a folder the run's workers must write, or one above it, refuses the launch, naming both (D10). |
+| `sandbox.filesystem.denyRead` | Narrows. Each path is made absolute as a user settings file means it (`~/` the home folder, a relative one the settings file's folder), and comes after leadhand's own. |
+| `sandbox.filesystem.denyWrite` | Narrows, made absolute the same way, after leadhand's own. One that would deny a folder the run's workers must write, or one above it, refuses the launch, naming both (D10). |
+
+The operator's `env` is set for `claude`'s process instead, never written to the file (spec
+1.2). Claude Code's scrub of its subprocesses' environment leaves `GIT_CONFIG_*` in place, so
+the launch's `GIT_CONFIG_COUNT` entries (Git's signing off) reach the workers' Git.
+
+Not carried, among the keys the reference lists:
+
+- `forceLoginGatewayUrl` and `customHeadersHelper`: the reference scopes them to user or managed
+  settings, so the launch's own file could not set them. An operator who relies on them gets
+  a session without them.
+- `otelHeadersHelper`: telemetry, neither provider nor login.
+- `sandbox.credentials`: the sandbox's default, which hides stored credentials from sandboxed
+  commands, stays.
+- Exclusions, writable folders, allow and ask rules, additional directories, hooks, plugins,
+  MCP servers, `allowUnixSockets` and `allowAllUnixSockets` (spec 1.2, C38), and every key
+  leadhand doesn't know.
+
+What the trusted list rests on (`launch::trusted`):
+
+- Claude Code keeps a project's records in `projects/` under its folder (`CLAUDE_CONFIG_DIR`,
+  else `~/.claude`) and in its temporary folder, `claude-<uid>` under `CLAUDE_CODE_TMPDIR`, else
+  `/tmp` on macOS and the system's on Linux; the project folder's name is the working folder's
+  path with each character but an ASCII letter or digit a dash. With
+  `CLAUDE_CODE_PROJECT_DIR_NAME` set, where it keeps them is not established, so a guarded
+  launch refuses it.
+- Claude Code's sandbox lets every command write its temporary folders, `/tmp/claude` and
+  `~/.npm/_logs`, and, from a linked worktree, the main repository's Git folder. A protected
+  path inside one of them refuses the launch.
+- A `denyWrite` entry inside an `allowWrite` folder still denies; a path in either that does
+  not exist has no effect on Linux. So the evidence base worktree's folder is made before
+  `claude` starts.
+- The exclusion `<cli> *` is not established to match a call whose CLI path the supervisor
+  has to quote (Supervisor launch, above), so a guarded launch refuses a CLI path holding a
+  character a shell command must quote, naming it.
+
 ## Guard rules adjusted to real workers (0.4.0)
 
 From hook inputs saved with Claude Code 2.1.334, 2.1.341 and 2.1.346
