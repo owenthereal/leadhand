@@ -634,14 +634,17 @@ fn settle(
         return Ok(Settled::Refused { refused, void });
     }
     let tree = replay::candidate_tree(&copy, &record.run_tip, &classified, &run.ws)?;
-    // Git's own staging knows the checkout's filters, conversions and ignore rules; the
-    // candidate tree knows none: the commit is made only where the two agree.
-    let staged = tree_of_exactly(git, &changed)?;
+    // The commit stages exactly the paths the classification admitted (ruling 9), listed by
+    // Git's status or not. Git's own staging knows the checkout's filters and line-ending
+    // conversions; the candidate tree knows neither: the commit is made only where the two
+    // agree.
+    let admitted = classified.admitted();
+    let staged = tree_of_exactly(git, &admitted)?;
     if staged != tree {
         return Ok(Settled::Differs(PyStr::from(format!(
             "Git would stage the tree {staged} for the admitted paths, not the tree leadhand \
-             computed from the checkout's bytes, {tree}: a filter, a line-ending conversion or \
-             an ignore rule of the workspace changes what is committed"
+             computed from the checkout's bytes, {tree}: a filter or a line-ending conversion \
+             of the workspace changes what is committed"
         ))));
     }
     let said = replay::record_lines(report);
@@ -671,7 +674,7 @@ fn settle(
         })
         .collect();
     Ok(Settled::Admitted {
-        paths: changed,
+        paths: admitted,
         tree,
         unverifiable,
     })

@@ -571,8 +571,10 @@ fn commit_steps(
     *changes = match staging {
         Staging::Eligible => tracked || !new.is_empty(),
         // An integration's paths are leadhand's choice: a file that was untracked when the
-        // dispatch started counts too, since the replay wrote it (D22).
-        Staging::Exactly(paths) => tracked || loose.iter().any(|p| paths.contains(p)),
+        // dispatch started counts too, since the replay wrote it (D22), and so does one an
+        // ignore rule matches, which Git's status never lists. What the staging takes says
+        // whether anything changed.
+        Staging::Exactly(paths) => !paths.is_empty(),
     };
     let head_now = stripped(&calls.run(&["rev-parse", "--verify", "HEAD"], false)?.stdout);
     let intent = read_json_object(&records.intent)?;

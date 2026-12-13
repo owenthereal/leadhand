@@ -2168,6 +2168,73 @@ mod replay {
         assert_empty!(w.events("violation"));
     }
 
+    /// Ruling 9: the commit stages exactly what the classification admitted. Card 1 commits
+    /// src/card1/made.txt, a file no ignore rule matched on its branch; card 2, accepted
+    /// first, adds src/.gitignore, which matches it. So the replay writes it as a file that
+    /// `git status` never lists, and it is the card's own change all the same.
+    #[test]
+    fn test_a_card_whose_file_a_gitignore_matches_integrates_with_that_file_in_its_commit() {
+        let mut w = world(
+            &[],
+            files(&[
+                ("src/shared.txt", "card one\n"),
+                ("src/card1/made.txt", "made\n"),
+            ]),
+            files(&[
+                ("src/shared.txt", "card two\n"),
+                ("src/.gitignore", "/card1/made.txt\n"),
+            ]),
+        );
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [resolving(
+                &[("src/shared.txt", "card one and two\n")],
+                &["- edited: src/shared.txt"],
+            )],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        // the card's own change: the replay wrote it, and Git's status never lists it
+        assert_json_eq!(
+            field(record(&w)["replay"].as_array().unwrap(), "path"),
+            jv(r#"["src/card1/c1-a1-answer-1.txt", "src/card1/made.txt", "src/shared.txt"]"#)
+        );
+        let ws = w.workspace();
+        assert_eq!(ws_text(&w, "src/card1/made.txt"), "made\n");
+        assert!(
+            !run_git(&ws, &["status", "--porcelain", "--untracked-files=all"]).contains("made.txt")
+        );
+        assert!(git_ok(
+            &ws,
+            &["check-ignore", "--quiet", "src/card1/made.txt"]
+        ));
+        w.act(&integrate);
+        // one commit, the ignored file among its paths, as the card has it
+        assert_empty!(w.events("integration_open"));
+        let resolved = one(w.events("integration_resolved"));
+        let tip = text(&resolved["commit"]).to_string();
+        assert_eq!(resolved["dispatch_id"], INTEGRATE);
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            run_tip
+        );
+        assert_eq!(
+            commit_paths(&w, &tip),
+            [
+                "src/card1/c1-a1-answer-1.txt",
+                "src/card1/made.txt",
+                "src/shared.txt"
+            ]
+        );
+        w.run();
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{RUN}:src/card1/made.txt")]),
+            "made"
+        );
+    }
+
     /// One refusal: the integrate step, then what the handback left.
     struct Refusal {
         name: &'static str,

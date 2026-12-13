@@ -185,6 +185,22 @@ pub struct Classification {
     pub refused: Vec<Refused>,
 }
 
+impl Classification {
+    /// The paths it admits, each once, in path order: the replayed, the resolved and the
+    /// admitted worker edits. They are what the integration's commit stages (D22, ruling 9),
+    /// whether or not Git's status lists them (an ignore rule can match a file of the card's),
+    /// and what the candidate tree holds as the checkout has them.
+    pub fn admitted(&self) -> Vec<PyStr> {
+        let paths: BTreeSet<&PyStr> = self
+            .replayed
+            .iter()
+            .chain(self.resolved.iter().filter_map(resolved_path))
+            .chain(&self.admitted_edits)
+            .collect();
+        paths.into_iter().cloned().collect()
+    }
+}
+
 /// A path, or a line, that `classify` refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refused {
@@ -1205,12 +1221,7 @@ pub fn candidate_tree(
     in_copy(copy, "run tip", run_tip)?;
     let look = Checkout::open(copy, checkout)?;
     let git = copy.git();
-    let staged: BTreeSet<&PyStr> = classification
-        .replayed
-        .iter()
-        .chain(classification.resolved.iter().filter_map(resolved_path))
-        .chain(&classification.admitted_edits)
-        .collect();
+    let staged: BTreeSet<PyStr> = classification.admitted().into_iter().collect();
     let zero = "0".repeat(run_tip.len());
     // Removals first, then additions: a folder that a file replaces is gone before it lands.
     let (mut removals, mut additions) = (Vec::new(), Vec::new());

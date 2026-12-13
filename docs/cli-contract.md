@@ -746,7 +746,8 @@ no worker rebases. leadhand integrates the card itself, in steps each recorded b
    - Every conflicted path is resolved, every other change is the replay's own or a
      `worker edit` line's inside the card's allowed paths, and Git reported no conflict
      leadhand can't verify. leadhand makes one commit of exactly those paths on the card
-     branch, a new test file of the card's included, records `integration_resolved`, and the
+     branch, listed by Git's status or not (a new test file of the card's, and a file of the
+     card's that an ignore rule matches, included), records `integration_resolved`, and the
      card goes on as after a rebase (`rebased`, with `dispatch_id`).
    - Something is unresolved (a conflicted path with no line or with two different ones, a
      conflict marker of the integration left, a path said to be `edited` that is still as the
@@ -757,8 +758,8 @@ no worker rebases. leadhand integrates the card itself, in steps each recorded b
      `integration_open` with `refused` or `error`. A worker that reported `READY` is followed
      by the next `integrate` attempt, one rung up the ladder; when the ladder is exhausted the
      card is parked. The same holds when Git's own staging of those paths would give another
-     tree than the one leadhand computed from the checkout's bytes (a filter, a line-ending
-     conversion or an ignore rule of the workspace): `error` says so.
+     tree than the one leadhand computed from the checkout's bytes (a filter or a line-ending
+     conversion of the workspace): `error` says so.
    - A change leadhand can't admit: a path changed with no line for it, or a `worker edit`
      outside the card's allowed paths (any, on a card with none). The attempt is voided as a
      check's violation is: `violation` `found` with `why` and `untracked`, the checkout kept

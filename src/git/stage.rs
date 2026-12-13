@@ -166,9 +166,10 @@ pub fn stage_work(
 
 /// Stages exactly `paths` (named from the checkout's top; those outside the workspace, when it
 /// is a subdirectory of its checkout, are left out), each as the worktree has it, a deletion
-/// included, and nothing else: an integration's resolution (design E4), whose paths leadhand
-/// chose. Never a gitlink, as `stage_work`. `deadline` bounds every Git call but the last.
-/// Whether anything is staged, and the gitlinks left out (sorted).
+/// included, whatever ignore rule matches it, and nothing else: an integration's resolution
+/// (design E4), whose paths leadhand chose. A path in neither the worktree nor the index has
+/// nothing to stage. Never a gitlink, as `stage_work`. `deadline` bounds every Git call but
+/// the last. Whether anything is staged, and the gitlinks left out (sorted).
 pub fn stage_exactly(
     ws: &Git,
     paths: &[PyStr],
@@ -186,19 +187,23 @@ fn stage_exactly_in(
     env: &[(&str, &OsStr)],
 ) -> Result<(bool, Vec<PyStr>)> {
     let at = |git: &Git| -> Result<Git> { Ok(git.with_deadline(call_deadline(deadline)?)) };
-    let (top, prefix) = top_and_prefix(&at(ws)?)?;
-    let top = ws.in_dir(&top)?.with_deadline(GIT_TIMEOUT);
-    let files: Vec<PyStr> = paths
+    let (root, prefix) = top_and_prefix(&at(ws)?)?;
+    let top = ws.in_dir(&root)?.with_deadline(GIT_TIMEOUT);
+    let named: Vec<PyStr> = paths
         .iter()
         .filter(|p| !p.as_wtf8().ends_with(b"/") && p.as_wtf8().starts_with(prefix.as_wtf8()))
         .cloned()
         .collect();
+    let files = to_stage(&root, &top, &at, env, named)?;
     if !files.is_empty() {
+        // `--force`: a path named is staged though an ignore rule matches it (a file of the
+        // card's that a `.gitignore` of the run tip's matches, say); a path not named never is.
         at(&top)?.run_env_input(
             &[
                 os("--literal-pathspecs"),
                 os("add"),
                 os("--all"),
+                os("--force"),
                 os("--pathspec-from-file=-"),
                 os("--pathspec-file-nul"),
             ],
@@ -209,11 +214,50 @@ fn stage_exactly_in(
     staged_but_gitlinks(&top, &at, env)
 }
 
+/// Of `named` (named from the checkout's top, `root`), the paths there is anything to stage
+/// at: those the worktree has, and those it hasn't that the index `env` names has (a
+/// deletion). One that is in neither (a file a worker removed that the index never had) has
+/// nothing to stage, and `git add` would refuse every path named for it.
+fn to_stage(
+    root: &std::path::Path,
+    top: &Git,
+    at: &dyn Fn(&Git) -> Result<Git>,
+    env: &[(&str, &OsStr)],
+    named: Vec<PyStr>,
+) -> Result<Vec<PyStr>> {
+    let (mut files, mut absent) = (Vec::new(), Vec::new());
+    for path in named {
+        let at_path = root.join(path.to_os()?);
+        match std::fs::symlink_metadata(&at_path) {
+            Ok(_) => files.push(path),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                absent.push(path);
+            }
+            Err(e) => return Err(Error::io(&at_path, e)),
+        }
+    }
+    if !absent.is_empty() {
+        let listed = at(top)?.run_env(&[os("ls-files"), os("-z"), os("--cached")], env)?;
+        let index: std::collections::HashSet<Vec<u8>> = split_nul(&listed).into_iter().collect();
+        for path in absent {
+            if index.contains(path.to_os()?.as_bytes()) {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
+}
+
 /// The tree `stage_exactly` would leave staged for `paths`, with nothing staged: the same
 /// steps taken in a copy of the checkout's index, made beside it and removed afterwards. So an
 /// integration's commit can be compared with the tree leadhand computed for it before
-/// anything is staged: Git's own staging applies the checkout's filters, line-ending
-/// conversions and ignore rules, which that tree knows nothing of.
+/// anything is staged: Git's own staging applies the checkout's filters and line-ending
+/// conversions, which that tree knows nothing of.
 pub fn tree_of_exactly(ws: &Git, paths: &[PyStr]) -> Result<String> {
     let index = ws.run(&[
         os("rev-parse"),
@@ -463,6 +507,34 @@ mod tests {
             f.git(&repo, &["hash-object", "--no-filters", "a.txt"])
         );
         stage_exactly(&git, &paths, None).unwrap();
+        assert_eq!(f.git(&repo, &["write-tree"]), tree);
+    }
+
+    /// An integration's paths are leadhand's choice (M2): one an ignore rule matches is staged
+    /// as any other named, a deletion is taken, and a path in neither the worktree nor the
+    /// index (a file the worker removed that the run tip never had) has nothing to stage and
+    /// fails nothing. The tree `tree_of_exactly` gives is the one staged.
+    #[test]
+    fn stage_exactly_takes_an_ignored_path_named_and_passes_over_one_with_nothing_to_stage() {
+        let f = Fixture::new();
+        let repo = f.make_repo("my repo");
+        f.commit(
+            &repo,
+            &[(".gitignore", "*.made\n"), ("gone.txt", "g\n")],
+            "files",
+        );
+        f.write(&repo, &[("out.made", "made\n"), ("other.made", "o\n")]);
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+        let git = git_at(&repo).unwrap();
+        let paths = texts(&["gone.txt", "never.txt", "out.made"]);
+        let tree = tree_of_exactly(&git, &paths).unwrap();
+        let (staged, gitlinks) = stage_exactly(&git, &paths, None).unwrap();
+        assert!(staged);
+        assert!(gitlinks.is_empty());
+        assert_eq!(
+            f.git(&repo, &["diff", "--cached", "--name-status"]),
+            "D\tgone.txt\nA\tout.made"
+        );
         assert_eq!(f.git(&repo, &["write-tree"]), tree);
     }
 
