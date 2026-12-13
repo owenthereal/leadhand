@@ -28,7 +28,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -397,10 +397,34 @@ impl World {
 
     #[track_caller]
     pub fn with_config(config: &str) -> World {
+        World::made(config, None)
+    }
+
+    /// A world a guarded launch can take (`LEADHAND_TEST_GUARD_BUILT`): its temp root outside
+    /// Claude Code's own temporary folder (`guarded_temp_dir`), leadhand's configuration in a
+    /// folder of its own (the launch protects that folder, which must not hold the run's
+    /// workspace), and the launch's sandbox folders in the temp root's `state` folder.
+    #[track_caller]
+    pub fn guarded() -> World {
+        let mut w = World::made(SUPERVISOR_ROUTE, Some(&super::guarded_temp_dir()));
+        let config = w.tmp.join("leadhand config/config.toml");
+        fs::create_dir(config.parent().unwrap()).unwrap();
+        fs::copy(w.env.get("LEADHAND_CONFIG").unwrap(), &config).unwrap();
+        let state = w.tmp.join("state");
+        w.env
+            .set("LEADHAND_CONFIG", &config)
+            .set("XDG_STATE_HOME", &state)
+            .set("LEADHAND_TEST_GUARD_BUILT", "1");
+        w
+    }
+
+    #[track_caller]
+    fn made(config: &str, temp_in: Option<&Path>) -> World {
         let mut sup = FakeSupervisor::with_options(
             &[card(1)],
             Options {
                 config,
+                temp_in,
                 ..Options::default()
             },
         );
@@ -787,6 +811,23 @@ impl Drop for World {
     fn drop(&mut self) {
         self.held.clear(); // the hold cleanups, registered after the world's, run first
         self.cleanup();
+        // A guarded launch's sandbox folders: their folder is made unwritable, so the temp
+        // root's removal could not empty it.
+        writable_again(&self.tmp.join("state"));
+    }
+}
+
+/// Makes every folder in `dir`, and `dir`, writable by its owner again.
+fn writable_again(dir: &Path) {
+    let Ok(m) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !m.is_dir() {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        writable_again(&entry.path());
     }
 }
 

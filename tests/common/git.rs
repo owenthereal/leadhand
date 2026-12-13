@@ -46,6 +46,15 @@ fn temp_dir() -> PathBuf {
         .unwrap_or_else(|e| panic!("resolving the temp dir {}: {e}", tmp.display()))
 }
 
+/// Whether `resolved` lies inside the system temp dir, or inside the folder a guarded
+/// launch's world is made in (`super::guarded_temp_dir`).
+fn in_temp_dir(resolved: &Path) -> bool {
+    let guarded = resolve(&super::guarded_temp_dir());
+    [temp_dir(), guarded]
+        .iter()
+        .any(|tmp| resolved != tmp && resolved.starts_with(tmp))
+}
+
 /// `path` with every symlink in its existing part resolved (Python's non-strict `resolve`).
 fn resolve(path: &Path) -> PathBuf {
     if let Ok(real) = fs::canonicalize(path) {
@@ -63,7 +72,7 @@ fn resolve(path: &Path) -> PathBuf {
 pub fn add_root(root: &Path) -> PathBuf {
     let resolved = resolve(root);
     let tmp = temp_dir();
-    if resolved == tmp || !resolved.starts_with(&tmp) {
+    if !in_temp_dir(&resolved) {
         panic!(
             "fixture root {} is not inside the temp dir {}",
             root.display(),
@@ -78,7 +87,7 @@ pub fn add_root(root: &Path) -> PathBuf {
 fn confined(path: &Path) -> PathBuf {
     let resolved = resolve(path);
     let tmp = temp_dir();
-    if resolved == tmp || !resolved.starts_with(&tmp) {
+    if !in_temp_dir(&resolved) {
         panic!(
             "{} is outside every Git fixture root (the temp dir {})",
             path.display(),

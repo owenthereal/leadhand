@@ -11,13 +11,23 @@
 //! A launch is guarded unless `--unguarded` asks for 0.3.0's launch (D1). The refusals 0.3.0
 //! already makes come first, in both modes, each with its own fix (`LaunchRefusal::Both`'s
 //! class); then a guarded launch's own (`LaunchRefusal::GuardOnly`): the launch history
-//! (`history::admit_guarded`, D20) and, until every layer of the guard exists, the guard itself.
-//! Only once it owns the run, and past every refusal, does a launch append `launched` (its
-//! nonce, its mode and the refusals it passed), then `resumed` when the supervisor has worked
-//! the run, both under one hold of the state lock; one that can't append them starts nothing.
+//! (`history::admit_guarded`, D20); until every layer of the guard exists, the guard itself
+//! (a testing build's `LEADHAND_TEST_GUARD_BUILT` lets a test past that alone); then what the
+//! session's settings can't be relied on for (`plan_guarded`: the trusted list, the operator's
+//! carried settings, the CLI's path, the session's environment). Only once it owns the run,
+//! and past every refusal, does a launch append `launched` (its nonce, its mode and the
+//! refusals it passed), then `resumed` when the supervisor has worked the run, both under one
+//! hold of the state lock; one that can't append them starts nothing.
 //!
 //! The supervisor, `claude` (`argv`: contract item 11), runs in the run's workspace with
-//! `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and `LEADHAND_CLI` set. The launcher holds the lock
+//! `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and `LEADHAND_CLI` set. An unguarded launch gives it
+//! 0.3.0's one-entry `--settings` overlay and prints the attended-use warning. A guarded one
+//! (spec 1.2) gives it no settings source, no MCP server, the plugin by its folder (the one
+//! the CLI sits in when `--plugin-dir` names none) and `<run>/guard/settings.json`
+//! (`settings`), which it writes after `launched`, once it has made the evidence base
+//! worktree's folder and the launch's sandbox folders that file grants, and emptied
+//! `guard/stamps/`; and it sets the operator's carried `env` and the guard's variables
+//! (`guard_env`) for `claude`. The launcher holds the lock
 //! for its own lifetime and passes its descriptor to nobody (spec 1.10), and, as Python's
 //! `Popen(close_fds=True)`, nothing the launcher inherited reaches `claude` or the keep-awake
 //! process beside it (`awake`). Once `claude` has started, `holder.json` records it with this
@@ -45,6 +55,7 @@ pub mod trusted;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus};
@@ -57,9 +68,12 @@ use serde_json::value::RawValue;
 use crate::cli::human;
 use crate::dispatch::caller::py_str_of;
 use crate::dispatch::field;
+use crate::engine::cards::Run;
 use crate::error::{EXIT_REFUSED, Error, Failure, Result};
 use crate::git::workspace;
+use crate::launch::trusted::{SessionEnv, Trusted};
 use crate::pytext::{abspath, pure_path, py_isspace, real_path, which};
+use crate::quiesce::coverage::{self, Mechanism, SandboxFolders};
 use crate::runsel::{self, RunArg};
 use crate::state::events::{Launched, Resumed};
 use crate::state::{Event, RunPaths, append_event, read_events, run_paths};
@@ -357,6 +371,38 @@ pub fn plugin_root(cli: &Path) -> Result<PathBuf> {
         .ok_or_else(|| Error::msg("cannot find the leadhand plugin folder; pass --plugin-dir"))
 }
 
+/// The variables a guarded launch sets for `claude` over the session's environment `session`
+/// (spec 1.2): no subagent of a subagent, no replace objects (1.8), and Git's commit and tag
+/// signing off (C37) through `GIT_CONFIG_COUNT`'s entries, after any the session's
+/// environment already has, so they win over the operator's.
+fn guard_env(session: &SessionEnv) -> Result<Vec<(OsString, OsString)>> {
+    let count = match session.get("GIT_CONFIG_COUNT").filter(|v| !v.is_empty()) {
+        None => 0,
+        Some(value) => value
+            .to_str()
+            .filter(|t| t.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|t| t.parse::<u32>().ok())
+            .filter(|n| *n < i32::MAX as u32 - 2)
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "GIT_CONFIG_COUNT is not a plain count ({:?}), so the launch can't be sure \
+                     to turn Git's signing off after the entries it counts",
+                    value.to_string_lossy()
+                ))
+            })?,
+    };
+    let mut env: Vec<(OsString, OsString)> = vec![
+        ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH".into(), "1".into()),
+        ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
+    ];
+    for (n, key) in (count..).zip(["commit.gpgsign", "tag.gpgsign"]) {
+        env.push((format!("GIT_CONFIG_KEY_{n}").into(), key.into()));
+        env.push((format!("GIT_CONFIG_VALUE_{n}").into(), "false".into()));
+    }
+    env.push(("GIT_CONFIG_COUNT".into(), (count + 2).to_string().into()));
+    Ok(env)
+}
+
 /// The supervisor route's model and effort, from the run's configuration snapshot
 /// (`_supervisor_route`).
 fn supervisor_route(root: &Path, repo: &Path) -> Result<(Option<String>, Option<String>)> {
@@ -452,22 +498,46 @@ fn launch_owned(
 
     let past: Vec<Event> = events.into_iter().map(|(e, _)| e).collect();
     let admitted = history::admit_guarded(&past, lock::holder_launch(paths)?.as_deref());
-    if mode == GuardMode::On {
-        let refusal = match admitted {
-            Err(refused) => refused.refusal(),
-            Ok(()) => LaunchRefusal::GuardOnly {
-                text: history::NOT_BUILT.into(),
-                start_new: false,
-            },
-        };
-        let run = PyStr::from_os(root.as_os_str());
-        let text = refusal.render(&run, &workspace::start_args(&meta.map));
-        return refuse(&text);
-    }
-    // An unguarded launch records what a guarded one would have refused, which the operator
-    // passed; a launch that can't record itself doesn't start.
-    let mut passed: Vec<String> = admitted.err().map(|r| r.id().into()).into_iter().collect();
-    passed.push(history::NOT_BUILT_ID.into());
+    let plugin = match plugin_dir {
+        Some(dir) => Some(abspath(dir).map_err(|e| Error::io(dir, e))?),
+        None => None,
+    };
+    let (guarded, passed) = match mode {
+        GuardMode::On => {
+            let planned =
+                match admitted {
+                    Err(refused) => Err(refused.refusal()),
+                    // Until every layer of the guard exists; a testing build's hook lets a test
+                    // past this refusal alone (Task 19 removes both).
+                    Ok(()) if !testing::guard_built() => Err(LaunchRefusal::GuardOnly {
+                        text: history::NOT_BUILT.into(),
+                        start_new: false,
+                    }),
+                    Ok(()) => plan_guarded(root, &cli, plugin.as_deref(), lock.launch())?.map_err(
+                        |text| LaunchRefusal::GuardOnly {
+                            text,
+                            start_new: false,
+                        },
+                    ),
+                };
+            match planned {
+                // A guarded launch passed no refusal.
+                Ok(g) => (Some(g), Vec::new()),
+                Err(refusal) => {
+                    let run = PyStr::from_os(root.as_os_str());
+                    return refuse(&refusal.render(&run, &workspace::start_args(&meta.map)));
+                }
+            }
+        }
+        GuardMode::Off => {
+            // An unguarded launch records what a guarded one would have refused, which the
+            // operator passed; a launch that can't record itself doesn't start.
+            let mut passed: Vec<String> =
+                admitted.err().map(|r| r.id().into()).into_iter().collect();
+            passed.push(history::NOT_BUILT_ID.into());
+            (None, passed)
+        }
+    };
     let run_id = meta.run_id.encode_utf8()?.to_string();
     // One hold of the state lock for both appends, so no other writer's event (an operator's
     // `unpark`, a lingering runner's) lands between `launched` and `resumed`, where a guarded
@@ -502,35 +572,133 @@ fn launch_owned(
     }
     drop(state);
 
-    let plugin = match plugin_dir {
-        Some(dir) => Some(abspath(dir).map_err(|e| Error::io(dir, e))?),
+    // Kept for the launch's life: Task 19 records and proves them.
+    let _folders = match &guarded {
+        Some(g) => g.prepare(paths)?,
         None => None,
     };
     let message = first_message(root, &cli);
-    let settings = cli_settings(&cli)?;
+    let overlay;
+    let settings = match &guarded {
+        Some(_) => paths.guard_settings.as_os_str(),
+        None => {
+            overlay = cli_settings(&cli)?;
+            overlay.as_os_str()
+        }
+    };
     let argv = launch_argv(&LaunchArgs {
         claude_bin: OsStr::new(CLAUDE_BIN),
-        setting_sources_none: false,
-        strict_mcp: false,
+        setting_sources_none: guarded.is_some(),
+        strict_mcp: guarded.is_some(),
         agent: SUPERVISOR_AGENT,
         first_message: &message,
-        plugin_dir: plugin.as_deref(),
-        settings: Some(&settings),
+        plugin_dir: match &guarded {
+            Some(g) => Some(&g.plugin_dir),
+            None => plugin.as_deref(),
+        },
+        settings: Some(settings),
         model: model.as_deref(),
         effort: effort.as_deref(),
         print_mode,
     });
     let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .current_dir(&workspace)
-        .env("LEADHAND_RUN_ID", meta.run_id.to_os()?)
+    cmd.args(&argv[1..]).current_dir(&workspace);
+    if let Some(g) = &guarded {
+        cmd.envs(g.env.iter().map(|(k, v)| (k, v)));
+    }
+    cmd.env("LEADHAND_RUN_ID", meta.run_id.to_os()?)
         .env("LEADHAND_RUN_DIR", root)
         .env("LEADHAND_CLI", &cli)
         .env_remove(CHECKOUT_FD_ENV);
 
-    warn(&cli)?;
+    if guarded.is_none() {
+        warn(&cli)?;
+    }
     std::io::stdout().flush()?;
     supervise(lock, cmd, plugin.as_deref())
+}
+
+/// What a guarded launch adds to 0.3.0's (spec 1.2), all worked out before it appends
+/// `launched`.
+struct Guarded {
+    /// The plugin's folder: `--plugin-dir`'s, else the one the CLI sits in.
+    plugin_dir: PathBuf,
+    trusted: Trusted,
+    /// The session's settings, `guard/settings.json`.
+    settings: serde_json::Value,
+    /// Set for `claude`: the operator's carried `env`, then the guard's own variables.
+    env: Vec<(OsString, OsString)>,
+}
+
+/// A guarded launch of the run in `run_dir` by the CLI `cli`, as launch `launch`, with the
+/// plugin in `plugin_dir` (else the one the CLI sits in): the guard's refusal (its text) when
+/// the trusted list, the operator's settings, the composed settings or the session's
+/// environment can't be relied on (ruling 6, D10).
+fn plan_guarded(
+    run_dir: &Path,
+    cli: &Path,
+    plugin_dir: Option<&Path>,
+    launch: &str,
+) -> Result<std::result::Result<Guarded, String>> {
+    let plugin_dir = match plugin_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => plugin_root(cli)?,
+    };
+    let run = Run::load(run_dir)?;
+    let planned = || -> Result<Guarded> {
+        let carried = settings::carry_over(&settings::user_settings_path())?;
+        let session = SessionEnv::new(std::env::vars_os(), &carried.env);
+        // The launch's sandbox folders where the platform tells its calls apart by them.
+        let folders = coverage::for_mode(GuardMode::On) == Mechanism::SandboxProfile;
+        let trusted =
+            Trusted::for_run(&run, cli, &plugin_dir, &session, folders.then_some(launch))?;
+        let composed = settings::compose(&trusted, &carried)?;
+        let mut env = carried.env;
+        env.extend(guard_env(&session)?);
+        Ok(Guarded {
+            plugin_dir: plugin_dir.clone(),
+            trusted,
+            settings: composed,
+            env,
+        })
+    };
+    Ok(planned().map_err(|e| e.message))
+}
+
+impl Guarded {
+    /// Makes what `claude` must find, past every refusal: the evidence base worktree's
+    /// folder, empty, when it is missing, so the settings grant it by its real path (D24);
+    /// the launch's sandbox folders, which must be where the settings grant them; the settings
+    /// file; and an empty `guard/stamps/`. Returns the sandbox folders.
+    fn prepare(&self, paths: &RunPaths) -> Result<Option<SandboxFolders>> {
+        let base = &self.trusted.base_worktree;
+        if std::fs::symlink_metadata(base).is_err() {
+            std::fs::create_dir_all(base).map_err(|e| Error::io(base, e))?;
+        }
+        let folders = match &self.trusted.sandbox_root {
+            None => None,
+            Some(root) => {
+                let parent = crate::paths::py_parent(root);
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&parent)
+                    .map_err(|e| Error::io(&parent, e))?;
+                let folders = SandboxFolders::create(root)?;
+                if Some(folders.granted()) != self.trusted.granted() {
+                    return Err(Error::msg(format!(
+                        "the launch's sandbox folders were made at {}, not where its settings \
+                         grant them",
+                        folders.granted().display()
+                    )));
+                }
+                Some(folders)
+            }
+        };
+        settings::write(paths, &self.settings)?;
+        settings::clear_stamps(paths)?;
+        Ok(folders)
+    }
 }
 
 /// A launch refused, in one of D20's two classes, each with its own way on.
@@ -962,6 +1130,47 @@ mod tests {
             plugin_root(&loose).unwrap_err().message,
             "cannot find the leadhand plugin folder; pass --plugin-dir"
         );
+    }
+
+    #[test]
+    fn the_guards_variables_turn_signing_off_after_the_operators_git_config_entries() {
+        let vars = |launcher: &[(&str, &str)], carried: &[(&str, &str)]| {
+            let os = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).into(), (*v).into()))
+                    .collect()
+            };
+            guard_env(&SessionEnv::new(os(launcher), &os(carried)))
+        };
+        let want = |first: u32| -> Vec<(OsString, OsString)> {
+            let mut out: Vec<(OsString, OsString)> = vec![
+                ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH".into(), "1".into()),
+                ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
+            ];
+            for (i, key) in ["commit.gpgsign", "tag.gpgsign"].iter().enumerate() {
+                let n = first + i as u32;
+                out.push((format!("GIT_CONFIG_KEY_{n}").into(), (*key).into()));
+                out.push((format!("GIT_CONFIG_VALUE_{n}").into(), "false".into()));
+            }
+            out.push(("GIT_CONFIG_COUNT".into(), (first + 2).to_string().into()));
+            out
+        };
+        assert_eq!(vars(&[], &[]).unwrap(), want(0));
+        assert_eq!(vars(&[("GIT_CONFIG_COUNT", "")], &[]).unwrap(), want(0));
+        assert_eq!(vars(&[("GIT_CONFIG_COUNT", "1")], &[]).unwrap(), want(1));
+        // The operator's settings' `env` is set over the launcher's: its count is the one.
+        assert_eq!(
+            vars(&[("GIT_CONFIG_COUNT", "1")], &[("GIT_CONFIG_COUNT", "3")]).unwrap(),
+            want(3)
+        );
+        // A count that isn't plain digits, which Git reads as another or refuses: the
+        // launch can't be sure its entries come after the operator's.
+        for bad in ["x", "-1", " 2", "1x"] {
+            let e = vars(&[("GIT_CONFIG_COUNT", bad)], &[]).unwrap_err();
+            assert!(e.message.contains("GIT_CONFIG_COUNT"), "{}", e.message);
+            assert!(e.message.contains(&format!("{bad:?}")), "{}", e.message);
+        }
     }
 
     #[test]

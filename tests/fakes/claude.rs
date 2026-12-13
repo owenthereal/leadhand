@@ -17,6 +17,14 @@
 //! With $FAKE_CLAUDE_EVENTS set (not empty), its first line also has "events": the lines of
 //! $LEADHAND_RUN_DIR/events.jsonl as they were when it started.
 //!
+//! With $FAKE_CLAUDE_ENVIRON set (not empty), its first line also has "environ": every
+//! environment variable it started with, by name.
+//!
+//! With $FAKE_CLAUDE_LOOK (a JSON list of paths), its first line also has "looked": for each
+//! path as it was when it started, {"path", "kind"} ("folder", "file", "link" or "absent"),
+//! with "mode" (its permission bits) unless absent, and "entries" (its entries' names,
+//! sorted) for a folder.
+//!
 //! On SIGINT or SIGTERM it appends {"pid": ..., "signal": N} and exits 128 + N.
 
 #[allow(dead_code)]
@@ -175,6 +183,61 @@ fn run_events() -> Vec<Json> {
         .collect()
 }
 
+/// Every environment variable, by name.
+fn environ() -> Json {
+    let vars: Vec<(String, Json)> = env::vars_os()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), os_json(&v)))
+        .collect();
+    Json::object(vars.iter().map(|(k, v)| (k.as_str(), v.clone())))
+}
+
+/// What each path $FAKE_CLAUDE_LOOK lists is (`looked`).
+fn look(text: &OsStr) -> Json {
+    let paths: Vec<OsString> = match json::try_parse(text.as_bytes()) {
+        Ok(Json::Arr(items)) => items
+            .iter()
+            .map(|item| item.as_bytes().and_then(json::to_os))
+            .collect::<Option<_>>()
+            .unwrap_or_else(|| die("FAKE_CLAUDE_LOOK: not a list of strings")),
+        Ok(other) => die(format_args!("FAKE_CLAUDE_LOOK: not a list: {other}")),
+        Err(e) => die(format_args!("FAKE_CLAUDE_LOOK: not JSON ({e})")),
+    };
+    let looked = paths.iter().map(|path| {
+        let mut fields = vec![("path", os_json(path))];
+        match fs::symlink_metadata(path) {
+            Err(_) => fields.push(("kind", Json::from("absent"))),
+            Ok(m) => {
+                let kind = if m.file_type().is_symlink() {
+                    "link"
+                } else if m.is_dir() {
+                    "folder"
+                } else {
+                    "file"
+                };
+                fields.push(("kind", Json::from(kind)));
+                fields.push((
+                    "mode",
+                    Json::from(i64::from(m.permissions().mode() & 0o7777)),
+                ));
+                if kind == "folder" {
+                    let mut names: Vec<OsString> = fs::read_dir(path)
+                        .unwrap_or_else(|e| die(format_args!("FAKE_CLAUDE_LOOK: {e}")))
+                        .map(|e| e.map(|e| e.file_name()))
+                        .collect::<Result<_, _>>()
+                        .unwrap_or_else(|e| die(format_args!("FAKE_CLAUDE_LOOK: {e}")));
+                    names.sort();
+                    fields.push((
+                        "entries",
+                        Json::Arr(names.iter().map(|n| os_json(n)).collect()),
+                    ));
+                }
+            }
+        }
+        Json::object(fields)
+    });
+    Json::Arr(looked.collect())
+}
+
 fn main() {
     let mut signals = Signals::new([SIGINT, SIGTERM])
         .unwrap_or_else(|e| die(format_args!("signal handler: {e}")));
@@ -204,6 +267,12 @@ fn main() {
     ];
     if env::var_os("FAKE_CLAUDE_EVENTS").is_some_and(|v| !v.is_empty()) {
         first.push(("events", Json::Arr(run_events())));
+    }
+    if env::var_os("FAKE_CLAUDE_ENVIRON").is_some_and(|v| !v.is_empty()) {
+        first.push(("environ", environ()));
+    }
+    if let Some(text) = env::var_os("FAKE_CLAUDE_LOOK").filter(|t| !t.is_empty()) {
+        first.push(("looked", look(&text)));
     }
     log(first);
     if let Some(text) = env::var_os("FAKE_CLAUDE_SPAWN").filter(|t| !t.is_empty()) {

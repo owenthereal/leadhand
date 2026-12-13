@@ -27,7 +27,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::json::Json;
@@ -1735,6 +1735,308 @@ mod launch_history {
             assert_eq!(words(stderr.last().unwrap())[1..], new_run_line(&w), "{r}");
             assert!(w.starts().is_empty());
         }
+    }
+
+    // -- A guarded launch past the refusal that the guard is not built yet: the testing
+    // build's hook `LEADHAND_TEST_GUARD_BUILT`, which `World::guarded` sets (spec 1.2,
+    // design B, D10, D24).
+
+    /// A made-up leadhand plugin folder, `<dir>/plugin` with its manifest.
+    fn made_plugin(dir: &Path) -> PathBuf {
+        let plugin = dir.join("plugin");
+        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+        write_text(&plugin.join(".claude-plugin/plugin.json"), "{}\n");
+        plugin
+    }
+
+    /// `run TARGET --plugin-dir PLUGIN`, guarded, with `env` over the world's.
+    #[track_caller]
+    fn guarded_with(w: &World, plugin: &Path, env: &[(&str, &str)]) -> Out {
+        w.run_with(
+            &[OsStr::new("--plugin-dir"), plugin.as_os_str()],
+            RunOpts {
+                guarded: true,
+                env,
+                ..RunOpts::default()
+            },
+        )
+    }
+
+    /// Writes the operator's Claude Code user settings (`$CLAUDE_CONFIG_DIR/settings.json`).
+    fn user_settings(w: &World, text: &str) {
+        let dir = PathBuf::from(w.env.get("CLAUDE_CONFIG_DIR").unwrap());
+        fs::create_dir_all(&dir).unwrap();
+        write_text(&dir.join("settings.json"), text);
+    }
+
+    fn settings_file(w: &World) -> PathBuf {
+        w.run_dir.join("guard/settings.json")
+    }
+
+    /// The guarded argv: no settings sources and strict MCP, the plugin by its folder, the
+    /// launch's settings file, then 0.3.0's. The settings' exclusion and every hook command
+    /// hold the CLI the first message names; they grant the workspace, the evidence base
+    /// worktree's folder (made, empty) and, on macOS, the launch's sandbox folder, each by its
+    /// real path. `launched` records the guarded launch, which passed no refusal. Nothing on
+    /// stderr: the attended-use warning is the unguarded launch's.
+    #[test]
+    fn test_a_guarded_launch_runs_claude_on_its_own_settings_file_alone() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let r = guarded_with(&w, &plugin, &[]);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(r.stderr_text(), "", "{r}");
+        let argv = w.argv(1);
+        claude_ok(&w, &argv[0]);
+        let file = settings_file(&w);
+        let last = argv.last().unwrap().as_str();
+        assert_eq!(
+            argv[1..],
+            str_vec(&[
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--plugin-dir",
+                path_str(&plugin),
+                "--settings",
+                path_str(&file),
+                "--agent",
+                AGENT,
+                "--model",
+                "sonnet",
+                "--effort",
+                "low",
+                "--permission-mode",
+                "auto",
+                last
+            ])
+        );
+        assert!(first_message_ok(last, &w.run_dir), "{last}");
+        let cli = last
+            .strip_prefix(&format!(
+                "Run the leadhand deck in {}. leadhand CLI: ",
+                w.run_dir.display()
+            ))
+            .and_then(|rest| rest.strip_suffix(FIRST_MESSAGE_END))
+            .unwrap();
+        let settings = read_json(&file);
+        assert_eq!(
+            settings["sandbox"]["excludedCommands"],
+            Json::from(&[format!("{cli} *")][..])
+        );
+        for (event, matcher) in [
+            ("PreToolUse", "*"),
+            ("PostToolUse", "Bash"),
+            ("PostToolUseFailure", "Bash"),
+            ("PermissionDenied", "*"),
+        ] {
+            let entry = &settings["hooks"][event][0];
+            assert_eq!(entry["matcher"], matcher, "{event}");
+            assert_eq!(
+                entry["hooks"][0]["command"],
+                format!("{cli} guard").as_str()
+            );
+        }
+        let base = common::engine::base_wt(&w.sup);
+        let launched = w.events("launched");
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0]["guard"], "on");
+        assert_eq!(launched[0]["passed"], Json::Arr(Vec::new()));
+        let mut grants = vec![
+            path_str(&realpath(&w.workspace)).to_string(),
+            path_str(&realpath(&base)).to_string(),
+        ];
+        if cfg!(target_os = "macos") {
+            let nonce = launched[0]["launch"].as_str().unwrap();
+            let granted = realpath(&w.tmp)
+                .join("state/leadhand/sandbox")
+                .join(&w.run_id)
+                .join(nonce)
+                .join("granted");
+            assert!(granted.is_dir());
+            grants.push(path_str(&granted).to_string());
+        }
+        let allow: Vec<&str> = settings["sandbox"]["filesystem"]["allowWrite"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g.as_str().unwrap())
+            .collect();
+        assert_eq!(allow, grants);
+        let deny_read = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap();
+        let guard = realpath(&w.run_dir).join("guard");
+        assert!(
+            deny_read.contains(&Json::from(path_str(&guard))),
+            "{deny_read:?}"
+        );
+    }
+
+    /// `claude` runs with the guard's variables (spec 1.2) over the operator's own and their
+    /// user settings' `env`, which never reaches the settings file; Git's signing is turned
+    /// off after the entries the operator's environment already has.
+    #[test]
+    fn test_a_guarded_launchs_claude_gets_the_guards_environment_over_the_operators() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        user_settings(
+            &w,
+            r#"{"env": {"FROM_SETTINGS": "the operator's value",
+                "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "5"}}"#,
+        );
+        let env = [
+            ("FAKE_CLAUDE_ENVIRON", "1"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "leadhand.test"),
+            ("GIT_CONFIG_VALUE_0", "kept"),
+        ];
+        let r = guarded_with(&w, &plugin, &env);
+        assert_eq!(r.code, 0, "{r}");
+        let environ = w.starts()[0].rec["environ"].clone();
+        for (name, value) in [
+            ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_CONFIG_COUNT", "3"),
+            ("GIT_CONFIG_KEY_0", "leadhand.test"),
+            ("GIT_CONFIG_VALUE_0", "kept"),
+            ("GIT_CONFIG_KEY_1", "commit.gpgsign"),
+            ("GIT_CONFIG_VALUE_1", "false"),
+            ("GIT_CONFIG_KEY_2", "tag.gpgsign"),
+            ("GIT_CONFIG_VALUE_2", "false"),
+            ("FROM_SETTINGS", "the operator's value"),
+            ("LEADHAND_RUN_ID", w.run_id.as_str()),
+            ("LEADHAND_RUN_DIR", path_str(&w.run_dir)),
+        ] {
+            assert_eq!(environ[name], value, "{name}");
+        }
+        let text = fs::read_to_string(settings_file(&w)).unwrap();
+        assert!(!text.contains("FROM_SETTINGS"), "{text}");
+        assert!(!text.contains("the operator's value"), "{text}");
+    }
+
+    /// With no `--plugin-dir`, the plugin is the folder the binary sits in; a binary that sits
+    /// in none fails before the launch is recorded.
+    #[test]
+    fn test_a_guarded_launch_given_no_plugin_dir_loads_the_plugin_the_binary_sits_in() {
+        let w = World::guarded();
+        // A CLI path a shell command must quote is refused, so not in the temp root's.
+        let dir = tempfile::Builder::new()
+            .prefix("lh-plugin-")
+            .tempdir_in(common::guarded_temp_dir())
+            .unwrap();
+        let plugin = made_plugin(dir.path());
+        let installed = plugin.join("bin/some-target/leadhand");
+        let loose = dir.path().join("loose/leadhand");
+        for bin in [&installed, &loose] {
+            fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            fs::copy(common::bin(), bin).unwrap();
+        }
+        let run = |bin: &Path| {
+            let argv = [bin.as_os_str(), OsStr::new("run"), w.run_dir.as_os_str()];
+            common::run_argv(&argv, &w.env, &w.elsewhere, None, Duration::from_secs(60))
+        };
+        let was = before(&w);
+        let r = run(&loose);
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(
+            r.stderr_text(),
+            "error: cannot find the leadhand plugin folder; pass --plugin-dir\n",
+            "{r}"
+        );
+        assert_eq!(before(&w), was);
+        let r = run(&installed);
+        assert_eq!(r.code, 0, "{r}");
+        let argv = w.argv(1);
+        assert_eq!(
+            argv[1..7],
+            str_vec(&[
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--plugin-dir",
+                path_str(&realpath(&plugin)),
+                "--settings",
+            ])
+        );
+    }
+
+    /// Before `claude` starts, the evidence base worktree's folder exists, empty, so the
+    /// settings grant it by its real path (D24); `guard/` is the owner's alone, the settings
+    /// file too, and `guard/stamps/` is empty, whatever an earlier launch left there.
+    #[test]
+    fn test_a_guarded_launch_makes_the_base_folder_and_empties_the_stamps_before_claude_starts() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let base = common::engine::base_wt(&w.sup);
+        let guard = w.run_dir.join("guard");
+        let stamps = guard.join("stamps");
+        fs::create_dir_all(stamps.join("a folder")).unwrap();
+        write_text(&stamps.join("a stamp"), "an earlier launch's\n");
+        assert!(!base.exists());
+        let paths = [&base, &stamps, &guard, &settings_file(&w)];
+        let look = json::dumps(&Json::Arr(
+            paths.iter().map(|p| Json::from(path_str(p))).collect(),
+        ));
+        let r = guarded_with(&w, &plugin, &[("FAKE_CLAUDE_LOOK", look.as_str())]);
+        assert_eq!(r.code, 0, "{r}");
+        let looked = w.starts()[0].rec["looked"].as_array().unwrap().to_vec();
+        let empty = Json::Arr(Vec::new());
+        assert_eq!(looked[0]["kind"], "folder", "{looked:?}");
+        assert_eq!(looked[0]["entries"], empty, "{looked:?}");
+        assert_eq!(looked[1]["kind"], "folder", "{looked:?}");
+        assert_eq!(looked[1]["entries"], empty, "{looked:?}");
+        assert_eq!(looked[2]["mode"], Json::from(0o700), "{looked:?}");
+        assert_eq!(looked[3]["kind"], "file", "{looked:?}");
+        assert_eq!(looked[3]["mode"], Json::from(0o600), "{looked:?}");
+    }
+
+    /// D10: a carried denial of a folder above a grant refuses the launch, naming both, with
+    /// the guard's own way on; nothing is written.
+    #[test]
+    fn test_a_guarded_launch_refuses_a_carried_denial_of_a_folder_its_workers_must_write() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let repo = path_str(&w.repo);
+        user_settings(
+            &w,
+            &format!(r#"{{"sandbox": {{"filesystem": {{"denyWrite": ["{repo}"]}}}}}}"#),
+        );
+        let was = before(&w);
+        let r = guarded_with(&w, &plugin, &[]);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert!(stderr[0].contains(repo), "{r}");
+        assert!(stderr[0].contains(path_str(&realpath(&w.workspace))), "{r}");
+        assert!(!w.paths.holder.exists());
+        assert!(!w.run_dir.join("guard").exists());
+        assert!(!common::engine::base_wt(&w.sup).exists());
+    }
+
+    /// Ruling 2: the exclusion `<cli> *` is not established to match a quoted call, so a CLI
+    /// path a shell command must quote refuses the guarded launch, naming it.
+    #[test]
+    fn test_a_guarded_launch_refuses_a_cli_path_a_shell_command_must_quote() {
+        let mut w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let link = w.tmp.join("lead hand bin/leadhand");
+        fs::create_dir(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(common::bin(), &link).unwrap();
+        w.env.set("LEADHAND_TEST_CLI", &link);
+        let was = before(&w);
+        let r = guarded_with(&w, &plugin, &[]);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert!(stderr[0].contains(path_str(&link)), "{r}");
+        assert!(stderr[0].contains("a path without it"), "{r}");
+        assert!(!w.run_dir.join("guard").exists());
+    }
+
+    /// An unguarded launch is 0.3.0's (D1): no settings file, no base folder made.
+    #[test]
+    fn test_an_unguarded_launch_writes_no_guard_settings_and_makes_no_base_folder() {
+        let w = World::guarded();
+        assert_eq!(w.run(&[]).code, 0);
+        assert!(!w.run_dir.join("guard").exists());
+        assert!(!common::engine::base_wt(&w.sup).exists());
     }
 
     #[test]

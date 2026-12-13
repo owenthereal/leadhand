@@ -382,13 +382,15 @@ pub fn wait_timeout(p: &Proc, timeout: Duration) -> Option<i32> {
 // --------------------------------------------------------------------------
 // The world
 
-/// `FakeSupervisor`'s keyword arguments.
+/// `FakeSupervisor`'s keyword arguments; `temp_in` is the folder its temp root is made in
+/// (default the system's temporary folder).
 #[derive(Clone, Debug)]
 pub struct Options<'a> {
     pub config: &'a str,
     pub installed: &'a [&'a str],
     pub title: &'a str,
     pub gates: bool,
+    pub temp_in: Option<&'a Path>,
 }
 
 impl Default for Options<'_> {
@@ -398,6 +400,7 @@ impl Default for Options<'_> {
             installed: &["claude"],
             title: "Demo deck",
             gates: false,
+            temp_in: None,
         }
     }
 }
@@ -590,7 +593,10 @@ impl FakeSupervisor {
 
     #[track_caller]
     pub fn with_options(cards: &[String], o: Options) -> FakeSupervisor {
-        let root = TempRoot::new("lh engine ");
+        let root = match o.temp_in {
+            Some(dir) => TempRoot::new_in("lh engine ", dir),
+            None => TempRoot::new("lh engine "),
+        };
         let tmp = root.path().to_path_buf();
         let mut env = Env::with_options(&tmp, o.installed, o.config);
         env.set("FAKE_CODEX_LOG", tmp.join("codex log.jsonl"));
