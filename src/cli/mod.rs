@@ -874,7 +874,8 @@ mod tests {
             Command::Acknowledge { note, .. } => assert_eq!(note, Some(os("-"))),
             other => panic!("{other:?}"),
         }
-        // The run and the dispatch are always named.
+        // The run is always named, and so is what is acknowledged: a dispatch, or an
+        // integration with its tree.
         for args in [
             &["acknowledge", "/r"][..],
             &["acknowledge", "--dispatch", "d"],
