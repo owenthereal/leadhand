@@ -952,7 +952,11 @@ mod tests {
                 fs::create_dir(&w.base).unwrap();
             }
             let t = w.trusted().unwrap();
-            assert_eq!(t.absent_in_grant(), [base_git.clone()], "base made: {made}");
+            assert_eq!(
+                t.absent_in_grant(),
+                std::slice::from_ref(&base_git),
+                "base made: {made}"
+            );
             let denied = t.deny_write().unwrap();
             assert_eq!(kind_of(&denied, &base_git), Some(DeniedKind::File));
             assert_eq!(kind_of(&denied, &shallow), Some(DeniedKind::File));
