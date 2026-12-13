@@ -708,42 +708,43 @@ pub(crate) fn shown(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixture {
+    //! The made-up layout of the trusted list's tests, and of the settings'.
+
     use std::fs;
-    use std::os::unix::ffi::OsStringExt;
 
     use super::*;
     use crate::git::fixture::Fixture;
 
-    const RUN_ID: &str = "0a1b2c3d4e5f";
-    const NONCE: &str = "0123456789abcdef0123456789abcdef";
-    const UID: u32 = 77;
+    pub(crate) const RUN_ID: &str = "0a1b2c3d4e5f";
+    pub(crate) const NONCE: &str = "0123456789abcdef0123456789abcdef";
+    pub(crate) const UID: u32 = 77;
 
     /// The made-up layout: a repository with the run's workspace and two other worktrees in
     /// its `.worktrees/` (the nested linked-worktree layout), a `hooks` folder and a
     /// `packed-refs`; the docs folder and run folder in the home folder; the plugin and the CLI
     /// in a tools folder; and the system's temporary folder, all under `base` in the fixture.
-    struct World {
-        f: Fixture,
-        home: PathBuf,
-        tmp: PathBuf,
-        repo: PathBuf,
-        common: PathBuf,
-        ws: PathBuf,
-        base: PathBuf,
-        docs: PathBuf,
-        run: PathBuf,
-        plugin: PathBuf,
-        cli: PathBuf,
-        env: Vec<(OsString, OsString)>,
+    pub(crate) struct World {
+        pub(crate) f: Fixture,
+        pub(crate) home: PathBuf,
+        pub(crate) tmp: PathBuf,
+        pub(crate) repo: PathBuf,
+        pub(crate) common: PathBuf,
+        pub(crate) ws: PathBuf,
+        pub(crate) base: PathBuf,
+        pub(crate) docs: PathBuf,
+        pub(crate) run: PathBuf,
+        pub(crate) plugin: PathBuf,
+        pub(crate) cli: PathBuf,
+        pub(crate) env: Vec<(OsString, OsString)>,
     }
 
     impl World {
-        fn new() -> World {
+        pub(crate) fn new() -> World {
             World::in_folder("layout")
         }
 
-        fn in_folder(name: &str) -> World {
+        pub(crate) fn in_folder(name: &str) -> World {
             let f = Fixture::new();
             let base = f.root().join(name);
             fs::create_dir_all(&base).unwrap();
@@ -791,7 +792,7 @@ mod tests {
             }
         }
 
-        fn layout(&self) -> Layout {
+        pub(crate) fn layout(&self) -> Layout {
             Layout {
                 run_dir: self.run.clone(),
                 docs_dirs: vec![self.docs.clone()],
@@ -806,35 +807,44 @@ mod tests {
             }
         }
 
-        fn host(&self) -> Host {
+        pub(crate) fn host(&self) -> Host {
             Host {
                 tmp: self.tmp.clone(),
                 uid: UID,
             }
         }
 
-        fn set(&mut self, name: &str, value: impl Into<OsString>) -> &mut World {
+        pub(crate) fn set(&mut self, name: &str, value: impl Into<OsString>) -> &mut World {
             self.env.push((name.into(), value.into()));
             self
         }
 
-        fn trusted_with(&self, l: &Layout) -> Result<Trusted> {
+        pub(crate) fn trusted_with(&self, l: &Layout) -> Result<Trusted> {
             let env = SessionEnv::new(self.env.clone(), &[]);
             Trusted::from_layout(l, &env, &self.host())
         }
 
-        fn trusted(&self) -> Result<Trusted> {
+        pub(crate) fn trusted(&self) -> Result<Trusted> {
             self.trusted_with(&self.layout())
         }
 
         #[track_caller]
-        fn refused(&self, l: &Layout) -> String {
+        pub(crate) fn refused(&self, l: &Layout) -> String {
             match self.trusted_with(l) {
                 Ok(t) => panic!("the launch was not refused: {:#?}", t.denied),
                 Err(e) => e.message,
             }
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::ffi::OsStringExt;
+
+    use super::fixture::{NONCE, RUN_ID, UID, World};
+    use super::*;
 
     fn paths(denied: &[Denied]) -> Vec<&Path> {
         denied.iter().map(|d| d.path.as_path()).collect()

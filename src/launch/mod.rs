@@ -39,6 +39,7 @@ pub mod argv;
 pub mod awake;
 pub mod history;
 pub mod lock;
+pub mod settings;
 pub mod trusted;
 
 use std::ffi::{OsStr, OsString};
