@@ -430,10 +430,11 @@ mod reconcile {
     #[test]
     fn test_report_without_recorded_result_is_recorded() {
         let mut w = session_world(&[card(1)]);
+        w.guarded();
         let a = w.next();
         let worker = w.launch(&a);
         w.perform(&a, &worker); // report and commits written; the session died
-        resume(&mut w);
+        resume_guarded(&mut w);
         let nxt = w.next();
         assert_json_eq!(
             pick(&nxt, &["action", "dispatch_id"]),
@@ -455,7 +456,7 @@ mod reconcile {
         assert!(seq(&rec) < seq(&last_request));
         assert_eq!(
             status_lines(&w)[0],
-            "Resumed at card 1; card 1's report was found and recorded · guard: off"
+            "Resumed at card 1; card 1's report was found and recorded"
         );
         let implements = w
             .events("dispatch_requested")
@@ -495,13 +496,14 @@ mod reconcile {
     #[test]
     fn test_commits_without_report_continue_not_discard() {
         let mut w = session_world(&[card(1)]);
+        w.guarded();
         w.script(1, "implement", [crashing("after_commit")]);
         let a = w.next();
         let worker = w.launch(&a);
         assert!(w.perform(&a, &worker).is_none());
         let tip = w.branch_tip(CARD1);
         assert_ne!(tip, w.base);
-        resume(&mut w);
+        resume_guarded(&mut w);
         let nxt = w.next();
         assert_json_eq!(
             pick(
@@ -524,7 +526,7 @@ mod reconcile {
         );
         assert_eq!(
             status_lines(&w)[0],
-            "Resumed at card 1; card 1's commits were found and recorded · guard: off"
+            "Resumed at card 1; card 1's commits were found and recorded"
         );
         w.act(&nxt);
         w.run();
