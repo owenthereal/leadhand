@@ -345,6 +345,18 @@ fn tools_inside(workspace: &Path, cli: &Path, plugin_dir: Option<&Path>) -> Opti
     None
 }
 
+/// The plugin folder the CLI `cli` sits in: the nearest folder above it that holds
+/// `.claude-plugin/plugin.json` (the dist's `bin/<target>/leadhand`, a source checkout's
+/// `target/release/leadhand`). A guarded launch given no `--plugin-dir` loads the plugin from
+/// there.
+pub fn plugin_root(cli: &Path) -> Result<PathBuf> {
+    cli.ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".claude-plugin/plugin.json").is_file())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| Error::msg("cannot find the leadhand plugin folder; pass --plugin-dir"))
+}
+
 /// The supervisor route's model and effort, from the run's configuration snapshot
 /// (`_supervisor_route`).
 fn supervisor_route(root: &Path, repo: &Path) -> Result<(Option<String>, Option<String>)> {
@@ -498,6 +510,8 @@ fn launch_owned(
     let settings = cli_settings(&cli)?;
     let argv = launch_argv(&LaunchArgs {
         claude_bin: OsStr::new(CLAUDE_BIN),
+        setting_sources_none: false,
+        strict_mcp: false,
         agent: SUPERVISOR_AGENT,
         first_message: &message,
         plugin_dir: plugin.as_deref(),
@@ -925,6 +939,29 @@ mod tests {
         assert_eq!(resolve_run_dir(&root.join("deck.md")).unwrap(), root);
         assert_eq!(resolve_run_dir(&root.join("x/../deck.md")).unwrap(), root);
         assert!(not_a_run(&root.join("run.json")));
+    }
+
+    #[test]
+    fn the_plugin_folder_is_the_nearest_folder_above_the_cli_holding_the_plugins_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = dir.path().join("lead hand plugin");
+        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+        fs::write(plugin.join(".claude-plugin/plugin.json"), "{}\n").unwrap();
+        // A manifest folder with no manifest above the CLI is not a plugin folder.
+        fs::create_dir_all(plugin.join("bin/.claude-plugin")).unwrap();
+        for bin in ["bin/darwin-arm64/leadhand", "target/release/leadhand"] {
+            let cli = plugin.join(bin);
+            fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            fs::write(&cli, "").unwrap();
+            assert_eq!(plugin_root(&cli).unwrap(), plugin, "{bin}");
+        }
+        let loose = dir.path().join("loose/leadhand");
+        fs::create_dir_all(loose.parent().unwrap()).unwrap();
+        fs::write(&loose, "").unwrap();
+        assert_eq!(
+            plugin_root(&loose).unwrap_err().message,
+            "cannot find the leadhand plugin folder; pass --plugin-dir"
+        );
     }
 
     #[test]
