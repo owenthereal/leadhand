@@ -39,6 +39,7 @@ pub mod argv;
 pub mod awake;
 pub mod history;
 pub mod lock;
+pub mod trusted;
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
