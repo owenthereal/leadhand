@@ -146,7 +146,10 @@ What the trusted list rests on (`launch::trusted`):
   launch refuses it.
 - Claude Code's sandbox lets every command write its temporary folders, `/tmp/claude` and
   `~/.npm/_logs`, and, from a linked worktree, the main repository's Git folder. A protected
-  path inside one of them refuses the launch.
+  path inside one of them refuses the launch. It also lets them write `debug/` in its
+  configuration folder (`~/.claude/debug`), which needs no check of its own: the trusted list
+  denies that configuration folder in full, so a grant or the launch's sandbox folders inside
+  it refuse the launch already, as a denial holding them.
 - A `denyWrite` entry inside an `allowWrite` folder still denies; a path in either that does
   not exist has no effect on Linux. So the evidence base worktree's folder is made before
   `claude` starts.

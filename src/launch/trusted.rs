@@ -257,7 +257,9 @@ impl Trusted {
         let common = real(&l.common);
         // What Claude Code's sandbox lets every command write with no grant of leadhand's:
         // its temporary folders, `/tmp/claude`, `~/.npm/_logs`, and, from a linked worktree,
-        // the main repository's Git folder.
+        // the main repository's Git folder. Also `debug/` in its configuration folder, left
+        // out here: that folder is denied in full, so a grant or the sandbox folders inside it
+        // are refused already.
         let mut ambient = claude_tmp.clone();
         for p in [
             host.tmp.join("claude"),
