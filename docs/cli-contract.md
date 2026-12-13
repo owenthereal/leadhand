@@ -1149,7 +1149,9 @@ differences:
   `commit.gpgsign` and `tag.gpgsign` set to `false` as `GIT_CONFIG_KEY_<n>` and
   `GIT_CONFIG_VALUE_<n>` after the entries `GIT_CONFIG_COUNT` already counts, with
   `GIT_CONFIG_COUNT` raised by two, then `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and
-  `LEADHAND_CLI`.
+  `LEADHAND_CLI`. It holds no signing socket: `SSH_AUTH_SOCK` and `GPG_AGENT_INFO` are
+  removed after the carried `env` is set, so neither the launcher's nor the user settings'
+  reaches `claude`.
 - **No attended-use warning** is printed: it describes the unguarded launch's overlay.
 - **`launched`** records `guard: "on"` and an empty `passed`.
 - **The guard's own refusals** (exit 1, before `launched`, ending with the line that launches

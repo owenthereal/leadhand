@@ -1915,6 +1915,48 @@ mod launch_history {
         assert!(!text.contains("the operator's value"), "{text}");
     }
 
+    /// A guarded `claude` gets no signing socket (spec 1.2, C37), whether the operator's
+    /// environment names one or their user settings' `env` does; an unguarded one keeps
+    /// 0.3.0's environment (D1).
+    #[test]
+    fn test_a_guarded_launchs_claude_gets_no_signing_socket() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let sockets = ["SSH_AUTH_SOCK", "GPG_AGENT_INFO"];
+        let env = [
+            ("FAKE_CLAUDE_ENVIRON", "1"),
+            ("SSH_AUTH_SOCK", "/launcher/agent.sock"),
+            ("GPG_AGENT_INFO", "/launcher/S.gpg-agent:0:1"),
+        ];
+        for carried in [
+            "{}",
+            r#"{"env": {"SSH_AUTH_SOCK": "/carried/agent.sock",
+                "GPG_AGENT_INFO": "/carried/S.gpg-agent:0:1"}}"#,
+        ] {
+            user_settings(&w, carried);
+            let r = guarded_with(&w, &plugin, &env);
+            assert_eq!(r.code, 0, "{r}");
+            let environ = w.starts().last().unwrap().rec["environ"].clone();
+            for name in sockets {
+                assert!(
+                    environ.get(name).is_none(),
+                    "{carried}: {name} reached claude"
+                );
+            }
+        }
+        let r = w.run_with(
+            &[],
+            RunOpts {
+                env: &env,
+                ..RunOpts::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{r}");
+        let environ = w.starts().last().unwrap().rec["environ"].clone();
+        assert_eq!(environ["SSH_AUTH_SOCK"], "/launcher/agent.sock");
+        assert_eq!(environ["GPG_AGENT_INFO"], "/launcher/S.gpg-agent:0:1");
+    }
+
     /// With no `--plugin-dir`, the plugin is the folder the binary sits in; a binary that sits
     /// in none fails before the launch is recorded.
     #[test]

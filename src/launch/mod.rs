@@ -27,7 +27,7 @@
 //! (`settings`), which it writes after `launched`, once it has made the evidence base
 //! worktree's folder and the launch's sandbox folders that file grants, and emptied
 //! `guard/stamps/`; and it sets the operator's carried `env` and the guard's variables
-//! (`guard_env`) for `claude`. The launcher holds the lock
+//! (`guard_env`) for `claude`, then removes the signing sockets. The launcher holds the lock
 //! for its own lifetime and passes its descriptor to nobody (spec 1.10), and, as Python's
 //! `Popen(close_fds=True)`, nothing the launcher inherited reaches `claude` or the keep-awake
 //! process beside it (`awake`). Once `claude` has started, `holder.json` records it with this
@@ -95,6 +95,8 @@ const FORWARDED_SIGNALS: [Signal; 2] = [Signal::INT, Signal::TERM];
 /// The Python's in-place checkout claim (`launch.CHECKOUT_FD_ENV`), which no Rust launch
 /// passes: every Python command drops an inherited one, so `claude` never sees it.
 const CHECKOUT_FD_ENV: &str = "LEADHAND_CHECKOUT_FD";
+/// The signing agents' sockets, which a guarded launch's `claude` never gets (spec 1.2, C37).
+const SIGNING_SOCKETS: [&str; 2] = ["SSH_AUTH_SOCK", "GPG_AGENT_INFO"];
 
 const ATTENDED_WARNING: [&str; 2] = [
     "leadhand: attended use only. Until the Claude-side run guard lands, keep this session in \
@@ -605,6 +607,10 @@ fn launch_owned(
     cmd.args(&argv[1..]).current_dir(&workspace);
     if let Some(g) = &guarded {
         cmd.envs(g.env.iter().map(|(k, v)| (k, v)));
+        // After the carried `env`, so it can't put one back.
+        for name in SIGNING_SOCKETS {
+            cmd.env_remove(name);
+        }
     }
     cmd.env("LEADHAND_RUN_ID", meta.run_id.to_os()?)
         .env("LEADHAND_RUN_DIR", root)
