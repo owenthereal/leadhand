@@ -383,7 +383,7 @@ fn cli_text(cli: &Path) -> Result<&str> {
 /// Their sandbox `denyWrite` entries and their `deny` rules of the file-editing tools, which
 /// hold sandboxed commands too, are each matched against the grants and every folder above
 /// them, as a pattern where it is one (`*` and `?` within a name, `**` across names); one with
-/// a bracket or a brace is taken to deny everything under its literal start.
+/// a bracket, a brace or a `..` is taken to deny everything under its literal start.
 fn refuse_carried(t: &Trusted, carried: &Carried) -> Result<()> {
     let roots: Vec<PathBuf> = t.writable.iter().cloned().chain(t.granted()).collect();
     let workspace = t.workspace.to_string_lossy();
@@ -456,7 +456,8 @@ fn resolved(pattern: &str) -> String {
     out
 }
 
-/// Whether the absolute `pattern` matches `path`.
+/// Whether the absolute `pattern` matches `path`. One with a bracket, a brace or a `..`,
+/// whose effect isn't established, matches everything under its literal start.
 fn denies(pattern: &str, path: &Path) -> bool {
     let pat: Vec<&str> = pattern
         .split('/')
@@ -466,10 +467,11 @@ fn denies(pattern: &str, path: &Path) -> bool {
         return false;
     };
     let parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).collect();
-    if pat.iter().any(|c| c.contains(['[', '{'])) {
+    let unknown = |c: &&str| c.contains(['[', '{']) || *c == "..";
+    if pat.iter().any(unknown) {
         let lit: Vec<&str> = pat
             .iter()
-            .take_while(|c| !c.contains(['*', '?', '[', '{']))
+            .take_while(|c| !c.contains(['*', '?']) && !unknown(c))
             .copied()
             .collect();
         return parts.starts_with(&lit);
@@ -941,6 +943,9 @@ mod tests {
             ("denyWrite", format!("{repo}/**"), ws),
             ("denyWrite", format!("{layout}/*"), ws),
             ("denyWrite", format!("{layout}/{{repo,other}}"), ws),
+            // A `..` whose effect isn't established denies everything under its literal start.
+            ("denyWrite", format!("{repo}/elsewhere/.."), ws),
+            ("denyWrite", format!("{repo}/*/.."), ws),
             ("denyWrite", ws.to_string(), ws),
             ("denyWrite", base.to_string(), base),
             ("denyWrite", state.to_string(), text(&granted)),
