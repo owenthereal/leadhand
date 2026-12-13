@@ -752,6 +752,17 @@ gives the exact files, errors and events.
   issued again after a violation or the operator's acknowledgment) is 0.4.0's: the integration
   is recorded then, from the tip the run records for the card, which the card branch must be
   at.
+- **An integration where the repository's attributes change what is staged (0.4.0).** The
+  replay writes the merge's bytes into the checkout as Git's tree holds them, with no smudge
+  filter and no line-ending conversion, and leadhand computes the tree it would commit from
+  the checkout's bytes as they are. An integration is committed only when Git's own staging of
+  the paths it admitted gives that same tree. Where the repository's attributes change what is
+  staged for a replayed or resolved path (a clean filter, or a `text` or `eol` conversion of a
+  file whose line endings it would rewrite), the two trees differ and nothing is committed: the
+  integration stays open with `error` naming both trees, each attempt that reports `READY` is
+  followed by the next one up the ladder, and at the ladder's end the card is parked. An ignore
+  rule changes nothing here: the paths an integration admitted are staged whether or not one
+  matches them.
 - **Older runs.** A run started by a leadhand before 0.3.0 records no Git paths and can't be
   continued: `run`, `launch-line` and `next` refuse it with the `start --new` command that
   starts a new run of its deck. `status` and `report` still read it. To retire one that was
