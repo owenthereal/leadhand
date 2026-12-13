@@ -5057,6 +5057,46 @@ mod m3_symlinked_base_worktree {
     }
 
     #[test]
+    fn test_evidence_refuses_a_base_worktree_path_made_a_symlink_before_its_add() {
+        // A guarded session may write the base worktree's path (D24), so a worker can make it
+        // a symlink to an empty folder elsewhere between the evidence gate's check and its
+        // `git worktree add`, which then fills that folder. The path is checked again after
+        // the add, and nothing there is used: no registration, no marker, no reset.
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let link = base_wt(&w);
+        let decoy = w.tmp.join("decoy");
+        let script = w.tmp.join("plant-link.sh");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nmkdir '{d}' && exec ln -s '{d}' '{l}'\n",
+                d = decoy.display(),
+                l = link.display()
+            ),
+        );
+        w.env
+            .set("LEADHAND_TEST_RUN_AT", "before_base_worktree_add")
+            .set("LEADHAND_TEST_RUN_PROGRAM", &script);
+        let r = drive_until_refused(&mut w);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().starts_with("error: "), "{r}");
+        assert!(r.stderr_text().contains("symlink"), "{r}");
+        assert_eq!(fs::read_link(&link).unwrap(), decoy);
+        assert_eq!(w.events("base_worktree_added").len(), 1);
+        assert!(w.events("base_worktree_ready").is_empty());
+        assert!(!marker(&decoy).exists());
+        assert!(!marker(&decoy).with_file_name("leadhand-run-dir").exists());
+        let meta = read_json(&run_dir(&w).join("run.json"));
+        assert!(
+            meta["git_dirs"].get(path_str(&link)).is_none(),
+            "{}",
+            json::dumps(&meta)
+        );
+        assert!(!gate_names(&w).iter().any(|g| g == "evidence"));
+    }
+
+    #[test]
     fn test_evidence_reset_refuses_a_symlinked_worktrees_folder() {
         // While the final reviewer runs, <repo>/.worktrees is moved aside and replaced by a
         // symlink to a decoy folder, where the run's worktree is a symlink to its real place

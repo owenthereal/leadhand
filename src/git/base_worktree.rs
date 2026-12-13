@@ -17,8 +17,10 @@
 //! An empty plain folder at the path, which a guarded launch makes so its settings can grant
 //! the base worktree by its real path (D24), is no worktree yet: it is added there.
 //! Anything else is refused, and so is a path that is a symlink or lies behind one (security
-//! review M3). The operator's checkout is never reset: its only writes here are the prune, the
-//! add and the `.worktrees/` exclude (bug class 1).
+//! review M3), checked again right after the add, since a guarded session may write the path:
+//! one that is then no plain folder in place is refused before anything there is used. The
+//! operator's checkout is never reset: its only writes here are the prune, the add and the
+//! `.worktrees/` exclude (bug class 1).
 //!
 //! An `ORIG_HEAD` in the base worktree that is a symbolic ref, which the reset would write
 //! through, is refused, naming it, before anything there is written (S1-R94).
@@ -122,6 +124,7 @@ pub fn prepare(b: &BaseWorktree, record: &mut dyn FnMut(Record) -> Result<()>) -
         creation = Some(Creation::begin(b.run_dir, path, common, b.base, None)?);
         let pending = creation.as_ref().expect("creation just recorded");
         record(Record::Added)?;
+        crate::testing::run_point("before_base_worktree_add");
         repo.run(&[
             os("worktree"),
             os("add"),
@@ -134,6 +137,7 @@ pub fn prepare(b: &BaseWorktree, record: &mut dyn FnMut(Record) -> Result<()>) -
             os(b.base),
         ])?;
         crate::testing::crash_point("after_base_worktree_add");
+        added_in_place(b)?;
         pending.register(b.run_dir)?;
         claim(b, record)?;
     }
@@ -194,6 +198,23 @@ fn in_place(b: &BaseWorktree) -> Result<()> {
     }
     Err(Error::msg(format!(
         "{} is a symlink or lies behind one; refusing to reset it. Move it aside",
+        b.path.display()
+    )))
+}
+
+/// Refuses a base worktree path that, right after `git worktree add`, isn't a plain folder in
+/// place: a guarded session may write the path (D24), so a worker could have made it a symlink
+/// between the check and the add, which then filled the folder the symlink names. Nothing at
+/// the path is used: no registration, no marker, no reset.
+fn added_in_place(b: &BaseWorktree) -> Result<()> {
+    let plain = std::fs::symlink_metadata(b.path).is_ok_and(|m| m.is_dir());
+    if plain && resolves_in_place(b.repo, b.path) {
+        return Ok(());
+    }
+    Err(Error::msg(format!(
+        "{} is not the plain folder git worktree add made there: it is a symlink, lies behind \
+         one or is no folder, so nothing in it is used. Move it aside (git worktree remove), \
+         then run next again",
         b.path.display()
     )))
 }
