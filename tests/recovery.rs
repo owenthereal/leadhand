@@ -71,12 +71,13 @@ use common::git::{commit, run_git, write};
 use common::json::{self, Json};
 use common::recovery::{
     DATES, codex_alive, codex_log, codex_starts, differences, drive as stable_drive, final_shape,
-    relaunch, resume, resume_as, resume_guarded, stable_hooks, stable_supervisor, wait_for_orphans,
+    final_shape_with, relaunch, resume, resume_as, resume_guarded, stable_hooks, stable_supervisor,
+    wait_for_orphans,
 };
 use common::rundir::{append_event, outcome};
 use common::supervisor::{
-    CardOpts, CliOpts, FakeSupervisor, NO_HOOKS, Options, Proc, Step, card, card_with,
-    kill_run_leftovers, os_path, run_dir, text, truthy, wait_timeout,
+    CardOpts, CliOpts, FakeSupervisor, IMPLEMENTER_KINDS, NO_HOOKS, Options, Proc, Step, card,
+    card_with, kill_run_leftovers, os_path, run_dir, text, truthy, wait_timeout,
 };
 use common::{
     Out, TIMEOUT, TempRoot, field, hold_lock, holds, json_in, jv, lines, lockable, one, patch_env,
@@ -2029,7 +2030,11 @@ mod every_crash_point {
     //! message on the run branch and on each accepted card with its dispatch ID left out, and
     //! for a card's answer or implement step its step word (a restart issues an answer again
     //! as a fresh implement step). No SHA: a step a restart issues again takes a new dispatch
-    //! ID, which its commits carry.
+    //! ID, which its commits carry. One exception, by the owner's ruling of 2026-12-13: in the
+    //! guarded pass, a crash at the harness's `before_commit` or `after_commit` kills a worker
+    //! after its edits and before its report, so recovery commits them as partial work; that
+    //! row expects exactly the partial-work commit, with its trailer, in place of the crashed
+    //! step's commit (`final_shape_with`), and everything else as the reference has it.
     //!
     //! Three processes take part, each its own process group (the drive helper's
     //! `process_group(0)`): the test; a worker per crash run (a drive child of the test,
@@ -2357,11 +2362,16 @@ mod every_crash_point {
         }
     }
 
-    /// `mode`'s pass's reference run, uninterrupted, checked: its final state (`final_shape`),
-    /// and the crash runs it calls for, each (point, occurrence) its LEADHAND_CRASH_LOG names,
-    /// the contract's points first.
+    /// `mode`'s pass's reference run, uninterrupted, checked, and the crash runs it calls for,
+    /// each (point, occurrence) its LEADHAND_CRASH_LOG names, the contract's points first,
+    /// with the final state each must reach: the reference's (`final_shape`), but in the
+    /// guarded pass at the harness's `before_commit` and `after_commit`, where it is the
+    /// reference's with the crashed step's commit in the partial-work form
+    /// (`final_shape_with`). The crashed step is the row's own: the worker passes those points
+    /// once for each Claude dispatch of an implementer kind, as it is launched (`act` performs
+    /// each dispatch as it launches it), so the point's occurrence names it.
     #[track_caller]
-    fn reference(mode: &str) -> (Json, Vec<(String, usize)>) {
+    fn reference(mode: &str) -> Vec<(String, usize, Json)> {
         let mut reference = pass_world(mode);
         let log = reference.tmp.join("crash points.txt");
         reference.env.set("LEADHAND_CRASH_LOG", &log);
@@ -2432,7 +2442,50 @@ mod every_crash_point {
             .flat_map(|p| (0..count(p)).map(move |k| (p.clone(), k)))
             .collect();
         assert_eq!(todo.len(), seen.values().sum::<usize>(), "{mode}");
-        (expected, todo)
+        // The steps whose worker passes the harness's own points, in the order it passes them.
+        let actions: Vec<&Json> = reference
+            .started
+            .iter()
+            .chain(&reference.run_started)
+            .collect();
+        let launched = read_text(reference.launch_log.as_ref().expect("the launch log"));
+        let steps: Vec<&str> = launched
+            .lines()
+            .filter(|did| {
+                let a = actions
+                    .iter()
+                    .find(|a| a["dispatch_id"] == *did)
+                    .unwrap_or_else(|| panic!("{mode}: no action launched {did}"));
+                a["agent"] != "leadhand:codex" && IMPLEMENTER_KINDS.contains(&text(&a["kind"]))
+            })
+            .collect();
+        for point in ["before_commit", "after_commit"] {
+            assert_eq!(steps.len(), count(point), "{mode}: {point} for {steps:?}");
+        }
+        todo.into_iter()
+            .map(|(point, k)| {
+                let partial =
+                    mode == GUARDED && ["before_commit", "after_commit"].contains(&point.as_str());
+                if !partial {
+                    return (point, k, expected.clone());
+                }
+                let shape = final_shape_with(&reference, Some(steps[k]));
+                // The crashed step's one commit on the run branch, and nothing else there.
+                let moved = differences(&expected, &shape);
+                let on_run = moved
+                    .iter()
+                    .filter(|d| d.starts_with("messages.run["))
+                    .count();
+                assert_eq!(
+                    on_run,
+                    1,
+                    "{mode} {point} #{}: {}: {moved:?}",
+                    k + 1,
+                    steps[k]
+                );
+                (point, k, shape)
+            })
+            .collect()
     }
 
     #[test]
@@ -2465,13 +2518,15 @@ mod every_crash_point {
         let _serial = common::serial(); // group: the stop ladder, beside the matrix's load
         let began = Instant::now();
         let _dates = patch_env(&DATES);
-        // Each pass's reference and its crash runs, both passes' in one queue.
-        let mut expected: BTreeMap<&str, Json> = BTreeMap::new();
+        // Each pass's reference and its crash runs, both passes' in one queue, each with the
+        // final state it must reach.
+        let mut expected: BTreeMap<(&str, String, usize), Json> = BTreeMap::new();
         let mut todo: Vec<(&str, String, usize)> = Vec::new();
         for mode in MODES {
-            let (shape, runs) = reference(mode);
-            expected.insert(mode, shape);
-            todo.extend(runs.into_iter().map(|(p, k)| (mode, p, k)));
+            for (p, k, shape) in reference(mode) {
+                todo.push((mode, p.clone(), k));
+                expected.insert((mode, p, k), shape);
+            }
         }
         let labels: BTreeSet<String> = todo
             .iter()
@@ -2497,8 +2552,8 @@ mod every_crash_point {
                         let Some((mode, point, k)) = queue.lock().unwrap().pop_front() else {
                             break;
                         };
-                        let text =
-                            run_worker(&test, &results_dir, mode, &point, k, &expected[mode]);
+                        let shape = &expected[&(mode, point.clone(), k)];
+                        let text = run_worker(&test, &results_dir, mode, &point, k, shape);
                         results.lock().unwrap().insert((mode, point, k), text);
                     }
                 });

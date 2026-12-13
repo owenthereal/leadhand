@@ -369,6 +369,16 @@ pub fn final_state(w: &FakeSupervisor) -> Json {
 /// SHAs, carry.
 #[track_caller]
 pub fn final_shape(w: &FakeSupervisor) -> Json {
+    final_shape_with(w, None)
+}
+
+/// `final_shape`, with the commit of dispatch `partial` (the one whose `Leadhand-Dispatch`
+/// trailer names it), wherever it is, in the form recovery's partial commit takes: `<id>:
+/// partial work (stopped)` with its trailer, the ID left out as everywhere (the owner's
+/// ruling of 2026-12-13 on a guarded worker that dies after its edits and before its report).
+/// Everything else as `final_shape` has it.
+#[track_caller]
+pub fn final_shape_with(w: &FakeSupervisor, partial: Option<&str>) -> Json {
     let out = w.events("outcome").pop().expect("no outcome event");
     let cards: Vec<(String, Json)> = card_states(w, &STABLE_CARDS)
         .into_iter()
@@ -390,6 +400,11 @@ pub fn final_shape(w: &FakeSupervisor) -> Json {
         );
         let each = log.split('\0').filter(|m| !m.is_empty()).map(|m| {
             let mut m = m.trim_end().to_string();
+            if let Some(did) = partial
+                && m.lines().any(|l| l == format!("Leadhand-Dispatch: {did}"))
+            {
+                m = format!("{did}: partial work (stopped)\n\nLeadhand-Dispatch: {did}");
+            }
             for id in &ids {
                 m = m.replace(id.as_str(), "<dispatch>");
             }
