@@ -113,6 +113,13 @@ value Claude Code would read otherwise is never passed on.
 | `sandbox.filesystem.denyRead` | Narrows. Each path is made absolute as a user settings file means it (`~/` the home folder, a relative one the settings file's folder), and comes after leadhand's own. |
 | `sandbox.filesystem.denyWrite` | Narrows, made absolute the same way, after leadhand's own. One that would deny a folder the run's workers must write, or one above it, refuses the launch, naming both (D10). |
 
+The carried helper commands (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
+`gcpAuthRefresh`) may hold a secret inline (`echo sk-…`), and the carry writes them to
+`<run>/guard/settings.json` as they are. R14 is met there as in the operator's own settings
+file: the file is written with mode 0600 in `guard/`, mode 0700, so only the operator can read
+it, and `guard/` is in the session's `denyRead`, so no sandboxed command of the session reads
+it either (a worker's native Read of it is the hook's to refuse).
+
 The operator's `env` is set for `claude`'s process instead, never written to the file (spec
 1.2). Claude Code's scrub of its subprocesses' environment leaves `GIT_CONFIG_*` in place, so
 the launch's `GIT_CONFIG_COUNT` entries (Git's signing off) reach the workers' Git.
