@@ -56,7 +56,9 @@
 //! computes it at that moment (the refusal shows the candidate now). It records
 //! `acknowledged {integration_id, tree, note}` and commits nothing itself: the commit is the
 //! engine's next step, which computes the candidate again and commits only the acknowledged
-//! tree (`integrate::commit_acknowledged`).
+//! tree (`integrate::commit_acknowledged`). In a run that has ended in a way `run` won't
+//! resume, or whose cancel is requested, no step commits it: the acknowledgment says so, and
+//! its record lets the run's copy go (`finish::remove_copy`).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -229,8 +231,9 @@ fn second_look(run: &Run, d: &Dispatch, again: &str) -> Result<crate::quiesce::S
 pub struct TreeAcknowledgment {
     /// What its second looks could not cover, in words: what the operator's word covers.
     pub uncovered: Vec<String>,
-    /// The run's ending, when it was one `run` won't resume (any but `blocked`): nothing is
-    /// committed then.
+    /// Why nothing is committed, when nothing will be: the run had ended in a way `run` won't
+    /// resume (any ending but `blocked`), or its cancel is requested or recorded, which ends it
+    /// before any other step.
     pub ending: Option<String>,
 }
 
@@ -338,8 +341,13 @@ pub fn integration(
     if let Some(ended) = log.ended().cloned() {
         super::finish::wrap_up(&run)?;
         if ended.outcome.as_deref() != Some("blocked") {
-            ending = Some(label(&ended));
+            ending = Some(format!("the run had ended {}", label(&ended)));
         }
+    }
+    // A cancel the next step records (`leadhand cancel` writes its flag) or has recorded comes
+    // before anything new, the commit included, and a relaunch never undoes it.
+    if ending.is_none() && (log.cancelled() || run.paths.cancel_flag.exists()) {
+        ending = Some("the run is cancelled".into());
     }
     drop(lock);
     Ok(TreeAcknowledgment {
@@ -702,9 +710,7 @@ pub fn command(arg: &OsStr, target: Target, note_arg: Option<&OsStr>) -> Result<
             let root = py_absolute(&run_dir)?;
             let mut message = OsString::from(format!("integration {id} acknowledged: "));
             match &done.ending {
-                Some(ending) => message.push(format!(
-                    "the run had ended {ending}, so nothing is committed."
-                )),
+                Some(ending) => message.push(format!("{ending}, so nothing is committed.")),
                 None => {
                     message.push(format!(
                         "the next step commits exactly the tree {tree}, or nothing if the \
