@@ -11,9 +11,11 @@
 //! (`FakeSupervisor::attach_drive`) sets the hooks again with `stable_hooks`: they are
 //! closures, which the world's state does not carry.
 //!
-//! `final_state` is a JSON object, so the crash matrix can hand the reference run's to its
-//! workers, compared with `assert_json_eq!` (Python's dict equality). Its card keys are the
-//! cards as JSON text (`1`, or `"final"`), as Python's dict keys are the card values.
+//! `final_state` is a JSON object, compared with `assert_json_eq!` (Python's dict equality).
+//! Its card keys are the cards as JSON text (`1`, or `"final"`), as Python's dict keys are the
+//! card values. The crash matrix compares `final_shape` instead (the owner's ruling of
+//! 2026-12-13), the same kind of object without the SHAs, handing the reference run's to its
+//! workers, and names a row's `differences` field by field.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -352,6 +354,124 @@ pub fn final_state(w: &FakeSupervisor) -> Json {
             )),
         ),
     ])
+}
+
+/// The run's final state as the crash matrix compares it (the owner's ruling of 2026-12-13):
+/// the last outcome's `[outcome, qualifier]`, every card's state, the run branch's tree, each
+/// accepted card's tree (`<sha>^{tree}`) by card, and the messages of the commits since the
+/// base on the run branch (`messages.run`) and on each accepted card (`messages.accepted`, by
+/// card), newest first, with each dispatch ID the run requested left out (`<dispatch>`), in the
+/// subject and in the `Leadhand-Dispatch` trailer alike. No SHA and no `head`: a step a restart
+/// issues again takes a new dispatch ID, which its commits' messages, and so their SHAs, carry.
+#[track_caller]
+pub fn final_shape(w: &FakeSupervisor) -> Json {
+    let out = w.events("outcome").pop().expect("no outcome event");
+    let cards: Vec<(String, Json)> = card_states(w, &STABLE_CARDS)
+        .into_iter()
+        .map(|(n, s)| (n.to_string(), Json::from(s)))
+        .collect();
+    // The longest first, so an ID that begins another is never taken out of it.
+    let mut ids: Vec<String> = w
+        .events("dispatch_requested")
+        .iter()
+        .map(|e| text(&e["dispatch_id"]).to_string())
+        .collect();
+    ids.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ids.dedup();
+    let messages = |tip: &str| {
+        let range = format!("{}..{tip}", w.base);
+        let log = run_git(
+            &w.repo,
+            &["log", "-z", "--topo-order", "--format=%B", &range],
+        );
+        let each = log.split('\0').filter(|m| !m.is_empty()).map(|m| {
+            let mut m = m.trim_end().to_string();
+            for id in &ids {
+                m = m.replace(id.as_str(), "<dispatch>");
+            }
+            Json::from(m)
+        });
+        Json::Arr(each.collect())
+    };
+    let tree = |rev: &str| Json::from(run_git(&w.repo, &["rev-parse", &format!("{rev}^{{tree}}")]));
+    let accepted = w.events("accepted");
+    let by_card = |f: &dyn Fn(&str) -> Json| -> Vec<(String, Json)> {
+        accepted
+            .iter()
+            .map(|e| (json::dumps(&e["card"]), f(text(&e["sha"]))))
+            .collect()
+    };
+    let obj =
+        |pairs: &[(String, Json)]| Json::object(pairs.iter().map(|(k, v)| (k.as_str(), v.clone())));
+    let run = format!("refs/heads/{RUN}");
+    Json::object([
+        (
+            "outcome",
+            Json::Arr(vec![out["outcome"].clone(), out["qualifier"].clone()]),
+        ),
+        ("cards", obj(&cards)),
+        ("tree", tree(&run)),
+        ("accepted", obj(&by_card(&tree))),
+        (
+            "messages",
+            Json::object([
+                ("run", messages(&run)),
+                ("accepted", obj(&by_card(&messages))),
+            ]),
+        ),
+    ])
+}
+
+/// Where `found` differs from `expected`, field by field: each path (`cards.1`,
+/// `messages.run[3]`) with the two values, for the crash matrix's report of a row.
+pub fn differences(expected: &Json, found: &Json) -> Vec<String> {
+    let mut out = Vec::new();
+    differ("", expected, found, &mut out);
+    out
+}
+
+fn differ(at: &str, expected: &Json, found: &Json, out: &mut Vec<String>) {
+    let path = |key: &str| {
+        if at.is_empty() {
+            key.to_string()
+        } else {
+            format!("{at}.{key}")
+        }
+    };
+    let shown = |v: Option<&Json>| v.map_or_else(|| "nothing".to_string(), json::dumps);
+    match (expected, found) {
+        (Json::Obj(_), Json::Obj(_)) => {
+            let mut keys = expected.keys();
+            keys.extend(
+                found
+                    .keys()
+                    .into_iter()
+                    .filter(|k| expected.get(k).is_none()),
+            );
+            for key in keys {
+                match (expected.get(&key), found.get(&key)) {
+                    (Some(e), Some(f)) => differ(&path(&key), e, f, out),
+                    (e, f) => out.push(format!(
+                        "{}: expected {}, found {}",
+                        path(&key),
+                        shown(e),
+                        shown(f)
+                    )),
+                }
+            }
+        }
+        (Json::Arr(e), Json::Arr(f)) if e.len() == f.len() => {
+            for (i, (e, f)) in e.iter().zip(f).enumerate() {
+                differ(&format!("{at}[{i}]"), e, f, out);
+            }
+        }
+        _ if json::py_eq(expected, found) => {}
+        _ => out.push(format!(
+            "{at}: expected {}, found {}",
+            json::dumps(expected),
+            json::dumps(found)
+        )),
+    }
 }
 
 /// The items a Counter holds more than once (`[d for d, k in counter.items() if k > 1]`).

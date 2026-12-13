@@ -472,7 +472,7 @@ row names exists.
 | test_recovery::FixRound2::test_run_branch_deleted_after_acceptance_ends_failed_on_relaunch | recovery::fix_round2::test_run_branch_deleted_after_acceptance_ends_failed_on_relaunch |
 | test_recovery::RunnerHelpers::test_runner_state | internal: Rust unit test (dispatch) |
 | test_recovery::RunnerHelpers::test_stop_strays_stops_what_a_dead_runner_left_and_leaves_a_live_runner_alone | recovery::runner_helpers::test_stop_strays_stops_what_a_dead_runner_left_and_leaves_a_live_runner_alone |
-| test_recovery::EveryCrashPoint::test_restart_from_every_crash_point_reaches_same_final_state | recovery::every_crash_point::test_restart_from_every_crash_point_reaches_same_final_state |
+| test_recovery::EveryCrashPoint::test_restart_from_every_crash_point_reaches_same_final_state | recovery::every_crash_point::test_restart_from_every_crash_point_guarded_or_acknowledged_reaches_the_same_final_state |
 | test_engine_recovery::ResumeAfterBlocked::test_blocked_provider_capacity_resumes_with_a_new_dispatch | recovery::resume_after_blocked::test_blocked_provider_capacity_resumes_with_a_new_dispatch |
 | test_engine_recovery::ResumeAfterBlocked::test_blocked_environment_resumes_with_a_fresh_retry_budget | recovery::resume_after_blocked::test_blocked_environment_resumes_with_a_fresh_retry_budget |
 | test_engine_recovery::ResumeAfterBlocked::test_relaunch_without_an_outcome_keeps_the_retry_budget | recovery::resume_after_blocked::test_relaunch_without_an_outcome_keeps_the_retry_budget |
@@ -640,7 +640,7 @@ row names exists.
 | test_state::WriteJsonAtomicTests::test_write_json_atomic_replace_failure_cleans_up | internal: Rust unit test (state) |
 | test_state::WriteJsonAtomicTests::test_write_json_atomic_fsyncs | internal: Rust unit test (state) |
 | test_state::CrashPointTests::test_crash_point_exits_97_only_when_testing | recovery::crash_protocol::test_a_crash_point_exits_97_only_when_testing_and_named |
-| test_state::CrashPointTests::test_crash_points_listed | recovery::every_crash_point::test_restart_from_every_crash_point_reaches_same_final_state; recovery::pause_cancel::test_crash_after_cancel_request_finishes_the_cancel_on_restart |
+| test_state::CrashPointTests::test_crash_points_listed | recovery::every_crash_point::test_restart_from_every_crash_point_guarded_or_acknowledged_reaches_the_same_final_state; recovery::pause_cancel::test_crash_after_cancel_request_finishes_the_cancel_on_restart |
 | test_state::CrashPointTests::test_event_kinds_listed | internal: Rust unit test (state) |
 | test_state::FoldCardsTests::test_fold_cards_tracks_requested_started_and_accepting | internal: Rust unit test (state) |
 | test_state::FoldCardsTests::test_fold_cards_fix_round | internal: Rust unit test (state) |

@@ -27,9 +27,13 @@
 //! with a deadline. A worker forks its crash child (`FakeSupervisor::fork_noting`), again its
 //! own process group, which drives the world with LEADHAND_CRASH_AT, _SKIP, _COUNTER and
 //! _KILL_PGID until the crash point kills the group; the worker then restarts the run and
-//! checks the final state. The test branches on `drive::selected()` first, so each child goes
-//! straight to its own part. `StableSupervisor`, the matrix's world, is `common::recovery`'s
-//! (`tests/rust_cli.rs` drives it too).
+//! checks the final state. It runs in two passes (the owner's ruling of 2026-12-13): a guarded
+//! world relaunched guarded, and an unguarded one whose recovery blocks a dead Claude worker's
+//! dispatch, which the driver acknowledges as the operator would before it relaunches; each
+//! compares with its own pass's reference run, without SHAs (`final_shape`). The test branches
+//! on `drive::selected()` first, so each child goes straight to its own part.
+//! `StableSupervisor`, the matrix's world, is `common::recovery`'s (`tests/rust_cli.rs` drives
+//! it too).
 //!
 //! **Wall clock** (ruling S3-R19). The tests whose assertions rest on the binary's stop ladder
 //! (a Codex runner or Codex stopped, with the 5 s acknowledgement and the stale-heartbeat second
@@ -66,8 +70,8 @@ use common::engine::{
 use common::git::{commit, run_git, write};
 use common::json::{self, Json};
 use common::recovery::{
-    DATES, codex_alive, codex_log, codex_starts, drive as stable_drive, final_state, relaunch,
-    resume, resume_as, resume_guarded, stable_hooks, stable_supervisor, wait_for_orphans,
+    DATES, codex_alive, codex_log, codex_starts, differences, drive as stable_drive, final_shape,
+    relaunch, resume, resume_as, resume_guarded, stable_hooks, stable_supervisor, wait_for_orphans,
 };
 use common::rundir::{append_event, outcome};
 use common::supervisor::{
@@ -2004,17 +2008,26 @@ mod runner_helpers {
 
 mod every_crash_point {
     //! Crash at every occurrence of every crash point, restart, and reach the uninterrupted
-    //! run's final state. "The end" is the run's outcome with its report (the world runs the
-    //! end-of-run gates, so `before_gate_record` and the gate recovery are covered too). The
-    //! crash runs are independent, so they run in workers, a few at a time.
+    //! run's final state, in two passes (the owner's ruling of 2026-12-13): a guarded world
+    //! (`FakeSupervisor::guarded`, the stand-in mechanism) whose every restart is a guarded
+    //! relaunch (`resume_guarded`), so recovery accounts for a dead worker and records its
+    //! work; and an unguarded one whose every restart is `run --unguarded`, whose recovery
+    //! blocks every Claude dispatch it finds dead (D19), so while the run ends blocked naming
+    //! dispatches the driver acknowledges each the outcome names, as the operator would, and
+    //! relaunches, at most `ACKNOWLEDGMENTS` times. "The end" is the run's outcome with its
+    //! report (the world runs the end-of-run gates, so `before_gate_record` and the gate
+    //! recovery are covered too). The crash runs are independent, so they run in workers, a
+    //! few at a time, both passes' in one pool.
     //!
     //! The contract's crash points are the core plan's CRASH_POINTS and the harness's own
-    //! `before_commit` and `after_commit`. The reference run must pass every one of them
-    //! except `after_cancel_request` (a cancel's: covered by the cancel tests). The matrix
-    //! crashes at every point the reference run's LEADHAND_CRASH_LOG names, as often as it
+    //! `before_commit` and `after_commit`. Each pass's reference run must pass every one of
+    //! them except `after_cancel_request` (a cancel's: covered by the cancel tests). The matrix
+    //! crashes at every point a pass's reference run's LEADHAND_CRASH_LOG names, as often as it
     //! names it, so a point a binary adds is crash-tested too. "The same final state" is the
-    //! reference run's, by the same binary: the outcome, every card's state, the accepted
-    //! SHAs, and the run branch's tip and tree.
+    //! reference run's of the same pass, by the same binary (`final_shape`): the outcome, every
+    //! card's state, the run branch's tree, each accepted card's tree, and each commit's
+    //! message on the run branch and on each accepted card with its dispatch ID left out. No
+    //! SHA: a step a restart issues again takes a new dispatch ID, which its commits carry.
     //!
     //! Three processes take part, each its own process group (the drive helper's
     //! `process_group(0)`): the test; a worker per crash run (a drive child of the test,
@@ -2040,6 +2053,13 @@ mod every_crash_point {
         "after_commit",
     ];
     const NOT_ON_THE_PATH: [&str; 1] = ["after_cancel_request"];
+    /// The two passes: a guarded world relaunched guarded, and an unguarded one whose blocks
+    /// the driver acknowledges.
+    const GUARDED: &str = "guarded";
+    const UNGUARDED: &str = "unguarded";
+    const MODES: [&str; 2] = [GUARDED, UNGUARDED];
+    /// The unguarded pass's bound on one crash run's rounds of acknowledgments.
+    const ACKNOWLEDGMENTS: usize = 4;
     /// A worker's deadline (`RUN_TIMEOUT`).
     const RUN_TIMEOUT: Duration = Duration::from_secs(300);
     /// A crash child's deadline (crash_child's 180 s).
@@ -2050,15 +2070,15 @@ mod every_crash_point {
         thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4))
     }
 
-    /// A worker's drive label, built from the point's slug (`drive::slug`), so the label is
-    /// its own slug.
-    fn worker_label(point: &str, k: usize) -> String {
-        format!("worker-{}-{k}", drive::slug(point))
+    /// A worker's drive label, built from its pass and the point's slug (`drive::slug`), so
+    /// the label is its own slug.
+    fn worker_label(mode: &str, point: &str, k: usize) -> String {
+        format!("worker-{mode}-{}-{k}", drive::slug(point))
     }
 
     /// A worker's crash child's drive label.
-    fn crash_label(point: &str, k: usize) -> String {
-        format!("crash-{}-{k}", drive::slug(point))
+    fn crash_label(mode: &str, point: &str, k: usize) -> String {
+        format!("crash-{mode}-{}-{k}", drive::slug(point))
     }
 
     /// `stable_world`: a StableSupervisor with the supervisor session "supervisor-1",
@@ -2070,6 +2090,68 @@ mod every_crash_point {
         w.session("supervisor-1");
         w.start();
         w
+    }
+
+    /// `stable_world`, guarded from its start in the guarded pass.
+    #[track_caller]
+    fn pass_world(mode: &str) -> FakeSupervisor {
+        let mut w = stable_world();
+        if mode == GUARDED {
+            w.guarded();
+        }
+        w
+    }
+
+    /// The dispatches the run's last outcome names blocked until the operator acknowledges
+    /// them, each from its reason that gives the command which does (`next, once nothing of
+    /// dispatch <id>'s worker runs: …`): the outcome's words, and nothing else. None unless
+    /// the run ended blocked.
+    #[track_caller]
+    fn named_blocked(w: &FakeSupervisor) -> Vec<String> {
+        let out = w.events("outcome").pop().expect("no outcome event");
+        if out["outcome"] != "blocked" {
+            return Vec::new();
+        }
+        strs(&out["reasons"])
+            .iter()
+            .filter_map(|r| {
+                let rest = r.strip_prefix("next, once nothing of dispatch ")?;
+                rest.split_once("'s worker runs: ")
+                    .map(|(id, _)| id.to_string())
+            })
+            .collect()
+    }
+
+    /// The restart after a crash, by `mode`'s pass: a guarded relaunch and the drive; or
+    /// `run --unguarded` and the drive, then, while the run ends blocked naming dispatches,
+    /// `acknowledge RUN --dispatch <id>` for each it names and a relaunch, at most
+    /// `ACKNOWLEDGMENTS` times (`row` names the crash run in a failure).
+    #[track_caller]
+    fn restart(w: &mut FakeSupervisor, mode: &str, row: &str) {
+        if mode == GUARDED {
+            resume_guarded(w);
+            stable_drive(w);
+            return;
+        }
+        resume(w);
+        stable_drive(w);
+        for n in 0.. {
+            let named = named_blocked(w);
+            if named.is_empty() {
+                return;
+            }
+            assert!(
+                n < ACKNOWLEDGMENTS,
+                "{row}: the run still ended blocked after {n} rounds of acknowledgments, \
+                 naming {named:?}"
+            );
+            for id in &named {
+                w.cli(&os_args!["acknowledge", run_dir(w), "--dispatch", id])
+                    .ok();
+            }
+            resume_as(w, &format!("supervisor-{}", n + 3));
+            stable_drive(w);
+        }
     }
 
     /// Appends one JSON line to `path`.
@@ -2134,16 +2216,17 @@ mod every_crash_point {
         }
     }
 
-    /// One crash run, in a worker (`crash_run`): crash at the (k+1)-th pass of `point` in a
-    /// crash child, leave the mismatch, relaunch without the crash, run to the end, compare
-    /// with `expected`. `info` gets the world's paths and the crash child's group, for the
-    /// cleanup of a worker killed at its deadline (`kill_world`).
+    /// One crash run of `mode`'s pass, in a worker (`crash_run`): crash at the (k+1)-th pass
+    /// of `point` in a crash child, leave the mismatch, restart without the crash as the pass
+    /// does (`restart`), run to the end, compare with `expected`, its pass's reference. `info`
+    /// gets the world's paths and the crash child's group, for the cleanup of a worker killed
+    /// at its deadline (`kill_world`).
     macro_rules! assert_crash_run {
-        ($point:expr, $k:expr, $expected:expr, $info:expr) => {{
-            let (point, k, expected, info): (&str, usize, &Json, &Path) =
-                ($point, $k, $expected, $info);
+        ($mode:expr, $point:expr, $k:expr, $expected:expr, $info:expr) => {{
+            let (mode, point, k, expected, info): (&str, &str, usize, &Json, &Path) =
+                ($mode, $point, $k, $expected, $info);
             let _dates = patch_env(&DATES);
-            let mut w = stable_world();
+            let mut w = pass_world(mode);
             note(
                 info,
                 &Json::object([
@@ -2165,7 +2248,7 @@ mod every_crash_point {
                 .set("LEADHAND_CRASH_SKIP", k.to_string())
                 .set("LEADHAND_CRASH_COUNTER", &counter);
             let forked = w.fork_noting(
-                &crash_label(point, k),
+                &crash_label(mode, point, k),
                 CRASH_DEADLINE,
                 |pid| {
                     note(
@@ -2200,9 +2283,15 @@ mod every_crash_point {
             );
             assert_eq!(read_text(&counter).trim(), (k + 1).to_string());
             wait_for_orphans(&w, Duration::from_secs(30));
-            resume(&mut w);
-            stable_drive(&mut w);
-            assert_json_eq!(final_state(&w), *expected);
+            let row = format!("{mode} {point} #{}", k + 1);
+            restart(&mut w, mode, &row);
+            let found = final_shape(&w);
+            assert_json_eq!(
+                found,
+                *expected,
+                "{row}: the final state differs: {}",
+                differences(expected, &found).join("; ")
+            );
             assert_invariants!(w);
             assert!(!w.events("reconciled").is_empty());
             assert!(w.paths().report.is_file());
@@ -2210,13 +2299,21 @@ mod every_crash_point {
     }
 
     /// How one worker ended: "ok", what it wrote when it failed, or why there is nothing.
-    fn run_worker(test: &str, results: &Path, point: &str, k: usize, expected: &Json) -> String {
-        let label = worker_label(point, k);
+    fn run_worker(
+        test: &str,
+        results: &Path,
+        mode: &str,
+        point: &str,
+        k: usize,
+        expected: &Json,
+    ) -> String {
+        let label = worker_label(mode, point, k);
         let out = results.join(format!("{label}.txt"));
         let info = results.join(format!("{label}.info"));
         let payload = results.join(format!("{label}.json"));
         let output = results.join(format!("{label} output.txt"));
         let args = Json::object([
+            ("mode", Json::from(mode)),
             ("point", Json::from(point)),
             ("k", Json::from(k as i64)),
             ("expected", expected.clone()),
@@ -2258,72 +2355,51 @@ mod every_crash_point {
         }
     }
 
-    #[test]
-    fn test_restart_from_every_crash_point_reaches_same_final_state() {
-        // Covers bug class 7 (crash windows).
-        if let Some(sel) = drive::selected() {
-            if sel.chain.len() == 2 {
-                // The crash child: the worker's world, its hooks again, and the drive.
-                let _dates = patch_env(&DATES);
-                let mut w = FakeSupervisor::attach_drive(&sel.label)
-                    .expect("the crash child's world from its worker");
-                stable_hooks(&mut w);
-                w.fork(&sel.label, CRASH_DEADLINE, crash_drive);
-                unreachable!("fork ends the crash child");
-            }
-            // A worker: its one crash run; it writes "ok" to `out`, or the failure.
-            let args = read_json(&sel.payload);
-            let point = text(&args["point"]).to_string();
-            let k = args["k"].as_u64().expect("an occurrence") as usize;
-            let expected = args["expected"].clone();
-            let out = os_path(&args["out"]);
-            let info = os_path(&args["info"]);
-            drive::run_child(&out, || {
-                assert_crash_run!(&point, k, &expected, &info);
-                write_text(&out, "ok");
-            });
-        }
-
-        let _serial = common::serial(); // group: the stop ladder, beside the matrix's load
-        let began = Instant::now();
-        let _dates = patch_env(&DATES);
-        let mut reference = stable_world();
+    /// `mode`'s pass's reference run, uninterrupted, checked: its final state (`final_shape`),
+    /// and the crash runs it calls for, each (point, occurrence) its LEADHAND_CRASH_LOG names,
+    /// the contract's points first.
+    #[track_caller]
+    fn reference(mode: &str) -> (Json, Vec<(String, usize)>) {
+        let mut reference = pass_world(mode);
         let log = reference.tmp.join("crash points.txt");
         reference.env.set("LEADHAND_CRASH_LOG", &log);
         stable_drive(&mut reference);
         reference.env.remove("LEADHAND_CRASH_LOG");
-        let expected = final_state(&reference);
-        assert_json_eq!(expected["outcome"], jv(r#"["complete", ""]"#));
+        let expected = final_shape(&reference);
+        assert_json_eq!(expected["outcome"], jv(r#"["complete", ""]"#), "{mode}");
         let states: BTreeSet<String> = expected["cards"]
             .as_object()
             .expect("the cards' states")
             .iter()
             .map(|(_, s)| text(s).to_string())
             .collect();
-        assert_eq!(states, BTreeSet::from(["accepted".to_string()]));
+        assert_eq!(states, BTreeSet::from(["accepted".to_string()]), "{mode}");
         let mut accepted: Vec<i64> = expected["accepted"]
             .keys()
             .iter()
             .map(|k| json::parse(k.as_bytes()).as_i64().expect("an integer card"))
             .collect();
         accepted.sort();
-        assert_eq!(accepted, [1, 2, 3]);
+        assert_eq!(accepted, [1, 2, 3], "{mode}");
         assert!(
             !reference.events("integration_started").is_empty()
-                && !reference.events("fix_round").is_empty()
+                && !reference.events("fix_round").is_empty(),
+            "{mode}"
         );
         assert!(
             reference
                 .dispatch_ids()
-                .contains(&"c2-a1-rereview-1".to_string())
+                .contains(&"c2-a1-rereview-1".to_string()),
+            "{mode}"
         );
         assert!(
             reference
                 .started
                 .iter()
-                .any(|d| d["attempt"] == 2 && d["card"] == 3)
+                .any(|d| d["attempt"] == 2 && d["card"] == 3),
+            "{mode}"
         );
-        assert!(reference.paths().report.is_file());
+        assert!(reference.paths().report.is_file(), "{mode}");
         assert_invariants!(reference);
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         for p in read_text(&log).split_whitespace() {
@@ -2337,7 +2413,7 @@ mod every_crash_point {
             .copied()
             .filter(|p| !NOT_ON_THE_PATH.contains(p) && count(p) == 0)
             .collect();
-        assert_eq!(missing, Vec::<&str>::new(), "{seen:?}");
+        assert_eq!(missing, Vec::<&str>::new(), "{mode}: {seen:?}");
 
         let mut order: Vec<String> = POINTS
             .iter()
@@ -2353,19 +2429,61 @@ mod every_crash_point {
             .iter()
             .flat_map(|p| (0..count(p)).map(move |k| (p.clone(), k)))
             .collect();
+        assert_eq!(todo.len(), seen.values().sum::<usize>(), "{mode}");
+        (expected, todo)
+    }
+
+    #[test]
+    fn test_restart_from_every_crash_point_guarded_or_acknowledged_reaches_the_same_final_state() {
+        // Covers bug class 7 (crash windows).
+        if let Some(sel) = drive::selected() {
+            if sel.chain.len() == 2 {
+                // The crash child: the worker's world, its hooks again, and the drive.
+                let _dates = patch_env(&DATES);
+                let mut w = FakeSupervisor::attach_drive(&sel.label)
+                    .expect("the crash child's world from its worker");
+                stable_hooks(&mut w);
+                w.fork(&sel.label, CRASH_DEADLINE, crash_drive);
+                unreachable!("fork ends the crash child");
+            }
+            // A worker: its one crash run; it writes "ok" to `out`, or the failure.
+            let args = read_json(&sel.payload);
+            let mode = text(&args["mode"]).to_string();
+            let point = text(&args["point"]).to_string();
+            let k = args["k"].as_u64().expect("an occurrence") as usize;
+            let expected = args["expected"].clone();
+            let out = os_path(&args["out"]);
+            let info = os_path(&args["info"]);
+            drive::run_child(&out, || {
+                assert_crash_run!(&mode, &point, k, &expected, &info);
+                write_text(&out, "ok");
+            });
+        }
+
+        let _serial = common::serial(); // group: the stop ladder, beside the matrix's load
+        let began = Instant::now();
+        let _dates = patch_env(&DATES);
+        // Each pass's reference and its crash runs, both passes' in one queue.
+        let mut expected: BTreeMap<&str, Json> = BTreeMap::new();
+        let mut todo: Vec<(&str, String, usize)> = Vec::new();
+        for mode in MODES {
+            let (shape, runs) = reference(mode);
+            expected.insert(mode, shape);
+            todo.extend(runs.into_iter().map(|(p, k)| (mode, p, k)));
+        }
         let labels: BTreeSet<String> = todo
             .iter()
-            .map(|(p, k)| drive::slug(&worker_label(p, *k)))
+            .map(|(m, p, k)| drive::slug(&worker_label(m, p, *k)))
             .collect();
         assert!(
             labels.len() == todo.len(),
-            "two crash runs share a drive label after the slug: {order:?}"
+            "two crash runs share a drive label after the slug: {todo:?}"
         );
 
         let results_dir = TempRoot::new("lh crash results ");
         let test = drive::this_test();
         let queue = Mutex::new(todo.iter().cloned().collect::<VecDeque<_>>());
-        let results: Mutex<BTreeMap<(String, usize), String>> = Mutex::new(BTreeMap::new());
+        let results: Mutex<BTreeMap<(&str, String, usize), String>> = Mutex::new(BTreeMap::new());
         let abort = AtomicBool::new(false);
         let workers = parallel();
         let matrix_began = Instant::now();
@@ -2374,35 +2492,40 @@ mod every_crash_point {
                 s.spawn(|| {
                     let _abort = AbortOnPanic(&abort);
                     while !abort.load(Ordering::SeqCst) {
-                        let Some((point, k)) = queue.lock().unwrap().pop_front() else {
+                        let Some((mode, point, k)) = queue.lock().unwrap().pop_front() else {
                             break;
                         };
-                        let text = run_worker(&test, &results_dir, &point, k, &expected);
-                        results.lock().unwrap().insert((point, k), text);
+                        let text =
+                            run_worker(&test, &results_dir, mode, &point, k, &expected[mode]);
+                        results.lock().unwrap().insert((mode, point, k), text);
                     }
                 });
             }
         });
         let results = results.into_inner().unwrap();
+        let per_pass: Vec<String> = MODES
+            .iter()
+            .map(|m| format!("{} {m}", todo.iter().filter(|(t, _, _)| t == m).count()))
+            .collect();
         println!(
-            "crash matrix: {} crash runs ({} points) on {workers} workers in {:.1} s; \
-             the test with its reference run in {:.1} s",
+            "crash matrix: {} crash runs ({}) on {workers} workers in {:.1} s; the test with \
+             its reference runs in {:.1} s",
             todo.len(),
-            order.len(),
+            per_pass.join(", "),
             matrix_began.elapsed().as_secs_f64(),
             began.elapsed().as_secs_f64()
         );
         let failed: Vec<String> = todo
             .iter()
-            .filter_map(|(point, k)| {
+            .filter_map(|(mode, point, k)| {
                 let text = results
-                    .get(&(point.clone(), *k))
+                    .get(&(*mode, point.clone(), *k))
                     .map_or("(no result: the matrix stopped)", String::as_str);
-                (text != "ok").then(|| format!("{point} #{}:\n{text}", k + 1))
+                (text != "ok").then(|| format!("{mode} {point} #{}:\n{text}", k + 1))
             })
             .collect();
         assert!(failed.is_empty(), "{}", failed.join("\n\n"));
-        assert_eq!(results.len(), seen.values().sum::<usize>());
+        assert_eq!(results.len(), todo.len());
     }
 }
 
