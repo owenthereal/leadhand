@@ -33,6 +33,24 @@ pub struct RunPaths {
     /// processes the call had then (design E2, D19; `quiesce::census`). Written by the guard's
     /// hook, in a folder no worker can write.
     pub guard_census: PathBuf,
+    /// `guard/`: the guard's own files, made with mode 0700 by the launch that writes its
+    /// settings (`launch::settings::write`). No worker can write it, and no Bash command read it.
+    pub guard_dir: PathBuf,
+    /// `guard/settings.json`: the session's settings a guarded launch composes (spec 1.2).
+    pub guard_settings: PathBuf,
+    /// `guard/denials.jsonl`: one line for each refusal the guard makes (spec C11).
+    pub guard_denials: PathBuf,
+    /// `guard/stamps/`: the stamps the hook writes for the CLI calls it approves (spec 1.6),
+    /// emptied at each guarded launch.
+    pub guard_stamps: PathBuf,
+    /// `guard/used/`: each stamp a CLI call took, renamed there (spec 1.6).
+    pub guard_used: PathBuf,
+    /// `guard/probe.json`: the launch probe call's result, as the hook received it (D8).
+    pub guard_probe: PathBuf,
+    /// `guard/probe-call.json`: the launch probe's call (D8).
+    pub guard_probe_call: PathBuf,
+    /// `probe/`: the launch probe's working folder.
+    pub probe_dir: PathBuf,
 }
 
 impl RunPaths {
@@ -122,6 +140,14 @@ pub fn run_paths(root: &Path) -> RunPaths {
         workers_dir: join("workers"),
         refs_at_start: join("refs-at-start.json"),
         guard_census: join("guard/census.jsonl"),
+        guard_dir: join("guard"),
+        guard_settings: join("guard/settings.json"),
+        guard_denials: join("guard/denials.jsonl"),
+        guard_stamps: join("guard/stamps"),
+        guard_used: join("guard/used"),
+        guard_probe: join("guard/probe.json"),
+        guard_probe_call: join("guard/probe-call.json"),
+        probe_dir: join("probe"),
         root,
     }
 }
@@ -222,6 +248,37 @@ mod tests {
             run_paths(Path::new(".")).guard_census,
             Path::new("guard/census.jsonl")
         );
+    }
+
+    #[test]
+    fn the_guard_files_are_in_the_run_directorys_guard_folder() {
+        for root in [Path::new("/tmp/run with spaces"), Path::new(".")] {
+            let p = run_paths(root);
+            let at = |rel: &str| {
+                if root == Path::new(".") {
+                    PathBuf::from(rel)
+                } else {
+                    root.join(rel)
+                }
+            };
+            assert_eq!(p.guard_dir, at("guard"));
+            assert_eq!(p.guard_settings, at("guard/settings.json"));
+            assert_eq!(p.guard_denials, at("guard/denials.jsonl"));
+            assert_eq!(p.guard_stamps, at("guard/stamps"));
+            assert_eq!(p.guard_used, at("guard/used"));
+            assert_eq!(p.guard_probe, at("guard/probe.json"));
+            assert_eq!(p.guard_probe_call, at("guard/probe-call.json"));
+            assert_eq!(p.probe_dir, at("probe"));
+            // Every guard file is in the guard folder.
+            for f in [
+                &p.guard_settings,
+                &p.guard_denials,
+                &p.guard_stamps,
+                &p.guard_census,
+            ] {
+                assert_eq!(f.parent(), Some(p.guard_dir.as_path()), "{}", f.display());
+            }
+        }
     }
 
     #[test]
