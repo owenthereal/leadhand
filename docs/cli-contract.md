@@ -213,8 +213,7 @@ there.
 | `report` | Only the report's path. The branch release changes report.md's content, not this output, so it stays exact parity (S1-R15). |
 | `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json, the guarded launch's line. With `--unguarded`, the same line ending `--unguarded`. Every word is shell-quoted. With `--json`, one object: `command`, the line, and `run`, the run directory, when the run was not given as a path. |
 | `status` | The rendered status (headline, attention lines, card rows, usage). While the run is unguarded (a leadhand before 0.4.0 started it, or any launch was, section 11), the headline ends ` · guard: off`. Without `RUN_DIR`, the run is the one the current directory belongs to (section 1; deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
-| `acknowledge` | `dispatch <id> acknowledged: `, then `its worker's edits are saved at <ref>, never committed, and its checkout is back where it started; ` for a commit kind whose worker left something, or `nothing of its worker's is committed; `, then `the same step is issued again. Go on with: <cli> run <run dir>`, shell-quoted. For a run that had ended on an outcome `run` won't resume (any but `blocked`), instead: `the run had ended <outcome>[ (<qualifier>)], so nothing is issued again. The branch release its ending skipped is made`, then `: the run worktree is detached from <branch>.` or `, detaching nothing: <reason>.`. Then, when its second look could not cover something, ` Its second look could not cover what follows, which the operator's word covers: <gap>; <gap>.` (a census line lost, a mechanism that answers nothing or that nothing vouches for, a process
-recorded that can't be looked for, an unguarded run). While the run's lock is taken it prints the ownership line alone on stderr, as `run` does, exit 3 (section 12). Section 8, "The operator's acknowledgment", says what it does. |
+| `acknowledge` | `dispatch <id> acknowledged: `, then `its worker's edits are saved at <ref>, never committed, and its checkout is back where it started; ` for a commit kind whose worker left something, or `nothing of its worker's is committed; `, then `the same step is issued again. Go on with: <cli> run <run dir>`, shell-quoted. For a run that had ended on an outcome `run` won't resume (any but `blocked`), instead: `the run had ended <outcome>[ (<qualifier>)], so nothing is issued again. The branch release its ending skipped is made`, then `: the run worktree is detached from <branch>.` or `, detaching nothing: <reason>.`. Then, when its second look could not cover something, ` Its second look could not cover what follows, which the operator's word covers: <gap>; <gap>.` (a census line lost, a mechanism that answers nothing or that nothing vouches for, a process recorded that can't be looked for, an unguarded run). While the run's lock is taken it prints the ownership line alone on stderr, as `run` does, exit 3 (section 12). Section 8, "The operator's acknowledgment", says what it does. |
 | `run` | On stderr, for an unguarded launch, the attended-use warning naming the sandbox exclusion. When the CLI path contains whitespace, also `leadhand: warning: the leadhand CLI path contains whitespace (<cli>); the sandbox exclusion may not match; install leadhand under a path without spaces.` A refused launch prints its refusal instead (section 11). |
 
 Other lines:
@@ -472,9 +471,12 @@ run ends again (a resumed blocked run):
   - The wrap-up removes it after `report_written` once the run has ended `complete`, `failed`
     or cancelled; a blocked run keeps it, and so does a run that ends `incomplete` without
     being cancelled. Any run keeps it while a dispatch is blocked until the operator
-    acknowledges it (section 8), and the wrap-up the acknowledgment opens removes it. A run started before leadhand kept copies has none, and nothing is
-    removed. Once a run has ended other than blocked, deleting the copy by hand is safe: a
-    wrap-up that finds no copy removes nothing and says nothing.
+    acknowledges it (section 8), and the wrap-up the acknowledgment opens removes it. A run
+    started before leadhand kept copies has none, and nothing is removed. Once a run has ended
+    other than blocked, and every dispatch blocked on its worker's processes is acknowledged,
+    deleting the copy by hand is safe: a wrap-up that finds no copy removes nothing and says
+    nothing. Until then the acknowledgment needs it: without it, acknowledging a blocked check
+    fails with `leadhand's copy of this run's commits is missing: <path>`.
 - **Refs under `refs/leadhand/<run id>/`:**
 
   | Ref | What it holds |
@@ -646,9 +648,13 @@ the evidence recorded before the crash** (a census line lost, a call with no res
 mechanism that answers nothing, an unguarded run), never a writer leadhand can see; what of
 those the second look could not cover, its output names. Among them: a mechanism nothing
 vouches for though the process table could be read (`nothing vouches for what the launch's
-sandbox says: <why>`, its folders not as they were made, or leadhand itself in a sandbox), and
-a process recorded or held that can't be looked for, with no start time or a pid no process can
-have (`a process can't be told to be the worker's or not: pid <pid> (started <start>)`).
+sandbox says: <why>`, its folders gone or not as they were made), and a process recorded or
+held that can't be looked for, with no start time or a pid no process can have (`a process
+can't be told to be the worker's or not: pid <pid> (started <start>)`). A look that can't be
+made now is an error that changes nothing, never such a gap: an `acknowledge` that runs in a
+sandbox itself, the launch's or another, is no judge of the launch's (`error: leadhand runs in
+a sandbox itself, so it is no judge of the launch's folders: run it from a shell outside any
+sandbox; nothing was changed`).
 
 Then, for any dispatch, a card's or a run-level one: a commit kind's found edits are kept as an
 implementer's leftovers, `violation` `found` marked `acknowledged: true` (the mark names it;
