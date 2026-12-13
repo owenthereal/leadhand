@@ -253,6 +253,35 @@ fn to_stage(
     Ok(files)
 }
 
+/// Undoes `stage_exactly` of `paths` (named from the checkout's top, those outside the
+/// workspace left out as there): each one's index entry back at HEAD's, or none where HEAD has
+/// none, the worktree left as it is. A path in neither is passed over. `deadline` bounds every
+/// Git call.
+pub fn unstage_exactly(ws: &Git, paths: &[PyStr], deadline: Option<Instant>) -> Result<()> {
+    let at = |git: &Git| -> Result<Git> { Ok(git.with_deadline(call_deadline(deadline)?)) };
+    let (root, prefix) = top_and_prefix(&at(ws)?)?;
+    let top = ws.in_dir(&root)?;
+    let named: Vec<PyStr> = paths
+        .iter()
+        .filter(|p| !p.as_wtf8().ends_with(b"/") && p.as_wtf8().starts_with(prefix.as_wtf8()))
+        .cloned()
+        .collect();
+    if !named.is_empty() {
+        at(&top)?.run_input(
+            &[
+                os("--literal-pathspecs"),
+                os("reset"),
+                os("--quiet"),
+                os("--pathspec-from-file=-"),
+                os("--pathspec-file-nul"),
+                os("HEAD"),
+            ],
+            &pathspecs(&named)?,
+        )?;
+    }
+    Ok(())
+}
+
 /// The tree `stage_exactly` would leave staged for `paths`, with nothing staged: the same
 /// steps taken in a copy of the checkout's index, made beside it and removed afterwards. So an
 /// integration's commit can be compared with the tree leadhand computed for it before

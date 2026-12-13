@@ -3084,6 +3084,58 @@ mod replay {
     }
 
     #[test]
+    fn test_a_checkout_changed_between_the_comparison_and_the_staging_commits_nothing() {
+        let mut w = shared();
+        merge_hook(&mut w, EXIT_ONLY);
+        let run_tip = w.branch_tip(RUN);
+        w.script(1, "integrate", [resolving(&[], &[])]);
+        w.run();
+        let tree = text(&open(&w)["tree"]).to_string();
+        acknowledge(&w, &tree).ok();
+        // after the commit has compared the candidate with the acknowledged tree and before
+        // it stages, the card's file changes in the checkout
+        let file = w.workspace().join("src/card1/c1-a1-answer-1.txt");
+        let script = w.tmp.join("change the card's file.sh");
+        common::engine::write_script(
+            &script,
+            &format!("#!/bin/sh\nprintf 'changed\\n' > '{}'\n", file.display()),
+        );
+        w.env
+            .set("LEADHAND_TEST_RUN_AT", "before_integration_staged")
+            .set("LEADHAND_TEST_RUN_PROGRAM", &script);
+        resume(&mut w);
+        // the step after the relaunch: the commit of the acknowledged tree, then the next
+        // dispatch
+        let next = loop {
+            let a = w.next();
+            if a["action"] == "dispatch" {
+                break a;
+            }
+            w.act(&a);
+        };
+        w.env.remove("LEADHAND_TEST_RUN_AT");
+        // only the acknowledged tree is ever committed: Git staged another, which is unstaged
+        // again, and the integration stays open naming both
+        assert_untouched(&w, &run_tip);
+        assert_eq!(read_text(&file), "changed\n");
+        let o = open(&w);
+        assert_eq!(o["dispatch_id"], INTEGRATE);
+        let error = text(&o["error"]).to_string();
+        assert!(
+            error.starts_with("Git staged the tree ")
+                && error.contains(&format!(
+                    " for the integration's commit, not {tree}, the tree leadhand compared"
+                )),
+            "{error}"
+        );
+        // the acknowledgment no longer counts: the integrator's READY is followed as for any
+        // integration left open, by the next attempt, told why
+        assert_eq!(next["dispatch_id"], "c1-a3-integrate-1");
+        let notes = text(&requested(&w, "c1-a3-integrate-1")["notes"]).to_string();
+        assert!(notes.contains(&error), "{notes}");
+    }
+
+    #[test]
     fn test_an_acknowledgment_once_the_cancel_is_requested_promises_no_commit_and_none_is_made() {
         let mut w = shared();
         merge_hook(&mut w, EXIT_ONLY);

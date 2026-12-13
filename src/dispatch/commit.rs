@@ -29,7 +29,7 @@ use crate::error::{Error, Result};
 use crate::git::preserve::{hide_again, sparse_removed_entries};
 use crate::git::{
     Git, Tree, stage_exactly, stage_work, status_entries, top_and_prefix, unhide_index_entries,
-    workspace,
+    unstage_exactly, workspace,
 };
 use crate::pytext::{pure_path, py_isspace, py_splitlines, py_strip, real_path};
 use crate::safedir::SafeDir;
@@ -89,6 +89,24 @@ pub enum Staging {
 /// not commit again. The untracked files the workspace had when the dispatch was issued are
 /// its request's (`untracked`). The caller has accounted for every process of the worker's.
 pub fn commit_dispatch(run: &Run, d: &Dispatch, staging: Staging) -> CommitOutcome {
+    commit_dispatch_checked(run, d, staging, None)
+}
+
+/// `commit_dispatch` of exactly `paths`, made only when what is then staged is the tree
+/// `tree`: an integration's commit, of the tree leadhand compared before it, or the one the
+/// operator acknowledged (design E4, D27). When another is staged, the paths are unstaged
+/// again, nothing is committed, and `CommitOutcome::staged_tree` names the tree that was.
+pub fn commit_dispatch_at(run: &Run, d: &Dispatch, paths: Vec<PyStr>, tree: &str) -> CommitOutcome {
+    commit_dispatch_checked(run, d, Staging::Exactly(paths), Some(tree))
+}
+
+/// `commit_dispatch`, and with `tree`, `commit_dispatch_at`.
+fn commit_dispatch_checked(
+    run: &Run,
+    d: &Dispatch,
+    staging: Staging,
+    tree: Option<&str>,
+) -> CommitOutcome {
     let failed = |e: Error| CommitOutcome {
         changes: true,
         commit_error: Some(PyStr::from(e.message)),
@@ -110,9 +128,14 @@ pub fn commit_dispatch(run: &Run, d: &Dispatch, staging: Staging) -> CommitOutco
         intent,
         sparse_removed: run.paths.dispatch_sparse_removed(d.id()),
     };
-    commit_with(&req, &records, &staging, None, &|git, args| {
-        git.output_or_timeout(args)
-    })
+    commit_checked(
+        &req,
+        &records,
+        &staging,
+        None,
+        &|git, args| git.output_or_timeout(args),
+        tree,
+    )
 }
 
 /// Dispatch `d` of `run` as the runner's commit reads a request: its workspace, run, kind,
@@ -288,6 +311,19 @@ fn commit_with(
     deadline: Option<Instant>,
     git: RunGit<'_>,
 ) -> CommitOutcome {
+    commit_checked(req, records, staging, deadline, git, None)
+}
+
+/// `commit_with`, made only when what is then staged is `tree`, when it is given with
+/// `Staging::Exactly` (`commit_dispatch_at`).
+fn commit_checked(
+    req: &DispatchRequest,
+    records: &Records<'_>,
+    staging: &Staging,
+    deadline: Option<Instant>,
+    git: RunGit<'_>,
+    tree: Option<&str>,
+) -> CommitOutcome {
     // Never commit outside the run's own workspace, whatever request.json says (M1). Changes
     // unknown: reported as uncommitted work, so the result cannot pass for finished.
     if let Err(e) = check_in_run(req) {
@@ -313,7 +349,7 @@ fn commit_with(
         deadline,
         git,
     };
-    match commit_steps(req, records, staging, &calls, &mut changes) {
+    match commit_steps(req, records, staging, &calls, &mut changes, tree) {
         Ok(outcome) => outcome,
         Err(e) => CommitOutcome {
             changes,
@@ -492,6 +528,7 @@ fn commit_steps(
     staging: &Staging,
     calls: &Calls<'_>,
     changes: &mut bool,
+    tree: Option<&str>,
 ) -> Result<CommitOutcome> {
     // Tracked changes, and the untracked files that were not there when the worker launched.
     let snap = (records.untracked)()?;
@@ -613,6 +650,22 @@ fn commit_steps(
     };
     hide_again(&calls.at()?, &removed)?;
     sparse_removed_done(&records.sparse_removed)?;
+    if let (Some(tree), Staging::Exactly(paths)) = (tree, staging) {
+        // The tree committed is the tree the caller compared: what is staged now is read
+        // back, and another is unstaged again, with nothing committed.
+        let now = stripped(&calls.run(&["write-tree"], true)?.stdout);
+        if now != tree {
+            unstage_exactly(&calls.at()?, paths, calls.deadline)?;
+            return Ok(CommitOutcome {
+                changes: true,
+                commit_skipped: Some(PyStr::from(format!(
+                    "Git staged the tree {now}, not {tree}"
+                ))),
+                staged_tree: Some(now),
+                ..CommitOutcome::default()
+            });
+        }
+    }
     let gitlinks_skipped = (!gitlinks.is_empty()).then(|| gitlinks.clone());
     if !staged {
         let why = if gitlinks.is_empty() {
@@ -1016,6 +1069,50 @@ mod tests {
             w.f.git(&w.ws, &["status", "--porcelain"]),
             "?? src/other.py"
         );
+    }
+
+    /// M1: a commit of exactly the paths named, to be made at a tree, is made only when what
+    /// is then staged is that tree; otherwise the paths are unstaged again, nothing is
+    /// committed, and the tree that was staged is named.
+    #[test]
+    fn staging_exactly_at_a_tree_commits_only_that_tree_and_unstages_any_other() {
+        let w = World::new();
+        let req = w.request();
+        w.f.write(&w.ws, &[("src/chosen.py", "CHOSEN = 1\n")]);
+        let records = Records {
+            untracked: &|| Ok(Some(Some(Vec::new()))),
+            intent: w.wd().join(COMMIT_INTENT),
+            sparse_removed: w.wd().join(SPARSE_REMOVED),
+        };
+        let staging = Staging::Exactly(vec!["src/chosen.py".into()]);
+        let before = w.head();
+        let other = w.f.git(&w.ws, &["rev-parse", "HEAD^{tree}"]);
+        let commit_at = |tree: &str| {
+            commit_checked(
+                &req,
+                &records,
+                &staging,
+                None,
+                &|git, args| git.output_or_timeout(args),
+                Some(tree),
+            )
+        };
+        let out = commit_at(&other);
+        assert_eq!(out.committed, None, "{out:?}");
+        let staged = out.staged_tree.clone().expect("the tree staged");
+        assert_ne!(staged, other);
+        assert!(out.changes);
+        assert_eq!(w.head(), before);
+        assert_eq!(w.f.git(&w.ws, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(
+            w.f.git(&w.ws, &["status", "--porcelain", "--untracked-files=all"]),
+            "?? src/chosen.py"
+        );
+        // at the tree that staging gives, the commit is made
+        let out = commit_at(&staged);
+        assert_eq!(out.committed.as_deref(), Some(w.head().as_str()), "{out:?}");
+        assert_eq!(out.staged_tree, None);
+        assert_eq!(w.f.git(&w.ws, &["rev-parse", "HEAD^{tree}"]), staged);
     }
 
     /// D22: an integration's paths are leadhand's choice, so a file that was untracked when

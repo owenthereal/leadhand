@@ -28,7 +28,8 @@ pub use repo::{
 };
 pub use runner::{FETCH_TIMEOUT, GIT_TIMEOUT, Git, REPO_VARS, SAFE_CONFIG, SAFE_ENV, split_nul};
 pub use stage::{
-    stage_exactly, stage_work, status_entries, top_and_prefix, tree_of_exactly, untracked_files,
+    stage_exactly, stage_work, status_entries, top_and_prefix, tree_of_exactly, unstage_exactly,
+    untracked_files,
 };
 pub use tree::Tree;
 pub use tree::admission::Registration;

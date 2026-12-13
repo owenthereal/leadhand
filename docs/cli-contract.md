@@ -213,7 +213,7 @@ there.
 | `report` | Only the report's path. The branch release changes report.md's content, not this output, so it stays exact parity (S1-R15). |
 | `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json, the guarded launch's line. With `--unguarded`, the same line ending `--unguarded`. Every word is shell-quoted. With `--json`, one object: `command`, the line, and `run`, the run directory, when the run was not given as a path. |
 | `status` | The rendered status (headline, attention lines, card rows, usage). While the run is unguarded (a leadhand before 0.4.0 started it, or any launch was, section 11), the headline ends ` · guard: off`. Without `RUN_DIR`, the run is the one the current directory belongs to (section 1; deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
-| `acknowledge` | `dispatch <id> acknowledged: `, then `its worker's edits are saved at <ref>, never committed, and its checkout is back where it started; ` for a commit kind whose worker left something, or `nothing of its worker's is committed; `, then `the same step is issued again. Go on with: <cli> run <run dir>`, shell-quoted. For a run that had ended on an outcome `run` won't resume (any but `blocked`), instead: `the run had ended <outcome>[ (<qualifier>)], so nothing is issued again. The branch release its ending skipped is made`, then `: the run worktree is detached from <branch>.` or `, detaching nothing: <reason>.`. Then, when its second look could not cover something, ` Its second look could not cover what follows, which the operator's word covers: <gap>; <gap>.` (a census line lost, a mechanism that answers nothing or that nothing vouches for, a process recorded that can't be looked for, an unguarded run). For a dispatch of an open integration, `integration <id> stays open, and its replay is written again from its record; ` comes before `the same step is issued again`. With `--integration`: `integration <id> acknowledged: the next step commits exactly the tree <tree>, or nothing if the checkout has changed by then. Go on with: <cli> run <run dir>`, or, for a run that had ended on an outcome `run` won't resume, `integration <id> acknowledged: the run had ended <outcome>[ (<qualifier>)], so nothing is committed.`, then the second look's sentence the same way. While the run's lock is taken it prints the ownership line alone on stderr, as `run` does, exit 3 (section 12). Section 8, "The operator's acknowledgment", says what it does. |
+| `acknowledge` | `dispatch <id> acknowledged: `, then `its worker's edits are saved at <ref>, never committed, and its checkout is back where it started; ` for a commit kind whose worker left something, or `nothing of its worker's is committed; `, then `the same step is issued again. Go on with: <cli> run <run dir>`, shell-quoted. For a run that had ended on an outcome `run` won't resume (any but `blocked`), instead: `the run had ended <outcome>[ (<qualifier>)], so nothing is issued again. The branch release its ending skipped is made`, then `: the run worktree is detached from <branch>.` or `, detaching nothing: <reason>.`. Then, when its second look could not cover something, ` Its second look could not cover what follows, which the operator's word covers: <gap>; <gap>.` (a census line lost, a mechanism that answers nothing or that nothing vouches for, a process recorded that can't be looked for, an unguarded run). For a dispatch of an open integration, `integration <id> stays open, and its replay is written again from its record; ` comes before `the same step is issued again`. With `--integration`: `integration <id> acknowledged: the next step commits exactly the tree <tree>, or nothing if the checkout has changed by then. Go on with: <cli> run <run dir>`, or, for a run that had ended on an outcome `run` won't resume, `integration <id> acknowledged: the run had ended <outcome>[ (<qualifier>)], so nothing is committed.`, or, once the run's cancel is requested or recorded, `integration <id> acknowledged: the run is cancelled, so nothing is committed.`, then the second look's sentence the same way. While the run's lock is taken it prints the ownership line alone on stderr, as `run` does, exit 3 (section 12). Section 8, "The operator's acknowledgment", says what it does. |
 | `run` | On stderr, for an unguarded launch, the attended-use warning naming the sandbox exclusion. When the CLI path contains whitespace, also `leadhand: warning: the leadhand CLI path contains whitespace (<cli>); the sandbox exclusion may not match; install leadhand under a path without spaces.` A refused launch prints its refusal instead (section 11). |
 
 Other lines:
@@ -748,7 +748,10 @@ no worker rebases. leadhand integrates the card itself, in steps each recorded b
      leadhand can't verify. leadhand makes one commit of exactly those paths on the card
      branch, listed by Git's status or not (a new test file of the card's, and a file of the
      card's that an ignore rule matches, included), records `integration_resolved`, and the
-     card goes on as after a rebase (`rebased`, with `dispatch_id`).
+     card goes on as after a rebase (`rebased`, with `dispatch_id`). The commit is made only
+     when what Git then stages is the tree leadhand compared; when the checkout has changed
+     in between, the paths are unstaged again, nothing is committed, and `integration_open`
+     records `error` naming both trees.
    - Something is unresolved (a conflicted path with no line or with two different ones, a
      conflict marker of the integration left, a path said to be `edited` that is still as the
      replay wrote it, a `kept …` or `deleted` line the checkout doesn't bear out, a line for a
@@ -770,7 +773,12 @@ no worker rebases. leadhand integrates the card itself, in steps each recorded b
      files, or no path; or an exit status that reports a conflict with no conflicted file.
      Nothing is committed: `integration_open` with `tree`, the tree leadhand would commit, and
      `unverifiable`. The run ends `blocked` (`decision needed`), and only the operator's
-     acknowledgment of that tree lets the integration be committed.
+     acknowledgment of that tree lets the integration be committed. It waits on them whatever
+     the worker reported: a `BLOCKED` or a `SPENT` issues nothing again and moves no ladder.
+     A question the worker asked is still put to the supervisor, and the answer it gets is
+     the other way on: its dispatch ends the wait, as any new dispatch of the card does. Once
+     the tree they acknowledge is committed, the card goes on as after a rebase, whatever the
+     worker reported but a question, which is still put.
 
 Nothing of an integration is committed partially. A cancel, a stop, and a recovery that finds
 a dead worker with no report make no partial commit for a dispatch of an integration: the
@@ -781,7 +789,9 @@ nor puts it back, a leftovers clearing does not sweep it, and a parked card whos
 is open ends the run `blocked` (`decision needed`) before any other card is worked on, with the
 reason `card <n> is parked (<reason>) while its integration <id> is open: its resolution so far
 is in the workspace, in no commit, so no other card can use the workspace. Resume it with a
-note for its next worker: <cli> unpark <run dir> <n> --note TEXT`.
+note for its next worker: <cli> unpark <run dir> <n> --note TEXT`, followed by the
+integration's own reasons (below) when it waits on the operator's acknowledgment, which then
+commits it first, the card still parked.
 
 The reasons of a run blocked on a conflict leadhand can't verify, which `status` shows too,
 each on its own line:
@@ -814,14 +824,19 @@ again afterwards.
 It records `acknowledged` with `integration_id`, `tree` and `note`, and commits nothing itself.
 The next `next` computes the tree again. If it is the acknowledged tree, exactly that tree is
 committed on the card branch (`integration_resolved`), the commit's trailer naming the last
-dispatch of the integration that handed back. If the checkout has changed since, nothing is
+dispatch of the integration that handed back, and only when what Git then stages is that
+tree: otherwise nothing is committed and `integration_open` records `error` naming both trees,
+as at a handback. If the checkout has changed since, nothing is
 committed, `integration_open` records the new tree, the run ends blocked as before naming it,
 and the earlier acknowledgment no longer counts. From the acknowledgment on, the outcome's
 reasons show one line in place of the integration's: `integration <id> was acknowledged by the
 operator at the tree <tree>: the next step commits exactly that tree, or nothing if the
 checkout has changed — next: <cli> run <run dir>`. For a run that had ended other than
 `blocked`, the acknowledgment commits nothing (`…: the run had ended <outcome>, so nothing is
-committed`) and opens the wrap-up again, which then removes the run's copy.
+committed`) and opens the wrap-up again, which then removes the run's copy. Once the run's
+cancel is requested or recorded, it commits nothing either, as the cancel comes before any
+other step, and says so: `integration <id> acknowledged: the run is cancelled, so nothing is
+committed.`; the cancel's ending then removes the run's copy.
 
 ### Values
 
@@ -977,7 +992,7 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_CLI` | The path the binary names itself by, everywhere (see "Conventions"). |
 | `LEADHAND_TEST_FOREGROUND_WAIT` | Seconds, read as a float, that replace `FOREGROUND_WAIT` (540 s) as how long `dispatch` waits in the foreground before exit 75. It does not change the runner's limits, the heartbeat or `LEADHAND_MINUTE_SECONDS`. |
 | `LEADHAND_TEST_PROC_TABLE` | `unreadable`: the process table cannot be read. Every lookup of a process, and every read of the whole table, fails; whether a recorded process is still running is then unknown (docs/compatibility.md, "liveness has three answers"). |
-| `LEADHAND_TEST_RUN_AT` | The test point (`before_card_check_compare`, `before_run_check_compare`, `before_evidence_compare`, `between_launched_and_resumed`, `acknowledge_holds_the_run`) at which to run `LEADHAND_TEST_RUN_PROGRAM`. |
+| `LEADHAND_TEST_RUN_AT` | The test point (`before_card_check_compare`, `before_run_check_compare`, `before_evidence_compare`, `between_launched_and_resumed`, `acknowledge_holds_the_run`, `before_integration_staged`) at which to run `LEADHAND_TEST_RUN_PROGRAM`. |
 | `LEADHAND_TEST_RUN_PROGRAM` | The program run at that point, with the point's name as its one argument and no stdin; the CLI waits for it, and a program that can't be run or fails ends the command with an error. |
 | `LEADHAND_TEST_SUBREAPER` | `fails`: the runner cannot become a child subreaper, on macOS too. It says so in `runner.err` and goes on (docs/compatibility.md, "processes that escape a stop"). |
 | `LEADHAND_TEST_COVERAGE` | `covers`: a test coverage mechanism stands in for the platform's, holding every process the census records for a Claude dispatch, so a handback whose census and transcript account for every call is accounted for; `none`: there is no coverage mechanism, as by rule in an unguarded launch, so a Claude handback is accounted for by what the census attributes to its worker, and its recovery is blocked. Unset, the platform's own answer stands (only a guarded run on macOS has one). Any other value is an error. |

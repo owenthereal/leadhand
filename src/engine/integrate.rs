@@ -62,7 +62,7 @@ use super::shell::{check_out, holding};
 use super::violations::{self, ensure_clean, run_id};
 use crate::briefs_write::write_scratch_bytes;
 use crate::dispatch::commit::{
-    Staging, commit_dispatch, sparse_removed_done, sparse_removed_kept, untracked_to_take,
+    commit_dispatch_at, sparse_removed_done, sparse_removed_kept, untracked_to_take,
 };
 use crate::error::{Error, Result};
 use crate::git::cards::{branch_ref, is_ancestor, keep_ref, merge_base, rebase_onto};
@@ -739,9 +739,14 @@ fn left_open(
 }
 
 /// The integration's one commit, of exactly `paths`, its trailer naming `d`; then
-/// `integration_resolved`. A resolution that changes nothing from the run tip (every conflict
-/// kept the run's side, and the card changed nothing else) is resolved at the run tip, with no
-/// commit: the step after it finds none of the card's changes left.
+/// `integration_resolved`. It is made only at `tree`, the tree leadhand compared before it
+/// (the one the operator acknowledged, at their commit): when Git stages another (the checkout
+/// changed since the comparison), the paths are unstaged again, nothing is committed, and the
+/// integration stays open with `error` naming both trees (`Handback::NoChange`). A resolution
+/// that changes nothing from the run tip (every conflict kept the run's side, and the card
+/// changed nothing else) is resolved at the run tip, with no commit: the step after it finds
+/// none of the card's changes left.
+#[allow(clippy::too_many_arguments)]
 fn commit(
     run: &Run,
     git: &Git,
@@ -750,10 +755,23 @@ fn commit(
     d: &Dispatch,
     branch: &PyStr,
     paths: Vec<PyStr>,
+    tree: &str,
 ) -> Result<Handback> {
-    let out = commit_dispatch(run, d, Staging::Exactly(paths));
+    // A test's way to change the checkout between the comparison and the staging.
+    crate::testing::run_point("before_integration_staged");
+    let out = commit_dispatch_at(run, d, paths, tree);
     if let Some(why) = out.commit_error.filter(|e| !e.is_empty()) {
         return Err(Error::msg(why.lossy().into_owned()));
+    }
+    if let Some(staged) = out.staged_tree {
+        left_open(run, card, id, d, |open| {
+            open.error = Some(Some(PyStr::from(format!(
+                "Git staged the tree {staged} for the integration's commit, not {tree}, the \
+                 tree leadhand compared: the checkout changed while the commit was made, so \
+                 nothing is committed"
+            ))));
+        })?;
+        return Ok(Handback::NoChange);
     }
     let made = match out.committed.filter(|c| !c.is_empty()) {
         Some(sha) => Handback::Committed(sha, out.gitlinks_skipped.unwrap_or_default()),
@@ -846,13 +864,13 @@ pub(super) fn handback(
     let settled = settle(run, &git, card, &record, report.as_deref(), &hidden.removed)?;
     if let Settled::Admitted {
         paths,
+        tree,
         unverifiable,
-        ..
     } = &settled
         && unverifiable.is_empty()
     {
         // The commit marks what it leaves out again itself.
-        return commit(run, &git, card, id, d, &branch, paths.clone());
+        return commit(run, &git, card, id, d, &branch, paths.clone(), tree);
     }
     hidden.restore(&git)?;
     match settled {
@@ -982,7 +1000,7 @@ pub(super) fn commit_acknowledged(run: &Run, card: u32) -> Result<()> {
     if let Settled::Admitted { paths, tree, .. } = &settled
         && given(&ack.tree) == Some(tree)
     {
-        return commit(run, &git, card, id, &d, &branch, paths.clone()).map(|_| ());
+        return commit(run, &git, card, id, &d, &branch, paths.clone(), tree).map(|_| ());
     }
     hidden.restore(&git)?;
     left_open(run, card, id, &d, |open| match settled {
