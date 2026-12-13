@@ -3031,6 +3031,58 @@ mod replay {
         assert!(git_ok(&w.repo, &["merge-base", "--is-ancestor", &tip, RUN]));
     }
 
+    /// The integrator removes src/shared.txt and hides it from Git's status as a sparse
+    /// checkout does (marked skip-worktree, the file gone).
+    fn hide_shared(_w: &FakeSupervisor, ws: &Path, _a: &Json) {
+        std::fs::remove_file(ws.join("src/shared.txt")).unwrap();
+        run_git(ws, &["update-index", "--skip-worktree", "src/shared.txt"]);
+    }
+
+    #[test]
+    fn test_through_a_sparse_checkout_the_tree_acknowledged_is_the_tree_shown_and_committed() {
+        let mut w = shared();
+        merge_hook(&mut w, EXIT_ONLY);
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [Step {
+                tamper: Some(Box::new(hide_shared)),
+                ..resolving(
+                    &[],
+                    &["- worker edit: src/shared.txt: the card's file goes"],
+                )
+            }],
+        );
+        w.run();
+        assert_untouched(&w, &run_tip);
+        let tree = text(&open(&w)["tree"]).to_string();
+        let ws = w.workspace();
+        let mark = || run_git(&ws, &["ls-files", "-v", "src/shared.txt"]);
+        // the handback put the worker's mark back on the file it removed
+        assert_eq!(mark(), "S src/shared.txt");
+        assert!(reasons(&w).contains(&format!("--integration {ID} --tree {tree}")));
+        // the tree status shows is the one the acknowledgment computes, the mark left as it was
+        let out = acknowledge(&w, &tree).ok().stdout_text();
+        assert!(
+            out.contains(&format!("integration {ID} acknowledged")),
+            "{out}"
+        );
+        assert_eq!(mark(), "S src/shared.txt");
+        // and the one the commit computes again: exactly that tree, the removal in it
+        resume(&mut w);
+        w.run();
+        let tip = assert_committed_once(&w, INTEGRATE, &tree, &run_tip);
+        assert_eq!(
+            run_git(
+                &w.repo,
+                &["diff-tree", "-r", "--no-commit-id", "--name-status", &tip]
+            ),
+            "A\tsrc/card1/c1-a1-answer-1.txt\nD\tsrc/shared.txt"
+        );
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
     #[test]
     fn test_an_acknowledgment_once_the_cancel_is_requested_promises_no_commit_and_none_is_made() {
         let mut w = shared();

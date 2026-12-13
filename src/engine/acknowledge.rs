@@ -311,7 +311,7 @@ pub fn integration(
         .and_then(events::CardRef::number)
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| Error::msg(format!("integration {id} names no card")))?;
-    let candidate = super::integrate::candidate_now(&run, card, id, &last).map_err(|e| {
+    let candidate = super::integrate::candidate_now(&run, &log, card, id, &last).map_err(|e| {
         Error::msg(format!(
             "integration {id}: {}; nothing was changed",
             e.message

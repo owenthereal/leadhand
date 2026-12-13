@@ -807,6 +807,10 @@ not acknowledged (the refusal gives its `--dispatch` command, which comes first)
 acknowledged already; for one not left open that way; and when `TREE` is not the tree leadhand
 would commit at that moment: `error: integration <id>: <TREE> is not the tree leadhand would
 commit now, which is <tree>; nothing was changed. Once you have checked that tree: <command>`.
+That tree is computed as the commit computes it: from the report of the integration's last
+dispatch that handed back, with the card branch at the run tip, and with what that worker's
+sparse checkout took out of the worktree left out as at its handback, the index's marks set
+again afterwards.
 It records `acknowledged` with `integration_id`, `tree` and `note`, and commits nothing itself.
 The next `next` computes the tree again. If it is the acknowledged tree, exactly that tree is
 committed on the card branch (`integration_resolved`), the commit's trailer naming the last
