@@ -97,7 +97,9 @@ pub(super) fn release(run: &Run, log: &Log, ended: &Outcome) -> Result<()> {
     if ended.outcome.as_deref() == Some("blocked") {
         return Ok(());
     }
-    let after = |e: &&Event| e.seq() > ended.seq;
+    // An acknowledgment after the outcome opens it again: the release is made anew.
+    let since = log.wrap_up_since(ended);
+    let after = |e: &&Event| e.seq() > since;
     let released = log
         .events
         .iter()

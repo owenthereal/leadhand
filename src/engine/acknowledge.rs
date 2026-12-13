@@ -26,18 +26,26 @@
 //! leadhand can't account for costs an attempt, never the work, and never a commit made beside a
 //! live writer: the acknowledgment never commits the blocked work to the branch.
 //!
+//! When the run had ended, the acknowledgment opens its wrap-up again under the same lock
+//! (`Log::wrap_up_since`, `finish::wrap_up`): the report and the handoff are written again, and
+//! after an ending `run` won't resume (any but `blocked`) the branch release that ending skipped
+//! while the dispatch was unaccounted for is made; nothing is issued again then. From then on
+//! `status`, the outcome's reasons and the report name the dispatch acknowledged, never its
+//! block (`shown_reasons`).
+//!
 //! Repeat-safe: after a crash part way the dispatch is still blocked, and the next
-//! acknowledgment finishes the save the first one recorded instead of making another.
+//! acknowledgment finishes the save the first one recorded instead of making another; after a
+//! crash between `acknowledged` and the wrap-up it opened, the next one finishes that wrap-up.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::cards::{Log, Run, by, py_absolute, work_branch};
-use super::handback::UNACCOUNTED_SOURCE;
+use super::cards::{Log, Run, py_absolute, work_branch};
+use super::handback::{UNACCOUNTED_SOURCE, described};
 use super::record::read_stdin;
-use super::violations::{keep_acknowledged, run_id};
+use super::violations::{is_acknowledged_save, keep_acknowledged, run_id};
 use crate::briefs_write::strip_pystr;
 use crate::cli::human::shell_quote;
 use crate::dispatch::COMMIT_KINDS;
@@ -45,19 +53,45 @@ use crate::error::{EXIT_REFUSED, Error, Result};
 use crate::launch::lock::RunLock;
 use crate::quiesce::look_again;
 use crate::runsel;
-use crate::state::events::{self, given};
+use crate::state::events::{self, Outcome, given};
 use crate::state::{Event, append_event};
 use crate::wire::PyStr;
 
-/// The `why` of the leftovers record an acknowledgment keeps.
+/// The `why` of the leftovers record an acknowledgment keeps. Words for the reader only: the
+/// record is known by its mark, `acknowledged` (`violations::is_acknowledged_save`).
 pub const WHY: &str = "the operator acknowledged the dispatch after its block: leadhand could \
                        not account for every process its worker could have left writing";
+
+/// What an acknowledgment did (`acknowledge`).
+#[derive(Clone, Debug, Default)]
+pub struct Acknowledgment {
+    /// The ref its worker's edits are saved at, when there were any to save.
+    pub saved: Option<PyStr>,
+    /// What its second look could not cover, in words: what the operator's word covers.
+    pub uncovered: Vec<String>,
+    /// The run's ending, when it was one `run` won't resume (any but `blocked`).
+    pub ending: Option<Ending>,
+}
+
+/// An ending `run` won't resume, as an acknowledgment after it found it.
+#[derive(Clone, Debug, Default)]
+pub struct Ending {
+    /// Its outcome, with its qualifier when it has one: `failed`, `incomplete (cancelled)`.
+    pub label: String,
+    /// The branch release the acknowledgment made for it: the ending's skipped one, made now.
+    pub released: Option<events::BranchReleased>,
+}
 
 /// Acknowledges dispatch `id` of the run at `run_dir`, with the operator's `note` (see the
 /// module's doc). An error changes nothing it hasn't recorded: a refusal (the run's lock taken,
 /// exit 3; a dispatch that isn't blocked this way, or a writer still alive, exit 1) changes
 /// nothing at all.
 pub fn dispatch(run_dir: &Path, id: &str, note: Option<&PyStr>) -> Result<()> {
+    acknowledge(run_dir, id, note).map(|_| ())
+}
+
+/// `dispatch`, and what it did.
+pub fn acknowledge(run_dir: &Path, id: &str, note: Option<&PyStr>) -> Result<Acknowledgment> {
     let run = Run::load(run_dir)?;
     let mut lock = RunLock::acquire(&run.paths, &PyStr::from(run_id(&run)?))?;
     lock.mark_acknowledging()?;
@@ -66,7 +100,24 @@ pub fn dispatch(run_dir: &Path, id: &str, note: Option<&PyStr>) -> Result<()> {
     let Some(d) = log.dispatch(Some(id)) else {
         return Err(Error::msg(format!("this run has no dispatch {id}")));
     };
-    if log.acknowledged(id) {
+    // An acknowledgment a crash cut short after its record, before the wrap-up it opened was
+    // made again, is finished; any other is refused.
+    let acknowledged = log.events.iter().find_map(|e| match e {
+        Event::Acknowledged(a) if given(&a.dispatch_id).map(String::as_str) == Some(id) => {
+            Some(e.seq())
+        }
+        _ => None,
+    });
+    let unfinished = |at: u64| {
+        log.ended().is_some_and(|o| {
+            at > o.seq
+                && !log
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::ReportWritten(r) if r.seq > at))
+        })
+    };
+    if acknowledged.is_some_and(|at| !unfinished(at)) {
         return Err(Error::msg(format!("dispatch {id} is acknowledged already")));
     }
     let blocked = d
@@ -84,9 +135,11 @@ pub fn dispatch(run_dir: &Path, id: &str, note: Option<&PyStr>) -> Result<()> {
             "dispatch {id} is an integration's, which this acknowledgment does not cover"
         )));
     }
-    let alive = look_again(&run, &d)?;
-    if !alive.is_empty() {
-        let names: Vec<String> = alive
+    let look = look_again(&run, &d)
+        .map_err(|e| Error::msg(format!("{}; nothing was changed", e.message)))?;
+    if !look.alive.is_empty() {
+        let names: Vec<String> = look
+            .alive
             .iter()
             .map(|p| format!("pid {} (started {})", p.pid, p.start))
             .collect();
@@ -96,6 +149,7 @@ pub fn dispatch(run_dir: &Path, id: &str, note: Option<&PyStr>) -> Result<()> {
             names.join(", ")
         )));
     }
+    let mut saved = None;
     if COMMIT_KINDS.contains(&d.kind()) {
         let branch = work_branch(&run, &log.cards(&run.numbers()), &d)?;
         let Some(tip) = given(&d.req.start_tip).filter(|t| !t.is_empty()) else {
@@ -104,18 +158,135 @@ pub fn dispatch(run_dir: &Path, id: &str, note: Option<&PyStr>) -> Result<()> {
                  checkout back on"
             )));
         };
-        keep_acknowledged(&run, &d, &branch, tip, &PyStr::from(WHY))?;
+        saved = keep_acknowledged(&run, &d, &branch, tip, &PyStr::from(WHY))?;
     }
-    append_event(
-        &run.paths,
-        Event::Acknowledged(events::Acknowledged {
-            dispatch_id: Some(Some(id.to_string())),
-            note: note.cloned(),
-            ..events::Acknowledged::default()
-        }),
-    )?;
+    if acknowledged.is_none() {
+        append_event(
+            &run.paths,
+            Event::Acknowledged(events::Acknowledged {
+                dispatch_id: Some(Some(id.to_string())),
+                note: note.cloned(),
+                ..events::Acknowledged::default()
+            }),
+        )?;
+    }
+    let mode = crate::launch::history::run_mode(&log.events);
+    let mut ending = None;
+    if let Some(ended) = log.ended().cloned() {
+        super::finish::wrap_up(&run)?;
+        if ended.outcome.as_deref() != Some("blocked") {
+            let log = Log::read(&run.paths)?;
+            let released = log.events.iter().rev().find_map(|e| match e {
+                Event::BranchReleased(r) => Some(r.clone()),
+                _ => None,
+            });
+            ending = Some(Ending {
+                label: label(&ended),
+                released,
+            });
+        }
+    }
     drop(lock);
-    Ok(())
+    Ok(Acknowledgment {
+        saved,
+        uncovered: described(&look.uncovered, mode),
+        ending,
+    })
+}
+
+/// An outcome's words, with its qualifier when it has one: `failed`, `blocked (paused)`.
+fn label(o: &Outcome) -> String {
+    let outcome = o.outcome.as_deref().unwrap_or_default();
+    match o.qualifier.as_deref().filter(|q| !q.is_empty()) {
+        Some(q) => format!("{outcome} ({q})"),
+        None => outcome.to_string(),
+    }
+}
+
+/// The reason naming dispatch `id` blocked, with what its result records was not accounted
+/// for (its `commit_error`): the outcome's and `status`'s.
+pub fn blocked_reason(id: &str, recorded: Option<&PyStr>) -> PyStr {
+    let mut line = PyStr::from(format!("dispatch {id} is blocked: "));
+    line.push(&recorded.cloned().unwrap_or_default());
+    line.push_str("; it stays blocked until the operator acknowledges it");
+    line
+}
+
+/// The outcome's reason giving the command that acknowledges dispatch `id` of the run at
+/// `root`.
+pub fn acknowledge_reason(root: &Path, id: &str) -> PyStr {
+    let mut line = PyStr::from(format!(
+        "next, once nothing of dispatch {id}'s worker runs: "
+    ));
+    line.push(&PyStr::from_os(&command_line(root, id)));
+    line
+}
+
+/// The outcome `ended`'s reasons as they are shown (`status`, the report, the handoff, the
+/// `done` action): for each dispatch the operator acknowledged, the reasons naming it blocked
+/// (`blocked_reason`) and the command that acknowledges it (`acknowledge_reason`) give way to
+/// one line, where the first of them was: that it was acknowledged, where its worker's edits
+/// were saved, and what is next, for the run at `root`.
+pub fn shown_reasons(events: &[Event], ended: &Outcome, root: &Path) -> Vec<PyStr> {
+    let acknowledged = super::cards::acknowledged_dispatches(events);
+    let mut out = Vec::new();
+    for reason in ended.reasons.iter().flatten() {
+        let text = reason.lossy();
+        let names = acknowledged.iter().copied().find(|id| {
+            text.starts_with(&format!("dispatch {id} is blocked: "))
+                || text.starts_with(&format!(
+                    "next, once nothing of dispatch {id}'s worker runs: "
+                ))
+        });
+        let Some(id) = names else {
+            out.push(reason.clone());
+            continue;
+        };
+        let line = acknowledged_reason(events, ended, root, id);
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// The line `shown_reasons` gives dispatch `id`, acknowledged after its block.
+fn acknowledged_reason(events: &[Event], ended: &Outcome, root: &Path, id: &str) -> PyStr {
+    let saved = events.iter().find_map(|e| match e {
+        Event::Violation(v)
+            if is_acknowledged_save(v) && given(&v.dispatch_id).map(String::as_str) == Some(id) =>
+        {
+            v.r#ref.clone()
+        }
+        _ => None,
+    });
+    let mut line = PyStr::from(format!("dispatch {id} was acknowledged by the operator: "));
+    match &saved {
+        Some(saved) => {
+            line.push_str("its worker's edits are saved at ");
+            line.push(saved);
+            line.push_str(", never committed");
+        }
+        None => line.push_str("nothing of its worker's was committed"),
+    }
+    if ended.outcome.as_deref() == Some("blocked") {
+        line.push(&PyStr::from_os_parts(&[
+            OsStr::new(" — next: "),
+            &shell_quote(crate::testing::self_path().as_os_str()),
+            OsStr::new(" run "),
+            &shell_quote(root.as_os_str()),
+        ]));
+    } else {
+        line.push_str(&format!(
+            "; the run had ended {}, so nothing is issued again",
+            label(ended)
+        ));
+        if let Some(saved) = &saved {
+            line.push_str(" — next: inspect ");
+            line.push(saved);
+        }
+    }
+    line
 }
 
 /// `<cli> acknowledge <run dir> --dispatch <id>`, each word quoted: the command that lets a
@@ -144,7 +315,7 @@ pub fn command(arg: &OsStr, id: &str, note_arg: Option<&OsStr>) -> Result<ExitCo
         after.extend([OsString::from("--note"), n.to_os_string()]);
     }
     let run_dir = runsel::select_run_with("acknowledge", &after, Some(arg), &cwd)?;
-    match dispatch(&run_dir, id, note.as_ref()) {
+    let done = match acknowledge(&run_dir, id, note.as_ref()) {
         // The run's lock taken: printed as `run` prints it, the line alone, exit 3.
         Err(e) if e.exit == EXIT_REFUSED => {
             let mut err = std::io::stderr().lock();
@@ -153,20 +324,10 @@ pub fn command(arg: &OsStr, id: &str, note_arg: Option<&OsStr>) -> Result<ExitCo
             return Ok(ExitCode::from(EXIT_REFUSED));
         }
         done => done?,
-    }
+    };
     let root = py_absolute(&run_dir)?;
-    // The save this acknowledgment made, as `keep_acknowledged` recorded it.
-    let log = Log::read(&crate::state::run_paths(&root))?;
-    let saved = log.violations().find_map(|v| {
-        (by(v) == "implementer"
-            && v.stage.as_deref() == Some("found")
-            && given(&v.dispatch_id).map(String::as_str) == Some(id)
-            && v.why.as_ref().and_then(Option::as_ref).map(PyStr::lossy) == Some(WHY.into()))
-        .then(|| v.r#ref.clone())
-        .flatten()
-    });
     let mut message = OsString::from(format!("dispatch {id} acknowledged: "));
-    match saved {
+    match &done.saved {
         Some(saved) => {
             message.push("its worker's edits are saved at ");
             message.push(saved.to_os()?);
@@ -174,10 +335,43 @@ pub fn command(arg: &OsStr, id: &str, note_arg: Option<&OsStr>) -> Result<ExitCo
         }
         None => message.push("nothing of its worker's is committed; "),
     }
-    message.push("the same step is issued again. Go on with: ");
-    message.push(shell_quote(crate::testing::self_path().as_os_str()));
-    message.push(" run ");
-    message.push(shell_quote(root.as_os_str()));
+    match &done.ending {
+        // An ending `run` won't resume: nothing is issued again, and the release is told.
+        Some(ending) => {
+            message.push(format!(
+                "the run had ended {}, so nothing is issued again. The branch release its \
+                 ending skipped is made",
+                ending.label
+            ));
+            let released = ending.released.as_ref();
+            match released.and_then(|r| given(&r.reason)) {
+                Some(why) => {
+                    message.push(", detaching nothing: ");
+                    message.push(why.to_os()?);
+                    message.push(".");
+                }
+                None => {
+                    message.push(": the run worktree is detached from ");
+                    let branch = released.and_then(|r| r.branch.clone()).unwrap_or_default();
+                    message.push(branch.to_os()?);
+                    message.push(".");
+                }
+            }
+        }
+        None => {
+            message.push("the same step is issued again. Go on with: ");
+            message.push(shell_quote(crate::testing::self_path().as_os_str()));
+            message.push(" run ");
+            message.push(shell_quote(root.as_os_str()));
+        }
+    }
+    if !done.uncovered.is_empty() {
+        message.push(format!(
+            " Its second look could not cover what follows, which the operator's word covers: \
+             {}.",
+            done.uncovered.join("; ")
+        ));
+    }
     let mut out = std::io::stdout().lock();
     out.write_all(&crate::display::shown_bytes(message.as_encoded_bytes()))?;
     out.write_all(b"\n")?;

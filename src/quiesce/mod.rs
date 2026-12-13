@@ -872,6 +872,17 @@ impl Stop<'_> {
 // --------------------------------------------------------------------------
 // The acknowledgment's second look (D27)
 
+/// What the acknowledgment's second look found (`look_again`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecondLook {
+    /// The live processes it can see that may be the dispatch's writers.
+    pub alive: Vec<ProcRecord>,
+    /// What it could not cover of the evidence recorded before the crash, which the operator's
+    /// word covers: a census line lost (`Gap::CensusLine`), a mechanism that answers nothing
+    /// (its gap).
+    pub uncovered: Vec<Gap>,
+}
+
 /// The acknowledgment's second look (D27) at every writer leadhand knows of for dispatch `d`,
 /// signalling nothing: the live processes it can see that may be the dispatch's writers. While
 /// there is one, the acknowledgment changes nothing. It looks at
@@ -884,17 +895,22 @@ impl Stop<'_> {
 /// - what carries the run's variable (`LEADHAND_RUN_DIR`), the tag sweep's matches;
 /// - whatever the coverage mechanism of the launch the worker ran under holds now.
 ///
-/// Of a member or a match, one that started before the dispatch was issued (its time floor,
-/// when it has one) is not its; this process and its ancestors are never counted.
+/// A process recorded for the dispatch, or held by the mechanism, is a writer whoever it is:
+/// this process or an ancestor of it too. Of a member or a match, one that started before the
+/// dispatch was issued (its time floor, when it has one) is not its, nor is this process or an
+/// ancestor (the operator's shell may share a recorded session).
 ///
-/// It needs no `holder.json` and no live supervisor. What it can't read of the evidence (a
-/// census that can't be read or a lost line, a mechanism that answers nothing) is a gap in it,
-/// which the operator's word covers: it looks at the rest. The process table is another
-/// matter: one it can't read is the error, never a look that found nothing.
-pub fn look_again(run: &Run, d: &Dispatch) -> Result<Vec<ProcRecord>> {
+/// It needs no `holder.json` and no live supervisor. What is lost of the evidence (a census
+/// line that can't be read, a mechanism that answers nothing) is a gap in it, which the
+/// operator's word covers: it looks at the rest, and names the gaps (`SecondLook::uncovered`).
+/// Evidence that is there and can't be read now is another matter: a census file or a record
+/// of the launch's sandbox folders that can't be read, or a process table, is the error, never
+/// a look that found nothing.
+pub fn look_again(run: &Run, d: &Dispatch) -> Result<SecondLook> {
     let log = Log::read(&run.paths)?;
     let mode = crate::launch::history::run_mode(&log.events);
     let mut recorded: Vec<ProcRecord> = Vec::new();
+    let mut uncovered: Vec<Gap> = Vec::new();
     let note = |p: ProcRecord, recorded: &mut Vec<ProcRecord>| {
         if !recorded.iter().any(|r| same(r, &p)) {
             recorded.push(p);
@@ -929,34 +945,48 @@ pub fn look_again(run: &Run, d: &Dispatch) -> Result<Vec<ProcRecord>> {
     let worker = d.started.and_then(|s| s.worker_id.as_ref());
     let worker = worker.or(d.result.and_then(|r| r.worker_id.as_ref()));
     let agent = worker.and_then(|w| w.encode_utf8().ok());
-    // A census that can't be read, or a line of it lost, is a gap: the operator's word.
-    if let Ok(read) = census::read(&run.paths) {
-        let mine = read
-            .lines
-            .into_iter()
-            .filter(|l| Some(l.agent_id.as_str()) == agent);
-        for p in mine.flat_map(|l| l.procs) {
-            note(p, &mut recorded);
-        }
+    // A census that is there and can't be read is no gap: what it records is not known now.
+    let read = census::read(&run.paths).map_err(|e| {
+        crate::error::Error::msg(format!(
+            "the census {} can't be read, so what it records for dispatch {} is not known: {}",
+            run.paths.guard_census.display(),
+            d.id(),
+            e.message
+        ))
+    })?;
+    // A line of it lost is.
+    uncovered.extend(read.losses.iter().map(|l| Gap::CensusLine(l.line)));
+    let mine = read
+        .lines
+        .into_iter()
+        .filter(|l| Some(l.agent_id.as_str()) == agent);
+    for p in mine.flat_map(|l| l.procs) {
+        note(p, &mut recorded);
     }
     let began = d.started.map_or(d.req.seq, |s| s.seq);
     let launch = launches(&log.events)
         .filter(|l| l.seq < began)
         .last()
         .and_then(|l| l.launch.clone());
-    // A mechanism that answers nothing is a gap too.
-    let held = coverage::of_launch(coverage::for_mode(mode), &run.paths, launch.as_deref())
-        .ok()
-        .and_then(|mechanism| mechanism.held(&recorded).ok())
-        .unwrap_or_default();
+    // A mechanism that answers nothing is a gap too; a table it can't read, the error.
+    let mechanism = coverage::of_launch(coverage::for_mode(mode), &run.paths, launch.as_deref())?;
+    let held = match mechanism.held(&recorded) {
+        Ok(held) => held,
+        Err(Gap::TableUnreadable) => return Err(unreadable_table()),
+        Err(gap) => {
+            uncovered.push(gap);
+            Vec::new()
+        }
+    };
     let floor = given(&d.req.issuer_start).filter(|floor| orders(floor));
-    look_on(
+    let alive = look_on(
         &run.paths.root,
         &recorded,
         &held,
         floor.map(String::as_str),
         &LookTable::live(),
-    )
+    )?;
+    Ok(SecondLook { alive, uncovered })
 }
 
 /// The process table as the second look reads it: the live one (`LookTable::live`), or a
@@ -1012,11 +1042,17 @@ fn look_on(
     let chain = (table.chain)().ok_or_else(unreadable_table)?;
     let mut alive: Vec<ProcRecord> = Vec::new();
     let seen = |p: ProcRecord, alive: &mut Vec<ProcRecord>| {
-        if !chain.contains(&p.pid) && !alive.iter().any(|a| same(a, &p)) {
+        if !alive.iter().any(|a| same(a, &p)) {
             alive.push(p);
         }
     };
-    // Recorded, and held by the mechanism: each by its identity.
+    // Of a group, a session or the sweep: never this process or an ancestor.
+    let member = |p: ProcRecord, alive: &mut Vec<ProcRecord>| {
+        if !chain.contains(&p.pid) {
+            seen(p, alive);
+        }
+    };
+    // Recorded, and held by the mechanism: each by its identity, whoever it is.
     for p in recorded.iter().chain(held).filter(|p| !malformed(p)) {
         match (table.presence)(p) {
             Presence::Alive => seen(p.clone(), &mut alive),
@@ -1043,7 +1079,7 @@ fn look_on(
     for g in groups.into_iter().filter(|g| !reused(*g)) {
         let members = all.iter().filter(|p| p.pgid == g && !p.zombie);
         for p in members.filter(|p| after_floor(&p.start)) {
-            seen(record_of(p.clone()), &mut alive);
+            member(record_of(p.clone()), &mut alive);
         }
     }
     let mut sessions: Vec<i32> = recorded.iter().map(|r| r.sid).filter(|s| *s > 1).collect();
@@ -1055,7 +1091,7 @@ fn look_on(
             .into_iter()
             .filter(|p| !p.zombie && after_floor(&p.start))
         {
-            seen(record_of(p), &mut alive);
+            member(record_of(p), &mut alive);
         }
     }
     let entry = [b"LEADHAND_RUN_DIR=", root.as_os_str().as_bytes()].concat();
@@ -1065,7 +1101,7 @@ fn look_on(
                 .into_iter()
                 .filter(|p| !p.zombie && after_floor(&p.start))
             {
-                seen(record_of(p), &mut alive);
+                member(record_of(p), &mut alive);
             }
         }
         // As the stop's sweep: one the environment reader's failed self-check keeps from
@@ -3295,12 +3331,60 @@ mod tests {
         assert!(alive(&p));
     }
 
+    /// I1: a process recorded for the dispatch, or held by the mechanism, is a writer whoever
+    /// it is: this process and its parent, recorded, are named.
     #[test]
-    fn the_second_look_never_counts_this_process_or_its_ancestors() {
+    fn the_second_look_names_a_recorded_or_held_process_even_when_it_is_this_process_or_an_ancestor()
+     {
         let me = getpid().as_raw_pid();
-        let mine = record_of(me, false);
-        let parent = record_of(getppid().unwrap().as_raw_pid(), false);
-        assert_eq!(look(&[mine, parent], &[], None), Vec::<i32>::new());
+        let parent = getppid().unwrap().as_raw_pid();
+        // No group or session: only the records themselves are looked at.
+        let bare = |pid| ProcRecord {
+            pgid: 0,
+            sid: 0,
+            ..record_of(pid, false)
+        };
+        assert_eq!(look(&[bare(me), bare(parent)], &[], None), [me, parent]);
+        assert_eq!(look(&[], &[bare(me)], None), [me]);
+    }
+
+    /// What the look finds by a recorded group or session, or by the tag sweep, is never this
+    /// process or an ancestor (the operator's shell may share a recorded session): only the
+    /// others are named.
+    #[test]
+    fn the_second_look_never_counts_this_process_or_an_ancestor_found_by_group_session_or_sweep() {
+        let me = getpid().as_raw_pid();
+        let info = |pid: i32, pgid: i32| ProcInfo {
+            pid,
+            ppid: 1,
+            pgid,
+            start: "1.000000".into(),
+            zombie: false,
+            uid: 0,
+        };
+        let (group, session) = (900_001, 900_002);
+        let gone = ProcRecord {
+            pid: 900_003,
+            start: "1.000000".into(),
+            ppid: 1,
+            pgid: group,
+            sid: session,
+        };
+        let presence = |_: &ProcRecord| Presence::Gone;
+        let all = || Some(vec![info(me, group), info(900_004, group)]);
+        let in_session = |_: i32| Some(vec![info(me, 1), info(900_005, 1)]);
+        let tagged = |_: &[u8]| -> Swept { Ok((vec![info(me, 1), info(900_006, 1)], Vec::new())) };
+        let chain = || Some(vec![me]);
+        let table = LookTable {
+            presence: &presence,
+            all: &all,
+            session: &in_session,
+            tagged: &tagged,
+            chain: &chain,
+        };
+        let alive = look_on(Path::new("/r"), &[gone], &[], None, &table).unwrap();
+        let pids: Vec<i32> = alive.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [900_004, 900_005, 900_006]);
     }
 
     #[test]

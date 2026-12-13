@@ -177,15 +177,7 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
     }
     // A dispatch blocked until the operator acknowledges it: the command that does (D27).
     for d in log.unaccounted_handbacks() {
-        let mut line = PyStr::from(format!(
-            "next, once nothing of dispatch {}'s worker runs: ",
-            d.id()
-        ));
-        line.push(&PyStr::from_os(&super::acknowledge::command_line(
-            &run.root,
-            d.id(),
-        )));
-        reasons.push(line);
+        reasons.push(super::acknowledge::acknowledge_reason(&run.root, d.id()));
     }
     append_event(
         &run.paths,
@@ -227,19 +219,21 @@ pub(super) fn stop_codex_runners(st: &RunState) -> Result<()> {
 /// After an outcome (`_wrap_up`), once per outcome: the branch release (a terminal outcome),
 /// the handoff (a blocked run; a resumed blocked run's earlier handoff no longer applies to
 /// any other), `report.md`, the `runs.md` line, then `report_written`. Then, at every call, the
-/// removal of the run's copy (`remove_copy`), and the `done` action (`_done_action`).
+/// removal of the run's copy (`remove_copy`), and the `done` action (`_done_action`), its
+/// reasons as shown after the operator's acknowledgments (`acknowledge::shown_reasons`).
 /// Repeat-safe: after a crash part way, the release is finished first, then the rest is written
-/// again.
+/// again. An acknowledgment after the outcome opens it again (`Log::wrap_up_since`).
 pub fn wrap_up(run: &Run) -> Result<Action> {
     let log = Log::read(&run.paths)?;
     let ended = log
         .ended()
         .cloned()
         .ok_or_else(|| Error::msg("the run has no outcome"))?;
+    let since = log.wrap_up_since(&ended);
     let written = log
         .events
         .iter()
-        .any(|e| matches!(e, Event::ReportWritten(r) if r.seq > ended.seq));
+        .any(|e| matches!(e, Event::ReportWritten(r) if r.seq > since));
     if !written {
         release(run, &log, &ended)?;
         if ended.outcome.as_deref() == Some("blocked") {
@@ -275,7 +269,7 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
     Ok(Action::Done(DoneAction {
         outcome: ended.outcome.clone(),
         qualifier: ended.qualifier.clone().unwrap_or_default(),
-        reasons: ended.reasons.clone().unwrap_or_default(),
+        reasons: super::acknowledge::shown_reasons(&log.events, &ended, &run.root),
         report,
         cards: card_summary(run, &cards)?,
         card_loop_only: false,
@@ -363,11 +357,13 @@ fn write_handoff(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
         },
     ];
     lines.extend([PyStr::default(), "## Why".into(), PyStr::default()]);
-    let reasons = ended
-        .reasons
-        .clone()
-        .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| vec!["no reason recorded".into()]);
+    let reasons = Some(super::acknowledge::shown_reasons(
+        &log.events,
+        ended,
+        &run.root,
+    ))
+    .filter(|r| !r.is_empty())
+    .unwrap_or_else(|| vec!["no reason recorded".into()]);
     for r in &reasons {
         lines.push(join(&[&"- ".into(), r]));
     }

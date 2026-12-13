@@ -378,12 +378,9 @@ impl Log {
     /// (`handback::UNACCOUNTED_SOURCE`, design D19). Each stays blocked until the operator
     /// acknowledges it (`acknowledged`, D27).
     pub fn unaccounted_handbacks(&self) -> impl Iterator<Item = Dispatch<'_>> + '_ {
-        let acknowledged = acknowledged_dispatches(&self.events);
-        self.dispatches().filter(move |d| {
-            d.result
-                .is_some_and(|r| r.source.as_deref() == Some(super::handback::UNACCOUNTED_SOURCE))
-                && !acknowledged.contains(d.id())
-        })
+        unaccounted_results(&self.events)
+            .into_iter()
+            .filter_map(|r| self.dispatch(r.dispatch_id.as_deref()))
     }
 
     /// Whether the operator acknowledged dispatch `id` (D27).
@@ -403,6 +400,19 @@ impl Log {
     /// Each deck card's state (`state.fold_cards`).
     pub fn cards(&self, numbers: &[u32]) -> BTreeMap<u32, CardState> {
         fold_cards(&self.events, numbers)
+    }
+
+    /// Where the wrap-up of the outcome `ended` counts its records from: the outcome, or the
+    /// last acknowledgment after it (D27), which opens it again: the branch release it skipped
+    /// while the dispatch was unaccounted for, the handoff and the report are made again.
+    pub fn wrap_up_since(&self, ended: &Outcome) -> u64 {
+        self.events
+            .iter()
+            .filter(|e| matches!(e, Event::Acknowledged(_)))
+            .map(Event::seq)
+            .filter(|seq| *seq > ended.seq)
+            .max()
+            .unwrap_or(ended.seq)
     }
 
     /// The outcome event that ended the run, unless a later `resumed` reopened it
@@ -649,6 +659,40 @@ impl Log {
             .iter()
             .any(|e| matches!(e, Event::Paused(p) if p.seq > since))
     }
+}
+
+/// The results of the dispatches whose Claude handback was blocked and not acknowledged yet
+/// (`Log::unaccounted_handbacks`), in the order the dispatches were first requested: each
+/// dispatch's first result after its request, with `source` `unaccounted`, of a dispatch the
+/// operator has not acknowledged (D19, D27).
+pub fn unaccounted_results(events: &[Event]) -> Vec<&ResultRecorded> {
+    let acknowledged = acknowledged_dispatches(events);
+    let mut order: Vec<&Option<String>> = Vec::new();
+    let mut first: HashMap<&Option<String>, Option<&ResultRecorded>> = HashMap::new();
+    for e in events {
+        match e {
+            Event::DispatchRequested(d) if !first.contains_key(&d.dispatch_id) => {
+                first.insert(&d.dispatch_id, None);
+                order.push(&d.dispatch_id);
+            }
+            Event::ResultRecorded(r) => {
+                if let Some(slot @ None) = first.get_mut(&r.dispatch_id) {
+                    *slot = Some(r);
+                }
+            }
+            _ => {}
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|id| first[id])
+        .filter(|r| {
+            r.source.as_deref() == Some(super::handback::UNACCOUNTED_SOURCE)
+                && r.dispatch_id
+                    .as_deref()
+                    .is_none_or(|id| !acknowledged.contains(id))
+        })
+        .collect()
 }
 
 /// The dispatches the operator acknowledged after their block (`acknowledged`, D27).

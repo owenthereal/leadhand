@@ -1212,13 +1212,14 @@ pub(super) fn ensure_clean(
 /// untracked files Git does not ignore) is kept as an implementer's leftovers,
 /// `refs/leadhand/<run id>/leftovers/<n>` with `preserve_and_restore`'s siblings, never on a
 /// branch, and the workspace is put back on `branch` at `tip`, the tip the dispatch started
-/// from. The `found` record names the dispatch (`dispatch_id`, `card`, `dispatch_kind`) and no
-/// `after_dispatch`, so it voids nothing and counts as no failure of the worker's. The saved
-/// ref, or `None` when the workspace was already as the dispatch started.
+/// from. The `found` record is marked `acknowledged`, names the dispatch (`dispatch_id`,
+/// `card`, `dispatch_kind`) and no `after_dispatch`, so it voids nothing and counts as no
+/// failure of the worker's. The saved ref, or `None` when the workspace was already as the
+/// dispatch started.
 ///
 /// The look, the number and the keep are one hold of the state lock, as `ensure_clean`'s are.
-/// Repeat-safe: a record of the dispatch's found already is finished (`finish_leftovers`),
-/// never made again.
+/// Repeat-safe: the dispatch's record found already (`acknowledged_save`) is finished
+/// (`finish_leftovers`), never made again.
 pub(super) fn keep_acknowledged(
     run: &Run,
     d: &super::cards::Dispatch,
@@ -1228,12 +1229,7 @@ pub(super) fn keep_acknowledged(
 ) -> Result<Option<PyStr>> {
     let _lock = state_lock(&run.root)?;
     let log = Log::read(&run.paths)?;
-    let earlier = log.violations().find(|v| {
-        by(v) == "implementer"
-            && v.stage.as_deref() == Some("found")
-            && given(&v.dispatch_id).map(String::as_str) == Some(d.id())
-    });
-    if let Some(found) = earlier {
+    if let Some(found) = acknowledged_save(&log, d.id()) {
         finish_leftovers(run, &[found])?;
         return Ok(found.r#ref.clone());
     }
@@ -1270,6 +1266,7 @@ pub(super) fn keep_acknowledged(
         why: Some(Some(why.clone())),
         untracked: (!loose.is_empty()).then_some(Some(loose)),
         hidden: (!hidden.is_empty()).then_some(Some(hidden)),
+        acknowledged: Some(Some(true)),
         ..events::Violation::default()
     };
     let (found, _) = append_event(&run.paths, Event::Violation(found))?;
@@ -1278,6 +1275,20 @@ pub(super) fn keep_acknowledged(
     };
     finish_leftovers(run, &[&found])?;
     Ok(Some(saved_ref))
+}
+
+/// The `found` record of the leftovers the operator's acknowledgment of dispatch `id` kept
+/// (`keep_acknowledged`), by its mark.
+pub(super) fn acknowledged_save<'a>(log: &'a Log, id: &str) -> Option<&'a events::Violation> {
+    log.violations()
+        .find(|v| is_acknowledged_save(v) && given(&v.dispatch_id).map(String::as_str) == Some(id))
+}
+
+/// Whether `v` is the `found` record of leftovers an acknowledgment kept: its mark.
+pub(crate) fn is_acknowledged_save(v: &events::Violation) -> bool {
+    by(v) == "implementer"
+        && v.stage.as_deref() == Some("found")
+        && given(&v.acknowledged) == Some(&true)
 }
 
 /// Keeps and clears every recorded leftovers violation not restored yet (`_finish_leftovers`).

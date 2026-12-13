@@ -597,6 +597,11 @@ event!(
         /// is named only beside a change that voids. Left out when there is none.
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         shared_refs: Opt<PyMap<RefMove>>,
+        /// D27: `true` on the `found` record of the implementer's leftovers that the operator's
+        /// acknowledgment of a blocked dispatch keeps: the mark that names it, never its `why`.
+        /// Left out on every other record.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        acknowledged: Opt<bool>,
     }
 );
 

@@ -225,14 +225,15 @@ fn unresolved(snap: &Snapshot) -> Vec<PyStr> {
         }
         out.push(line);
     }
-    for reason in snap
+    // As shown after the operator's acknowledgments: never the command that made one.
+    let root = std::path::absolute(&snap.root)
+        .map_or_else(|_| snap.root.clone(), |root| pure_path(root.as_os_str()));
+    let reasons = snap
         .outcome()
-        .and_then(|o| o.reasons.as_ref())
-        .into_iter()
-        .flatten()
-    {
-        if !status::is_park_reason(reason) {
-            out.push(cat("- ", reason));
+        .map(|o| crate::engine::acknowledge::shown_reasons(&snap.events, o, &root));
+    for reason in reasons.into_iter().flatten() {
+        if !status::is_park_reason(&reason) {
+            out.push(cat("- ", &reason));
         }
     }
     out

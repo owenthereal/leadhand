@@ -6599,9 +6599,10 @@ mod g5_worker_git_changes {
 mod d27_recovery_and_acknowledgment {
     use super::e2_unaccounted_handback::{bash_call, bash_result, checkout};
     use super::*;
-    use crate::common::engine::{CARD1, RUN, requested, run_id, status_lines, with_verdict};
+    use crate::common::engine::{CARD1, RUN, requested, run_id, seq, status_lines, with_verdict};
     use crate::common::pick;
     use crate::common::recovery::{resume, resume_guarded};
+    use crate::common::rundir::append_event;
     use crate::common::supervisor::{CliOpts, GUARDED_LAUNCH, Tamper};
     use crate::common::{hold_lock, start_time};
 
@@ -7329,5 +7330,374 @@ mod d27_recovery_and_acknowledgment {
             let done = w.run().pop().unwrap();
             assert_eq!(done["outcome"], "complete", "{kind}: {done}");
         }
+    }
+
+    // -- round 1 ------------------------------------------------------------------
+
+    /// The census file of the run, `guard/census.jsonl`.
+    fn census_path(w: &FakeSupervisor) -> PathBuf {
+        run_dir(w).join("guard").join("census.jsonl")
+    }
+
+    /// A process recorded for the dispatch is a writer whoever it is: this test's own process,
+    /// recorded alive for the dispatch in the census, is an ancestor of the `acknowledge` it
+    /// runs, and the acknowledgment is refused naming it, nothing changed (I1).
+    #[test]
+    fn test_acknowledge_refuses_a_recorded_writer_that_is_its_own_ancestor() {
+        let Dead {
+            mut w, did, worker, ..
+        } = dead(true);
+        let (pid, start, me) = me();
+        record_call(&w, &worker, "toolu_alive", &[me]);
+        resume_guarded(&mut w);
+        ends_blocked(&w);
+        let before = (checkout(&w), event_count(&w));
+        let r = acknowledge(&w, &did);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text().starts_with(&format!(
+                "error: dispatch {did} may still have a writer: pid {pid} (started {start}) \
+                 still alive; nothing was changed."
+            )),
+            "{r}"
+        );
+        assert_eq!((checkout(&w), event_count(&w)), before);
+        assert!(w.events("acknowledged").is_empty());
+    }
+
+    /// A census that is there and can't be read now is no gap in the evidence recorded before
+    /// the crash: the second look can't see what it records, so the acknowledgment changes
+    /// nothing and says so; once the census can be read again it acts (M1).
+    #[test]
+    fn test_acknowledge_changes_nothing_while_the_census_cant_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = blocked_unguarded();
+        record_call(&d.w, &d.worker, "toolu_done", &[]);
+        let census = census_path(&d.w);
+        let mode = fs::metadata(&census).unwrap().permissions();
+        fs::set_permissions(&census, fs::Permissions::from_mode(0o000)).unwrap();
+        let before = (checkout(&d.w), event_count(&d.w));
+        let r = acknowledge(&d.w, &d.did);
+        fs::set_permissions(&census, mode).unwrap();
+        assert_eq!(r.code, 1, "{r}");
+        let stderr = r.stderr_text();
+        assert!(
+            stderr.starts_with(&format!(
+                "error: the census {} can't be read, so what it records for dispatch {} is not \
+                 known: ",
+                path_str(&census),
+                d.did
+            )) && stderr.trim_end().ends_with("; nothing was changed"),
+            "{r}"
+        );
+        assert_eq!((checkout(&d.w), event_count(&d.w)), before);
+        assert!(d.w.events("acknowledged").is_empty());
+        acknowledge(&d.w, &d.did).ok();
+        assert_eq!(d.w.events("acknowledged").len(), 1);
+    }
+
+    /// The acknowledgment names what its second look could not cover, so the operator's word
+    /// is given knowing what it covers: a census line that can't be read, and a mechanism that
+    /// answers nothing (an unguarded run has none) (M1).
+    #[test]
+    fn test_the_acknowledgment_names_what_its_second_look_could_not_cover() {
+        let d = blocked_unguarded();
+        let census = census_path(&d.w);
+        fs::create_dir_all(census.parent().unwrap()).unwrap();
+        fs::write(&census, "not a census line\n").unwrap();
+        let r = acknowledge(&d.w, &d.did).ok();
+        let stdout = r.stdout_text();
+        assert!(
+            stdout.contains(
+                " Its second look could not cover what follows, which the operator's word \
+                 covers: the census's line 1 can't be read: a record is lost; the run is \
+                 unguarded: no coverage mechanism holds its workers' processes."
+            ),
+            "{r}"
+        );
+    }
+
+    /// The acknowledgment takes a block made at a live handback (`source: unaccounted`, no
+    /// `recovery_blocked`) as it takes one made in recovery: the worker's edits are saved, and
+    /// once the run is relaunched the same step is issued again and the card is accepted (M2).
+    #[test]
+    fn test_acknowledging_a_block_made_at_a_live_handback_issues_the_step_again() {
+        let Dead {
+            mut w,
+            a,
+            did,
+            worker,
+        } = dead(true);
+        append_to_transcript(&w, &worker, &bash_call("toolu_open"));
+        let reply = fs::read_to_string(text(&a["reply_file"])).unwrap_or_default();
+        crate::common::engine::result(&w, &a, &worker, &reply, &[]);
+        let res = result_of(&w, &did);
+        assert_json_eq!(
+            pick(&res, &["status", "source"]),
+            jv(r#"["BLOCKED", "unaccounted"]"#),
+            "{res}"
+        );
+        assert!(w.events("recovery_blocked").is_empty());
+        ends_blocked(&w);
+        let r = acknowledge(&w, &did).ok();
+        let saved = format!("refs/leadhand/{}/leftovers/1", run_id(&w));
+        assert!(r.stdout_text().contains(&saved), "{r}");
+        assert_eq!(one(w.events("acknowledged"))["dispatch_id"], did.as_str());
+        resume_guarded(&mut w);
+        let nxt = w.next();
+        assert_json_eq!(
+            pick(&nxt, &["action", "kind", "dispatch_id"]),
+            jv(r#"["dispatch", "implement", "c1-a1-implement-2"]"#)
+        );
+        w.act(&nxt);
+        // The world runs the card loop alone: it ends there, card 1 accepted.
+        let done = w.run().pop().unwrap();
+        assert_eq!(done["cards"][0]["state"], "accepted", "{done}");
+    }
+
+    /// A writer named only by a recorded gap, the record a handback leaves of a process of the
+    /// worker's its stop could not end (`Gap::Alive`), here of one the census never recorded:
+    /// the second look reads the gaps' processes too, and the acknowledgment is refused naming
+    /// it, nothing changed (M2).
+    #[test]
+    fn test_acknowledge_refuses_a_writer_named_only_by_a_recorded_gap() {
+        use std::os::unix::process::CommandExt;
+        let Dead {
+            w, a, did, worker, ..
+        } = dead(true);
+        let mut writer = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(writer.id()).unwrap();
+        let start = start_time(pid).unwrap();
+        let alive =
+            format!("a process of the worker's is still alive: pid {pid} (started {start})");
+        append_event(
+            &run_dir(&w),
+            "result_recorded",
+            [
+                ("dispatch_id", Json::from(did.as_str())),
+                ("card", a["card"].clone()),
+                ("attempt", a["attempt"].clone()),
+                ("dispatch_kind", Json::from("implement")),
+                ("worker_id", Json::from(worker.as_str())),
+                ("status", Json::from("BLOCKED")),
+                ("blocked_by", Json::from("environment")),
+                ("source", Json::from("unaccounted")),
+                (
+                    "commit_error",
+                    Json::from(format!(
+                        "leadhand could not account for every process its worker could have \
+                         left writing: {alive}; nothing was staged or committed"
+                    )),
+                ),
+                (
+                    "gaps",
+                    Json::Arr(vec![Json::object([
+                        ("why", Json::from(alive.as_str())),
+                        ("process", proc_record(pid, &start)),
+                    ])]),
+                ),
+            ],
+        );
+        assert!(
+            !fs::read_to_string(census_path(&w))
+                .unwrap_or_default()
+                .contains(&format!("\"pid\":{pid}"))
+        );
+        ends_blocked(&w);
+        let before = (checkout(&w), event_count(&w));
+        let r = acknowledge(&w, &did);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(
+            r.stderr_text().starts_with(&format!(
+                "error: dispatch {did} may still have a writer: pid {pid} (started {start}) \
+                 still alive; nothing was changed."
+            )),
+            "{r}"
+        );
+        assert_eq!((checkout(&w), event_count(&w)), before);
+        assert_eq!(start_time(pid).as_deref(), Some(start.as_str()));
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+    }
+
+    /// After an acknowledgment, a blocked run's status (and its report) no longer prints the
+    /// `acknowledge` command for the dispatch: it says the dispatch was acknowledged, where
+    /// its edits were saved, and what to run next (M3).
+    #[test]
+    fn test_after_an_acknowledgment_the_blocked_runs_status_names_it_and_the_run_to_go_on_with() {
+        let d = blocked_unguarded();
+        let w = &d.w;
+        let did = &d.did;
+        let command = format!("acknowledge '{}' --dispatch {did}", path_str(&run_dir(w)));
+        assert!(status_lines(w).iter().any(|l| l.contains(&command)));
+        acknowledge(w, did).ok();
+        let saved = format!("refs/leadhand/{}/leftovers/1", run_id(w));
+        // The line (a report's with its "- "), then the binary, then `run` and the run folder.
+        let acknowledged = format!(
+            "dispatch {did} was acknowledged by the operator: its worker's edits are saved at \
+             {saved}, never committed — next: "
+        );
+        let go_on = format!(" run '{}'", path_str(&run_dir(w)));
+        let report = read_text(&w.paths().report);
+        for (name, lines) in [
+            ("status", status_lines(w)),
+            ("report", report.lines().map(str::to_string).collect()),
+        ] {
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| !l.contains(&command)
+                        && !l.contains(&format!("dispatch {did} is blocked"))),
+                "{name}: {lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains(&acknowledged) && l.ends_with(&go_on)),
+                "{name}: {acknowledged:?} in {lines:?}"
+            );
+        }
+    }
+
+    /// The branch release a run's ending skipped while card 1's implement was blocked.
+    fn release_skipped(did: &str) -> String {
+        format!(
+            "dispatch {did} is blocked until the operator acknowledges it: its checkout stays as \
+             found"
+        )
+    }
+
+    /// Card 1's implement found dead without a report (its worker edited a file), and its
+    /// card's branch rewritten meanwhile: the relaunched run ends failed, the dispatch blocked
+    /// and the branch release skipped. The world, the dispatch and the tip it started from.
+    #[track_caller]
+    fn failed_with_a_block() -> (FakeSupervisor, String, String) {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.session("supervisor-1");
+        w.start();
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        w.launch(&a);
+        // Its worker edited a file, then died with the session, writing no report.
+        write(&w.workspace(), &[("README.md", "edited by the worker\n")]);
+        let start_tip = text(&requested(&w, &did)["start_tip"]).to_string();
+        let orphan = run_git(
+            &w.repo,
+            &[
+                "commit-tree",
+                &format!("{start_tip}^{{tree}}"),
+                "-m",
+                "rewritten by hand",
+            ],
+        );
+        run_git(
+            &w.repo,
+            &["update-ref", &format!("refs/heads/{CARD1}"), &orphan],
+        );
+        resume(&mut w);
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome"]),
+            jv(r#"["done", "failed"]"#),
+            "{done}"
+        );
+        assert_eq!(result_of(&w, &did)["source"], "unaccounted");
+        assert_eq!(
+            w.events("branch_released").pop().unwrap()["reason"],
+            release_skipped(&did).as_str()
+        );
+        (w, did, start_tip)
+    }
+
+    /// A run that ended failed while a dispatch was blocked: the acknowledgment saves the
+    /// worker's edits aside as for any dispatch, then does the branch release the ending
+    /// skipped, under the same lock, and says the run ended and how; nothing is issued again,
+    /// and the status no longer prints the `acknowledge` command (M3).
+    #[test]
+    fn test_acknowledging_a_dispatch_of_a_failed_run_saves_its_edits_and_does_the_skipped_release()
+    {
+        let (w, did, start_tip) = failed_with_a_block();
+        let skipped = release_skipped(&did);
+        let requests = w.events("dispatch_requested").len();
+        let r = acknowledge(&w, &did).ok();
+        let saved = format!("refs/leadhand/{}/leftovers/1", run_id(&w));
+        let stdout = r.stdout_text();
+        assert!(
+            stdout.starts_with(&format!(
+                "dispatch {did} acknowledged: its worker's edits are saved at {saved}, never \
+                 committed, and its checkout is back where it started; the run had ended \
+                 failed, so nothing is issued again. "
+            )) && !stdout.contains(" run '"),
+            "{r}"
+        );
+        assert_eq!(w.branch_tip(CARD1), start_tip);
+        let ack = one(w.events("acknowledged"));
+        let released = w.events("branch_released").pop().unwrap();
+        assert!(seq(&released) > seq(&ack), "{released}");
+        assert_ne!(released["reason"], skipped.as_str(), "{released}");
+        assert!(w.events("branch_release_started").len() == 2);
+        let command = format!("acknowledge '{}' --dispatch {did}", path_str(&run_dir(&w)));
+        let status = status_lines(&w);
+        assert!(status.iter().all(|l| !l.contains(&command)), "{status:?}");
+        assert!(
+            status.iter().any(|l| l
+                == &format!(
+                    "dispatch {did} was acknowledged by the operator: its worker's edits are \
+                     saved at {saved}, never committed; the run had ended failed, so nothing is \
+                     issued again — next: inspect {saved}"
+                )),
+            "{status:?}"
+        );
+        assert_eq!(w.next()["action"], "done");
+        assert_eq!(w.events("dispatch_requested").len(), requests);
+    }
+
+    /// A crash after `acknowledged` was appended and before the wrap-up it opened (recreated by
+    /// cutting the log after it): the next acknowledgment finishes that wrap-up, the save as
+    /// the first one made it, and records no second acknowledgment; one after it is refused,
+    /// acknowledged already (M3).
+    #[test]
+    fn test_an_acknowledgment_cut_short_before_the_wrap_up_it_opened_is_finished_by_the_next() {
+        let (w, did, start_tip) = failed_with_a_block();
+        acknowledge(&w, &did).ok();
+        let ack = seq(&one(w.events("acknowledged")));
+        let events = fs::read_to_string(&w.paths().events).unwrap();
+        let kept: String = events
+            .lines()
+            .take(usize::try_from(ack).unwrap())
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&w.paths().events, kept).unwrap();
+        assert!(w.events("report_written").iter().all(|e| seq(e) < ack));
+        let r = acknowledge(&w, &did).ok();
+        let saved = format!("refs/leadhand/{}/leftovers/1", run_id(&w));
+        assert!(
+            r.stdout_text().starts_with(&format!(
+                "dispatch {did} acknowledged: its worker's edits are saved at {saved}, never \
+                 committed, and its checkout is back where it started; the run had ended \
+                 failed, so nothing is issued again. "
+            )),
+            "{r}"
+        );
+        assert_eq!(w.events("acknowledged").len(), 1);
+        let found = w.events("violation");
+        assert_eq!(found.iter().filter(|v| v["stage"] == "found").count(), 1);
+        let released = w.events("branch_released").pop().unwrap();
+        assert!(seq(&released) > ack, "{released}");
+        assert_ne!(released["reason"], release_skipped(&did).as_str());
+        assert!(seq(&w.events("report_written").pop().unwrap()) > ack);
+        assert_eq!(w.branch_tip(CARD1), start_tip);
+        let again = acknowledge(&w, &did);
+        assert_eq!(again.code, 1, "{again}");
+        assert!(
+            again
+                .stderr_text()
+                .contains(&format!("dispatch {did} is acknowledged already")),
+            "{again}"
+        );
     }
 }

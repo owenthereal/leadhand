@@ -1339,11 +1339,8 @@ fn unaccounted_handbacks(st: &RunState) -> Option<Ending> {
         .log
         .unaccounted_handbacks()
         .map(|d| {
-            let mut line = PyStr::from(format!("dispatch {} is blocked: ", d.id()));
-            let recorded = d.result.and_then(|r| given(&r.commit_error).cloned());
-            line.push(&recorded.unwrap_or_default());
-            line.push_str("; it stays blocked until the operator acknowledges it");
-            line
+            let recorded = d.result.and_then(|r| given(&r.commit_error));
+            super::acknowledge::blocked_reason(d.id(), recorded)
         })
         .collect();
     (!why.is_empty()).then(|| Ending {

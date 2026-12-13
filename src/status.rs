@@ -490,10 +490,8 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
             .find(|d| !d.is_empty())
             .map_or("unknown", String::as_str);
         // What a blocked dispatch's worker left, saved when the operator acknowledged it
-        // (D27): never committed, and the step was issued again.
-        if v.why.as_ref().and_then(Option::as_ref).map(|w| w.lossy())
-            == Some(crate::engine::acknowledge::WHY.into())
-        {
+        // (D27), known by its mark: never committed.
+        if crate::engine::violations::is_acknowledged_save(v) {
             let mut line = PyStr::from(format!("Edits of the {who} worker of dispatch {dispatch}"));
             if let Some(card) = given(&v.card) {
                 line.push_str(" on card ");
@@ -501,7 +499,7 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
             }
             line.push_str(", whose block the operator acknowledged: saved at ");
             line.push(&place);
-            line.push_str(", never committed; the step was issued again — next: inspect ");
+            line.push_str(", never committed — next: inspect ");
             line.push(&place);
             out.push(line);
             continue;
@@ -526,28 +524,15 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
 }
 
 /// A line for each dispatch blocked because its worker's processes could not be accounted for,
-/// at its handback or in recovery (D19), and not acknowledged yet: its ID, why, and the
-/// command that lets it go on (D27), for the run at `root`.
+/// at its handback or in recovery (D19), and not acknowledged yet (the rule the run's ending
+/// keeps, `cards::unaccounted_results`): its ID, why, and the command that lets it go on (D27),
+/// for the run at `root`.
 pub fn blocked_lines(events: &[Event], root: &Path) -> Vec<PyStr> {
-    let acknowledged = crate::engine::cards::acknowledged_dispatches(events);
-    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for e in events {
-        let Event::ResultRecorded(r) = e else {
-            continue;
-        };
-        let Some(id) = r.dispatch_id.as_deref() else {
-            continue;
-        };
-        if !seen.insert(id) || acknowledged.contains(id) {
-            continue;
-        }
-        if r.source.as_deref() != Some(crate::engine::handback::UNACCOUNTED_SOURCE) {
-            continue;
-        }
-        let mut line = PyStr::from(format!("dispatch {id} is blocked: "));
-        line.push(&given(&r.commit_error).cloned().unwrap_or_default());
-        line.push_str("; it stays blocked until the operator acknowledges it — next, once nothing of its worker's runs: ");
+    for r in crate::engine::cards::unaccounted_results(events) {
+        let id = r.dispatch_id.as_deref().unwrap_or_default();
+        let mut line = crate::engine::acknowledge::blocked_reason(id, given(&r.commit_error));
+        line.push_str(" — next, once nothing of its worker's runs: ");
         line.push(&PyStr::from_os(&crate::engine::acknowledge::command_line(
             root, id,
         )));
@@ -895,9 +880,12 @@ pub fn build_status(
                 format!(" ({qualifier})")
             };
         headline = format!("{label} · {progress}").into();
-        for reason in o.reasons.iter().flatten() {
-            if !is_park_reason(reason) {
-                attention.push(reason.clone());
+        // As shown after the operator's acknowledgments: never the command that made one.
+        let root = std::path::absolute(&snap.root).map_err(|e| Failure::io(&snap.root, e))?;
+        let root = pure_path(root.as_os_str());
+        for reason in crate::engine::acknowledge::shown_reasons(&snap.events, o, &root) {
+            if !is_park_reason(&reason) {
+                attention.push(reason);
             }
         }
     } else if !parked.is_empty() && active.is_empty() {
@@ -1349,6 +1337,40 @@ mod tests {
                  commits and staged changes were kept at refs/leadhand/r/violations/kept-1 and \
                  undone; the attempt went on, its work re-committed by leadhand — next: inspect \
                  refs/leadhand/r/violations/kept-1",
+            ]
+        );
+    }
+
+    /// M4: the save an acknowledgment made is named by its mark, `acknowledged`, never by its
+    /// words: a record with the mark and other words is the acknowledgment's, and one with the
+    /// acknowledgment's words and no mark is an implementer's leftovers.
+    #[test]
+    fn an_acknowledgments_save_is_named_by_its_mark_not_its_words() {
+        let dir = run_dir();
+        let root = dir.path();
+        let why = crate::engine::acknowledge::WHY;
+        write_events(
+            root,
+            &[
+                r#""kind":"violation","stage":"found","by":"implementer","dispatch_id":"c1-a1-implement-1","card":1,"dispatch_kind":"implement","n":1,"ref":"refs/leadhand/r/leftovers/1","acknowledged":true,"why":"other words""#,
+                &format!(
+                    r#""kind":"violation","stage":"found","by":"implementer","n":2,"ref":"refs/leadhand/r/leftovers/2","after_dispatch":"c2-a1-implement-1","why":"{why}""#
+                ),
+            ],
+        );
+        let lines: Vec<String> = violation_lines(&load(root).events)
+            .iter()
+            .map(|l| l.lossy().into_owned())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Edits of the implement worker of dispatch c1-a1-implement-1 on card 1, whose \
+                 block the operator acknowledged: saved at refs/leadhand/r/leftovers/1, never \
+                 committed — next: inspect refs/leadhand/r/leftovers/1",
+                "Violation by a implementer worker (dispatch c2-a1-implement-1): its changes \
+                 were preserved at refs/leadhand/r/leftovers/2 — next: inspect \
+                 refs/leadhand/r/leftovers/2",
             ]
         );
     }
