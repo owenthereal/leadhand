@@ -14,6 +14,8 @@
 //! only when its registered identity and marker match. Between add and `base_worktree_ready`,
 //! recovery requires a saved creation record or a registered checkout. It also checks the
 //! detached base commit, clean status including ignored files, and absence of hidden entries.
+//! An empty plain folder at the path, which a guarded launch makes so its settings can grant
+//! the base worktree by its real path (D24), is no worktree yet: it is added there.
 //! Anything else is refused, and so is a path that is a symlink or lies behind one (security
 //! review M3). The operator's checkout is never reset: its only writes here are the prune, the
 //! add and the `.worktrees/` exclude (bug class 1).
@@ -75,11 +77,18 @@ pub fn prepare(b: &BaseWorktree, record: &mut dyn FnMut(Record) -> Result<()>) -
     if lexists(path) {
         if Tree::has_registration(b.run_dir, path)? {
             Tree::load(b.run_dir, path)?;
-        } else {
-            let pending = creation.as_ref().filter(|_| b.crash_window).ok_or_else(|| Error::msg(format!(
-                "{} is a worktree this run did not add; it is never reset for the evidence gate; no attributable saved creation record exists. Move it aside (git worktree move or remove), then run next again", path.display()
-            )))?;
+        } else if let Some(pending) = creation.as_ref().filter(|_| b.crash_window) {
             pending.register(b.run_dir)?;
+        } else if empty_folder(path) {
+            // The folder a guarded launch makes, so the session's settings can grant it by
+            // its real path (D24): no worktree yet, so it is added there.
+            std::fs::remove_dir(path).map_err(|e| Error::io(path, e))?;
+            Tree::retire_missing(b.run_dir, path)?;
+        } else {
+            return Err(Error::msg(format!(
+                "{} is a worktree this run did not add; it is never reset for the evidence gate; no attributable saved creation record exists. Move it aside (git worktree move or remove), then run next again",
+                path.display()
+            )));
         }
     } else {
         Tree::retire_missing(b.run_dir, path)?;
@@ -187,6 +196,12 @@ fn in_place(b: &BaseWorktree) -> Result<()> {
         "{} is a symlink or lies behind one; refusing to reset it. Move it aside",
         b.path.display()
     )))
+}
+
+/// Whether `path` is a plain folder holding nothing.
+fn empty_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 /// The marker's path in the worktree's admin folder.
@@ -571,6 +586,54 @@ mod tests {
                 .contains("is a symlink or lies behind one")
         );
         assert!(seen.is_empty());
+    }
+
+    // D24: a guarded launch makes the base worktree's folder, empty, before `claude` starts,
+    // so the session's settings can grant it by its real path. The preparation takes that
+    // folder as no worktree yet, in or out of the crash window, and adds the worktree there.
+    #[test]
+    fn an_empty_folder_a_guarded_launch_made_is_where_the_base_worktree_is_added() {
+        for crash_window in [false, true] {
+            let f = Fixture::new();
+            let repo = f.make_repo("repo");
+            let base = f.git(&repo, &["rev-parse", "HEAD"]);
+            let path = repo.join(".worktrees").join("ws--base");
+            std::fs::create_dir_all(&path).unwrap();
+            let (out, seen) = prepared(&f, &repo, crash_window);
+            assert_eq!(out.unwrap(), path);
+            assert_eq!(seen, [Record::Added, Record::Ready]);
+            assert_eq!(f.git(&path, &["rev-parse", "HEAD"]), base);
+            let admin = PathBuf::from(f.git(&path, &["rev-parse", "--absolute-git-dir"]));
+            assert_eq!(
+                std::fs::read_to_string(admin.join(BASE_MARKER)).unwrap(),
+                format!("{RUN_ID}\n")
+            );
+        }
+    }
+
+    // A folder there that holds anything, without the marker, is still refused, and what it
+    // holds stays.
+    #[test]
+    fn a_folder_holding_anything_without_the_marker_is_still_refused() {
+        for held in ["notes.txt", "empty folder/"] {
+            let f = Fixture::new();
+            let repo = f.make_repo("repo");
+            let path = repo.join(".worktrees").join("ws--base");
+            std::fs::create_dir_all(&path).unwrap();
+            match held.strip_suffix('/') {
+                Some(dir) => std::fs::create_dir(path.join(dir)).unwrap(),
+                None => std::fs::write(path.join(held), "keep\n").unwrap(),
+            }
+            let (out, seen) = prepared(&f, &repo, false);
+            let e = out.unwrap_err();
+            assert!(
+                e.message.contains("is a worktree this run did not add"),
+                "{}",
+                e.message
+            );
+            assert!(seen.is_empty());
+            assert!(path.join(held.trim_end_matches('/')).exists(), "{held}");
+        }
     }
 
     #[test]
