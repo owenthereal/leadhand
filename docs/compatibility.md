@@ -639,7 +639,8 @@ gives the exact files, errors and events.
   for reviews, gates and integration comes from it, not from the shared repository's refs. A
   run whose copy is missing when a step needs it ends `failed`, naming the missing copy. The
   copy is removed when the run ends complete, failed or cancelled. A blocked run keeps it to
-  resume with, and so does a run that ends incomplete without being cancelled. Once a run has
+  resume with, and so does a run that ends incomplete without being cancelled, or any run while
+  a dispatch waits for the operator's acknowledgment. Once a run has
   ended other than blocked, deleting `<git common dir>/leadhand/<run id>` by hand is safe. In a
   partial clone (`git clone --filter=…`) that lacks some of the base commit's files, one cloned
   with `--no-checkout` say, `start` fails with `the repository's objects no longer match their

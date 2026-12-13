@@ -213,7 +213,8 @@ there.
 | `report` | Only the report's path. The branch release changes report.md's content, not this output, so it stays exact parity (S1-R15). |
 | `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json, the guarded launch's line. With `--unguarded`, the same line ending `--unguarded`. Every word is shell-quoted. With `--json`, one object: `command`, the line, and `run`, the run directory, when the run was not given as a path. |
 | `status` | The rendered status (headline, attention lines, card rows, usage). While the run is unguarded (a leadhand before 0.4.0 started it, or any launch was, section 11), the headline ends ` · guard: off`. Without `RUN_DIR`, the run is the one the current directory belongs to (section 1; deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
-| `acknowledge` | `dispatch <id> acknowledged: `, then `its worker's edits are saved at <ref>, never committed, and its checkout is back where it started; ` for a commit kind whose worker left something, or `nothing of its worker's is committed; `, then `the same step is issued again. Go on with: <cli> run <run dir>`, shell-quoted. For a run that had ended on an outcome `run` won't resume (any but `blocked`), instead: `the run had ended <outcome>[ (<qualifier>)], so nothing is issued again. The branch release its ending skipped is made`, then `: the run worktree is detached from <branch>.` or `, detaching nothing: <reason>.`. Then, when its second look could not cover something, ` Its second look could not cover what follows, which the operator's word covers: <gap>; <gap>.` (a census line lost, a mechanism that answers nothing, an unguarded run). While the run's lock is taken it prints the ownership line alone on stderr, as `run` does, exit 3 (section 12). Section 8, "The operator's acknowledgment", says what it does. |
+| `acknowledge` | `dispatch <id> acknowledged: `, then `its worker's edits are saved at <ref>, never committed, and its checkout is back where it started; ` for a commit kind whose worker left something, or `nothing of its worker's is committed; `, then `the same step is issued again. Go on with: <cli> run <run dir>`, shell-quoted. For a run that had ended on an outcome `run` won't resume (any but `blocked`), instead: `the run had ended <outcome>[ (<qualifier>)], so nothing is issued again. The branch release its ending skipped is made`, then `: the run worktree is detached from <branch>.` or `, detaching nothing: <reason>.`. Then, when its second look could not cover something, ` Its second look could not cover what follows, which the operator's word covers: <gap>; <gap>.` (a census line lost, a mechanism that answers nothing or that nothing vouches for, a process
+recorded that can't be looked for, an unguarded run). While the run's lock is taken it prints the ownership line alone on stderr, as `run` does, exit 3 (section 12). Section 8, "The operator's acknowledgment", says what it does. |
 | `run` | On stderr, for an unguarded launch, the attended-use warning naming the sandbox exclusion. When the CLI path contains whitespace, also `leadhand: warning: the leadhand CLI path contains whitespace (<cli>); the sandbox exclusion may not match; install leadhand under a path without spaces.` A refused launch prints its refusal instead (section 11). |
 
 Other lines:
@@ -470,7 +471,8 @@ run ends again (a resumed blocked run):
     run's commits is missing: <path>`.
   - The wrap-up removes it after `report_written` once the run has ended `complete`, `failed`
     or cancelled; a blocked run keeps it, and so does a run that ends `incomplete` without
-    being cancelled. A run started before leadhand kept copies has none, and nothing is
+    being cancelled. Any run keeps it while a dispatch is blocked until the operator
+    acknowledges it (section 8), and the wrap-up the acknowledgment opens removes it. A run started before leadhand kept copies has none, and nothing is
     removed. Once a run has ended other than blocked, deleting the copy by hand is safe: a
     wrap-up that finds no copy removes nothing and says nothing.
 - **Refs under `refs/leadhand/<run id>/`:**
@@ -568,7 +570,7 @@ only in some cases.
 | `brief_written` | Declared in the kind list; the binary never writes it. |
 | `dispatch_requested` | `dispatch_id`, `card`, `attempt`, `dispatch_kind`, `role`, `vendor`, `model`, `effort`, `brief`, `report`, `extra`, `notes`, `resumes`, `resume_worker`, `resume_session`, `minutes`. A check adds `expected_branch`, `expected_head` and `refs`. An implementer-side kind adds `refs`, `ref_scope`, `start_tip` and `untracked`. *opt* `continues`; a run-level dispatch adds `gate` and `wave`. *opt* `issuer_start` (0.4.0): the start time, in the process start-time format, of the `next` call that issued the dispatch; left out when the process table could not give it. |
 | `worker_started` | `dispatch_id`, `worker_id`, `card`, `deadline`, `session`; *opt* `reconciled` |
-| `result_recorded` | `dispatch_id`, `card`, `attempt`, `dispatch_kind`, `worker_id`, `tip`, `session_id`, `files`, `stopped`, `charge_ids`, plus the head: `status`, `blocked_by`, `head`, `verdict`, `result`, `source`, `raw_kept`. *opt*: `interrupted`, `reconciled`, `files_skipped`, `partial_commit`, `partial_commit_error`, `partial_gitlinks_skipped`; `committed`, `commit_error` and `gitlinks_skipped`, for Codex as the runner's result names them (each `null` when it lacks it) and for a Claude handback as leadhand's own commit of the work records them (each present only when it has one: `commit_error` names why the handback blocked or failed); and for Codex, `commit_skipped`. *opt* `gaps` (0.4.0): for a Claude dispatch blocked because leadhand could not account for every process its worker could have left writing (`source` `unaccounted`), at its handback or in recovery, each gap as `{why}`, with `process` (`{pid, start, ppid, pgid, sid}`) for one that names a process |
+| `result_recorded` | `dispatch_id`, `card`, `attempt`, `dispatch_kind`, `worker_id`, `tip`, `session_id`, `files`, `stopped`, `charge_ids`, plus the head: `status`, `blocked_by`, `head`, `verdict`, `result`, `source`, `raw_kept`. *opt*: `interrupted`, `reconciled`, `files_skipped`, `partial_commit`, `partial_commit_error`, `partial_gitlinks_skipped`; `committed`, `commit_error` and `gitlinks_skipped`, for Codex as the runner's result names them (each `null` when it lacks it) and for a Claude handback, or a recovery that found a dead Claude worker's report, as leadhand's own commit of the work records them (each present only when it has one: `commit_error` names why the handback blocked or failed); and for Codex, `commit_skipped`. *opt* `gaps` (0.4.0): for a Claude dispatch blocked because leadhand could not account for every process its worker could have left writing (`source` `unaccounted`), at its handback or in recovery, each gap as `{why}`, with `process` (`{pid, start, ppid, pgid, sid}`) for one that names a process |
 | `verdict_recorded` | `card`, `dispatch_id`, `verdict`, `findings`; *opt* `reason`, `wave` |
 | `fix_round` | `card`, `n`, `attempt`, `findings`, `review`, `pre_tip` |
 | `diff_checked` | `card`, `dispatch_id`, `ok`, `note` |
@@ -609,9 +611,13 @@ A crash between the two halves is reconciled by inspecting Git and the run direc
 ### Recovery of a Claude dispatch and the operator's acknowledgment
 
 A Claude dispatch whose worker recovery finds dead is recorded only when every process its
-worker could have left writing is accounted for, from what was recorded before the crash: then
-what it left uncommitted is committed on its branch once, as a partial commit (`partial_commit`,
-`<id>: partial work (stopped)` with the `Leadhand-Dispatch` trailer), and a read-only kind's
+worker could have left writing is accounted for, from what was recorded before the crash. Then
+one whose worker wrote its report finished: it gets the commit its handback would have made,
+through the same steps (`committed`, the step's own subject with the `Leadhand-Dispatch`
+trailer, at most one commit, after the same intent, so a crash between that commit and
+`result_recorded` is reconciled by it), with the report's status; one that left no report has
+what it left uncommitted committed on its branch once, as a partial commit (`partial_commit`,
+`<id>: partial work (stopped)` with the `Leadhand-Dispatch` trailer); and a read-only kind's
 result stands. Otherwise, and always in an unguarded run, the dispatch is blocked:
 `result_recorded` with `source` `unaccounted` and `gaps`, then `recovery_blocked`, nothing staged
 or committed and the checkout as found. While a dispatch is blocked this way, at its handback or
@@ -638,15 +644,21 @@ changes nothing either, ending `; nothing was changed`: a census file (`error: t
 launch's sandbox folders, or the process table. **The operator's word covers only the gaps in
 the evidence recorded before the crash** (a census line lost, a call with no result, a
 mechanism that answers nothing, an unguarded run), never a writer leadhand can see; what of
-those the second look could not cover, its output names.
+those the second look could not cover, its output names. Among them: a mechanism nothing
+vouches for though the process table could be read (`nothing vouches for what the launch's
+sandbox says: <why>`, its folders not as they were made, or leadhand itself in a sandbox), and
+a process recorded or held that can't be looked for, with no start time or a pid no process can
+have (`a process can't be told to be the worker's or not: pid <pid> (started <start>)`).
 
 Then, for any dispatch, a card's or a run-level one: a commit kind's found edits are kept as an
 implementer's leftovers, `violation` `found` marked `acknowledged: true` (the mark names it;
 its `why` is words for the reader) with `ref` `refs/leadhand/<run id>/leftovers/<n>`
 (stash-shaped, on no branch), numbered and kept in one hold of `state.lock`, and the checkout
-goes back on the tip the dispatch started from; a read-only kind's workspace is left to the
-next `next`, which compares and restores it as at any handback, and the evidence base worktree
-is reset before its next use. Then `acknowledged` is appended, and the next `next` issues the
+goes back on the tip the dispatch started from; a read-only kind's workspace (an evidence
+worker's base worktree) and the run's refs are compared and restored as at any handback,
+whatever the run's ending, a change voiding the attempt with `violation` `found` and `restored`
+(`by: check`). An ending keeps the run's copy while the dispatch is blocked, for that
+comparison. Then `acknowledged` is appended, and the next `next` issues the
 same step again as a new attempt. The blocked work is never committed to the branch. In an
 unguarded run the step issued again is a live dispatch whose own handback is accounted for best
 effort, from what its census attributes to its worker.
@@ -664,7 +676,12 @@ acknowledged, in place of the lines that named it blocked and the `acknowledge` 
 `dispatch <id> was acknowledged by the operator: its worker's edits are saved at <ref>, never
 committed` (or `nothing of its worker's was committed`), then ` — next: <cli> run <run dir>`
 for a `blocked` run, or `; the run had ended <outcome>, so nothing is issued again — next:
-inspect <ref>` for any other. The outcome event itself is never rewritten. `status` names the
+inspect <ref>` for any other. While the wrap-up the acknowledgment opened is cut short by a
+crash, that line names what is owed and the command that makes it instead of `inspect`: `; the
+branch release its ending skipped is still owed, as the acknowledgment was cut short before it
+— next: <cli> acknowledge <run dir> --dispatch <id>`, or, once the release is made, `; the
+acknowledgment was cut short before the run's report was written again — next: …` the same.
+The outcome event itself is never rewritten. `status` names the
 save as `Edits of the <kind> worker of dispatch <id> on card <n>, whose block the operator
 acknowledged: saved at <ref>, never committed — next: inspect <ref>`.
 
@@ -703,7 +720,7 @@ A testing build exits 97 at a crash point when `LEADHAND_CRASH_AT` names it:
 | `after_copy_create` | `start`, after the run's copy is made, before the run's worktree |
 | `after_run_worktree_add` | `start`, the run's worktree, after its `git worktree add`, before its registration |
 | `after_requires_leadhand_0_4` | `start`, after `requires_leadhand_0_4`, before `run.json` records the workspace |
-| `after_sparse_marks_cleared` | a commit of a worker's work (the runner's, leadhand's at a Claude handback, a recovery's partial commit) when the worker's sparse checkout took paths out of the worktree: after the index flags are cleared, before those paths are marked skip-worktree again |
+| `after_sparse_marks_cleared` | a commit of a worker's work (the runner's, leadhand's at a Claude handback or in a recovery that found its report, a recovery's partial commit) when the worker's sparse checkout took paths out of the worktree: after the index flags are cleared, before those paths are marked skip-worktree again |
 
 The contract tests' harness (`tests/common`) adds two of its own, `before_commit` and `after_commit`, in the
 fake workers. They follow the same protocol.
