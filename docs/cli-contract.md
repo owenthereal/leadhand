@@ -941,7 +941,7 @@ Set by leadhand:
 | `LEADHAND_DISPATCH_TAG` | Codex and its tool shells | `<run id>:<dispatch id>:<generation>`, which finds processes that left Codex's tree. |
 | The blocking set | Codex | `GIT_SSH_COMMAND=false`, `GIT_TERMINAL_PROMPT=0`, `GH_CONFIG_DIR=<worker>/gh-config`. The parent's `GIT_CONFIG_KEY_<i>`/`GIT_CONFIG_VALUE_<i>` entries are kept in order, then `credential.helper` reset to empty is appended, and `GIT_CONFIG_COUNT` is raised by one. `GIT_CONFIG_PARAMETERS` gets the parent's entries plus `'core.askPass='`. |
 | `GIT_NO_REPLACE_OBJECTS` | Codex and its tool shells | `1`: their Git ignores replacement refs, as leadhand's own Git calls do. |
-| `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`, `GIT_NO_REPLACE_OBJECTS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>` | the supervisor of a guarded `run` | `1`, `1`, and Git's commit and tag signing off after the entries the environment already has (section 11, "A guarded launch"), over the operator's user settings' `env`, which is set too. |
+| `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`, `GIT_NO_REPLACE_OBJECTS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS` | the supervisor of a guarded `run` | `1`, `1`, and Git's commit and tag signing off after the entries the environment already has, counted and in `GIT_CONFIG_PARAMETERS` (section 11, "A guarded launch"), over the operator's user settings' `env`, which is set too. |
 
 The Codex worker's environment is the parent's, minus `GH_TOKEN`, `GITHUB_TOKEN`,
 `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `SSH_AUTH_SOCK`, `GIT_ASKPASS` and
@@ -1148,7 +1148,9 @@ differences:
   `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`, `GIT_NO_REPLACE_OBJECTS=1`, Git's
   `commit.gpgsign` and `tag.gpgsign` set to `false` as `GIT_CONFIG_KEY_<n>` and
   `GIT_CONFIG_VALUE_<n>` after the entries `GIT_CONFIG_COUNT` already counts, with
-  `GIT_CONFIG_COUNT` raised by two, then `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and
+  `GIT_CONFIG_COUNT` raised by two, and again as `'commit.gpgsign=false'
+  'tag.gpgsign=false'` after what `GIT_CONFIG_PARAMETERS` already holds (a space between),
+  which Git reads after the counted entries, then `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and
   `LEADHAND_CLI`. It holds no signing socket: `SSH_AUTH_SOCK` and `GPG_AGENT_INFO` are
   removed after the carried `env` is set, so neither the launcher's nor the user settings'
   reaches `claude`.

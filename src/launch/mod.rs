@@ -97,6 +97,8 @@ const FORWARDED_SIGNALS: [Signal; 2] = [Signal::INT, Signal::TERM];
 const CHECKOUT_FD_ENV: &str = "LEADHAND_CHECKOUT_FD";
 /// The signing agents' sockets, which a guarded launch's `claude` never gets (spec 1.2, C37).
 const SIGNING_SOCKETS: [&str; 2] = ["SSH_AUTH_SOCK", "GPG_AGENT_INFO"];
+/// Git's commit and tag signing off, as `GIT_CONFIG_PARAMETERS` entries.
+const SIGNING_OFF_PARAMETERS: &str = "'commit.gpgsign=false' 'tag.gpgsign=false'";
 
 const ATTENDED_WARNING: [&str; 2] = [
     "leadhand: attended use only. Until the Claude-side run guard lands, keep this session in \
@@ -375,8 +377,8 @@ pub fn plugin_root(cli: &Path) -> Result<PathBuf> {
 
 /// The variables a guarded launch sets for `claude` over the session's environment `session`
 /// (spec 1.2): no subagent of a subagent, no replace objects (1.8), and Git's commit and tag
-/// signing off (C37) through `GIT_CONFIG_COUNT`'s entries, after any the session's
-/// environment already has, so they win over the operator's.
+/// signing off (C37) through `GIT_CONFIG_COUNT`'s entries and `GIT_CONFIG_PARAMETERS`, each
+/// after any the session's environment already has, so they win over the operator's.
 fn guard_env(session: &SessionEnv) -> Result<Vec<(OsString, OsString)>> {
     let count = match session.get("GIT_CONFIG_COUNT").filter(|v| !v.is_empty()) {
         None => 0,
@@ -402,6 +404,18 @@ fn guard_env(session: &SessionEnv) -> Result<Vec<(OsString, OsString)>> {
         env.push((format!("GIT_CONFIG_VALUE_{n}").into(), "false".into()));
     }
     env.push(("GIT_CONFIG_COUNT".into(), (count + 2).to_string().into()));
+    // Git reads these after the counted entries, so signing goes off after the operator's
+    // here too, as the Codex worker's `core.askPass` reset does (`dispatch::env`).
+    let mut params = OsString::new();
+    if let Some(theirs) = session
+        .get("GIT_CONFIG_PARAMETERS")
+        .filter(|v| !v.is_empty())
+    {
+        params.push(theirs);
+        params.push(" ");
+    }
+    params.push(SIGNING_OFF_PARAMETERS);
+    env.push(("GIT_CONFIG_PARAMETERS".into(), params));
     Ok(env)
 }
 
@@ -1149,7 +1163,8 @@ mod tests {
             };
             guard_env(&SessionEnv::new(os(launcher), &os(carried)))
         };
-        let want = |first: u32| -> Vec<(OsString, OsString)> {
+        // `params`: the `GIT_CONFIG_PARAMETERS` the signing-off entries follow.
+        let want = |first: u32, params: &str| -> Vec<(OsString, OsString)> {
             let mut out: Vec<(OsString, OsString)> = vec![
                 ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH".into(), "1".into()),
                 ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
@@ -1160,15 +1175,41 @@ mod tests {
                 out.push((format!("GIT_CONFIG_VALUE_{n}").into(), "false".into()));
             }
             out.push(("GIT_CONFIG_COUNT".into(), (first + 2).to_string().into()));
+            out.push((
+                "GIT_CONFIG_PARAMETERS".into(),
+                format!("{params}'commit.gpgsign=false' 'tag.gpgsign=false'").into(),
+            ));
             out
         };
-        assert_eq!(vars(&[], &[]).unwrap(), want(0));
-        assert_eq!(vars(&[("GIT_CONFIG_COUNT", "")], &[]).unwrap(), want(0));
-        assert_eq!(vars(&[("GIT_CONFIG_COUNT", "1")], &[]).unwrap(), want(1));
+        assert_eq!(vars(&[], &[]).unwrap(), want(0, ""));
+        assert_eq!(vars(&[("GIT_CONFIG_COUNT", "")], &[]).unwrap(), want(0, ""));
+        assert_eq!(
+            vars(&[("GIT_CONFIG_COUNT", "1")], &[]).unwrap(),
+            want(1, "")
+        );
         // The operator's settings' `env` is set over the launcher's: its count is the one.
         assert_eq!(
             vars(&[("GIT_CONFIG_COUNT", "1")], &[("GIT_CONFIG_COUNT", "3")]).unwrap(),
-            want(3)
+            want(3, "")
+        );
+        // Git reads `GIT_CONFIG_PARAMETERS` after the counted entries: signing goes off after
+        // the operator's there too, the settings' `env` again over the launcher's.
+        let on = "'commit.gpgsign=true'";
+        assert_eq!(
+            vars(&[("GIT_CONFIG_PARAMETERS", on)], &[]).unwrap(),
+            want(0, &format!("{on} "))
+        );
+        assert_eq!(
+            vars(
+                &[("GIT_CONFIG_PARAMETERS", "'a.b=c'")],
+                &[("GIT_CONFIG_PARAMETERS", on)]
+            )
+            .unwrap(),
+            want(0, &format!("{on} "))
+        );
+        assert_eq!(
+            vars(&[("GIT_CONFIG_PARAMETERS", "")], &[]).unwrap(),
+            want(0, "")
         );
         // A count that isn't plain digits, which Git reads as another or refuses: the
         // launch can't be sure its entries come after the operator's.
