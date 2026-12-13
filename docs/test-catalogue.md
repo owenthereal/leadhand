@@ -332,11 +332,11 @@ row names exists.
 | test_engine_untracked::RunnerSide::test_runner_commits_only_tracked_changes_and_files_created_during_the_dispatch | cards::runner_side::test_runner_commits_only_tracked_changes_and_files_created_during_the_dispatch |
 | test_briefs::BriefTests::test_implement_brief_contains_contract_fields_verbatim | briefs::briefs::test_implement_brief_contains_contract_fields_verbatim |
 | test_briefs::BriefTests::test_test_first_defaults_to_when_cheap | briefs::briefs::test_test_first_defaults_to_when_cheap |
-| test_briefs::BriefTests::test_every_brief_kind_has_a_template | briefs::briefs::test_every_brief_kind_fills_its_values; briefs::briefs::test_integrate_permits_rebase_onto_run_tip; briefs::briefs::test_continue_brief_carries_on_from_the_branch |
+| test_briefs::BriefTests::test_every_brief_kind_has_a_template | briefs::briefs::test_every_brief_kind_fills_its_values; briefs::briefs::test_integrate_names_each_conflict_and_its_sides_and_forbids_git; briefs::briefs::test_continue_brief_carries_on_from_the_branch |
 | test_briefs::BriefTests::test_kind_specific_content | briefs::briefs::test_kind_specific_content; briefs::briefs::test_continue_brief_carries_on_from_the_branch |
 | test_briefs::BriefTests::test_card_briefs_require_card_base_and_branch | briefs::briefs::test_card_briefs_render_card_base_and_branch |
 | test_briefs::BriefTests::test_review_needs_implementer_report_unless_test_first_off | briefs::briefs::test_review_names_the_implementer_report |
-| test_briefs::BriefTests::test_integrate_permits_rebase_onto_run_tip | briefs::briefs::test_integrate_permits_rebase_onto_run_tip |
+| test_briefs::BriefTests::test_integrate_permits_rebase_onto_run_tip | briefs::briefs::test_integrate_names_each_conflict_and_its_sides_and_forbids_git |
 | test_briefs::BriefTests::test_final_briefs_list_scope | briefs::briefs::test_final_briefs_list_scope; briefs::briefs::test_final_briefs_cover_only_the_accepted_cards |
 | test_briefs::BriefTests::test_evidence_requires_cards | internal: Rust unit test (briefs) |
 | test_briefs::BriefTests::test_answer_quotes_every_ruling_line | briefs::briefs::test_answer_quotes_every_ruling_line |

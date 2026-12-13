@@ -222,6 +222,20 @@ pub fn write_scratch_file(
     Ok(scratch_dir(ws, card, dispatch_id)?.join(name))
 }
 
+/// `write_scratch_file` for bytes that needn't be text: one side of a conflicted path, for an
+/// integrate worker to read.
+pub fn write_scratch_bytes(
+    ws: &Path,
+    card: Option<i64>,
+    dispatch_id: &str,
+    name: &str,
+    data: &[u8],
+) -> Result<PathBuf> {
+    let dir = open_scratch(ws, card, dispatch_id, true)?.expect("a creating walk makes the folder");
+    dir.write_file(OsStr::new(name), data)?;
+    Ok(scratch_dir(ws, card, dispatch_id)?.join(name))
+}
+
 /// The bytes of the regular file `name` in the dispatch's scratch folder, or `None` when it or
 /// the folder is missing (`briefs.read_scratch_file`). Never through a symlink: a symlinked
 /// folder on the way is refused; a symlink or anything but a regular file named `name` is the
@@ -679,6 +693,10 @@ fn write_brief_from(spec: &BriefSpec, template: &str) -> Result<(PathBuf, PathBu
             non_empty_or(&spec.deck.test, "(none given; skip it)").into(),
         ),
         ("ruling_quoted".to_string(), ruling_quoted),
+        (
+            "records".to_string(),
+            value_or(extra, "records", "(none recorded)".into()),
+        ),
         (
             "implementer_report_line".to_string(),
             value_or(

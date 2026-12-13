@@ -134,8 +134,21 @@ fn rewrite_readme(_w: &FakeSupervisor, ws: &Path, a: &Json) {
     git::write(ws, &[("README.md", &line)]);
 }
 
-/// The worker moves the run branch to its own HEAD.
+/// The worker moves the run branch to its own HEAD: a commit of its own, as no worker rebases
+/// now and an integration's card branch is at the run tip.
 fn push_run(_w: &FakeSupervisor, ws: &Path, _a: &Json) {
+    run_git(
+        ws,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "the worker's own commit",
+        ],
+    );
     run_git(ws, &["update-ref", &format!("refs/heads/{RUN}"), "HEAD"]);
 }
 
@@ -235,15 +248,20 @@ mod integration {
         let conflict = one(w.events("conflict"));
         assert_json_eq!(conflict["paths"], jv(r#"["src/shared.txt"]"#));
         assert_empty!(w.events("rebased"));
-        // the engine's own rebase was aborted: the card branch is as it was, and checked out
-        assert_eq!(w.branch_tip(CARD1), text(&intent["tip"]));
+        // the engine's own rebase was aborted and it replayed the merge itself (E4): the card
+        // branch is at the run tip, its commits kept, and checked out with the conflict in the
+        // checkout, in no commit
+        assert_eq!(w.branch_tip(CARD1), run_tip);
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", text(&intent["keep"])]),
+            text(&intent["tip"])
+        );
         let ws = w.workspace();
         assert_eq!(current_branch(&ws).as_deref(), Some(CARD1));
-        assert!(run_git(&ws, &["status", "--porcelain", "--untracked-files=no"]).is_empty());
-        assert!(!git_ok(
-            &ws,
-            &["merge-base", "--is-ancestor", &run_tip, CARD1]
-        ));
+        assert_eq!(
+            run_git(&ws, &["status", "--porcelain", "--untracked-files=no"]),
+            " M src/shared.txt"
+        );
         // a new attempt on the route of the card's last implementer attempt, not escalated
         let answer = requested(&w, "c1-a1-answer-1");
         assert_json_eq!(
@@ -1489,11 +1507,14 @@ mod fix_round1 {
 
     #[test]
     fn test_integrate_dropping_card_work_escalates() {
+        // No worker rebases now: the integrator drops the card's work from the replay leadhand
+        // wrote, and says so in its resolutions.
         let reset_to_onto = |_w: &FakeSupervisor, ws: &Path, _a: &Json| {
             run_git(
                 ws,
                 &["reset", "--quiet", "--hard", &format!("refs/heads/{RUN}")],
             );
+            run_git(ws, &["clean", "--quiet", "-fd", "--", "src"]);
         };
         let mut w = conflicted();
         w.script(
@@ -1501,6 +1522,10 @@ mod fix_round1 {
             "integrate",
             [Step {
                 rebase: Some(false),
+                resolutions: Some(vec![
+                    "- kept run: src/shared.txt".into(),
+                    "- worker edit: src/card1/c1-a1-answer-1.txt: dropped".into(),
+                ]),
                 ..tampering(reset_to_onto)
             }],
         );
@@ -1531,18 +1556,9 @@ mod fix_round1 {
                 ..with_status("QUESTION")
             }],
         );
-        // the unpark answer, then the integrate answer
-        w.script(
-            1,
-            "answer",
-            [
-                Step::default(),
-                Step {
-                    rebase: Some(true),
-                    ..Step::default()
-                },
-            ],
-        );
+        // the unpark answer, then the integrate answer, which resolves the replay (no worker
+        // rebases now)
+        w.script(1, "answer", [Step::default(), Step::default()]);
         w.rulings
             .insert(1, vec!["Keep card one's version.".to_string()]);
         w.run();
@@ -1580,17 +1596,8 @@ mod fix_round2 {
         w.script(
             1,
             "answer",
-            [
-                Step::default(),
-                Step {
-                    rebase: Some(true),
-                    ..tampering(push_run)
-                },
-                Step {
-                    rebase: Some(true),
-                    ..Step::default()
-                },
-            ],
+            // no worker rebases now: each answer resolves the replay leadhand wrote
+            [Step::default(), tampering(push_run), Step::default()],
         );
         w.rulings
             .insert(1, vec!["Keep card one's version.".to_string()]);
@@ -1832,5 +1839,1356 @@ mod codex_integrate {
             run_git(&w.repo, &["show", &format!("{RUN}:src/shared.txt")]),
             "card two"
         );
+    }
+}
+
+/// The replay (E4, D22, D23, D27): a conflicting card is integrated by leadhand, which records
+/// the merge, resets the card branch to the run tip and writes the merge into the checkout
+/// once; the integrate worker resolves it and says how; leadhand commits exactly the admitted
+/// paths, or leaves the integration open.
+mod replay {
+    use super::*;
+    use common::recovery::{resume, resume_as, resume_guarded};
+
+    const ID: &str = "c1-i1";
+    const INTEGRATE: &str = "c1-a2-integrate-1";
+
+    /// Card 1 (its implementer writing `one`, then asking) parks; card 2 (writing `two`) is
+    /// accepted; card 1 is unparked. `base` is committed on main before the run starts.
+    #[track_caller]
+    fn world(base: &[(&str, &str)], one: Step, two: Step) -> FakeSupervisor {
+        world_of(&[card(1), card(2)], base, one, two)
+    }
+
+    #[track_caller]
+    fn world_of(cards: &[String], base: &[(&str, &str)], one: Step, two: Step) -> FakeSupervisor {
+        let mut w = FakeSupervisor::with_options(cards, Options::default());
+        if !base.is_empty() {
+            w.base = commit(&w.repo, base, "base files");
+            w.write_deck(cards);
+        }
+        w.session("supervisor-1");
+        w.start();
+        w.script(
+            1,
+            "implement",
+            [Step {
+                status: Some("QUESTION".into()),
+                ..one
+            }],
+        );
+        w.script(2, "implement", [two]);
+        w.parks
+            .insert(1, "product decision: storage format".to_string());
+        w.run();
+        w.parks.remove(&1).expect("card 1's park");
+        unpark(&w, 1, NOTE);
+        w
+    }
+
+    /// Both cards write src/shared.txt.
+    #[track_caller]
+    fn shared() -> FakeSupervisor {
+        world(&[], files(&SHARED_ONE), files(&SHARED_TWO))
+    }
+
+    /// Both cards write src/a.txt and src/b.txt.
+    #[track_caller]
+    fn two_conflicts() -> FakeSupervisor {
+        world(
+            &[],
+            files(&[("src/a.txt", "one a\n"), ("src/b.txt", "one b\n")]),
+            files(&[("src/a.txt", "two a\n"), ("src/b.txt", "two b\n")]),
+        )
+    }
+
+    /// A step that writes `files` and reports `lines` in `## Resolutions`.
+    fn resolving(pairs: &[(&str, &str)], lines: &[&str]) -> Step {
+        Step {
+            resolutions: Some(lines.iter().map(|l| l.to_string()).collect()),
+            ..files(pairs)
+        }
+    }
+
+    /// The integration's record, `integrations/<id>.json`.
+    #[track_caller]
+    fn record(w: &FakeSupervisor) -> Json {
+        common::read_json(&run_dir(w).join("integrations").join(format!("{ID}.json")))
+    }
+
+    #[track_caller]
+    fn ws_text(w: &FakeSupervisor, path: &str) -> String {
+        read_text(&w.workspace().join(path))
+    }
+
+    /// The paths a commit changes, sorted.
+    #[track_caller]
+    fn commit_paths(w: &FakeSupervisor, sha: &str) -> Vec<String> {
+        run_git(
+            &w.repo,
+            &["diff-tree", "-r", "--no-commit-id", "--name-only", sha],
+        )
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+
+    /// Nothing is staged, the card branch is where the replay put it, and no commit was made:
+    /// the integration is open.
+    #[track_caller]
+    fn assert_untouched(w: &FakeSupervisor, run_tip: &str) {
+        let ws = w.workspace();
+        assert_eq!(run_git(&ws, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(w.branch_tip(CARD1), run_tip);
+        assert_empty!(w.events("integration_resolved"));
+    }
+
+    /// The last `integration_open` event.
+    #[track_caller]
+    fn open(w: &FakeSupervisor) -> Json {
+        w.events("integration_open")
+            .pop()
+            .expect("an integration_open event")
+    }
+
+    /// The reasons of the run's last outcome, joined.
+    #[track_caller]
+    fn reasons(w: &FakeSupervisor) -> String {
+        let out = w.events("outcome").pop().expect("an outcome");
+        assert_json_eq!(
+            pick(&out, &["outcome", "qualifier"]),
+            jv(r#"["blocked", "decision needed"]"#)
+        );
+        out["reasons"]
+            .as_array()
+            .expect("reasons")
+            .iter()
+            .map(|r| text(r).to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[track_caller]
+    fn acknowledge(w: &FakeSupervisor, tree: &str) -> common::Out {
+        w.cli(&os_args![
+            "acknowledge",
+            run_dir(w),
+            "--integration",
+            ID,
+            "--tree",
+            tree
+        ])
+    }
+
+    /// The hook that changes what the merge reports: `fields` of the merge's record replaced.
+    fn merge_hook(w: &mut FakeSupervisor, fields: &str) {
+        let path = w.tmp.join("merge record.json");
+        std::fs::write(&path, fields).unwrap();
+        w.env.set("LEADHAND_TEST_MERGE_RECORD", &path);
+    }
+
+    #[test]
+    fn test_a_card_with_no_conflict_is_rebased_by_leadhand_as_before_with_its_commits_kept() {
+        let mut w = parked_world();
+        let run_tip = w.branch_tip(RUN);
+        unpark(&w, 1, NOTE);
+        w.run();
+        let intent = one(w.events("integration_started"));
+        let rebased = one(w.events("rebased"));
+        // leadhand's own rebase, of no dispatch: nothing is recorded, replayed or dispatched
+        assert!(rebased.get("dispatch_id").is_none(), "{rebased}");
+        for kind in [
+            "conflict",
+            "integration_recorded",
+            "replay_written",
+            "integration_resolved",
+            "integration_open",
+        ] {
+            assert_empty!(w.events(kind));
+        }
+        assert!(!w.dispatch_ids().iter().any(|id| id.contains("integrate")));
+        // each of the card's commits is kept, now on the run tip
+        let subjects = |range: String| run_git(&w.repo, &["log", "--format=%s", &range]);
+        let before = subjects(format!("{}..{}", w.base, text(&intent["tip"])));
+        let after = subjects(format!("{run_tip}..{}", text(&rebased["tip"])));
+        assert_eq!(before.lines().count(), 2, "{before}");
+        assert_eq!(after, before);
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    #[test]
+    fn test_a_content_conflict_is_replayed_once_and_lands_in_one_commit_with_the_cards_test() {
+        let mut w = world(
+            &[],
+            files(&[
+                ("src/shared.txt", "card one\n"),
+                ("tests/shared_test.txt", "test one\n"),
+            ]),
+            files(&SHARED_TWO),
+        );
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [resolving(
+                &[("src/shared.txt", "card one and two\n")],
+                &["- edited: src/shared.txt"],
+            )],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        assert_eq!(integrate["dispatch_id"], INTEGRATE);
+
+        // the integration is recorded under an ID of its own before anything changes
+        let intent = one(w.events("integration_started"));
+        let recorded = one(w.events("integration_recorded"));
+        let card_tip = text(&intent["tip"]).to_string();
+        assert_json_eq!(
+            pick(&recorded, &["card", "id", "onto", "tip", "keep"]),
+            tuple(vec![
+                1.into(),
+                ID.into(),
+                run_tip.as_str().into(),
+                card_tip.as_str().into(),
+                intent["keep"].clone()
+            ])
+        );
+        let r = record(&w);
+        assert_json_eq!(
+            pick(&r, &["run_tip", "card_tip", "base"]),
+            tuple(vec![
+                run_tip.as_str().into(),
+                card_tip.as_str().into(),
+                w.base.as_str().into()
+            ])
+        );
+        assert_eq!(r["merge"]["exit"], 1);
+        assert_json_eq!(
+            field(r["merge"]["conflicted"].as_array().unwrap(), "path"),
+            jv(r#"["src/shared.txt", "src/shared.txt"]"#)
+        );
+        assert_json_eq!(
+            field(r["replay"].as_array().unwrap(), "path"),
+            jv(r#"["src/card1/c1-a1-answer-1.txt", "src/shared.txt", "tests/shared_test.txt"]"#)
+        );
+        // the replay: written once, the card branch at the run tip, no operation in progress,
+        // the markers labelled with the full IDs of the run tip and the card's tip (ruling 8)
+        let written = one(w.events("replay_written"));
+        assert!(seq(&recorded) < seq(&written));
+        assert!(seq(&written) < seq(&requested(&w, INTEGRATE)));
+        assert_eq!(w.branch_tip(CARD1), run_tip);
+        let ws = w.workspace();
+        assert_eq!(current_branch(&ws).as_deref(), Some(CARD1));
+        assert_eq!(
+            ws_text(&w, "src/shared.txt"),
+            format!("<<<<<<< {run_tip}\ncard two\n=======\ncard one\n>>>>>>> {card_tip}\n")
+        );
+        assert_eq!(ws_text(&w, "tests/shared_test.txt"), "test one\n");
+        assert_eq!(
+            run_git(&ws, &["status", "--porcelain", "--untracked-files=all"]),
+            " M src/shared.txt\n?? src/card1/c1-a1-answer-1.txt\n?? tests/shared_test.txt"
+        );
+        let git_dir = run_git(&ws, &["rev-parse", "--absolute-git-dir"]);
+        for op in ["rebase-merge", "rebase-apply", "MERGE_HEAD"] {
+            assert!(!Path::new(&git_dir).join(op).exists(), "{op}");
+        }
+        // the brief names the conflict, its sides' scratch files and Git's records, and the
+        // sides hold each stage's bytes
+        let text_ = brief(&integrate["brief"]);
+        let scratch = os_path(&integrate["brief"]).parent().unwrap().to_path_buf();
+        for side in ["side-1-run", "side-1-card"] {
+            let path = scratch.join(side);
+            assert!(text_.contains(path.to_str().unwrap()), "{side}: {text_}");
+        }
+        assert_eq!(read_text(&scratch.join("side-1-run")), "card two\n");
+        assert_eq!(read_text(&scratch.join("side-1-card")), "card one\n");
+        assert!(!scratch.join("side-1-base").exists());
+        assert!(text_.contains("src/shared.txt"), "{text_}");
+        assert!(text_.contains("CONFLICT (add/add)"), "{text_}");
+
+        w.act(&integrate);
+        // one commit on the run tip, by leadhand, of exactly the admitted paths: the card's
+        // test among them, though it was untracked when the dispatch started
+        let resolved = one(w.events("integration_resolved"));
+        let tip = w.branch_tip(CARD1);
+        assert_json_eq!(
+            pick(&resolved, &["card", "id", "dispatch_id", "commit"]),
+            tuple(vec![
+                1.into(),
+                ID.into(),
+                INTEGRATE.into(),
+                tip.as_str().into()
+            ])
+        );
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            run_tip
+        );
+        assert_eq!(
+            commit_paths(&w, &tip),
+            [
+                "src/card1/c1-a1-answer-1.txt",
+                "src/shared.txt",
+                "tests/shared_test.txt"
+            ]
+        );
+        let body = run_git(&w.repo, &["log", "-1", "--format=%B", &tip]);
+        assert!(
+            body.lines()
+                .any(|l| l == format!("Leadhand-Dispatch: {INTEGRATE}")),
+            "{body}"
+        );
+        assert_empty!(w.events("integration_open"));
+        assert_eq!(
+            run_git(&ws, &["status", "--porcelain", "--untracked-files=all"]),
+            ""
+        );
+
+        w.run();
+        let rebased = one(w.events("rebased"));
+        assert_json_eq!(
+            pick(&rebased, &["dispatch_id", "onto", "tip"]),
+            tuple(vec![
+                INTEGRATE.into(),
+                run_tip.as_str().into(),
+                tip.as_str().into()
+            ])
+        );
+        assert_eq!(
+            last(&w.dispatch_ids(), 3),
+            [INTEGRATE, "c1-a2-rereview-1", "c1-a2-verify-1"]
+        );
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+        assert_eq!(w.branch_tip(RUN), tip);
+        for (path, want) in [
+            ("src/shared.txt", "card one and two"),
+            ("tests/shared_test.txt", "test one"),
+        ] {
+            assert_eq!(run_git(&w.repo, &["show", &format!("{RUN}:{path}")]), want);
+        }
+        assert_empty!(w.events("violation"));
+    }
+
+    /// One refusal: the integrate step, then what the handback left.
+    struct Refusal {
+        name: &'static str,
+        step: Step,
+        /// The path refused and words of its reason; `void` when it voids the attempt.
+        path: &'static str,
+        reason: &'static str,
+        void: bool,
+    }
+
+    #[test]
+    fn test_a_refusal_stages_nothing_and_a_worker_edit_leadhand_cant_admit_voids_the_attempt() {
+        let cases = |run_tip: &str| {
+            let marker = format!("card one\n<<<<<<< {run_tip}\ncard two\n");
+            vec![
+                Refusal {
+                    name: "a marker left",
+                    step: resolving(
+                        &[("src/shared.txt", &marker)],
+                        &["- edited: src/shared.txt"],
+                    ),
+                    path: "src/shared.txt",
+                    reason: "marker",
+                    void: false,
+                },
+                Refusal {
+                    name: "a replayed path changed without a line",
+                    step: resolving(
+                        &[
+                            ("src/shared.txt", "both\n"),
+                            ("src/card1/c1-a1-answer-1.txt", "changed\n"),
+                        ],
+                        &["- edited: src/shared.txt"],
+                    ),
+                    path: "src/card1/c1-a1-answer-1.txt",
+                    reason: "no line",
+                    void: true,
+                },
+                Refusal {
+                    name: "a worker edit outside the replay set with no line (ruling 1)",
+                    step: resolving(
+                        &[("src/shared.txt", "both\n"), ("src/new.txt", "new\n")],
+                        &["- edited: src/shared.txt"],
+                    ),
+                    path: "src/new.txt",
+                    reason: "no line",
+                    void: true,
+                },
+                Refusal {
+                    name: "a worker edit outside the allowed paths",
+                    step: resolving(
+                        &[("src/shared.txt", "both\n"), ("docs/notes.txt", "notes\n")],
+                        &[
+                            "- edited: src/shared.txt",
+                            "- worker edit: docs/notes.txt: the docs needed it",
+                        ],
+                    ),
+                    path: "docs/notes.txt",
+                    reason: "allowed paths",
+                    void: true,
+                },
+            ]
+        };
+        for i in 0..4 {
+            let mut w = shared();
+            let run_tip = w.branch_tip(RUN);
+            let case = cases(&run_tip).remove(i);
+            let name = case.name;
+            w.script(1, "integrate", [case.step]);
+            let integrate = drive_to(&mut w, "integrate", 1);
+            w.act(&integrate);
+            assert_untouched(&w, &run_tip);
+            let ws = w.workspace();
+            if case.void {
+                // through the violation path: what the worker left is kept, the checkout put back
+                let v = one(found(&w));
+                assert_eq!(v["dispatch_id"], INTEGRATE, "{name}");
+                let why = text(&v["why"]);
+                assert!(
+                    why.contains(case.path) && why.contains(case.reason),
+                    "{name}: {why}"
+                );
+                assert_empty!(w.events("integration_open"));
+                let kept = text(&v["ref"]);
+                assert!(
+                    !run_git(&w.repo, &["show", &format!("{kept}:{}", case.path)]).is_empty(),
+                    "{name}"
+                );
+                assert_eq!(
+                    run_git(&ws, &["status", "--porcelain", "--untracked-files=all"]),
+                    "",
+                    "{name}"
+                );
+                // the replay is written again before the same step is issued again
+                let again = drive_to(&mut w, "integrate", 1);
+                assert_eq!(again["dispatch_id"], "c1-a2-integrate-2", "{name}");
+                assert_eq!(w.events("replay_written").len(), 2, "{name}");
+                assert!(ws_text(&w, "src/shared.txt").contains("<<<<<<<"), "{name}");
+            } else {
+                assert_empty!(w.events("violation"));
+                let o = open(&w);
+                assert_json_eq!(
+                    pick(&o, &["card", "id", "dispatch_id"]),
+                    tuple(vec![1.into(), ID.into(), INTEGRATE.into()])
+                );
+                let refused = one(o["refused"].as_array().unwrap().to_vec());
+                assert_eq!(refused["path"], case.path, "{name}");
+                assert!(
+                    text(&refused["reason"]).contains(case.reason),
+                    "{name}: {refused}"
+                );
+                // the checkout is as the worker left it
+                assert!(ws_text(&w, "src/shared.txt").starts_with("card one\n<<<<<<<"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_any_worker_edit_on_a_card_with_no_allowed_paths_voids_the_attempt() {
+        let cards = [
+            card_with(
+                1,
+                // a deck's card must say something of its allowed paths; this names none
+                CardOpts {
+                    allowed: ",",
+                    ..CardOpts::default()
+                },
+            ),
+            card(2),
+        ];
+        let mut w = world_of(&cards, &[], files(&SHARED_ONE), files(&SHARED_TWO));
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [resolving(
+                &[("src/shared.txt", "both\n"), ("src/new.txt", "new\n")],
+                &[
+                    "- edited: src/shared.txt",
+                    "- worker edit: src/new.txt: the merge needed it",
+                ],
+            )],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        w.act(&integrate);
+        assert_untouched(&w, &run_tip);
+        let v = one(found(&w));
+        assert_eq!(v["dispatch_id"], INTEGRATE);
+        let why = text(&v["why"]);
+        assert!(
+            why.contains("src/new.txt") && why.contains("allowed paths"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn test_an_untouched_binary_conflict_marked_edited_is_refused_and_kept_run_resolves_it() {
+        let mut w = world(
+            &[],
+            files(&[("src/blob.bin", "a\0one\n")]),
+            files(&[("src/blob.bin", "a\0two\n")]),
+        );
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [
+                resolving(&[], &["- edited: src/blob.bin"]),
+                resolving(&[], &["- kept run: src/blob.bin"]),
+            ],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        // Git's binary driver keeps the run's bytes, with no marker, and declares the conflict
+        assert_eq!(ws_text(&w, "src/blob.bin"), "a\0two\n");
+        w.act(&integrate);
+        assert_untouched(&w, &run_tip);
+        let refused = one(open(&w)["refused"].as_array().unwrap().to_vec());
+        assert_eq!(refused["path"], "src/blob.bin");
+        assert!(
+            text(&refused["reason"]).contains("as the replay wrote it"),
+            "{refused}"
+        );
+        // the next attempt, on the next rung, gets the same record and the checkout as left
+        let again = drive_to(&mut w, "integrate", 1);
+        assert_eq!(again["dispatch_id"], "c1-a3-integrate-1");
+        assert_eq!(w.events("replay_written").len(), 1);
+        assert_eq!(
+            requested(&w, "c1-a3-integrate-1")["extra"]["integration"],
+            ID
+        );
+        w.run();
+        let resolved = one(w.events("integration_resolved"));
+        assert_eq!(resolved["dispatch_id"], "c1-a3-integrate-1");
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{RUN}:src/blob.bin")]),
+            "a\0two"
+        );
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    #[test]
+    fn test_an_answer_that_settles_nothing_leaves_the_integration_open_and_the_last_one_commits() {
+        let mut w = two_conflicts();
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [Step {
+                status: Some("QUESTION".into()),
+                ..resolving(&[("src/a.txt", "both a\n")], &["- edited: src/a.txt"])
+            }],
+        );
+        // the unpark's answer, then the two answers to the integrator
+        w.script(
+            1,
+            "answer",
+            [
+                Step::default(),
+                Step {
+                    status: Some("QUESTION".into()),
+                    ..resolving(&[], &["- edited: src/a.txt"])
+                },
+                resolving(
+                    &[("src/b.txt", "both b\n")],
+                    &["- edited: src/a.txt", "- edited: src/b.txt"],
+                ),
+            ],
+        );
+        w.rulings.insert(
+            1,
+            vec!["Keep both in a.".to_string(), "Keep both in b.".to_string()],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        w.act(&integrate);
+        // one of two conflicts settled: nothing staged, the branch unmoved, the checkout as left
+        assert_untouched(&w, &run_tip);
+        let refused = one(open(&w)["refused"].as_array().unwrap().to_vec());
+        assert_json_eq!(
+            pick(&refused, &["path", "reason"]),
+            jv(r#"["src/b.txt", "no resolution line"]"#)
+        );
+        let first = drive_to(&mut w, "answer", 1);
+        assert_eq!(first["dispatch_id"], "c1-a2-answer-1");
+        assert_eq!(requested(&w, "c1-a2-answer-1")["resumes"], INTEGRATE);
+        w.act(&first);
+        // the first answer, an ordinary commit kind, settles nothing more: still untouched
+        assert_untouched(&w, &run_tip);
+        assert_eq!(open(&w)["dispatch_id"], "c1-a2-answer-1");
+        assert_eq!(ws_text(&w, "src/a.txt"), "both a\n");
+        assert!(ws_text(&w, "src/b.txt").contains("<<<<<<<"));
+        let second = drive_to(&mut w, "answer", 1);
+        assert_eq!(second["dispatch_id"], "c1-a2-answer-2");
+        w.act(&second);
+        // the second settles the last conflict: one commit, exactly the admitted paths
+        let resolved = one(w.events("integration_resolved"));
+        let tip = w.branch_tip(CARD1);
+        assert_json_eq!(
+            pick(&resolved, &["dispatch_id", "commit"]),
+            tuple(vec!["c1-a2-answer-2".into(), tip.as_str().into()])
+        );
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            run_tip
+        );
+        assert_eq!(
+            commit_paths(&w, &tip),
+            ["src/a.txt", "src/b.txt", "src/card1/c1-a1-answer-1.txt"]
+        );
+        w.run();
+        assert_eq!(one(w.events("rebased"))["dispatch_id"], "c1-a2-answer-2");
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{RUN}:src/b.txt")]),
+            "both b"
+        );
+        assert_empty!(w.events("violation"));
+    }
+
+    #[test]
+    fn test_a_continue_of_an_interrupted_integrate_settles_it_in_one_commit() {
+        let mut w = two_conflicts();
+        w.guarded();
+        let run_tip = w.branch_tip(RUN);
+        // the integrator settles one conflict, commits it itself (a worker using Git, G5) and
+        // dies with no report
+        w.script(
+            1,
+            "integrate",
+            [Step {
+                crash: Some("after_commit".into()),
+                ..resolving(&[("src/a.txt", "both a\n")], &[])
+            }],
+        );
+        w.script(
+            1,
+            "continue",
+            [resolving(
+                &[("src/b.txt", "both b\n")],
+                &["- edited: src/a.txt", "- edited: src/b.txt"],
+            )],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        w.act(&integrate);
+        let own = w.branch_tip(CARD1);
+        assert_ne!(own, run_tip);
+        resume_guarded(&mut w);
+        let next = drive_to(&mut w, "continue", 1);
+        // recovery commits nothing of an integration: the branch is where the worker left it
+        assert_eq!(w.branch_tip(CARD1), own);
+        assert_empty!(w.events("integration_resolved"));
+        assert_eq!(next["dispatch_id"], "c1-a2-continue-1");
+        assert_eq!(requested(&w, "c1-a2-continue-1")["continues"], INTEGRATE);
+        w.act(&next);
+        // the worker's own commit is kept aside and undone; the integration's one commit holds
+        // exactly the admitted paths
+        let resolved = one(w.events("integration_resolved"));
+        let tip = w.branch_tip(CARD1);
+        assert_eq!(resolved["dispatch_id"], "c1-a2-continue-1");
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            run_tip
+        );
+        assert_eq!(
+            commit_paths(&w, &tip),
+            ["src/a.txt", "src/b.txt", "src/card1/c1-a1-answer-1.txt"]
+        );
+        let kept = one(found_by(&w, "kept"));
+        assert_eq!(kept["dispatch_id"], "c1-a2-continue-1");
+        w.run();
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    /// The run-side rename of src/dir's two files to two folders, which Git can't follow for
+    /// the file the card adds there: a conflict with no conflicted file.
+    fn split_dir(_w: &FakeSupervisor, ws: &Path, _a: &Json) {
+        for name in ["a", "b"] {
+            std::fs::remove_file(ws.join("src/dir").join(name)).unwrap();
+        }
+    }
+
+    #[track_caller]
+    fn directory_rename() -> FakeSupervisor {
+        world(
+            &[("src/dir/a", "a\n"), ("src/dir/b", "b\n")],
+            files(&[("src/dir/c", "c\n")]),
+            Step {
+                tamper: Some(Box::new(split_dir)),
+                ..files(&[("src/x/a", "a\n"), ("src/y/b", "b\n")])
+            },
+        )
+    }
+
+    #[test]
+    fn test_a_conflict_with_no_conflicted_file_stays_open_until_its_tree_is_acknowledged() {
+        let mut w = directory_rename();
+        let run_tip = w.branch_tip(RUN);
+        w.run();
+        let r = record(&w);
+        assert_eq!(r["merge"]["exit"], 1);
+        assert_json_eq!(r["merge"]["conflicted"], jv("[]"));
+        assert_json_eq!(one(w.events("conflict"))["paths"], jv("[]"));
+        // after the handback: nothing committed, the integration open with its candidate tree
+        assert_untouched(&w, &run_tip);
+        let o = open(&w);
+        let tree = text(&o["tree"]).to_string();
+        assert_json_eq!(o["refused"], jv("[]"));
+        // Git's record of the split, and its exit status with no conflicted file
+        let unverifiable = o["unverifiable"].as_array().unwrap();
+        assert!(
+            unverifiable.iter().any(|u| {
+                u.get("message")
+                    .is_some_and(|m| text(m).starts_with("CONFLICT (directory rename split)"))
+            }),
+            "{unverifiable:?}"
+        );
+        assert_eq!(unverifiable.last(), Some(&jv(r#"{"record": null}"#)));
+        // the card is blocked (decision needed), naming Git's message, the tree and the command
+        let why = reasons(&w);
+        assert!(why.contains("CONFLICT (directory rename split)"), "{why}");
+        assert!(why.contains("the worker wrote no line for it"), "{why}");
+        assert!(
+            why.contains(&format!("the tree leadhand would commit: {tree}")),
+            "{why}"
+        );
+        let command = format!("--integration {ID} --tree {tree}");
+        assert!(why.contains(&command), "{why}");
+        let status = w.cli(&os_args!["status", run_dir(&w)]).ok().stdout_text();
+        assert!(status.contains("blocked (decision needed)"), "{status}");
+        assert!(status.contains(&command), "{status}");
+        // the run's copy stays while the integration waits: the candidate is computed in it
+        let copy = Path::new(&run_git(&w.repo, &["rev-parse", "--absolute-git-dir"]))
+            .join("leadhand")
+            .join(run_id(&w));
+        assert!(copy.is_dir(), "{}", copy.display());
+        // a relaunch without the acknowledgment ends the same way, committing nothing
+        resume(&mut w);
+        w.run();
+        assert_untouched(&w, &run_tip);
+        assert!(reasons(&w).contains(&command));
+
+        let out = acknowledge(&w, &tree).ok().stdout_text();
+        assert!(
+            out.contains(&format!("integration {ID} acknowledged")),
+            "{out}"
+        );
+        let ack = one(w.events("acknowledged"));
+        assert_json_eq!(
+            pick(&ack, &["integration_id", "tree"]),
+            tuple(vec![ID.into(), tree.as_str().into()])
+        );
+        assert_untouched(&w, &run_tip);
+        resume_as(&mut w, "supervisor-3");
+        w.run();
+        // exactly the acknowledged tree is committed, once, naming the dispatch that handed back
+        let resolved = one(w.events("integration_resolved"));
+        let tip = text(&resolved["commit"]).to_string();
+        assert_eq!(resolved["dispatch_id"], INTEGRATE);
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^{{tree}}")]),
+            tree
+        );
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            run_tip
+        );
+        let body = run_git(&w.repo, &["log", "-1", "--format=%B", &tip]);
+        assert!(
+            body.contains(&format!("Leadhand-Dispatch: {INTEGRATE}")),
+            "{body}"
+        );
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+        assert_eq!(w.branch_tip(RUN), tip);
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{RUN}:src/dir/c")]),
+            "c"
+        );
+    }
+
+    /// Task 8's mixed record: Git's record names the conflicted path and one that isn't.
+    const MIXED: &str = r#"{"messages": [{"paths": ["src/shared.txt", "src/gone.txt"],
+        "kind": "CONFLICT (rename/delete)",
+        "message": "CONFLICT (rename/delete): src/gone.txt renamed to src/shared.txt\n"}]}"#;
+
+    #[test]
+    fn test_a_record_naming_an_unchecked_path_stays_open_and_a_changed_candidate_is_refused() {
+        let mut w = shared();
+        merge_hook(&mut w, MIXED);
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [resolving(
+                &[("src/shared.txt", "both\n")],
+                &[
+                    "- edited: src/shared.txt",
+                    "- record 1: kept the renamed file",
+                ],
+            )],
+        );
+        w.run();
+        // the conflicted path is resolved, yet the record names a path no line can check
+        assert_untouched(&w, &run_tip);
+        let o = open(&w);
+        let first = text(&o["tree"]).to_string();
+        assert_json_eq!(o["refused"], jv("[]"));
+        let unverifiable = one(o["unverifiable"].as_array().unwrap().to_vec());
+        assert_json_eq!(
+            pick(&unverifiable, &["record", "kind", "unchecked", "line"]),
+            jv(r#"[1, "CONFLICT (rename/delete)", ["src/gone.txt"], "kept the renamed file"]"#)
+        );
+        let why = reasons(&w);
+        assert!(why.contains("record 1 (CONFLICT (rename/delete))"), "{why}");
+        assert!(why.contains("src/gone.txt"), "{why}");
+        assert!(
+            why.contains("the worker's line for it: kept the renamed file"),
+            "{why}"
+        );
+
+        // refused, nothing recorded: another ID, a tree that isn't the candidate, --dispatch's
+        // arguments mixed in
+        let rd = run_dir(&w);
+        let wrong = "1".repeat(40);
+        let r = acknowledge(&w, &wrong);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().contains(&first), "{r}");
+        let r = w.cli(&os_args![
+            "acknowledge",
+            &rd,
+            "--integration",
+            "c1-i2",
+            "--tree",
+            &first
+        ]);
+        assert_eq!(r.code, 1, "{r}");
+        for args in [
+            os_args!["acknowledge", &rd, "--integration", ID].to_vec(),
+            os_args![
+                "acknowledge",
+                &rd,
+                "--dispatch",
+                INTEGRATE,
+                "--tree",
+                &first
+            ]
+            .to_vec(),
+            os_args![
+                "acknowledge",
+                &rd,
+                "--dispatch",
+                INTEGRATE,
+                "--integration",
+                ID,
+                "--tree",
+                &first
+            ]
+            .to_vec(),
+            os_args!["acknowledge", &rd].to_vec(),
+        ] {
+            let r = w.cli(&args);
+            assert_eq!(r.code, 2, "{r}");
+        }
+        assert_empty!(w.events("acknowledged"));
+
+        // acknowledged, then the checkout changes: the commit is refused, the integration open
+        // with the new candidate, and the earlier acknowledgment no longer counts
+        acknowledge(&w, &first).ok();
+        git::write(&w.workspace(), &[("src/shared.txt", "both, changed\n")]);
+        resume(&mut w);
+        w.run();
+        assert_untouched(&w, &run_tip);
+        let second = text(&open(&w)["tree"]).to_string();
+        assert_ne!(second, first);
+        assert!(reasons(&w).contains(&format!("--integration {ID} --tree {second}")));
+        resume_as(&mut w, "supervisor-3");
+        w.run();
+        assert_untouched(&w, &run_tip);
+
+        acknowledge(&w, &second).ok();
+        resume_as(&mut w, "supervisor-4");
+        w.run();
+        let tip = text(&one(w.events("integration_resolved"))["commit"]).to_string();
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^{{tree}}")]),
+            second
+        );
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{RUN}:src/shared.txt")]),
+            "both, changed"
+        );
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    #[test]
+    fn test_a_conflict_reported_only_by_the_exit_status_is_closed_only_by_the_acknowledgment() {
+        let mut w = shared();
+        merge_hook(&mut w, r#"{"exit": 1, "conflicted": [], "messages": []}"#);
+        let run_tip = w.branch_tip(RUN);
+        // the integrator has no conflict to name; its question's answer closes nothing either
+        w.script(
+            1,
+            "integrate",
+            [Step {
+                status: Some("QUESTION".into()),
+                ..resolving(&[], &[])
+            }],
+        );
+        w.script(1, "answer", [Step::default(), resolving(&[], &[])]);
+        w.rulings.insert(1, vec!["Go on.".to_string()]);
+        w.run();
+        assert_eq!(last(&w.dispatch_ids(), 2), [INTEGRATE, "c1-a2-answer-1"]);
+        assert_untouched(&w, &run_tip);
+        let o = open(&w);
+        let tree = text(&o["tree"]).to_string();
+        assert_eq!(o["dispatch_id"], "c1-a2-answer-1");
+        assert_json_eq!(o["unverifiable"], jv(r#"[{"record": null}]"#));
+        let why = reasons(&w);
+        assert!(
+            why.contains("Git reported a conflict it named no file or message for"),
+            "{why}"
+        );
+        assert!(
+            why.contains(&format!("--integration {ID} --tree {tree}")),
+            "{why}"
+        );
+        acknowledge(&w, &tree).ok();
+        resume(&mut w);
+        w.run();
+        let resolved = one(w.events("integration_resolved"));
+        let tip = text(&resolved["commit"]).to_string();
+        assert_eq!(resolved["dispatch_id"], "c1-a2-answer-1");
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^{{tree}}")]),
+            tree
+        );
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    #[test]
+    fn test_an_interrupted_integrate_is_issued_again_with_the_same_record_and_checkout() {
+        let mut w = two_conflicts();
+        w.guarded();
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [
+                Step {
+                    crash: Some("before_commit".into()),
+                    ..resolving(&[("src/a.txt", "both a\n")], &[])
+                },
+                resolving(
+                    &[("src/b.txt", "both b\n")],
+                    &["- edited: src/a.txt", "- edited: src/b.txt"],
+                ),
+            ],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        w.act(&integrate);
+        resume_guarded(&mut w);
+        let again = drive_to(&mut w, "integrate", 1);
+        // found dead with no report: nothing committed or swept, the same record briefed again
+        assert_eq!(again["dispatch_id"], "c1-a2-integrate-2");
+        assert_untouched(&w, &run_tip);
+        assert_empty!(w.events("violation"));
+        assert_eq!(w.events("replay_written").len(), 1);
+        assert_eq!(
+            requested(&w, "c1-a2-integrate-2")["extra"]["integration"],
+            ID
+        );
+        assert_eq!(ws_text(&w, "src/a.txt"), "both a\n");
+        assert!(ws_text(&w, "src/b.txt").contains("<<<<<<<"));
+        let text_ = brief(&again["brief"]);
+        assert!(
+            text_.contains("src/a.txt") && text_.contains("src/b.txt"),
+            "{text_}"
+        );
+        w.act(&again);
+        let tip = w.branch_tip(CARD1);
+        assert_eq!(
+            one(w.events("integration_resolved"))["commit"],
+            tip.as_str()
+        );
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            run_tip
+        );
+        w.run();
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    #[test]
+    fn test_a_blocked_integrations_acknowledgment_saves_the_partial_resolution_and_replays_again() {
+        // an unguarded run: recovery can't account for the dead integrator (D19)
+        let mut w = two_conflicts();
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [Step {
+                crash: Some("before_commit".into()),
+                ..resolving(&[("src/a.txt", "both a\n")], &[])
+            }],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        w.act(&integrate);
+        resume(&mut w);
+        w.run();
+        let out = w.events("outcome").pop().unwrap();
+        assert_json_eq!(
+            pick(&out, &["outcome", "qualifier"]),
+            jv(r#"["blocked", "environment"]"#)
+        );
+        assert_untouched(&w, &run_tip);
+        assert_eq!(ws_text(&w, "src/a.txt"), "both a\n");
+        // --integration is refused while a dispatch of its chain is unaccounted for
+        let r = acknowledge(&w, &"1".repeat(40));
+        assert_eq!(r.code, 1, "{r}");
+        w.cli(&os_args![
+            "acknowledge",
+            run_dir(&w),
+            "--dispatch",
+            INTEGRATE
+        ])
+        .ok();
+        // the partial resolution is saved as leftovers, the checkout back at the run tip
+        let saved = one(found_by(&w, "implementer"));
+        let kept = text(&saved["ref"]);
+        assert!(kept.ends_with("/leftovers/1"), "{kept}");
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{kept}:src/a.txt")]),
+            "both a"
+        );
+        assert_eq!(
+            run_git(
+                &w.workspace(),
+                &["status", "--porcelain", "--untracked-files=all"]
+            ),
+            ""
+        );
+        assert_eq!(w.events("replay_written").len(), 1);
+        resume_as(&mut w, "supervisor-3");
+        let again = drive_to(&mut w, "integrate", 1);
+        // the replay is written again from the record, and the same step issued again
+        assert_eq!(again["dispatch_id"], "c1-a2-integrate-2");
+        assert_eq!(w.events("replay_written").len(), 2);
+        assert!(ws_text(&w, "src/a.txt").contains("<<<<<<<"));
+        assert_untouched(&w, &run_tip);
+        w.run();
+        assert_eq!(
+            one(w.events("integration_resolved"))["dispatch_id"],
+            "c1-a2-integrate-2"
+        );
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    /// `next` crashed at `point` (its `k`-th pass), then run to the end.
+    #[track_caller]
+    fn crash_next(w: &mut FakeSupervisor, point: &str) {
+        for _ in 0..40 {
+            let r = w.cli_with(
+                &os_args!["next", run_dir(w)],
+                CliOpts {
+                    crash: Some(point),
+                    ..CliOpts::default()
+                },
+            );
+            if r.code == 97 {
+                return;
+            }
+            let a = r.ok().json();
+            assert_ne!(a["action"], "done", "{point} was never reached");
+            w.act(&a);
+        }
+        panic!("{point} was never reached");
+    }
+
+    #[test]
+    fn test_a_crash_around_the_replay_or_after_the_dispatch_recovers_once() {
+        for point in [
+            "before_integration_record",
+            "before_replay",
+            "after_replay",
+            "after_integrate_request",
+        ] {
+            let mut w = shared();
+            let run_tip = w.branch_tip(RUN);
+            crash_next(&mut w, point);
+            let recorded = w.events("integration_recorded").len();
+            assert_eq!(
+                recorded,
+                usize::from(point != "before_integration_record"),
+                "{point}"
+            );
+            let written = w.events("replay_written").len();
+            assert_eq!(
+                written,
+                usize::from(point == "after_integrate_request"),
+                "{point}"
+            );
+            let integrate = drive_to(&mut w, "integrate", 1);
+            assert_eq!(integrate["dispatch_id"], INTEGRATE, "{point}");
+            assert_eq!(w.events("integration_recorded").len(), 1, "{point}");
+            assert_eq!(w.events("replay_written").len(), 1, "{point}");
+            assert_eq!(
+                w.events("dispatch_requested")
+                    .iter()
+                    .filter(|e| e["dispatch_kind"] == "integrate")
+                    .count(),
+                1,
+                "{point}"
+            );
+            assert_empty!(w.events("violation"));
+            assert_eq!(w.branch_tip(CARD1), run_tip, "{point}");
+            assert_eq!(
+                run_git(
+                    &w.workspace(),
+                    &["status", "--porcelain", "--untracked-files=all"]
+                ),
+                " M src/shared.txt\n?? src/card1/c1-a1-answer-1.txt",
+                "{point}"
+            );
+            w.act(&integrate);
+            w.run();
+            assert_eq!(w.events("integration_resolved").len(), 1, "{point}");
+            assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+        }
+    }
+
+    #[test]
+    fn test_a_crash_after_an_answers_handback_commits_once() {
+        let mut w = shared();
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [Step {
+                status: Some("QUESTION".into()),
+                ..resolving(&[], &[])
+            }],
+        );
+        w.rulings.insert(1, vec!["Keep card one's.".to_string()]);
+        let answer = {
+            let integrate = drive_to(&mut w, "integrate", 1);
+            w.act(&integrate);
+            drive_to(&mut w, "answer", 1)
+        };
+        let did = text(&answer["dispatch_id"]).to_string();
+        assert_eq!(did, "c1-a2-answer-1");
+        let worker = w.launch(&answer);
+        let reply = w.perform(&answer, &worker).expect("the worker's reply");
+        let rd = run_dir(&w);
+        let args: Vec<&std::ffi::OsStr> = [
+            "record".as_ref(),
+            rd.as_os_str(),
+            "result".as_ref(),
+            "--dispatch".as_ref(),
+            did.as_ref(),
+            "--worker".as_ref(),
+            worker.as_ref(),
+            "--reply".as_ref(),
+            "-".as_ref(),
+        ]
+        .to_vec();
+        let r = w.cli_with(
+            &args,
+            CliOpts {
+                crash: Some("after_result_files"),
+                stdin: Some(reply.as_str()),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        // the handback committed; the result is not recorded yet
+        assert!(
+            w.events("result_recorded")
+                .iter()
+                .all(|e| e["dispatch_id"] != did.as_str())
+        );
+        let tip = w.branch_tip(CARD1);
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            run_tip
+        );
+        w.cli_with(
+            &args,
+            CliOpts {
+                stdin: Some(reply.as_str()),
+                ..CliOpts::default()
+            },
+        )
+        .ok();
+        assert_eq!(w.branch_tip(CARD1), tip);
+        let resolved = one(w.events("integration_resolved"));
+        assert_json_eq!(
+            pick(&resolved, &["dispatch_id", "commit"]),
+            tuple(vec![did.as_str().into(), tip.as_str().into()])
+        );
+        w.run();
+        assert_eq!(one(w.events("rebased"))["tip"], tip.as_str());
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    #[test]
+    fn test_a_conflict_recorded_by_0_3_0_with_nothing_dispatched_is_recorded_and_replayed() {
+        // 0.3.0 recorded `conflict` and stopped before it dispatched the integrate: the log
+        // holds no integration record (ruling 10)
+        let mut w = shared();
+        let run_tip = w.branch_tip(RUN);
+        crash_next(&mut w, "before_integration_record");
+        assert_eq!(w.events("conflict").len(), 1);
+        assert_empty!(w.events("integration_recorded"));
+        assert_ne!(w.branch_tip(CARD1), run_tip);
+        resume(&mut w);
+        let integrate = drive_to(&mut w, "integrate", 1);
+        assert_eq!(one(w.events("integration_recorded"))["id"], ID);
+        assert_eq!(w.events("replay_written").len(), 1);
+        assert_eq!(w.branch_tip(CARD1), run_tip);
+        w.act(&integrate);
+        w.run();
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    #[test]
+    fn test_a_dead_integrators_report_found_in_recovery_gets_the_integrations_one_commit() {
+        let mut w = shared();
+        w.guarded();
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [resolving(
+                &[("src/shared.txt", "both\n")],
+                &["- edited: src/shared.txt"],
+            )],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        let worker = w.launch(&integrate);
+        w.perform(&integrate, &worker); // the report written; the session died
+        resume_guarded(&mut w);
+        w.run();
+        // the recovery, its worker accounted for, takes the handback's own way (ruling 2):
+        // the integration's one commit of exactly the admitted paths, never a partial one
+        let resolved = one(w.events("integration_resolved"));
+        let tip = text(&resolved["commit"]).to_string();
+        assert_eq!(resolved["dispatch_id"], INTEGRATE);
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{tip}^")]),
+            run_tip
+        );
+        assert_eq!(
+            commit_paths(&w, &tip),
+            ["src/card1/c1-a1-answer-1.txt", "src/shared.txt"]
+        );
+        let result = w
+            .events("result_recorded")
+            .into_iter()
+            .find(|e| e["dispatch_id"] == INTEGRATE)
+            .expect("the integrate's result");
+        assert_json_eq!(
+            pick(&result, &["source", "committed"]),
+            tuple(vec!["report".into(), tip.as_str().into()])
+        );
+        assert!(result.get("partial_commit").is_none(), "{result}");
+        assert_eq!(
+            w.events("dispatch_requested")
+                .iter()
+                .filter(|e| e["dispatch_kind"] == "integrate")
+                .count(),
+            1
+        );
+        assert_empty!(w.events("violation"));
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    #[test]
+    fn test_resolutions_that_cant_be_read_leave_the_integration_open_naming_the_error() {
+        let mut w = shared();
+        let run_tip = w.branch_tip(RUN);
+        w.script(
+            1,
+            "integrate",
+            [
+                resolving(
+                    &[("src/shared.txt", "both\n")],
+                    &["- fixed: src/shared.txt"],
+                ),
+                resolving(&[], &["- edited: src/shared.txt"]),
+            ],
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        w.act(&integrate);
+        // not a void (ruling 9): nothing staged or kept aside, the checkout as the worker left it
+        assert_untouched(&w, &run_tip);
+        assert_empty!(w.events("violation"));
+        let o = open(&w);
+        let error = text(&o["error"]).to_string();
+        assert!(
+            error.starts_with("## Resolutions, line ") && error.contains("- fixed: src/shared.txt"),
+            "{error}"
+        );
+        assert_json_eq!(o["refused"], jv("[]"));
+        assert!(o.get("tree").is_none_or(Json::is_null), "{o}");
+        assert_eq!(ws_text(&w, "src/shared.txt"), "both\n");
+        // the next attempt is told why, and its report settles what the first one left
+        let again = drive_to(&mut w, "integrate", 1);
+        assert_eq!(again["dispatch_id"], "c1-a3-integrate-1");
+        assert_eq!(w.events("replay_written").len(), 1);
+        let text_ = brief(&again["brief"]);
+        assert!(text_.contains(&error), "{text_}");
+        w.act(&again);
+        let resolved = one(w.events("integration_resolved"));
+        assert_eq!(resolved["dispatch_id"], "c1-a3-integrate-1");
+        assert_eq!(
+            run_git(
+                &w.repo,
+                &[
+                    "show",
+                    &format!("{}:src/shared.txt", text(&resolved["commit"]))
+                ]
+            ),
+            "both"
+        );
+        w.run();
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
+    #[test]
+    fn test_an_ended_run_keeps_its_copy_while_an_integration_waits_on_its_acknowledgment() {
+        let mut w = shared();
+        merge_hook(&mut w, r#"{"exit": 1, "conflicted": [], "messages": []}"#);
+        w.script(1, "integrate", [resolving(&[], &[])]);
+        w.run();
+        let tree = text(&open(&w)["tree"]).to_string();
+        let copy = Path::new(&run_git(&w.repo, &["rev-parse", "--absolute-git-dir"]))
+            .join("leadhand")
+            .join(run_id(&w));
+        assert!(copy.is_dir(), "{}", copy.display());
+        // the operator cancels the run: it is over, and any other cancelled run's copy is
+        // removed with its report; this one's stays, as the candidate is computed in it
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        resume(&mut w);
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome", "qualifier"]),
+            jv(r#"["done", "incomplete", "cancelled"]"#),
+            "{done}"
+        );
+        assert_eq!(w.events("report_written").len(), 2);
+        assert!(copy.is_dir(), "{}", copy.display());
+        let status = w.cli(&os_args!["status", run_dir(&w)]).ok().stdout_text();
+        let command = format!("--integration {ID} --tree {tree}");
+        assert!(status.contains(&command), "{status}");
+        // the acknowledgment commits nothing in a run that is over, and its wrap-up removes
+        // the copy
+        let out = acknowledge(&w, &tree).ok().stdout_text();
+        assert!(
+            out.contains(&format!("integration {ID} acknowledged")),
+            "{out}"
+        );
+        assert_empty!(w.events("integration_resolved"));
+        assert_eq!(w.events("report_written").len(), 3);
+        assert!(!copy.exists(), "{} is still there", copy.display());
     }
 }

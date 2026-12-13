@@ -509,7 +509,8 @@ pub(crate) fn store_result(
         // finished: it gets the commit its handback would have made, with the step's own
         // subject, through the handback's own path (`handback::accounted`, the owner's ruling
         // of 2026-12-13); one that left none has what it left uncommitted committed as partial
-        // work (`commit_partial`). Otherwise the dispatch is blocked (`recovery_blocked`),
+        // work (`commit_partial`), unless it worked on an integration. Otherwise the dispatch
+        // is blocked (`recovery_blocked`),
         // nothing staged or committed and its checkout as found, until the operator
         // acknowledges it (D27). A live handback commits through `handback::claude`.
         let reported = head.source == "report";
@@ -518,7 +519,15 @@ pub(crate) fn store_result(
                 let mode = run_mode(&Log::read(&run.paths)?.events);
                 commit.took(handback::accounted(run, d), mode, &mut head);
             }
-            Ok(()) if implementer_side => partial = commit_partial(run, d)?,
+            // Nothing of an integration is committed partially (E4): a dead integrate
+            // worker, or one that answered or continued it, leaves its integration open and
+            // the checkout as it is, for the next attempt.
+            Ok(())
+                if implementer_side
+                    && Log::read(&run.paths)?.integrate_origin(Some(*d)).is_none() =>
+            {
+                partial = commit_partial(run, d)?;
+            }
             Ok(()) => {}
             Err(gaps) => {
                 // Blocked, and still the interruption it was: reconciliation goes on to

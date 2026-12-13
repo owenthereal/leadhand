@@ -18,14 +18,63 @@
 //! it recorded for the card. The card branch's ref is only checked against that tip, before
 //! anything is written and again before the rebase; a branch that is elsewhere is refused,
 //! named, and nothing is rebased, as a verify whose card branch moved is refused.
+//!
+//! A rebase that conflicts is aborted, and no worker rebases (design E4, D22, D23): leadhand
+//! integrates the card itself, in steps each recorded before the next.
+//!
+//! 1. **The record** (`record_integration`): the three-way merge of the run tip and the card's
+//!    tip, made in the run's copy with their full IDs as its labels, the replay set (every
+//!    path where the merge's tree differs from the run tip) and the scratch name of each
+//!    conflict's side, written to `integrations/<id>.json`, then `integration_recorded`.
+//! 2. **The replay** (`write_replay`): the card branch is put at the run tip, its commits kept
+//!    on the integration's `keep` ref, and the merge's tree written into the checkout, once;
+//!    then `replay_written`. It is written again only after the checkout was kept and put back
+//!    (a void, the operator's acknowledgment of a blocked dispatch: `Log::needs_replay`).
+//! 3. **The dispatch**: an integrate worker, on a Claude route, briefed with each conflict,
+//!    the files that hold its sides (`brief_values`) and Git's records, and told to run no Git.
+//! 4. **The handback** (`handback`), of the integrate or of an answer or continuation of it,
+//!    once its worker is accounted for and stopped: leadhand lists every path where the
+//!    checkout differs from the run tip, reads the report's `## Resolutions`, classifies every
+//!    path (`replay::classify`) and makes the one commit of exactly the admitted paths
+//!    (`dispatch::commit`, `Staging::Exactly`), then `integration_resolved`. Short of that it
+//!    stages nothing, leaves the branch and the checkout as they are and records why
+//!    (`integration_open`); a worker edit it can't admit voids the attempt through the
+//!    violation path. A conflict leadhand can't verify leaves the integration open with the
+//!    tree it would commit, until the operator acknowledges exactly that tree
+//!    (`acknowledge --integration`, D27); `commit_acknowledged` then commits it, or records
+//!    the new candidate when it changed.
+//!
+//! Crash points, only on a conflict's path: `before_integration_record`, `before_replay`
+//! (the card branch is at the run tip, nothing written), `after_replay` (written, not
+//! recorded) and `after_integrate_request` (`shell::request_dispatch`).
 
-use super::cards::{Log, Run, card_branch, is_card, os};
-use super::violations::{ensure_clean, run_id};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+
+use serde::Deserialize;
+
+use super::cards::{Dispatch, Log, Run, card_branch, is_card, os, work_branch};
+use super::handback::{Handback, committed_before, own_changes};
+use super::next::RunState;
+use super::report_text::read_text;
+use super::shell::{check_out, holding};
+use super::violations::{self, ensure_clean, run_id};
+use crate::briefs_write::write_scratch_bytes;
+use crate::dispatch::commit::{
+    Staging, commit_dispatch, sparse_removed_done, sparse_removed_kept, untracked_to_take,
+};
 use crate::error::{Error, Result};
-use crate::git::Git;
-use crate::git::cards::{branch_ref, is_ancestor, keep_ref, rebase_onto};
+use crate::git::cards::{branch_ref, is_ancestor, keep_ref, merge_base, rebase_onto};
+use crate::git::preserve::hide_again;
+use crate::git::replay::{
+    self, AllowedPaths, ConflictedEntry, InfoRecord, IntegrationRecord, MergeRecord, Reason, Side,
+    Unverifiable,
+};
 use crate::git::workspace::head;
-use crate::state::events::{self, IntegrationStarted};
+use crate::git::{GIT_TIMEOUT, Git, split_nul, tree_of_exactly, unhide_index_entries};
+use crate::pytext::path_text;
+use crate::state::events::{self, IntegrationStarted, given};
 use crate::state::{CardRef, Event, append_event};
 use crate::testing::crash_point;
 use crate::wire::PyStr;
@@ -127,28 +176,764 @@ fn rebase(run: &Run, card: u32, branch: &PyStr, integ: &IntegrationStarted) -> R
         .ok_or_else(|| Error::msg("KeyError: 'onto'"))?;
     let card_ref = branch_ref(branch)?;
     let conflicts = if is_ancestor(&git, os(&onto), &card_ref)? {
-        Vec::new()
+        None
     } else {
         at_tip(&git, card, branch, &tip)?;
         rebase_onto(&git, branch, &onto)?
     };
     crash_point("after_rebase");
     let card_ref_event = Some(CardRef::Number(card.into()));
-    let event = if conflicts.is_empty() {
-        Event::Rebased(events::Rebased {
+    let event = match conflicts {
+        None => Event::Rebased(events::Rebased {
             card: card_ref_event,
             onto: Some(onto),
             tip: Some(head(&git, &card_ref)?),
             ..events::Rebased::default()
-        })
-    } else {
-        Event::Conflict(events::Conflict {
+        }),
+        // A conflict, its list empty when Git names no file for it (a directory rename).
+        Some(paths) => Event::Conflict(events::Conflict {
             card: card_ref_event,
             onto: Some(onto),
-            paths: Some(conflicts),
+            paths: Some(paths),
             ..events::Conflict::default()
-        })
+        }),
     };
     append_event(&run.paths, event)?;
     Ok(())
+}
+
+// --------------------------------------------------------------------------
+// The integration of a conflicting card (design E4)
+
+/// What `LEADHAND_TEST_MERGE_RECORD` puts in place of what Git's merge reported.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HookedMerge {
+    exit: Option<i32>,
+    conflicted: Option<Vec<ConflictedEntry>>,
+    messages: Option<Vec<InfoRecord>>,
+}
+
+/// The merge's report with the testing hook's fields in place of Git's, when the hook is set.
+fn hooked(mut merged: MergeRecord) -> Result<MergeRecord> {
+    let Some(file) = crate::testing::merge_record() else {
+        return Ok(merged);
+    };
+    let text = std::fs::read(&file).map_err(|e| Error::io(&file, e))?;
+    let hook: HookedMerge = serde_json::from_slice(&text)
+        .map_err(|e| Error::msg(format!("{}: {e}", file.display())))?;
+    if let Some(exit) = hook.exit {
+        merged.exit = exit;
+    }
+    if let Some(conflicted) = hook.conflicted {
+        merged.conflicted = conflicted;
+    }
+    if let Some(messages) = hook.messages {
+        merged.messages = messages;
+    }
+    Ok(merged)
+}
+
+/// The scratch name of each side of each conflicted path: `side-<k>-base`, `-run` or `-card`,
+/// `<k>` the path's place among the conflicted paths, from 1, in Git's order.
+fn sides_of(merged: &MergeRecord) -> Vec<Side> {
+    let mut order: Vec<&PyStr> = Vec::new();
+    for e in &merged.conflicted {
+        if !order.contains(&&e.path) {
+            order.push(&e.path);
+        }
+    }
+    merged
+        .conflicted
+        .iter()
+        .map(|e| {
+            let k = 1 + order.iter().position(|p| **p == e.path).unwrap_or_default();
+            let side = match e.stage {
+                1 => "base",
+                2 => "run",
+                _ => "card",
+            };
+            Side {
+                path: e.path.clone(),
+                stage: e.stage,
+                scratch: PyStr::from(format!("side-{k}-{side}")),
+            }
+        })
+        .collect()
+}
+
+/// Records the integration of `card`, whose rebase conflicted, before anything changes (step 1
+/// of the module's doc): the merge of the run tip its latest `integration_started` names and
+/// the tip the run records for the card now (C5: the tip that integration started from; or,
+/// for a conflict taken up again, where the card branch was left), as Git reports it, with its
+/// replay set. Its ID is `c<card>-i<k>`. Nothing in the workspace is touched. Repeat-safe: a
+/// crash before the event writes the same record again.
+pub(super) fn record_integration(st: &RunState, card: u32) -> Result<()> {
+    let run = st.run;
+    if st.log.open_integration(card).is_some() {
+        return Ok(());
+    }
+    crash_point("before_integration_record");
+    let integ = st
+        .log
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::IntegrationStarted(i) if is_card(i.card.as_ref(), card) => Some(i),
+            _ => None,
+        })
+        .ok_or_else(|| Error::msg(format!("card {card}: no integration was started")))?;
+    let c = st
+        .cards
+        .get(&card)
+        .ok_or_else(|| Error::msg(format!("KeyError: {card}")))?;
+    let onto = integ
+        .onto
+        .clone()
+        .ok_or_else(|| Error::msg("KeyError: 'onto'"))?;
+    let tip = c
+        .tip
+        .clone()
+        .filter(|t| !t.is_empty())
+        .or_else(|| integ.tip.clone())
+        .ok_or_else(|| Error::msg("KeyError: 'tip'"))?;
+    let branch = card_branch(run, c);
+    at_tip(&run.git()?, card, &branch, &tip)?;
+    let copy = holding(run, &[&onto, &tip])?;
+    let base = merge_base(copy.git(), os(&onto), os(&tip))?;
+    let merged = hooked(replay::merge(&copy, &base, &onto, &tip)?)?;
+    let replay = replay::replay_set(&copy, &onto, &merged)?;
+    let k = 1 + st
+        .log
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::IntegrationRecorded(i) if is_card(i.card.as_ref(), card)))
+        .count();
+    let id = format!("c{card}-i{k}");
+    // The ref that keeps the card's commits: the one its rebase made, unless the branch has
+    // moved since.
+    let keep = match &integ.keep {
+        Some(keep) if integ.tip.as_deref() == Some(tip.as_str()) && !keep.is_empty() => {
+            keep.clone()
+        }
+        _ => PyStr::from(format!("refs/leadhand/{}/integration/{id}", run_id(run)?)),
+    };
+    let tree = merged.tree.clone();
+    let record = IntegrationRecord {
+        base: base.clone(),
+        run_tip: onto.clone(),
+        card_tip: tip.clone(),
+        sides: sides_of(&merged),
+        merge: merged,
+        replay,
+    };
+    replay::write_record(&run.paths, &id, &record)?;
+    append_event(
+        &run.paths,
+        Event::IntegrationRecorded(events::IntegrationRecorded {
+            card: Some(CardRef::Number(card.into())),
+            id: Some(id),
+            onto: Some(onto),
+            tip: Some(tip),
+            base: Some(base),
+            keep: Some(keep),
+            tree: Some(tree),
+            ..events::IntegrationRecorded::default()
+        }),
+    )?;
+    Ok(())
+}
+
+/// The open integration of `card`, its ID and its record.
+fn open_record<'l>(
+    run: &Run,
+    log: &'l Log,
+    card: u32,
+) -> Result<(&'l events::IntegrationRecorded, &'l str, IntegrationRecord)> {
+    let integ = log
+        .open_integration(card)
+        .ok_or_else(|| Error::msg(format!("card {card} has no integration open")))?;
+    let id = integ
+        .id
+        .as_deref()
+        .ok_or_else(|| Error::msg("KeyError: 'id'"))?;
+    Ok((integ, id, replay::read_record(&run.paths, id)?))
+}
+
+/// Writes the replay of `card`'s open integration (step 2 of the module's doc): the card
+/// branch checked out and put at the run tip, its tip kept on the integration's `keep` ref
+/// first and what an implementer left in the workspace kept and cleared (R30); then the
+/// merge's tree written into the checkout (`replay::write_tree`) and `replay_written`
+/// recorded. A card branch already at the run tip (a crash after the move; a checkout kept and
+/// put back since the last replay) gets only the tree written again; one that is at neither
+/// tip is refused, named, with nothing written (C5). Repeat-safe.
+pub(super) fn write_replay(st: &RunState, card: u32) -> Result<()> {
+    let run = st.run;
+    let (integ, id, record) = open_record(run, &st.log, card)?;
+    let c = st
+        .cards
+        .get(&card)
+        .ok_or_else(|| Error::msg(format!("KeyError: {card}")))?;
+    let branch = card_branch(run, c);
+    check_out(st, Some(card), &branch)?;
+    let git = run.git()?;
+    if head(&git, &branch_ref(&branch)?)? != record.run_tip {
+        at_tip(&git, card, &branch, &record.card_tip)?;
+        if let Some(keep) = integ.keep.as_ref().filter(|k| !k.is_empty()) {
+            keep_ref(
+                &git,
+                keep,
+                &record.card_tip,
+                "leadhand: card tip before integration",
+            )?;
+        }
+        let why = PyStr::from(format!("before replaying card {card}'s integration"));
+        ensure_clean(run, &branch, &why, None, false, true)?;
+        git.run(&[
+            os("reset"),
+            os("--quiet"),
+            os("--hard"),
+            os(&record.run_tip),
+        ])?;
+    }
+    crash_point("before_replay");
+    let copy = holding(run, &[&record.run_tip, &record.card_tip])?;
+    replay::write_tree(&copy, &record, &run.ws)?;
+    crash_point("after_replay");
+    append_event(
+        &run.paths,
+        Event::ReplayWritten(events::ReplayWritten {
+            card: Some(CardRef::Number(card.into())),
+            id: Some(id.to_string()),
+            tip: Some(record.run_tip),
+            ..events::ReplayWritten::default()
+        }),
+    )?;
+    Ok(())
+}
+
+/// What an integrate brief says of integration `id` (step 3 of the module's doc), for the
+/// dispatch `dispatch_id` of `card`: its `conflicts`, each conflicted path as a resolution
+/// line names it with the file that holds each of its sides, written here into the dispatch's
+/// scratch folder (the bytes of that stage; a side that isn't there, or is a gitlink, has no
+/// file and is said so); and its `records`, every informational record of Git's with its
+/// number, `Auto-merging` included (ruling 7).
+pub(super) fn brief_values(
+    run: &Run,
+    card: u32,
+    dispatch_id: &str,
+    id: &str,
+) -> Result<(PyStr, PyStr)> {
+    let record = replay::read_record(&run.paths, id)?;
+    let copy = run.copy()?;
+    let mut paths: Vec<&PyStr> = Vec::new();
+    for e in &record.merge.conflicted {
+        if !paths.contains(&&e.path) {
+            paths.push(&e.path);
+        }
+    }
+    let mut conflicts: Vec<PyStr> = Vec::new();
+    for path in &paths {
+        conflicts.push(PyStr::from(format!("- {}", replay::quoted(path))));
+        for (stage, name) in [(1, "the merge base"), (2, "the run tip"), (3, "the card")] {
+            let entry = record
+                .merge
+                .conflicted
+                .iter()
+                .find(|e| e.path == **path && e.stage == stage);
+            let side = record
+                .sides
+                .iter()
+                .find(|s| s.path == **path && s.stage == stage);
+            let mut line = PyStr::from(format!("  - {name}: "));
+            match (entry, side) {
+                (Some(entry), Some(side)) => match replay::side(&copy, entry)? {
+                    Some(bytes) => {
+                        let file = write_scratch_bytes(
+                            &run.ws,
+                            Some(i64::from(card)),
+                            dispatch_id,
+                            &side.scratch.lossy(),
+                            &bytes,
+                        )?;
+                        line.push(&path_text(&file));
+                    }
+                    None => line.push_str(&format!(
+                        "(a gitlink, at commit {}: only `kept run` can be taken at this path)",
+                        entry.object
+                    )),
+                },
+                _ => line.push_str("(the path is not there)"),
+            }
+            conflicts.push(line);
+        }
+    }
+    if conflicts.is_empty() {
+        conflicts.push("(Git names no conflicting path: see its records below)".into());
+    }
+    let mut records: Vec<PyStr> = Vec::new();
+    for (i, m) in record.merge.messages.iter().enumerate() {
+        let mut line = PyStr::from(format!("{}. ", i + 1));
+        line.push(&one_line(&m.message));
+        if !m.paths.is_empty() {
+            let named: Vec<String> = m.paths.iter().map(replay::quoted).collect();
+            line.push_str(&format!(" (paths: {})", named.join(", ")));
+        }
+        records.push(line);
+    }
+    if records.is_empty() {
+        records.push(if record.merge.exit == 0 {
+            "(none: Git merged the two tips without a conflict; check the result)".into()
+        } else {
+            "(none, though Git reported a conflict: say in your report what you found)".into()
+        });
+    }
+    Ok((PyStr::join(&conflicts, "\n"), PyStr::join(&records, "\n")))
+}
+
+/// Git's message on one line: its line ends as spaces, none at its end.
+fn one_line(message: &PyStr) -> PyStr {
+    let bytes: Vec<u8> = message
+        .as_wtf8()
+        .iter()
+        .map(|b| if matches!(b, b'\n' | b'\r') { b' ' } else { *b })
+        .collect();
+    let end = bytes.iter().rposition(|b| *b != b' ').map_or(0, |i| i + 1);
+    PyStr::from_wtf8(bytes[..end].to_vec()).unwrap_or_default()
+}
+
+/// Why `classify` refused a path or a line, in words.
+fn reason_text(reason: &Reason) -> String {
+    match reason {
+        Reason::Unresolved => "no resolution line".into(),
+        Reason::Ambiguous => "two different resolution lines".into(),
+        Reason::Disagrees => "the checkout doesn't hold what its resolution line says".into(),
+        Reason::SameAsReplay => "edited, but still as the replay wrote it".into(),
+        Reason::MarkerLeft => "edited, but a conflict marker is left".into(),
+        Reason::NoLine => "a worker edit with no line".into(),
+        Reason::OutsideAllowed => "a worker edit outside the card's allowed paths".into(),
+        Reason::NotConflicted => "a resolution line for a path that didn't conflict".into(),
+        Reason::NotAWorkerEdit => "a `worker edit` line for a path that isn't a worker edit".into(),
+        Reason::NoSuchRecord(n) => {
+            format!("a `record {}` line, and Git wrote no such record", n + 1)
+        }
+        Reason::Gitlink => {
+            "a gitlink, which leadhand never stages: only `kept run` can be taken there".into()
+        }
+    }
+}
+
+/// What a look at an open integration's checkout came to (`settle`).
+enum Settled {
+    /// The report's `## Resolutions` can't be read, or there is no report: why.
+    Unreadable(PyStr),
+    /// Something is refused: each path or line with its reason; and, when a worker edit is
+    /// among them that leadhand can't admit, the words that void the attempt.
+    Refused {
+        refused: Vec<events::RefusedRecord>,
+        void: Option<PyStr>,
+    },
+    /// The tree Git would stage isn't the tree leadhand computed: why.
+    Differs(PyStr),
+    /// Every path is classified and admitted: the paths to stage, the candidate tree, and
+    /// the reported conflicts leadhand can't verify.
+    Admitted {
+        paths: Vec<PyStr>,
+        tree: String,
+        unverifiable: Vec<events::UnverifiableRecord>,
+    },
+}
+
+/// Every path where the checkout differs from the run tip, which the card branch is at
+/// (ruling 1): tracked changes, deletions and untracked files, the ones untracked when the
+/// dispatch started included. Left out is what every commit leaves out (ignored files and
+/// scratch, files untracked when the run started, nested repositories, the run's own folders)
+/// and a path the worker's sparse checkout took out of the worktree (`removed`) that the
+/// replay didn't write.
+fn changed_paths(
+    run: &Run,
+    git: &Git,
+    record: &IntegrationRecord,
+    removed: &[Vec<u8>],
+) -> Result<Vec<PyStr>> {
+    let out = git.run(&[
+        os("status"),
+        os("--porcelain=v1"),
+        os("-z"),
+        os("--untracked-files=all"),
+        os("--no-renames"),
+    ])?;
+    let text = |bytes: &[u8]| PyStr::from_os(OsStr::from_bytes(bytes));
+    let replay: BTreeSet<&PyStr> = record.replay.iter().map(|e| &e.path).collect();
+    let (mut changed, mut loose) = (Vec::new(), Vec::new());
+    for entry in split_nul(&out) {
+        if let Some(path) = entry.strip_prefix(b"?? ") {
+            loose.push(text(path));
+        } else if let Some(path) = entry.get(3..).filter(|p| !p.is_empty()) {
+            let hidden = removed.iter().any(|r| r.as_slice() == path);
+            let path = text(path);
+            if !hidden || replay.contains(&path) {
+                changed.push(path);
+            }
+        }
+    }
+    changed.extend(untracked_to_take(&run.root, git, &loose, GIT_TIMEOUT)?);
+    Ok(changed)
+}
+
+/// Looks at the checkout of the open integration `record` (of `card`) as its worker left it,
+/// with what `report` says (the handing-back dispatch's, `None` when it wrote none): step 4 of
+/// the module's doc, up to the commit. Nothing is staged, moved or recorded here; only the
+/// candidate tree's objects are written, in the run's copy. `removed` is what the worker's
+/// sparse checkout took out of the worktree, the index's marks cleared by the caller.
+fn settle(
+    run: &Run,
+    git: &Git,
+    card: u32,
+    record: &IntegrationRecord,
+    report: Option<&str>,
+    removed: &[Vec<u8>],
+) -> Result<Settled> {
+    let Some(report) = report else {
+        return Ok(Settled::Unreadable("the worker wrote no report".into()));
+    };
+    let lines = match replay::parse_resolutions(report) {
+        Ok(lines) => lines,
+        Err(e) => return Ok(Settled::Unreadable(PyStr::from(e.message))),
+    };
+    let changed = changed_paths(run, git, record, removed)?;
+    let copy = holding(run, &[&record.run_tip, &record.card_tip])?;
+    let allowed = AllowedPaths::new(&run.card(card)?.allowed_paths);
+    let classified = replay::classify(&copy, record, &run.ws, &changed, &lines, &allowed)?;
+    if !classified.refused.is_empty() {
+        let shown = |r: &replay::Refused| match &r.path {
+            Some(path) => format!("{}: {}", path.shown(), reason_text(&r.reason)),
+            None => reason_text(&r.reason),
+        };
+        let voids: Vec<String> = classified
+            .refused
+            .iter()
+            .filter(|r| matches!(r.reason, Reason::NoLine | Reason::OutsideAllowed))
+            .map(shown)
+            .collect();
+        let void = (!voids.is_empty()).then(|| {
+            PyStr::from(format!(
+                "the worker changed what its integration can't take: {}",
+                voids.join("; ")
+            ))
+        });
+        let refused = classified
+            .refused
+            .iter()
+            .map(|r| events::RefusedRecord {
+                path: r.path.clone(),
+                reason: reason_text(&r.reason),
+            })
+            .collect();
+        return Ok(Settled::Refused { refused, void });
+    }
+    let tree = replay::candidate_tree(&copy, &record.run_tip, &classified, &run.ws)?;
+    // Git's own staging knows the checkout's filters, conversions and ignore rules; the
+    // candidate tree knows none: the commit is made only where the two agree.
+    let staged = tree_of_exactly(git, &changed)?;
+    if staged != tree {
+        return Ok(Settled::Differs(PyStr::from(format!(
+            "Git would stage the tree {staged} for the admitted paths, not the tree leadhand \
+             computed from the checkout's bytes, {tree}: a filter, a line-ending conversion or \
+             an ignore rule of the workspace changes what is committed"
+        ))));
+    }
+    let said = replay::record_lines(report);
+    let conflicted: BTreeSet<&PyStr> = record.merge.conflicted.iter().map(|e| &e.path).collect();
+    let unverifiable = replay::unverifiable(record, &classified)
+        .into_iter()
+        .map(|u| match u {
+            Unverifiable::Record(i) => {
+                let m = &record.merge.messages[i];
+                // A conflicted path was resolved, or the classification would have refused it.
+                let unchecked: Vec<PyStr> = m
+                    .paths
+                    .iter()
+                    .filter(|p| !conflicted.contains(p))
+                    .cloned()
+                    .collect();
+                events::UnverifiableRecord {
+                    record: Some(i as u64 + 1),
+                    kind: Some(m.kind.clone()),
+                    message: Some(one_line(&m.message)),
+                    paths: Some(m.paths.clone()),
+                    unchecked: (!unchecked.is_empty()).then_some(unchecked),
+                    line: said.get(&i).map(|l| PyStr::from(l.as_str())),
+                }
+            }
+            Unverifiable::ExitOnly => events::UnverifiableRecord::default(),
+        })
+        .collect();
+    Ok(Settled::Admitted {
+        paths: changed,
+        tree,
+        unverifiable,
+    })
+}
+
+/// The report dispatch `d` wrote, as its result's files keep it; `None` when it wrote none.
+fn report_of(run: &Run, d: &Dispatch) -> Result<Option<String>> {
+    let copy = run.card_dir(d.req.card.as_ref(), d.id()).join("report.md");
+    read_text(&path_text(&copy))
+}
+
+/// `integration_open` for integration `id` of `card`, left so by dispatch `d`'s handback.
+fn left_open(
+    run: &Run,
+    card: u32,
+    id: &str,
+    d: &Dispatch,
+    fill: impl FnOnce(&mut events::IntegrationOpen),
+) -> Result<()> {
+    let mut open = events::IntegrationOpen {
+        card: Some(CardRef::Number(card.into())),
+        id: Some(id.to_string()),
+        dispatch_id: Some(d.id().to_string()),
+        unverifiable: Some(Vec::new()),
+        refused: Some(Vec::new()),
+        ..events::IntegrationOpen::default()
+    };
+    fill(&mut open);
+    append_event(&run.paths, Event::IntegrationOpen(open))?;
+    Ok(())
+}
+
+/// The integration's one commit, of exactly `paths`, its trailer naming `d`; then
+/// `integration_resolved`. A resolution that changes nothing from the run tip (every conflict
+/// kept the run's side, and the card changed nothing else) is resolved at the run tip, with no
+/// commit: the step after it finds none of the card's changes left.
+fn commit(
+    run: &Run,
+    git: &Git,
+    card: u32,
+    id: &str,
+    d: &Dispatch,
+    branch: &PyStr,
+    paths: Vec<PyStr>,
+) -> Result<Handback> {
+    let out = commit_dispatch(run, d, Staging::Exactly(paths));
+    if let Some(why) = out.commit_error.filter(|e| !e.is_empty()) {
+        return Err(Error::msg(why.lossy().into_owned()));
+    }
+    let made = match out.committed.filter(|c| !c.is_empty()) {
+        Some(sha) => Handback::Committed(sha, out.gitlinks_skipped.unwrap_or_default()),
+        None if !out.changes => Handback::NoChange,
+        None => {
+            return Err(Error::msg(out.commit_skipped.map_or_else(
+                || "the integration's paths were not committed".into(),
+                |s| s.lossy().into_owned(),
+            )));
+        }
+    };
+    let at = match &made {
+        Handback::Committed(sha, _) => sha.clone(),
+        _ => head(git, &branch_ref(branch)?)?,
+    };
+    resolved(run, card, id, d, &at)?;
+    Ok(made)
+}
+
+/// Records `integration_resolved` for integration `id`, committed as `commit` by dispatch `d`'s
+/// handback, unless it is recorded.
+fn resolved(run: &Run, card: u32, id: &str, d: &Dispatch, commit: &str) -> Result<()> {
+    if Log::read(&run.paths)?.integration_resolved(id).is_some() {
+        return Ok(());
+    }
+    append_event(
+        &run.paths,
+        Event::IntegrationResolved(events::IntegrationResolved {
+            card: Some(CardRef::Number(card.into())),
+            id: Some(id.to_string()),
+            dispatch_id: Some(d.id().to_string()),
+            commit: Some(commit.to_string()),
+            ..events::IntegrationResolved::default()
+        }),
+    )?;
+    Ok(())
+}
+
+/// The card `integ` is of.
+fn card_of(integ: &events::IntegrationRecorded) -> Result<u32> {
+    integ
+        .card
+        .as_ref()
+        .and_then(CardRef::number)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| Error::msg("an integration names no card"))
+}
+
+/// The handback of dispatch `d`, an integrate or an answer or continuation of one, whose
+/// integration `integ` was open when it was requested (step 4 of the module's doc), its worker
+/// accounted for and stopped (ruling 9; `handback::accounted`). Nothing of an integration is
+/// committed partially: either its one commit (`Handback::Committed`), or nothing staged and
+/// the branch unmoved, with `integration_open` saying why (`Handback::NoChange`), or, for a
+/// worker edit leadhand can't admit, the attempt void through the violation path, what the
+/// worker left kept and the checkout put back (`Handback::Void`). The worker's own commits and
+/// staged changes are kept and undone first, the files left as they are (G5). Repeat-safe: a
+/// retry after a crash past the commit finds it by the dispatch's trailer and intent.
+pub(super) fn handback(
+    run: &Run,
+    log: &Log,
+    d: &Dispatch,
+    integ: &events::IntegrationRecorded,
+) -> Result<Handback> {
+    let card = card_of(integ)?;
+    let id = integ
+        .id
+        .as_deref()
+        .ok_or_else(|| Error::msg("KeyError: 'id'"))?;
+    let git = run.git()?;
+    let branch = work_branch(run, &log.cards(&run.numbers()), d)?;
+    if let Some(done) = log.integration_resolved(id) {
+        // Resolved already: by this dispatch's handback, tried again, or by an earlier one.
+        return Ok(match &done.commit {
+            Some(sha) if done.dispatch_id.as_deref() == Some(d.id()) => {
+                Handback::Committed(sha.clone(), Vec::new())
+            }
+            _ => Handback::NoChange,
+        });
+    }
+    if let Some(sha) = committed_before(run, d, &git, &branch)? {
+        resolved(run, card, id, d, &sha)?;
+        return Ok(Handback::Committed(sha, Vec::new()));
+    }
+    let record = replay::read_record(&run.paths, id)?;
+    if let Some(found) = own_changes(run, log, d, &git, &branch, &record.run_tip)? {
+        return Ok(Handback::Void(Box::new(found)));
+    }
+    let report = report_of(run, d)?;
+    // What the worker's sparse checkout took out of the worktree is no deletion of its, and an
+    // edit it hid is its work: kept beside the commit's intent before the marks are cleared.
+    let marks = run.paths.dispatch_sparse_removed(d.id());
+    let removed = sparse_removed_kept(&git, &marks)?;
+    unhide_index_entries(&git)?;
+    let settled = settle(run, &git, card, &record, report.as_deref(), &removed)?;
+    if let Settled::Admitted {
+        paths,
+        unverifiable,
+        ..
+    } = &settled
+        && unverifiable.is_empty()
+    {
+        // The commit marks what it leaves out again itself.
+        return commit(run, &git, card, id, d, &branch, paths.clone());
+    }
+    hide_again(&git, &removed)?;
+    sparse_removed_done(&marks)?;
+    match settled {
+        Settled::Refused {
+            void: Some(why), ..
+        } => {
+            let mut found = violations::handback_found(run, log, d, &record.run_tip, &branch)?;
+            found.why = Some(Some(why));
+            violations::void(run, d.id(), Some(found.clone()))?;
+            Ok(Handback::Void(Box::new(found)))
+        }
+        Settled::Refused { refused, .. } => {
+            left_open(run, card, id, d, |open| open.refused = Some(refused))?;
+            Ok(Handback::NoChange)
+        }
+        Settled::Unreadable(why) | Settled::Differs(why) => {
+            left_open(run, card, id, d, |open| open.error = Some(Some(why)))?;
+            Ok(Handback::NoChange)
+        }
+        Settled::Admitted {
+            tree, unverifiable, ..
+        } => {
+            left_open(run, card, id, d, |open| {
+                open.tree = Some(tree);
+                open.unverifiable = Some(unverifiable);
+            })?;
+            Ok(Handback::NoChange)
+        }
+    }
+}
+
+/// The candidate tree of the open integration `id` of `card` as its checkout stands now, for
+/// the operator's acknowledgment (D27): the tree leadhand would commit, by the report of
+/// `d`, the last dispatch of its chain that handed back. An error, naming why, when the
+/// checkout no longer gives one (a path refused, the report unreadable).
+pub(super) fn candidate_now(run: &Run, card: u32, id: &str, d: &Dispatch) -> Result<String> {
+    let git = run.git()?;
+    let record = replay::read_record(&run.paths, id)?;
+    let report = report_of(run, d)?;
+    match settle(run, &git, card, &record, report.as_deref(), &[])? {
+        Settled::Admitted { tree, .. } => Ok(tree),
+        Settled::Refused { refused, .. } => Err(Error::msg(format!(
+            "the checkout no longer gives a tree to commit: {}",
+            refused
+                .iter()
+                .map(|r| match &r.path {
+                    Some(path) => format!("{}: {}", path.shown(), r.reason),
+                    None => r.reason.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))),
+        Settled::Unreadable(why) | Settled::Differs(why) => Err(Error::msg(format!(
+            "the checkout no longer gives a tree to commit: {}",
+            why.lossy()
+        ))),
+    }
+}
+
+/// The commit of `card`'s open integration once the operator has acknowledged its candidate
+/// tree (D27, ruling 5): the candidate is computed again, from the report of the last
+/// dispatch of the chain that handed back, and only the acknowledged tree is committed, once,
+/// its trailer naming that dispatch. A candidate that has changed commits nothing: the
+/// integration is recorded open with what the checkout gives now, and the acknowledgment no
+/// longer counts. Nothing when the integration isn't waiting on an acknowledged tree.
+pub(super) fn commit_acknowledged(run: &Run, card: u32) -> Result<()> {
+    let log = Log::read(&run.paths)?;
+    let Some(integ) = log.open_integration(card) else {
+        return Ok(());
+    };
+    let id = integ
+        .id
+        .as_deref()
+        .ok_or_else(|| Error::msg("KeyError: 'id'"))?;
+    let (Some(open), Some(ack)) = (
+        log.integration_unverifiable(id),
+        log.integration_acknowledged(id),
+    ) else {
+        return Ok(());
+    };
+    let d = log
+        .dispatch(open.dispatch_id.as_deref())
+        .ok_or_else(|| Error::msg(format!("integration {id}: its handback's dispatch is gone")))?;
+    let git = run.git()?;
+    let branch = work_branch(run, &log.cards(&run.numbers()), &d)?;
+    if let Some(sha) = committed_before(run, &d, &git, &branch)? {
+        return resolved(run, card, id, &d, &sha);
+    }
+    let record = replay::read_record(&run.paths, id)?;
+    at_tip(&git, card, &branch, &record.run_tip)?;
+    let report = report_of(run, &d)?;
+    let marks = run.paths.dispatch_sparse_removed(d.id());
+    let removed = sparse_removed_kept(&git, &marks)?;
+    unhide_index_entries(&git)?;
+    let settled = settle(run, &git, card, &record, report.as_deref(), &removed)?;
+    if let Settled::Admitted { paths, tree, .. } = &settled
+        && given(&ack.tree) == Some(tree)
+    {
+        return commit(run, &git, card, id, &d, &branch, paths.clone()).map(|_| ());
+    }
+    hide_again(&git, &removed)?;
+    sparse_removed_done(&marks)?;
+    left_open(run, card, id, &d, |open| match settled {
+        Settled::Refused { refused, .. } => open.refused = Some(refused),
+        Settled::Unreadable(why) | Settled::Differs(why) => open.error = Some(Some(why)),
+        Settled::Admitted {
+            tree, unverifiable, ..
+        } => {
+            open.tree = Some(tree);
+            open.unverifiable = Some(unverifiable);
+        }
+    })
 }

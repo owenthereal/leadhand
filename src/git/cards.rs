@@ -201,13 +201,15 @@ pub fn needs_integration(git: &Git, run_branch: &PyStr, card_branch: &PyStr) -> 
     )?)
 }
 
-/// Rebases `card_branch` onto `onto` (`gitops.rebase_onto` in a worktree run): `[]` once it
+/// Rebases `card_branch` onto `onto` (`gitops.rebase_onto` in a worktree run): `None` once it
 /// has; on a conflict the rebase is aborted, which leaves the branch as it was, and the
-/// conflicted paths are returned, sorted. Any other failure is an error. The rebase's commits
-/// are never signed, never update other branches, and never autostash. A card branch or an
-/// `ORIG_HEAD` that is a symbolic ref is refused, naming it, before anything is written
-/// (S1-R94).
-pub fn rebase_onto(git: &Git, card_branch: &PyStr, onto: &str) -> Result<Vec<PyStr>> {
+/// conflicted paths are returned, sorted. The list is empty when the rebase stopped part way
+/// with no unmerged file: a conflict Git names no file for, as some directory renames are
+/// (design E4, D23). Any other failure, a rebase that never started among them, is an error.
+/// The rebase's commits are never signed, never update other branches, and never autostash. A
+/// card branch or an `ORIG_HEAD` that is a symbolic ref is refused, naming it, before anything
+/// is written (S1-R94).
+pub fn rebase_onto(git: &Git, card_branch: &PyStr, onto: &str) -> Result<Option<Vec<PyStr>>> {
     if let Some(op) = operation(git)? {
         return Err(Error::msg(format!(
             "integration refused: unregistered {op} operation in the card worktree"
@@ -229,7 +231,7 @@ pub fn rebase_onto(git: &Git, card_branch: &PyStr, onto: &str) -> Result<Vec<PyS
     ]);
     let out = git.output(&args)?;
     if out.status.success() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     // Whatever its exit, as the Python's `_run` reads it.
     let unmerged = git.output(&[
@@ -242,16 +244,17 @@ pub fn rebase_onto(git: &Git, card_branch: &PyStr, onto: &str) -> Result<Vec<PyS
         .iter()
         .map(|p| text(p))
         .collect();
-    if rebase_in_progress(git)? {
+    let stopped = rebase_in_progress(git)?;
+    if stopped {
         git.run(&[os("rebase"), os("--abort")])?;
     }
-    if conflicts.is_empty() {
+    if conflicts.is_empty() && !stopped {
         return Err(git.failure(&args, &out));
     }
     // `sorted(set(...))`: WTF-8 order is code point order.
     conflicts.sort();
     conflicts.dedup();
-    Ok(conflicts)
+    Ok(Some(conflicts))
 }
 
 /// Moves the run branch forward to `to_sha` and returns the run tip (`gitops.fast_forward`).
@@ -853,7 +856,7 @@ mod tests {
         // rebase's are never signed.
         f.git(&repo, &["config", "commit.gpgsign", "true"]);
         f.git(&repo, &["config", "gpg.program", "false"]);
-        assert_eq!(rebase_onto(&git, &a, RUN).unwrap(), Vec::<PyStr>::new());
+        assert_eq!(rebase_onto(&git, &a, RUN).unwrap(), None);
         assert!(!needs_integration(&git, &RUN.into(), &a).unwrap());
         let tip_a = f.git(&ws, &["rev-parse", &format!("refs/heads/{}", a.lossy())]);
         assert_eq!(f.git(&ws, &["rev-parse", &format!("{tip_a}^")]), tip_b);
@@ -874,7 +877,7 @@ mod tests {
         let (_, _, tip_b) = card(&f, &ws, 2, &[("b.txt", "b\n")]);
         fast_forward(&git, &RUN.into(), &tip_b).unwrap();
         f.git(&repo, &["config", "rebase.updateRefs", "true"]);
-        assert_eq!(rebase_onto(&git, &a, RUN).unwrap(), Vec::<PyStr>::new());
+        assert_eq!(rebase_onto(&git, &a, RUN).unwrap(), None);
         let tip_a = f.git(&ws, &["rev-parse", &format!("refs/heads/{}", a.lossy())]);
         assert_ne!(tip_a, second, "card 1 was rebased");
         assert_eq!(f.git(&ws, &["rev-parse", &format!("{tip_a}~2")]), tip_b);
@@ -991,7 +994,10 @@ mod tests {
         );
         fast_forward(&git, &RUN.into(), &tip_b).unwrap();
         let conflicts = rebase_onto(&git, &a, RUN).unwrap();
-        assert_eq!(conflicts, [PyStr::from("shared.txt"), PyStr::from("z.txt")]);
+        assert_eq!(
+            conflicts,
+            Some(vec![PyStr::from("shared.txt"), PyStr::from("z.txt")])
+        );
         assert!(!rebase_in_progress(&git).unwrap());
         assert_eq!(
             f.git(&ws, &["rev-parse", &format!("refs/heads/{}", a.lossy())]),
@@ -1573,7 +1579,7 @@ mod tests {
         }
         assert_eq!(
             rebase_onto(&git, &a, RUN).unwrap(),
-            [PyStr::from("shared.txt")]
+            Some(vec![PyStr::from("shared.txt")])
         );
         assert_eq!(held(&git, TOPIC), Some(operator));
     }

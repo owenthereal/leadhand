@@ -93,6 +93,15 @@ pub fn test_coverage() -> Option<bool> {
     test_coverage_in(&process_env).unwrap_or_else(|e| fail_loudly(e))
 }
 
+/// `LEADHAND_TEST_MERGE_RECORD=<file>`: the JSON object in the file replaces fields of what
+/// Git's merge reported for an integration (`exit`, `conflicted`, `messages`), so a test can
+/// stand a conflict in that Git reports only in ways hard to build: one named by a record
+/// with a path outside the conflicted files, or by the exit status alone. `None` when the hook
+/// is off or the variable is unset.
+pub fn merge_record() -> Option<PathBuf> {
+    merge_record_in(&process_env)
+}
+
 /// Fault injection, with `state.crash_point`'s protocol: exits at once with code 97 when
 /// `LEADHAND_CRASH_AT` names this point.
 /// - `LEADHAND_CRASH_LOG=<file>`: every point passed appends its name there, crash or not.
@@ -272,6 +281,10 @@ fn codex_bin_in(env: Env) -> Option<PathBuf> {
     hook_set(env, "LEADHAND_TEST_CODEX_BIN").map(PathBuf::from)
 }
 
+fn merge_record_in(env: Env) -> Option<PathBuf> {
+    hook_set(env, "LEADHAND_TEST_MERGE_RECORD").map(PathBuf::from)
+}
+
 fn proc_table_unreadable_in(env: Env) -> bool {
     hook(env, "LEADHAND_TEST_PROC_TABLE").as_deref() == Some(OsStr::new("unreadable"))
 }
@@ -410,6 +423,7 @@ mod tests {
             ("LEADHAND_TEST_CODEX_BIN", "/x/fake codex"),
             ("LEADHAND_TEST_PROC_TABLE", "unreadable"),
             ("LEADHAND_TEST_SUBREAPER", "fails"),
+            ("LEADHAND_TEST_MERGE_RECORD", "/x/merge record.json"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), OsString::from(v)))
@@ -465,6 +479,7 @@ mod tests {
         assert_eq!(codex_bin_in(&env), None);
         assert!(!proc_table_unreadable_in(&env));
         assert!(!subreaper_fails_in(&env));
+        assert_eq!(merge_record_in(&env), None);
         assert!(!crash_due(&env, "here").unwrap());
         assert!(!log.exists() && !counter.exists());
         // Malformed values are never read either.
@@ -495,6 +510,7 @@ mod tests {
             assert_eq!(codex_bin_in(&env), None);
             assert!(!proc_table_unreadable_in(&env));
             assert!(!subreaper_fails_in(&env));
+            assert_eq!(merge_record_in(&env), None);
         }
     }
 
@@ -512,6 +528,7 @@ mod tests {
         assert!(!card_loop_only_in(&env));
         assert!(!proc_table_unreadable_in(&env));
         assert!(!subreaper_fails_in(&env));
+        assert_eq!(merge_record_in(&env), None);
         assert!(seconds_from_now(now_in(&env).unwrap()).abs() < 60.0);
     }
 
@@ -539,6 +556,10 @@ mod tests {
             assert!(!proc_table_unreadable_in(&lookup(&env)), "{other:?}");
         }
         assert!(subreaper_fails_in(&env));
+        assert_eq!(
+            merge_record_in(&env),
+            Some(PathBuf::from("/x/merge record.json"))
+        );
         // Only that value: anything else leaves the subreaper call to the system.
         for other in ["", "1", "Fails", " fails"] {
             let env = hooked(&[("LEADHAND_TEST_SUBREAPER", other)]);

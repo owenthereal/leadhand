@@ -37,13 +37,33 @@
 //! Repeat-safe: after a crash part way the dispatch is still blocked, and the next
 //! acknowledgment finishes the save the first one recorded instead of making another; after a
 //! crash between `acknowledged` and the wrap-up it opened, the next one finishes that wrap-up.
+//!
+//! A dispatch of an open integration (an integrate, or an answer or continuation of one, E4)
+//! is acknowledged the same way: its worker's partial resolution is the leftovers saved, the
+//! checkout goes back to the run tip, where the integration's replay starts, and the next
+//! `next` writes the replay again from the integration's record before it issues the step
+//! again (`Log::needs_replay`). The integration stays open.
+//!
+//! The second action, `leadhand acknowledge RUN --integration ID --tree TREE [--note TEXT]`
+//! (`integration`), is the one way past an integration left open with a conflict leadhand
+//! can't verify (D23): one Git reported that names no conflicted file, names a path outside
+//! them, or is only its exit status. The operator checks the tree leadhand would commit, which
+//! `status` shows with Git's records and the worker's lines for them, and names it. Same lock,
+//! same mark, and the same second look, here at every dispatch of the integration. It is
+//! refused, with nothing recorded: for an ID that is not an integration left open that way;
+//! while a dispatch of the integration is blocked and not acknowledged (`--dispatch` comes
+//! first); while a writer is alive; and when `TREE` is not the candidate tree as leadhand
+//! computes it at that moment (the refusal shows the candidate now). It records
+//! `acknowledged {integration_id, tree, note}` and commits nothing itself: the commit is the
+//! engine's next step, which computes the candidate again and commits only the acknowledged
+//! tree (`integrate::commit_acknowledged`).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::cards::{Log, Run, py_absolute, work_branch};
+use super::cards::{Dispatch, Log, Run, py_absolute, work_branch};
 use super::handback::{UNACCOUNTED_SOURCE, described};
 use super::record::read_stdin;
 use super::violations::{is_acknowledged_save, keep_acknowledged, restore_check, run_id};
@@ -72,6 +92,8 @@ pub struct Acknowledgment {
     pub uncovered: Vec<String>,
     /// The run's ending, when it was one `run` won't resume (any but `blocked`).
     pub ending: Option<Ending>,
+    /// The open integration the dispatch worked on, when it did: its replay is written again.
+    pub integration: Option<String>,
 }
 
 /// An ending `run` won't resume, as an acknowledgment after it found it.
@@ -122,30 +144,20 @@ pub fn acknowledge(run_dir: &Path, id: &str, note: Option<&PyStr>) -> Result<Ack
              could not account for, at its handback or in recovery, is acknowledged"
         )));
     }
-    let integration = log.integrate_origin(Some(d)).is_some();
-    if integration {
-        return Err(Error::msg(format!(
-            "dispatch {id} is an integration's, which this acknowledgment does not cover"
-        )));
-    }
-    let look = look_again(&run, &d)
-        .map_err(|e| Error::msg(format!("{}; nothing was changed", e.message)))?;
-    if !look.alive.is_empty() {
-        let names: Vec<String> = look
-            .alive
-            .iter()
-            .map(|p| format!("pid {} (started {})", p.pid, p.start))
-            .collect();
-        return Err(Error::msg(format!(
-            "dispatch {id} may still have a writer: {} still alive; nothing was changed. Stop \
-             it, then acknowledge the dispatch again",
-            names.join(", ")
-        )));
-    }
+    let look = second_look(&run, &d, "the dispatch")?;
     let mut saved = None;
-    if COMMIT_KINDS.contains(&d.kind()) {
+    // An integration's dispatch is a commit kind too (E4), whether leadhand replayed the
+    // integration or, in a run an older leadhand recorded, its worker rebased.
+    let integration = log.integration_of(&d);
+    if COMMIT_KINDS.contains(&d.kind()) || log.integrate_origin(Some(d)).is_some() {
         let branch = work_branch(&run, &log.cards(&run.numbers()), &d)?;
-        let Some(tip) = given(&d.req.start_tip).filter(|t| !t.is_empty()) else {
+        // An open integration's checkout goes back to the run tip, where its replay starts: a
+        // continuation's own start is the commit its interrupted worker made.
+        let tip = integration
+            .and_then(|i| i.onto.as_ref())
+            .or(given(&d.req.start_tip))
+            .filter(|t| !t.is_empty());
+        let Some(tip) = tip else {
             return Err(Error::msg(format!(
                 "dispatch {id} recorded no tip it started from, so there is none to put its \
                  checkout back on"
@@ -185,6 +197,153 @@ pub fn acknowledge(run_dir: &Path, id: &str, note: Option<&PyStr>) -> Result<Ack
     Ok(Acknowledgment {
         saved,
         uncovered: described(&look.uncovered, mode),
+        ending,
+        integration: integration.and_then(|i| i.id.clone()),
+    })
+}
+
+/// The second look at dispatch `d` (`quiesce::look_again`): an error, with nothing changed,
+/// when it can't be made or finds a writer alive. `again` is what the operator acknowledges
+/// again once the writer is stopped: `the dispatch`, or the integration it worked on.
+fn second_look(run: &Run, d: &Dispatch, again: &str) -> Result<crate::quiesce::SecondLook> {
+    let id = d.id();
+    let look = look_again(run, d)
+        .map_err(|e| Error::msg(format!("{}; nothing was changed", e.message)))?;
+    if !look.alive.is_empty() {
+        let names: Vec<String> = look
+            .alive
+            .iter()
+            .map(|p| format!("pid {} (started {})", p.pid, p.start))
+            .collect();
+        return Err(Error::msg(format!(
+            "dispatch {id} may still have a writer: {} still alive; nothing was changed. Stop \
+             it, then acknowledge {again} again",
+            names.join(", ")
+        )));
+    }
+    Ok(look)
+}
+
+/// What the acknowledgment of an integration's tree did (`integration`).
+#[derive(Clone, Debug, Default)]
+pub struct TreeAcknowledgment {
+    /// What its second looks could not cover, in words: what the operator's word covers.
+    pub uncovered: Vec<String>,
+    /// The run's ending, when it was one `run` won't resume (any but `blocked`): nothing is
+    /// committed then.
+    pub ending: Option<String>,
+}
+
+/// Acknowledges the candidate tree `tree` of integration `id` of the run at `run_dir`, with
+/// the operator's `note` (see the module's doc). A refusal (the run's lock taken, exit 3; any
+/// other, exit 1) changes nothing at all, and nothing here commits: the acknowledgment is the
+/// record the engine's next step commits by.
+pub fn integration(
+    run_dir: &Path,
+    id: &str,
+    tree: &str,
+    note: Option<&PyStr>,
+) -> Result<TreeAcknowledgment> {
+    let run = Run::load(run_dir)?;
+    let mut lock = RunLock::acquire(&run.paths, &PyStr::from(run_id(&run)?))?;
+    lock.mark_acknowledging()?;
+    crate::testing::run_point("acknowledge_holds_the_run");
+    let log = Log::read(&run.paths)?;
+    let recorded = log.events.iter().find_map(|e| match e {
+        Event::IntegrationRecorded(i) if i.id.as_deref() == Some(id) => Some(i),
+        _ => None,
+    });
+    let Some(integ) = recorded else {
+        return Err(Error::msg(format!("this run has no integration {id}")));
+    };
+    // Every dispatch that worked on the integration, in the order they were requested.
+    let chain: Vec<Dispatch> = log
+        .dispatches()
+        .filter(|d| {
+            log.integration_of(d)
+                .is_some_and(|i| i.id.as_deref() == Some(id))
+        })
+        .collect();
+    if let Some(blocked) = log
+        .unaccounted_handbacks()
+        .find(|d| chain.iter().any(|c| c.id() == d.id()))
+    {
+        return Err(Error::msg(format!(
+            "dispatch {} of integration {id} is blocked and not acknowledged; nothing was \
+             changed. Acknowledge it first: {}",
+            blocked.id(),
+            command_line(&run.root, blocked.id()).to_string_lossy()
+        )));
+    }
+    let acknowledged = log.integration_acknowledged(id);
+    if let Some(a) = acknowledged
+        && !log
+            .ended()
+            .is_some_and(|o| cut_short(&log.events, o, a.seq))
+    {
+        return Err(Error::msg(format!(
+            "integration {id} is acknowledged already, at the tree {}",
+            given(&a.tree).map_or("None", String::as_str)
+        )));
+    }
+    let Some(open) = log.integration_unverifiable(id) else {
+        return Err(Error::msg(format!(
+            "integration {id} is not open with a conflict leadhand can't verify: only an \
+             integration whose last handback left one is acknowledged, at the tree status \
+             shows for it"
+        )));
+    };
+    let mut uncovered = Vec::new();
+    for d in &chain {
+        uncovered.extend(second_look(&run, d, "the integration")?.uncovered);
+    }
+    let last = log.dispatch(open.dispatch_id.as_deref()).ok_or_else(|| {
+        Error::msg(format!(
+            "integration {id}: its handback's dispatch is not recorded"
+        ))
+    })?;
+    let card = integ
+        .card
+        .as_ref()
+        .and_then(events::CardRef::number)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| Error::msg(format!("integration {id} names no card")))?;
+    let candidate = super::integrate::candidate_now(&run, card, id, &last).map_err(|e| {
+        Error::msg(format!(
+            "integration {id}: {}; nothing was changed",
+            e.message
+        ))
+    })?;
+    if candidate != tree {
+        return Err(Error::msg(format!(
+            "integration {id}: {tree} is not the tree leadhand would commit now, which is \
+             {candidate}; nothing was changed. Once you have checked that tree: {}",
+            integration_command_line(&crate::testing::self_path(), &run.root, id, &candidate)
+                .to_string_lossy()
+        )));
+    }
+    if acknowledged.is_none() {
+        append_event(
+            &run.paths,
+            Event::Acknowledged(events::Acknowledged {
+                integration_id: Some(Some(id.to_string())),
+                tree: Some(Some(tree.to_string())),
+                note: note.cloned(),
+                ..events::Acknowledged::default()
+            }),
+        )?;
+    }
+    let mode = crate::launch::history::run_mode(&log.events);
+    let mut ending = None;
+    if let Some(ended) = log.ended().cloned() {
+        super::finish::wrap_up(&run)?;
+        if ended.outcome.as_deref() != Some("blocked") {
+            ending = Some(label(&ended));
+        }
+    }
+    drop(lock);
+    Ok(TreeAcknowledgment {
+        uncovered: described(&uncovered, mode),
         ending,
     })
 }
@@ -234,16 +393,173 @@ pub fn acknowledge_reason(root: &Path, id: &str) -> PyStr {
     line
 }
 
+/// How every line of `integration_reasons` begins, for integration `id`: one of these.
+fn integration_prefixes(id: &str) -> [String; 2] {
+    [format!("integration {id} "), format!("integration {id}: ")]
+}
+
+/// Why integration `integ` waits on the operator (D23), for the outcome and `status`: its
+/// card blocked (decision needed); each conflict Git reported that leadhand can't verify the
+/// resolution of, as `open`, its last handback, recorded it, with Git's message, the paths
+/// leadhand can't check and the worker's line for it; the tree leadhand would commit; and the
+/// command, by `cli`, that acknowledges that tree for the run at `root`.
+pub fn integration_reasons(
+    root: &Path,
+    cli: &Path,
+    integ: &events::IntegrationRecorded,
+    open: &events::IntegrationOpen,
+) -> Vec<PyStr> {
+    let id = integ.id.as_deref().unwrap_or_default();
+    let card = integ
+        .card
+        .as_ref()
+        .map_or_else(|| "None".into(), events::CardRef::text);
+    let tree = open.tree.as_deref().unwrap_or_default();
+    let mut first = PyStr::from(format!("integration {id} of card "));
+    first.push(&card);
+    first.push_str(
+        " is blocked (decision needed): Git reported a conflict whose resolution leadhand \
+         can't verify, so nothing is committed until the operator acknowledges the tree \
+         leadhand would commit",
+    );
+    let mut out = vec![first];
+    let records = open
+        .unverifiable
+        .iter()
+        .flatten()
+        .any(|u| u.record.is_some());
+    for u in open.unverifiable.iter().flatten() {
+        let mut line = PyStr::from(format!("integration {id}: "));
+        let Some(n) = u.record else {
+            // Git's exit status with no conflicted file, whatever records there are.
+            line.push_str(if records {
+                "Git's exit status reported a conflict, and it listed no conflicted file"
+            } else {
+                "Git reported a conflict it named no file or message for"
+            });
+            out.push(line);
+            continue;
+        };
+        line.push_str(&format!("Git's record {n} ("));
+        line.push(&u.kind.clone().unwrap_or_default());
+        line.push_str("): ");
+        line.push(&u.message.clone().unwrap_or_default());
+        match u.unchecked.as_deref() {
+            Some(paths) if !paths.is_empty() => {
+                line.push_str("; leadhand can't check ");
+                line.push(&PyStr::join(paths, ", "));
+                line.push_str(", outside the conflicted files");
+            }
+            _ if u.paths.as_ref().is_none_or(|p| p.is_empty()) => {
+                line.push_str("; it names no file");
+            }
+            _ => {}
+        }
+        match &u.line {
+            Some(said) => {
+                line.push_str("; the worker's line for it: ");
+                line.push(said);
+            }
+            None => line.push_str("; the worker wrote no line for it"),
+        }
+        out.push(line);
+    }
+    out.push(format!("integration {id}: the tree leadhand would commit: {tree}").into());
+    let mut next = PyStr::from(format!(
+        "integration {id}: next, once you have checked that tree: "
+    ));
+    next.push(&PyStr::from_os(&integration_command_line(
+        cli, root, id, tree,
+    )));
+    out.push(next);
+    out
+}
+
+/// `<cli> acknowledge <run dir> --integration <id> --tree <tree>`, each word quoted: the
+/// command that lets an integration left open with a conflict leadhand can't verify be
+/// committed at exactly that tree.
+pub fn integration_command_line(cli: &Path, root: &Path, id: &str, tree: &str) -> OsString {
+    let mut out = shell_quote(cli.as_os_str());
+    out.push(" acknowledge ");
+    out.push(shell_quote(root.as_os_str()));
+    out.push(" --integration ");
+    out.push(shell_quote(OsStr::new(id)));
+    out.push(" --tree ");
+    out.push(shell_quote(OsStr::new(tree)));
+    out
+}
+
+/// The line `shown_reasons` gives integration `id`, whose tree the operator acknowledged after
+/// the outcome `ended`, as `a` records it.
+fn acknowledged_integration(
+    events: &[Event],
+    ended: &Outcome,
+    root: &Path,
+    id: &str,
+    a: &events::Acknowledged,
+) -> PyStr {
+    let tree = given(&a.tree).map_or("None", String::as_str);
+    let mut line = PyStr::from(format!(
+        "integration {id} was acknowledged by the operator at the tree {tree}: "
+    ));
+    if let Some(done) = super::cards::integration_resolved(events, id) {
+        line.push_str(&format!(
+            "committed as {}",
+            done.commit.as_deref().unwrap_or("None")
+        ));
+    } else if ended.outcome.as_deref() == Some("blocked") {
+        line.push_str(
+            "the next step commits exactly that tree, or nothing if the checkout has changed",
+        );
+        line.push(&PyStr::from_os_parts(&[
+            OsStr::new(" — next: "),
+            &shell_quote(crate::testing::self_path().as_os_str()),
+            OsStr::new(" run "),
+            &shell_quote(root.as_os_str()),
+        ]));
+    } else {
+        line.push_str(&format!(
+            "the run had ended {}, so nothing is committed",
+            label(ended)
+        ));
+    }
+    line
+}
+
 /// The outcome `ended`'s reasons as they are shown (`status`, the report, the handoff, the
 /// `done` action): for each dispatch the operator acknowledged, the reasons naming it blocked
 /// (`blocked_reason`) and the command that acknowledges it (`acknowledge_reason`) give way to
 /// one line, where the first of them was: that it was acknowledged, where its worker's edits
-/// were saved, and what is next, for the run at `root`.
+/// were saved, and what is next, for the run at `root`. So do the reasons of an integration
+/// (`integration_reasons`) whose tree the operator acknowledged since the outcome.
 pub fn shown_reasons(events: &[Event], ended: &Outcome, root: &Path) -> Vec<PyStr> {
     let acknowledged = super::cards::acknowledged_dispatches(events);
+    // Each integration acknowledged since the outcome, with its last acknowledgment.
+    let mut trees: Vec<(&str, &events::Acknowledged)> = Vec::new();
+    for e in events {
+        if let Event::Acknowledged(a) = e
+            && a.seq > ended.seq
+            && let Some(id) = given(&a.integration_id)
+        {
+            trees.retain(|(known, _)| known != id);
+            trees.push((id, a));
+        }
+    }
     let mut out = Vec::new();
     for reason in ended.reasons.iter().flatten() {
         let text = reason.lossy();
+        let tree = trees.iter().find(|(id, _)| {
+            integration_prefixes(id)
+                .iter()
+                .any(|prefix| text.starts_with(prefix.as_str()))
+        });
+        if let Some((id, a)) = tree {
+            let line = acknowledged_integration(events, ended, root, id, a);
+            if !out.contains(&line) {
+                out.push(line);
+            }
+            continue;
+        }
         let names = acknowledged.iter().copied().find(|id| {
             text.starts_with(&blocked_prefix(id)) || text.starts_with(&acknowledge_prefix(id))
         });
@@ -335,29 +651,75 @@ pub fn command_line(root: &Path, id: &str) -> OsString {
     out
 }
 
-/// `leadhand acknowledge RUN --dispatch ID [--note TEXT]`: a note of `-` is read from stdin.
-/// Prints what it did, and the command that goes on; the run's lock taken, the line naming its
-/// holder alone, exit 3, as `run` prints it.
-pub fn command(arg: &OsStr, id: &str, note_arg: Option<&OsStr>) -> Result<ExitCode> {
+/// What an acknowledgment names: a blocked dispatch, or an open integration with the tree
+/// leadhand would commit for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target<'a> {
+    Dispatch(&'a str),
+    Integration { id: &'a str, tree: &'a str },
+}
+
+/// `leadhand acknowledge RUN --dispatch ID [--note TEXT]`, or
+/// `leadhand acknowledge RUN --integration ID --tree TREE [--note TEXT]`: a note of `-` is read
+/// from stdin. Prints what it did, and the command that goes on; the run's lock taken, the line
+/// naming its holder alone, exit 3, as `run` prints it.
+pub fn command(arg: &OsStr, target: Target, note_arg: Option<&OsStr>) -> Result<ExitCode> {
     let note = match note_arg {
         Some(n) if n == "-" => Some(strip_pystr(&read_stdin()?)),
         Some(n) => Some(strip_pystr(&PyStr::from_os(n))),
         None => None,
     };
     let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
-    let mut after = vec![OsString::from("--dispatch"), OsString::from(id)];
+    let mut after: Vec<OsString> = match target {
+        Target::Dispatch(id) => vec!["--dispatch".into(), id.into()],
+        Target::Integration { id, tree } => {
+            vec![
+                "--integration".into(),
+                id.into(),
+                "--tree".into(),
+                tree.into(),
+            ]
+        }
+    };
     if let Some(n) = note_arg {
         after.extend([OsString::from("--note"), n.to_os_string()]);
     }
     let run_dir = runsel::select_run_with("acknowledge", &after, Some(arg), &cwd)?;
-    let done = match acknowledge(&run_dir, id, note.as_ref()) {
-        // The run's lock taken: printed as `run` prints it, the line alone, exit 3.
-        Err(e) if e.exit == EXIT_REFUSED => {
-            let mut err = std::io::stderr().lock();
-            writeln!(err, "{}", crate::display::shown(&e.message))?;
-            err.flush()?;
-            return Ok(ExitCode::from(EXIT_REFUSED));
+    // The run's lock taken: printed as `run` prints it, the line alone, exit 3.
+    let refused = |e: &Error| -> Result<ExitCode> {
+        let mut err = std::io::stderr().lock();
+        writeln!(err, "{}", crate::display::shown(&e.message))?;
+        err.flush()?;
+        Ok(ExitCode::from(EXIT_REFUSED))
+    };
+    let id = match target {
+        Target::Dispatch(id) => id,
+        Target::Integration { id, tree } => {
+            let done = match integration(&run_dir, id, tree, note.as_ref()) {
+                Err(e) if e.exit == EXIT_REFUSED => return refused(&e),
+                done => done?,
+            };
+            let root = py_absolute(&run_dir)?;
+            let mut message = OsString::from(format!("integration {id} acknowledged: "));
+            match &done.ending {
+                Some(ending) => message.push(format!(
+                    "the run had ended {ending}, so nothing is committed."
+                )),
+                None => {
+                    message.push(format!(
+                        "the next step commits exactly the tree {tree}, or nothing if the \
+                         checkout has changed by then. Go on with: "
+                    ));
+                    message.push(shell_quote(crate::testing::self_path().as_os_str()));
+                    message.push(" run ");
+                    message.push(shell_quote(root.as_os_str()));
+                }
+            }
+            return print_done(message, &done.uncovered);
         }
+    };
+    let done = match acknowledge(&run_dir, id, note.as_ref()) {
+        Err(e) if e.exit == EXIT_REFUSED => return refused(&e),
         done => done?,
     };
     let root = py_absolute(&run_dir)?;
@@ -394,17 +756,28 @@ pub fn command(arg: &OsStr, id: &str, note_arg: Option<&OsStr>) -> Result<ExitCo
             }
         }
         None => {
+            if let Some(integration) = &done.integration {
+                message.push(format!(
+                    "integration {integration} stays open, and its replay is written again \
+                     from its record; "
+                ));
+            }
             message.push("the same step is issued again. Go on with: ");
             message.push(shell_quote(crate::testing::self_path().as_os_str()));
             message.push(" run ");
             message.push(shell_quote(root.as_os_str()));
         }
     }
-    if !done.uncovered.is_empty() {
+    print_done(message, &done.uncovered)
+}
+
+/// Prints what an acknowledgment did, with what its second look could not cover.
+fn print_done(mut message: OsString, uncovered: &[String]) -> Result<ExitCode> {
+    if !uncovered.is_empty() {
         message.push(format!(
             " Its second look could not cover what follows, which the operator's word covers: \
              {}.",
-            done.uncovered.join("; ")
+            uncovered.join("; ")
         ));
     }
     let mut out = std::io::stdout().lock();

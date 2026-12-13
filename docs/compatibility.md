@@ -374,7 +374,10 @@ Codex workers and the runner:
     the trailer is not committed again. The commit's SHA is in `result.json` (`committed`).
   - Integrating a card (a rebase) needs Git writes too. An integrate attempt always runs on
     the role's Claude route; without Claude installed the card is parked with "integration
-    needs a Claude worker".
+    needs a Claude worker". From 0.4.0 the Git writes are leadhand's: when the rebase
+    conflicts, leadhand writes the merge into the checkout itself, the integrate worker
+    resolves it in the files and runs no Git, and leadhand makes the one commit
+    (`docs/cli-contract.md`, section 8, "A conflicting card's integration").
 
 ## Writer coverage for Claude workers (0.4.0)
 
@@ -640,9 +643,10 @@ gives the exact files, errors and events.
   run whose copy is missing when a step needs it ends `failed`, naming the missing copy. The
   copy is removed when the run ends complete, failed or cancelled. A blocked run keeps it to
   resume with, and so does a run that ends incomplete without being cancelled, or any run while
-  a dispatch waits for the operator's acknowledgment, which needs it. Once a run has ended
-  other than blocked and every such dispatch is acknowledged, deleting
-  `<git common dir>/leadhand/<run id>` by hand is safe. In a
+  a dispatch waits for the operator's acknowledgment, which needs it, or while an integration
+  waits for the operator's acknowledgment of its tree, which is computed in it. Once a run has
+  ended other than blocked, every such dispatch is acknowledged and no integration waits,
+  deleting `<git common dir>/leadhand/<run id>` by hand is safe. In a
   partial clone (`git clone --filter=…`) that lacks some of the base commit's files, one cloned
   with `--no-checkout` say, `start` fails with `the repository's objects no longer match their
   IDs`: the copy takes the base from the repository, whose upload-pack fetches no missing
@@ -734,6 +738,20 @@ gives the exact files, errors and events.
   repository. The run is one under that repository's `<docs_dir>/runs` whose worktree holds
   the current directory, and the worktree's own run record only chooses among those
   (`docs/cli-contract.md`, section 1).
+- **A conflict 0.3.0 recorded (0.4.0).** 0.3.0 had the integrate worker rebase a conflicting
+  card itself; 0.4.0 records the integration and writes the merge into the checkout
+  (`docs/cli-contract.md`, section 8). A run 0.3.0 recorded can hold a `conflict` with no
+  integration record, and a relaunch by 0.4.0 takes it up in one of two ways. When no integrate
+  was dispatched for the conflict, the integration is recorded and its replay written at the
+  relaunch, from the run tip the conflict names and the tip the run records for the card, and
+  the integrate dispatched is 0.4.0's. When an integrate dispatch is recorded for it, one whose
+  worker was told to rebase, that dispatch and every answer and continuation of it keep 0.3.0's
+  rules: leadhand commits nothing at their handbacks, and a `READY` is accepted only when the
+  card branch sits on the run tip with none of the card's work dropped, as 0.3.0 checked it.
+  The next `integrate` requested for the card after that (another attempt, or the same step
+  issued again after a violation or the operator's acknowledgment) is 0.4.0's: the integration
+  is recorded then, from the tip the run records for the card, which the card branch must be
+  at.
 - **Older runs.** A run started by a leadhand before 0.3.0 records no Git paths and can't be
   continued: `run`, `launch-line` and `next` refuse it with the `start --new` command that
   starts a new run of its deck. `status` and `report` still read it. To retire one that was

@@ -93,9 +93,17 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
     }
     // H4: the head the outcome records is its checkout in the workspace, put back before the
     // outcome is recorded. Not while a Claude handback stays unaccounted: its worker may
-    // still be writing, and the checkout stays exactly as it was found (D19).
+    // still be writing, and the checkout stays exactly as it was found (D19). Nor while a
+    // card's integration is open with its replay there (E4): the card branch is at the run
+    // tip, and what differs from it is the card's change and its resolution, in no commit.
     let unaccounted = log.unaccounted_handbacks().next().is_some();
-    if let (Some(tip), None, true, false) = (&run_tip, &failure, run.ws.is_dir(), unaccounted) {
+    let integrating = cards.keys().any(|n| {
+        log.open_integration(*n)
+            .and_then(|i| i.id.as_deref())
+            .is_some_and(|id| !log.needs_replay(id))
+    });
+    let kept = unaccounted || integrating;
+    if let (Some(tip), None, true, false) = (&run_tip, &failure, run.ws.is_dir(), kept) {
         let why = PyStr::from("recording the outcome");
         if let Err(e) = copy_check(run, &run.ws, tip, false, &why) {
             failure = Some(copy_failure(&e).ok_or(e)?);
@@ -280,7 +288,9 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
 /// once the run has ended complete, failed or cancelled; a blocked run keeps it, to resume with.
 /// So does any run while a dispatch is blocked until the operator acknowledges it (D19, as the
 /// release keeps its checkout): the acknowledgment compares a check's workspace with it (H4),
-/// and the wrap-up it opens again removes it (`log`, read after the acknowledgment). Two-phase
+/// and the wrap-up it opens again removes it (`log`, read after the acknowledgment). And so
+/// does one while an integration is open with a conflict leadhand can't verify, until the
+/// operator acknowledges its tree: the candidate is computed in the copy (D23). Two-phase
 /// and repeat-safe: the copy leaves its path in one rename and is then deleted, and every
 /// wrap-up finishes a removal a crash interrupted. A run with no copy (one that recorded no Git
 /// common folder, started before leadhand kept copies, or whose copy is gone) has nothing
@@ -292,7 +302,11 @@ fn remove_copy(run: &Run, log: &Log, ended: &Outcome) -> Result<()> {
         Some("incomplete") => cancelled,
         _ => false,
     };
-    let over = over && log.unaccounted_handbacks().next().is_none();
+    // An integration that waits on the operator's acknowledgment has its candidate tree
+    // computed in the copy.
+    let over = over
+        && log.unaccounted_handbacks().next().is_none()
+        && super::cards::waiting_integrations(&log.events).is_empty();
     let common = field::<PyStr>(&run.meta, "git_common");
     match (over, common, run.run_id.as_deref()) {
         (true, Some(common), Some(run_id)) => Copy::remove_at(Path::new(&common.to_os()?), run_id),

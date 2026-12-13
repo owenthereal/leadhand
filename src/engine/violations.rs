@@ -300,8 +300,17 @@ pub(super) fn handback_found(
         ..events::Violation::default()
     });
     found.r#ref = Some(saved_ref);
-    if let Some(op) = operation(&run.git()?)? {
+    let git = run.git()?;
+    if let Some(op) = operation(&git)? {
         found.operation = Some(Some(op.to_string()));
+    }
+    if log.integration_of(d).is_some() {
+        // An open integration's checkout holds new files in no commit (E4): the ones its
+        // replay wrote and the worker's. They are kept with the rest and removed, so the
+        // replay written again starts from the run tip's checkout.
+        let paths = untracked_files(&git).map_err(Error::from)?;
+        let loose = untracked_to_take(&run.root, &git, &paths, GIT_TIMEOUT)?;
+        found.untracked = (!loose.is_empty()).then_some(Some(loose));
     }
     Ok(found)
 }
@@ -638,16 +647,27 @@ fn restore_violation(
         // Before HEAD is read, which a symbolic branch naming no branch leaves naming no commit
         // (S1-R100); `preserve_and_restore` refuses it too.
         refuse_symbolic_at(&git, &branch_ref(&expected_branch)?, Some(&expected_head))?;
+        // The untracked files the record names (an integration's void, `handback_found`) are
+        // kept with the rest and removed; Git names them from the checkout's top.
+        let top = checkout_top(&git, &run.ws);
+        let loose: Vec<PyStr> = given(&found.untracked)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter(|p| p.to_os().is_ok_and(|rel| lexists(&top.join(rel))))
+            .cloned()
+            .collect();
         // An operation left in progress is cleared with the rest, whatever else it shows (G5).
         if detect_violation(&git, &expected_head, &expected_branch)?.is_some()
             || operation(&git)?.is_some()
+            || !loose.is_empty()
         {
             saved = Some(preserve_and_restore(
                 &git,
                 saved_ref,
                 &expected_head,
                 &expected_branch,
-                &[],
+                &loose,
             )?);
         }
         let now = ref_snapshot(&git, &run.branch, id)?;

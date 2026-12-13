@@ -807,7 +807,7 @@ fn extras(
 /// at `work`): a folder with everything in it, anything else by unlinking its name. Each folder
 /// on the way is opened without following a symlink, and one that is missing leaves nothing to
 /// delete. A component Git never checks out (empty, `.` or `..`) is refused.
-fn remove(root: &OwnedFd, name: &[u8], work: &Path) -> Result<()> {
+pub(super) fn remove(root: &OwnedFd, name: &[u8], work: &Path) -> Result<()> {
     let shown = work.join(OsStr::from_bytes(name));
     let fail = |e: Errno| Error::io(&shown, e.into());
     let mut parts = name.split(|b| *b == b'/');

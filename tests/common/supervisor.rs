@@ -197,7 +197,8 @@ pub struct Step {
     pub findings: Option<Vec<String>>,
     /// A verify kind's `Result:` (default pass).
     pub result: Option<String>,
-    /// Rebase onto the run tip first (default: only for integrate).
+    /// Rebase onto the run tip first, as a worker that runs Git itself (default false: leadhand
+    /// replays a conflicting card, and the integrate worker runs no Git, E4).
     pub rebase: Option<bool>,
     /// (path, text) to write (None or empty: one default file).
     pub files: Option<Vec<(String, String)>>,
@@ -217,6 +218,10 @@ pub struct Step {
     /// The Git commands a Codex implementer runs in its workspace after its files and its
     /// commit, each the arguments after `git`.
     pub git: Vec<Vec<OsString>>,
+    /// The lines of the report's `## Resolutions` section, each as written (`- edited: a`).
+    /// None: in an open integration, a READY step with no `files` keeps the card's side of
+    /// every conflicted path and says so; anywhere else, no section.
+    pub resolutions: Option<Vec<String>>,
 }
 
 // --------------------------------------------------------------------------
@@ -1093,6 +1098,13 @@ impl FakeSupervisor {
                 out += "## Question\nWhich storage format should widgets use?\nOptions:\n\
                         - A: JSON\n- B: SQLite\nRecommendation: A, because it is simpler.\n";
             }
+            if let Some(lines) = step.resolutions.as_ref().filter(|l| !l.is_empty()) {
+                out += "## Resolutions\n";
+                for line in lines {
+                    out += line;
+                    out += "\n";
+                }
+            }
             return out + "## Concerns\nNone\n";
         }
         if REVIEW_KINDS.contains(&kind) {
@@ -1131,10 +1143,16 @@ impl FakeSupervisor {
     #[track_caller]
     pub fn claude_worker(&mut self, a: &Json, worker: &str) -> Option<String> {
         self.as_launched(a, worker);
-        let step = self.take(a);
+        let mut step = self.take(a);
         let ws = self.workspace();
         let kind = text(&a["kind"]).to_string();
-        let rebases = step.rebase.unwrap_or(kind == "integrate");
+        let rebases = step.rebase.unwrap_or(false);
+        // An integrate, or an answer or continuation, while the card's integration is open:
+        // the worker resolves the replay leadhand wrote, and says how in its report (E4).
+        let integration = match kind.as_str() {
+            "integrate" | "answer" | "continue" => self.open_integration(a),
+            _ => None,
+        };
         if rebases {
             let branch = text(&self.meta()["branch"]).to_string();
             let run_tip = self.git(&ws, &["rev-parse", &format!("refs/heads/{branch}")]);
@@ -1150,13 +1168,23 @@ impl FakeSupervisor {
             args.push(&run_tip);
             self.git(&ws, &args);
         }
-        if IMPLEMENTER_KINDS.contains(&kind.as_str()) {
-            let files = self.step_files(a, &step);
+        if IMPLEMENTER_KINDS.contains(&kind.as_str()) || integration.is_some() {
+            let files = match &integration {
+                Some(_) => step.files.clone().unwrap_or_default(),
+                None => self.step_files(a, &step),
+            };
             let pairs: Vec<(&str, &str)> = files
                 .iter()
                 .map(|(p, t)| (p.as_str(), t.as_str()))
                 .collect();
             git::write(&ws, &pairs);
+            if let Some(record) = &integration
+                && step.files.is_none()
+                && step.resolutions.is_none()
+                && step.status.as_deref().is_none_or(|s| s == "READY")
+            {
+                step.resolutions = Some(self.keep_card_sides(&ws, record));
+            }
             self.crash_point("before_commit");
             if step.crash.as_deref() == Some("before_commit") {
                 return None;
@@ -1167,7 +1195,9 @@ impl FakeSupervisor {
             if rebases || step.crash.as_deref() == Some("after_commit") {
                 let mut add = vec!["add", "--"];
                 add.extend(pairs.iter().map(|(p, _)| *p));
-                self.git(&ws, &add);
+                if !pairs.is_empty() {
+                    self.git(&ws, &add);
+                }
                 if !self
                     .git(&ws, &["diff", "--cached", "--name-only"])
                     .is_empty()
@@ -1221,6 +1251,71 @@ impl FakeSupervisor {
                 report.to_string_lossy()
             ),
         })
+    }
+
+    /// The record of the integration open for the dispatch's card (`integrations/<id>.json`):
+    /// the last one recorded for it, unless it is resolved.
+    pub fn open_integration(&self, a: &Json) -> Option<Json> {
+        let card = a["card"].as_i64()?;
+        let recorded = self.events("integration_recorded");
+        let last = recorded.iter().rev().find(|e| e["card"] == card)?;
+        let id = text(&last["id"]).to_string();
+        if self
+            .events("integration_resolved")
+            .iter()
+            .any(|e| e["id"] == id.as_str())
+        {
+            return None;
+        }
+        let path = self
+            .paths()
+            .root
+            .join("integrations")
+            .join(format!("{id}.json"));
+        Some(super::read_json(&path))
+    }
+
+    /// Resolves every conflicted path of the integration `record` by keeping the card's side
+    /// (its bytes, read from Git, or its absence); the `## Resolutions` lines that say so.
+    #[track_caller]
+    fn keep_card_sides(&self, ws: &Path, record: &Json) -> Vec<String> {
+        let mut paths: Vec<String> = Vec::new();
+        for e in record["merge"]["conflicted"]
+            .as_array()
+            .expect("conflicted")
+        {
+            let path = text(&e["path"]).to_string();
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        let mut lines = Vec::new();
+        for path in &paths {
+            let card = record["merge"]["conflicted"]
+                .as_array()
+                .expect("conflicted")
+                .iter()
+                .find(|e| text(&e["path"]) == path && e["stage"] == 3);
+            let at = ws.join(path);
+            match card {
+                Some(e) => {
+                    let out = Command::new("git")
+                        .current_dir(ws)
+                        .args(["cat-file", "blob", text(&e["object"])])
+                        .output()
+                        .expect("git cat-file");
+                    assert!(out.status.success(), "git cat-file blob for {path}");
+                    make_parent(&at);
+                    fs::write(&at, &out.stdout)
+                        .unwrap_or_else(|e| panic!("writing {}: {e}", at.display()));
+                }
+                None => {
+                    let _ = fs::remove_file(&at);
+                }
+            }
+            lines.push(format!("- kept card: {path}"));
+        }
+        lines
     }
 
     /// The label a worker's work is named by: the dispatch ID (or `work_label_fn`'s).

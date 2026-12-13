@@ -1,6 +1,6 @@
 //! The replay's Git core (design E4, G4, D22, D23): what leadhand records, checks and builds
 //! when a card's branch conflicts with the run branch and one replay integrates it. The engine
-//! wires these in; nothing here writes the checkout or a branch.
+//! wires these in; nothing here moves a branch, and only `write_tree` writes the checkout.
 //!
 //! - **The record.** `merge` keeps `git merge-tree --write-tree --messages -z`'s result as Git
 //!   gives it: the exit status, the conflicted-file information and the informational records,
@@ -11,6 +11,9 @@
 //!   every path where the merge's tree differs from the run tip: the card's whole change, new
 //!   files included. `write_record` keeps both, with the commits and the sides' scratch paths,
 //!   in `<run>/integrations/<id>.json` before anything changes.
+//! - **The replay.** `write_tree` writes the replay set into the checkout as
+//!   `git checkout-index` writes a tree, each blob's bytes as they are; `side` gives a conflict
+//!   stage's bytes, for the worker to read beside the checkout.
 //! - **The worker's lines.** `parse_resolutions` reads the `## Resolutions` section of the
 //!   integrate worker's report (its syntax is on `parse_resolutions`).
 //! - **The classification (D22).** `classify` sorts every path the replay wrote, that
@@ -462,6 +465,66 @@ fn record_path(paths: &RunPaths, id: &str) -> Result<PathBuf> {
     Ok(paths.integration(id))
 }
 
+/// Writes `record`'s replay set into the checkout at `work` (design E4, "The replay"): every
+/// path where the merge's tree differs from the run tip, as `git checkout-index --force` writes
+/// it from that tree. A deleted path is removed first (a folder with everything in it, never
+/// following a symlink); then each other path is written over whatever is in its way: a file
+/// with its mode, a symlink, or, for a gitlink, a folder. The bytes are each blob's own: the
+/// checkout reads the copy's objects in an empty repository of leadhand's own, with an empty
+/// tree as its only source of attributes, so no filter, line-ending or encoding conversion
+/// applies and `classify` finds an untouched path as the replay wrote it. Nothing else in the
+/// checkout is touched, its index and its branch included. Repeat-safe: writing it again gives
+/// the same files.
+pub fn write_tree(copy: &Copy, record: &IntegrationRecord, work: &Path) -> Result<()> {
+    let root =
+        rustix::fs::open(work, DIR_FLAGS, Mode::empty()).map_err(|e| Error::io(work, e.into()))?;
+    let mut written = Vec::new();
+    for entry in &record.replay {
+        let rel = entry.path.to_os()?.as_bytes().to_vec();
+        if entry.mode == 0 {
+            super::copy::remove(&root, &rel, work)?;
+        } else {
+            written.extend_from_slice(&rel);
+            written.push(0);
+        }
+    }
+    if written.is_empty() {
+        return Ok(());
+    }
+    copy.with_scratch(|at, scratch| {
+        let (git, objects) = copy.checkout_git(at, scratch)?;
+        let index = scratch.join("index");
+        let objects_env = [("GIT_OBJECT_DIRECTORY", objects.as_os_str())];
+        let empty = git.run_env_input(&[os("mktree")], &objects_env, b"")?;
+        let empty = String::from_utf8_lossy(empty.trim_ascii_end()).into_owned();
+        let env = [
+            ("GIT_OBJECT_DIRECTORY", objects.as_os_str()),
+            ("GIT_INDEX_FILE", index.as_os_str()),
+            ("GIT_ATTR_SOURCE", os(&empty)),
+        ];
+        git.run_env(&[os("read-tree"), os(&record.merge.tree)], &env)?;
+        let mut env = env.to_vec();
+        env.push(("GIT_WORK_TREE", work.as_os_str()));
+        git.run_env_input(
+            &[os("checkout-index"), os("--force"), os("--stdin"), os("-z")],
+            &env,
+            &written,
+        )?;
+        Ok(())
+    })
+}
+
+/// The bytes of one stage of a conflicted path (a blob's content, a symlink's target), for
+/// the worker to read beside the checkout; `None` for a gitlink, which holds a commit.
+pub fn side(copy: &Copy, entry: &ConflictedEntry) -> Result<Option<Vec<u8>>> {
+    if entry.mode == GITLINK {
+        return Ok(None);
+    }
+    copy.git()
+        .run(&[os("cat-file"), os("blob"), os(&entry.object)])
+        .map(Some)
+}
+
 /// The lines of the `## Resolutions` section of an integrate worker's report, in order; none
 /// when the report has no such section.
 ///
@@ -511,6 +574,64 @@ pub fn parse_resolutions(report: &str) -> Result<Vec<Resolution>> {
         }
     }
     Ok(lines)
+}
+
+/// What the report's `- record <n>: <what was done>` lines say, by record (counted from 0), in
+/// the section `parse_resolutions` reads; the last line for a record stands. For the status,
+/// which names the worker's line beside Git's message: nothing is checked against it.
+pub fn record_lines(report: &str) -> BTreeMap<usize, String> {
+    let mut inside = false;
+    let mut out = BTreeMap::new();
+    for line in report.lines() {
+        if line.trim_end() == "## Resolutions" {
+            inside = true;
+        } else if inside && (line.starts_with("# ") || line.starts_with("## ")) {
+            inside = false;
+        } else if inside
+            && let Some((action, rest)) = line.strip_prefix("- ").and_then(|i| i.split_once(": "))
+            && let Some(n) = action
+                .strip_prefix("record ")
+                .and_then(|n| decimal(n.as_bytes()))
+                .filter(|n| *n >= 1)
+        {
+            out.insert(n - 1, rest.trim().to_string());
+        }
+    }
+    out
+}
+
+/// `path` as a resolution line holds it, for the brief: as it is where `parse_resolutions`
+/// reads it back as it is on any line, else in Git's C quotes (a control character, a
+/// backslash, a leading `"`, a `: `, a space at either end, a byte that isn't UTF-8).
+pub fn quoted(path: &PyStr) -> String {
+    let bytes = match path.to_os() {
+        Ok(os) => os.into_vec(),
+        Err(_) => path.as_wtf8().to_vec(),
+    };
+    let plain = std::str::from_utf8(&bytes).is_ok_and(|s| {
+        !s.is_empty()
+            && !s.starts_with('"')
+            && !s.contains(": ")
+            && s.trim() == s
+            && !s.chars().any(|c| c.is_control() || c == '\\')
+    });
+    if plain {
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
+    let mut out = String::from("\"");
+    for &b in &bytes {
+        match b {
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            b'\r' => out.push_str("\\r"),
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(char::from(b)),
+            _ => out.push_str(&format!("\\{b:03o}")),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// One item of the `## Resolutions` section.
@@ -1409,6 +1530,117 @@ mod tests {
             .unwrap_or_else(|| panic!("no {kind} record in {:#?}", r.merge.messages))
     }
 
+    // --- The replay on disk ---
+
+    /// Ruling 8: the replay writes each path of the replay set as `git checkout-index` would,
+    /// a gitlink the card added as a folder, with each blob's own bytes whatever the tree's
+    /// attributes say, and touches nothing else.
+    #[test]
+    fn the_replay_writes_each_path_as_checkout_index_would_and_a_gitlink_as_a_folder() {
+        let w = World::new(&[
+            (b"old.txt", Put::File(b"old\n")),
+            (b"thing", Put::File(b"a file\n")),
+            (b"keep.txt", Put::File(b"keep\n")),
+        ]);
+        let run = w.commit(&w.base, &[(b"run.txt", Put::File(b"run\n"))]);
+        let card = w.commit(
+            &w.base,
+            &[
+                (b".gitattributes", Put::File(b"*.txt text eol=crlf\n")),
+                (b"new.txt", Put::File(b"one\ntwo\n")),
+                (b"tool.sh", Put::Exec(b"#!/bin/sh\n")),
+                (b"link", Put::Link(b"new.txt")),
+                (b"sub", Put::Gitlink(&w.base)),
+                (b"old.txt", Put::Gone),
+                (b"thing", Put::Gone),
+                (b"thing/inner.txt", Put::File(b"inner\n")),
+            ],
+        );
+        let r = w.integration(&run, &card);
+        assert_eq!(r.merge.exit, 0);
+        let dir = w.replayed(&w.tree(&run));
+        write(&dir, "notes.txt", b"untracked\n");
+        write_tree(&w.copy, &r, &dir).unwrap();
+
+        let read = |path: &str| std::fs::read(dir.join(path)).unwrap();
+        // the blob's own bytes: the tree's `eol=crlf` converts nothing
+        assert_eq!(read("new.txt"), b"one\ntwo\n");
+        assert_eq!(read("tool.sh"), b"#!/bin/sh\n");
+        let mode = std::fs::metadata(dir.join("tool.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
+        assert_eq!(
+            std::fs::read_link(dir.join("link")).unwrap(),
+            PathBuf::from("new.txt")
+        );
+        // a gitlink is a folder, a deletion is gone, and a file gives way to a folder
+        assert!(dir.join("sub").is_dir());
+        assert_eq!(std::fs::read_dir(dir.join("sub")).unwrap().count(), 0);
+        assert!(!dir.join("old.txt").exists());
+        assert_eq!(read("thing/inner.txt"), b"inner\n");
+        // nothing else is touched
+        assert_eq!(read("run.txt"), b"run\n");
+        assert_eq!(read("keep.txt"), b"keep\n");
+        assert_eq!(read("notes.txt"), b"untracked\n");
+
+        // `classify` finds every path as the replay wrote it: only the gitlink, which leadhand
+        // never stages, is refused, and as that, not as a worker edit
+        let changed: Vec<PyStr> = r.replay.iter().map(|e| e.path.clone()).collect();
+        let c = w.classify(&r, &dir, &changed, &[], &[]);
+        assert_eq!(c.refused, [refused("sub", Reason::Gitlink)]);
+        assert_eq!(c.replayed.len(), r.replay.len() - 1);
+
+        // repeat-safe: written again over a changed checkout, the same files
+        write(&dir, "new.txt", b"changed\n");
+        std::fs::remove_dir(dir.join("sub")).unwrap();
+        write(&dir, "sub", b"in the way\n");
+        write_tree(&w.copy, &r, &dir).unwrap();
+        assert_eq!(read("new.txt"), b"one\ntwo\n");
+        assert!(dir.join("sub").is_dir());
+        assert_eq!(read("notes.txt"), b"untracked\n");
+    }
+
+    #[test]
+    fn a_side_is_its_stages_bytes_and_a_gitlinks_is_none() {
+        let w = World::new(&[(b"a.bin", Put::File(b"a\0base\n"))]);
+        let run = w.commit(
+            &w.base,
+            &[
+                (b"a.bin", Put::File(b"a\0run\n")),
+                (b"sub", Put::Gitlink(&w.base)),
+            ],
+        );
+        let card = w.commit(
+            &w.base,
+            &[
+                (b"a.bin", Put::File(b"a\0card\n")),
+                (b"sub", Put::File(b"a file\n")),
+            ],
+        );
+        let r = w.integration(&run, &card);
+        let of = |path: &[u8], stage: u8| {
+            let e = r
+                .merge
+                .conflicted
+                .iter()
+                .find(|e| e.path == p(path) && e.stage == stage)
+                .unwrap_or_else(|| panic!("no stage {stage} in {:#?}", r.merge.conflicted));
+            side(&w.copy, e).unwrap()
+        };
+        assert_eq!(of(b"a.bin", 1).as_deref(), Some(&b"a\0base\n"[..]));
+        assert_eq!(of(b"a.bin", 2).as_deref(), Some(&b"a\0run\n"[..]));
+        assert_eq!(of(b"a.bin", 3).as_deref(), Some(&b"a\0card\n"[..]));
+        let gitlink = r
+            .merge
+            .conflicted
+            .iter()
+            .find(|e| e.mode == GITLINK)
+            .expect("a gitlink stage");
+        assert_eq!(side(&w.copy, gitlink).unwrap(), None);
+    }
+
     // --- The record and the replay set ---
 
     #[test]
@@ -1719,6 +1951,48 @@ mod tests {
         assert_eq!(
             parse_resolutions("## Resolutions\n- deleted: x\n# Next\n- bogus\n").unwrap(),
             [Resolution::Deleted(ps("x"))]
+        );
+    }
+
+    #[test]
+    fn a_path_is_quoted_so_that_any_line_reads_it_back() {
+        for path in [
+            &b"src/a.txt"[..],
+            b"src/caf\xc3\xa9.txt",
+            b"a\nb",
+            b"\"quoted\"",
+            b"why: not",
+            b" spaced ",
+            b"back\\slash",
+            b"\xffx",
+            b"tab\there",
+        ] {
+            let quoted = quoted(&p(path));
+            for line in [
+                format!("- edited: {quoted}"),
+                format!("- worker edit: {quoted}: because"),
+            ] {
+                let read = parse_resolutions(&format!("## Resolutions\n{line}\n")).unwrap();
+                let got = match &read[0] {
+                    Resolution::Edited(path) | Resolution::WorkerEdit(path) => path.clone(),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(got, p(path), "{line}");
+            }
+        }
+        assert_eq!(quoted(&ps("src/a.txt")), "src/a.txt");
+        assert_eq!(quoted(&p(b"a\nb")), r#""a\nb""#);
+        assert_eq!(quoted(&p(b"\xffx")), r#""\377x""#);
+    }
+
+    #[test]
+    fn the_record_lines_are_read_from_the_resolutions_section_alone() {
+        let report = "- record 1: outside\n## Resolutions\n- record 2: kept the renamed file \n\
+                      - edited: a.txt\n- record 2: both kept\n- record 0: none\n## Concerns\n\
+                      - record 3: after\n";
+        assert_eq!(
+            record_lines(report),
+            BTreeMap::from([(1, "both kept".to_string())])
         );
     }
 

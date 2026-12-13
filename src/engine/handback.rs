@@ -6,9 +6,11 @@
 //!   as it was found, and the dispatch is blocked (`Handback::Blocked`); an error making the
 //!   accounting blocks it too, naming the error (`Gap::Error`).
 //! - A read-only kind (review, verify, evidence, scout, the final review) gets only that, so its
-//!   workspace is compared only once its worker is quiescent, and never a commit. So does an
-//!   integration (an `integrate` dispatch, or an answer or continuation of one), whose worker
-//!   still rebases, until the integration's own branch comes before the commit kinds'.
+//!   workspace is compared only once its worker is quiescent, and never a commit.
+//! - An open integration's dispatch (an `integrate`, or an answer or continuation of one) goes
+//!   the integration's way (`integrate::handback`, design E4): leadhand classifies every path
+//!   and makes the one commit of exactly the admitted ones, or stages nothing and leaves the
+//!   integration open. Nothing of an integration is ever committed partially.
 //! - A commit kind's eligible edits are committed by leadhand
 //!   (`dispatch::commit::commit_dispatch`), whatever the result's status (D18). Before that,
 //!   the worker's own Git changes (G5): commits on top of the dispatch's start tip, on its
@@ -50,8 +52,8 @@ pub enum Handback {
     /// leadhand committed the worker's eligible edits: the commit, and the gitlinks it left out
     /// (sorted; never committed, R45), which a retry that finds the commit made doesn't know.
     Committed(String, Vec<PyStr>),
-    /// Nothing was committed: a read-only kind, an integration, or a commit kind that left no
-    /// eligible change.
+    /// Nothing was committed: a read-only kind, an integration left open, or a commit kind
+    /// that left no eligible change.
     NoChange,
     /// The worker's own Git changes can't be undone safely (G5): the attempt is void, what it
     /// changed kept on a `violations/` ref and the run's own state put back. The `found`
@@ -83,12 +85,21 @@ pub fn claude(run: &Run, d: &Dispatch, mode: GuardMode) -> Result<Handback> {
 /// both make the one commit (E1), and a crash past it is reconciled the same way. Never
 /// `Handback::Blocked`.
 pub(crate) fn accounted(run: &Run, d: &Dispatch) -> Result<Handback> {
+    let log = Log::read(&run.paths)?;
+    // An open integration's dispatch (an integrate, or an answer or continuation of one) goes
+    // the integration's way: its one commit of exactly the admitted paths, or nothing. So an
+    // integrate is a commit kind here, though never the Codex runner's (`COMMIT_KINDS`).
+    if let Some(integ) = log.integration_of(d) {
+        return super::integrate::handback(run, &log, d, integ);
+    }
     if !COMMIT_KINDS.contains(&d.kind()) {
         return Ok(Handback::NoChange);
     }
-    let log = Log::read(&run.paths)?;
-    // An integration's worker still rebases and commits its resolution itself.
-    if log.integrate_origin(Some(*d)).is_some() {
+    // An integrate attempt of a run recorded before leadhand integrated by replay (0.3.0), or
+    // an answer or continuation of one: its worker rebased and committed itself.
+    if let Some(origin) = log.integrate_origin(Some(*d))
+        && log.integration_of(&origin).is_none()
+    {
         return Ok(Handback::NoChange);
     }
     commit_kind(run, &log, d)
@@ -131,7 +142,12 @@ fn commit_kind(run: &Run, log: &Log, d: &Dispatch) -> Result<Handback> {
 
 /// The dispatch's own commit, when an earlier try made it: the branch's tip carries the
 /// dispatch's trailer and its parent is the HEAD the intent recorded.
-fn committed_before(run: &Run, d: &Dispatch, git: &Git, branch: &PyStr) -> Result<Option<String>> {
+pub(super) fn committed_before(
+    run: &Run,
+    d: &Dispatch,
+    git: &Git,
+    branch: &PyStr,
+) -> Result<Option<String>> {
     let Some(intent) = crate::dispatch::read_json_object(&run.paths.dispatch_commit(d.id()))?
     else {
         return Ok(None);
@@ -155,7 +171,7 @@ fn committed_before(run: &Run, d: &Dispatch, git: &Git, branch: &PyStr) -> Resul
 /// The worker's own Git changes (G5), with its processes stopped: `None` once what can be kept
 /// is kept and undone; the `found` record of a void when what it changed can't be undone
 /// safely, kept and put back by then.
-fn own_changes(
+pub(super) fn own_changes(
     run: &Run,
     log: &Log,
     d: &Dispatch,

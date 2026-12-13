@@ -596,10 +596,11 @@ mod briefs {
     }
 
     #[test]
-    fn test_integrate_permits_rebase_onto_run_tip() {
-        // Covers R15: integrate is the one permitted rewrite. Card 1 asks a question and is
-        // parked; card 2 lands a conflicting change; the unparked card's rebase conflicts, so
-        // an integrate attempt is requested.
+    fn test_integrate_names_each_conflict_and_its_sides_and_forbids_git() {
+        // E4 (was R15, the one permitted rewrite): no worker rebases. Card 1 asks a question
+        // and is parked; card 2 lands a conflicting change; the unparked card's rebase
+        // conflicts, so leadhand replays the merge and an integrate attempt is requested, its
+        // brief naming each conflict, the files that hold its sides and Git's records.
         let mut w = BriefWorld::new(&[card(1), card(2)], Options::default());
         w.session("supervisor-1");
         w.start();
@@ -643,12 +644,38 @@ mod briefs {
         }
         assert_eq!(a["dispatch_id"], "c1-a2-integrate-1", "{a}");
         let lines = lines(&read_text(&os_path(&a["brief"])));
+        assert!(has(&lines, &format!("- Run tip: {run_tip}")), "{lines:?}");
+        // each conflict as a resolution line names it, with the scratch file of each side
+        let scratch = os_path(&a["brief"]).parent().unwrap().to_path_buf();
+        let side = |name: &str| scratch.join(name).to_str().unwrap().to_string();
+        let at = lines
+            .iter()
+            .position(|l| l == "- src/shared.txt")
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert_eq!(
+            lines[at + 1..at + 4],
+            [
+                "  - the merge base: (the path is not there)".to_string(),
+                format!("  - the run tip: {}", side("side-1-run")),
+                format!("  - the card: {}", side("side-1-card")),
+            ],
+            "{lines:?}"
+        );
+        assert_eq!(read_text(&scratch.join("side-1-run")), "card two\n");
+        assert_eq!(read_text(&scratch.join("side-1-card")), "card one\n");
+        // each of Git's records with its number, `Auto-merging` included
         assert!(
-            has(&lines, &format!("- Run tip to rebase onto: {run_tip}")),
+            has(
+                &lines,
+                "1. Auto-merging src/shared.txt (paths: src/shared.txt)"
+            ),
             "{lines:?}"
         );
         assert!(
-            has(&lines, "- Conflicting paths: src/shared.txt"),
+            has(
+                &lines,
+                "2. CONFLICT (add/add): Merge conflict in src/shared.txt (paths: src/shared.txt)"
+            ),
             "{lines:?}"
         );
         assert!(
@@ -665,16 +692,20 @@ mod briefs {
             ),
             "{lines:?}"
         );
+        let said = lines.join(" ");
         assert!(
-            lines.join(" ").contains("rebase the card branch"),
+            said.contains("Run no Git command that changes anything: no rebase, merge, commit"),
             "{lines:?}"
         );
+        assert!(!said.contains("rebase the card branch"), "{lines:?}");
+        assert!(said.contains("`- kept run: <path>`"), "{lines:?}");
         assert!(
             has(&lines, "- Card branch: leadhand/demo--card-1"),
             "{lines:?}"
         );
         assert_filled!(a, lines);
-        // The worker contract the agents carry permits exactly that rewrite.
+        // The worker contract the agents carry still words the rebase exception, for a brief
+        // that tells its worker to rebase; none does now (Task 18 rewrites the contracts).
         let contract = read_text(&common::plugin::root().join("agents/implementer.md"));
         let contract = contract.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(

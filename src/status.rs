@@ -541,6 +541,32 @@ pub fn blocked_lines(events: &[Event], root: &Path) -> Vec<PyStr> {
     out
 }
 
+/// For each integration that waits on the operator's acknowledgment (D23, D27), its ID and its
+/// lines (`acknowledge::integration_reasons`): its card blocked (decision needed), Git's
+/// records leadhand can't verify the resolution of with the worker's lines for them, the tree
+/// leadhand would commit, and the command that acknowledges it, for the run at `root`.
+fn integration_lines(
+    events: &[Event],
+    root: &Path,
+) -> std::result::Result<Vec<(String, Vec<PyStr>)>, Failure> {
+    let waiting = crate::engine::cards::waiting_integrations(events);
+    if waiting.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = std::path::absolute(root).map_err(|e| Failure::io(root, e))?;
+    let root = pure_path(root.as_os_str());
+    let cli = testing::self_path();
+    Ok(waiting
+        .into_iter()
+        .map(|(integ, open)| {
+            (
+                integ.id.clone().unwrap_or_default(),
+                crate::engine::acknowledge::integration_reasons(&root, &cli, integ, open),
+            )
+        })
+        .collect())
+}
+
 /// The run branch tip as recorded: the last accepted commit, else the base.
 pub fn run_head(snap: &Snapshot) -> String {
     snap.events
@@ -911,6 +937,17 @@ pub fn build_status(
         && let Some(steering) = steering_headline(&snap.events, &progress)
     {
         headline = steering;
+    }
+    // An integration left open with a conflict leadhand can't verify (D23): the outcome it
+    // blocked names it; any other state of the run has it named here.
+    let waiting = integration_lines(&snap.events, &snap.root)?;
+    for (id, lines) in waiting {
+        let named = attention
+            .iter()
+            .any(|line| line.lossy().starts_with(&format!("integration {id} ")));
+        if !named {
+            attention.extend(lines);
+        }
     }
     attention.extend(snap.problems.iter().cloned());
 

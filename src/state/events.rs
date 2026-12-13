@@ -269,6 +269,10 @@ event_kinds! {
     Launched = "launched",
     RecoveryBlocked = "recovery_blocked",
     Acknowledged = "acknowledged",
+    IntegrationRecorded = "integration_recorded",
+    ReplayWritten = "replay_written",
+    IntegrationResolved = "integration_resolved",
+    IntegrationOpen = "integration_open",
 }
 
 /// An event struct: `seq`, `ts` and its `kind` marker, then its own fields.
@@ -722,14 +726,107 @@ event!(
 );
 
 event!(
-    /// The operator's acknowledgment of a dispatch blocked because its worker's processes
-    /// could not be accounted for (D27), with the operator's note (`null` without one).
+    /// The operator's acknowledgment (D27), with the operator's note (`null` without one): of a
+    /// dispatch blocked because its worker's processes could not be accounted for
+    /// (`dispatch_id`), or of an open integration's conflict leadhand can't verify
+    /// (`integration_id`, with `tree`, the candidate tree the operator saw: the only tree the
+    /// integration's commit may then hold).
     Acknowledged {
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         dispatch_id: Opt<String>,
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        integration_id: Opt<String>,
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        tree: Opt<String>,
         note: Option<PyStr>,
     }
 );
+
+event!(
+    /// A conflicting card's integration, recorded once its record
+    /// (`integrations/<id>.json`: the merge as Git reported it and the replay set) is durable
+    /// and before anything changes (E4, D22, D23): the run tip (`onto`), the card's recorded
+    /// tip, their merge base, the ref that keeps the card's tip and the merge's tree.
+    IntegrationRecorded {
+        card: Option<CardRef>,
+        id: Option<String>,
+        onto: Option<String>,
+        tip: Option<String>,
+        base: Option<String>,
+        keep: Option<PyStr>,
+        tree: Option<String>,
+    }
+);
+
+event!(
+    /// The replay of integration `id` is in the checkout: the card branch at the run tip
+    /// (`tip`, the card's recorded tip from here on) and the merge's tree written over it.
+    /// Written again after the checkout was kept and put back (a void, an operator's
+    /// acknowledgment of a blocked dispatch).
+    ReplayWritten {
+        card: Option<CardRef>,
+        id: Option<String>,
+        tip: Option<String>,
+    }
+);
+
+event!(
+    /// Integration `id` is committed: `commit`, leadhand's one commit of exactly the admitted
+    /// paths, whose trailer names `dispatch_id`, the dispatch that handed it back.
+    IntegrationResolved {
+        card: Option<CardRef>,
+        id: Option<String>,
+        dispatch_id: Option<String>,
+        commit: Option<String>,
+    }
+);
+
+event!(
+    /// A handback (`dispatch_id`'s) left integration `id` open: nothing staged, the branch
+    /// unmoved, the checkout as the worker left it. `refused` holds what is unresolved;
+    /// `error` why the report's `## Resolutions` could not be read; `unverifiable` the
+    /// reported conflicts leadhand can't check, with `tree`, the candidate tree, once
+    /// everything else is resolved (D23): then only the operator's acknowledgment of that
+    /// tree lets the integration be committed.
+    IntegrationOpen {
+        card: Option<CardRef>,
+        id: Option<String>,
+        dispatch_id: Option<String>,
+        tree: Option<String>,
+        unverifiable: Option<Vec<UnverifiableRecord>>,
+        refused: Option<Vec<RefusedRecord>>,
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        error: Opt<PyStr>,
+    }
+);
+
+/// A reported conflict leadhand can't verify, as `integration_open` records it: Git's
+/// informational record `record` (counted from 1, as the brief lists them), its type, message
+/// and paths, the paths of it no resolution checks (`unchecked`), and the worker's
+/// `record <n>` line for it; or, with `record` null, the exit status alone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnverifiableRecord {
+    pub record: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PyStr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<PyStr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<PyStr>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<Vec<PyStr>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<PyStr>,
+}
+
+/// A path, or a line, an integration's handback refused (`git::replay::Refused`), in words.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RefusedRecord {
+    pub path: Option<PyStr>,
+    pub reason: String,
+}
 
 impl Event {
     /// The event's `card`, for the kinds that name one.
@@ -751,6 +848,10 @@ impl Event {
             Event::Unparked(e) => e.card.as_ref(),
             Event::Ruling(e) => e.card.as_ref(),
             Event::Violation(e) => given(&e.card),
+            Event::IntegrationRecorded(e) => e.card.as_ref(),
+            Event::ReplayWritten(e) => e.card.as_ref(),
+            Event::IntegrationResolved(e) => e.card.as_ref(),
+            Event::IntegrationOpen(e) => e.card.as_ref(),
             _ => None,
         }
     }
@@ -850,14 +951,25 @@ mod tests {
             "base_worktree_ready",
         ];
         // The Python's kinds, in its order, then the branch release's two, then the launch
-        // history's two (D20), then recovery's block and the acknowledgment (D19, D27).
+        // history's two (D20), then recovery's block and the acknowledgment (D19, D27), then
+        // the integration's.
         assert_eq!(&EVENT_KINDS[..28], python_kinds);
         assert_eq!(
             &EVENT_KINDS[28..30],
             ["branch_release_started", "branch_released"]
         );
         assert_eq!(&EVENT_KINDS[30..32], ["requires_leadhand_0_4", "launched"]);
-        assert_eq!(&EVENT_KINDS[32..], ["recovery_blocked", "acknowledged"]);
+        assert_eq!(&EVENT_KINDS[32..34], ["recovery_blocked", "acknowledged"]);
+        // Then the integration's four: its record, its replay and how a handback left it.
+        assert_eq!(
+            &EVENT_KINDS[34..],
+            [
+                "integration_recorded",
+                "replay_written",
+                "integration_resolved",
+                "integration_open"
+            ]
+        );
         let mut unique = EVENT_KINDS.to_vec();
         unique.sort_unstable();
         unique.dedup();

@@ -388,6 +388,13 @@ fn execute(st: &RunState, obs: &Observations, decision: Decision) -> Result<Opti
             integrate::integrate(run, card, &onto, &tip).map(|()| None)
         }
         Decision::Rebase { card } => integrate::rebase_again(run, card).map(|()| None),
+        Decision::RecordIntegration { card } => {
+            integrate::record_integration(st, card).map(|()| None)
+        }
+        Decision::WriteReplay { card } => integrate::write_replay(st, card).map(|()| None),
+        Decision::CommitIntegration { card } => {
+            integrate::commit_acknowledged(run, card).map(|()| None)
+        }
         Decision::End(ending) => {
             if ending.cancelled {
                 // The earlier sessions ended with the crash or the cancel: charged before the
@@ -654,6 +661,17 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
     if let Some(continues) = &r.continues {
         guard.continues = Some(Some(continues.clone()));
     }
+    // An integrate's brief names each conflict of its integration with the files that hold its
+    // sides, written into the dispatch's scratch folder here, and each of Git's records (E4).
+    let integration = Some(r.kind.as_str())
+        .filter(|kind| *kind == "integrate")
+        .and_then(|_| r.extra.get(&PyStr::from("integration")).cloned().flatten());
+    if let Some(id) = &integration {
+        let (conflicts, records) =
+            integrate::brief_values(run, r.card, &r.dispatch_id, &id.lossy())?;
+        *full.entry(&PyStr::from("conflicts"), || None) = Some(conflicts);
+        *full.entry(&PyStr::from("records"), || None) = Some(records);
+    }
     let card = run.card(r.card)?;
     let (brief, report) = write_brief(&BriefSpec {
         kind: &r.kind,
@@ -679,7 +697,11 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
         gate: None,
         wave: None,
     };
-    append_request(st, &new, &brief, &report, guard)
+    append_request(st, &new, &brief, &report, guard)?;
+    if integration.is_some() {
+        crate::testing::crash_point("after_integrate_request");
+    }
+    Ok(())
 }
 
 /// Appends `dispatch_requested` for a brief already written (`_append_request`).

@@ -89,7 +89,7 @@ There are eighteen subcommands. Every form that works today keeps working, excep
 | `dispatch` | `--run RUN_DIR`, `--dispatch-id ID`, `--attempt N`, `--role ROLE`, `--model MODEL`, `--effort EFFORT`, `--brief PATH`, `--report PATH` and `--cwd DIR`, all required; then `--card N`, `--resume THREAD_ID`, `--kind KIND` and `--branch BRANCH` |
 | `stop-dispatch` | `RUN_DIR`, `--dispatch ID` (required) |
 | `dispatch-runner` (hidden) | `WORKER_DIR` |
-| `acknowledge` (0.4.0) | `RUN_DIR`, `--dispatch ID` (required), `--note TEXT` (`-` reads stdin) |
+| `acknowledge` (0.4.0) | `RUN_DIR`, then exactly one of `--dispatch ID` and `--integration ID --tree TREE` (`--tree` is required with `--integration` and refused with `--dispatch`; neither, both, or a `--tree` out of place is a usage error, exit 2), `--note TEXT` (`-` reads stdin) |
 
 What each `record` kind needs:
 
@@ -213,7 +213,7 @@ there.
 | `report` | Only the report's path. The branch release changes report.md's content, not this output, so it stays exact parity (S1-R15). |
 | `launch-line` | One line: `<cli> run <run>/deck.md`, plus `--plugin-dir <abs dir>` when one is given, or when the last launch recorded one in holder.json, the guarded launch's line. With `--unguarded`, the same line ending `--unguarded`. Every word is shell-quoted. With `--json`, one object: `command`, the line, and `run`, the run directory, when the run was not given as a path. |
 | `status` | The rendered status (headline, attention lines, card rows, usage). While the run is unguarded (a leadhand before 0.4.0 started it, or any launch was, section 11), the headline ends ` · guard: off`. Without `RUN_DIR`, the run is the one the current directory belongs to (section 1; deliberate change 3; the Python reference showed the most recently updated unfinished run under the current repository's `docs_dir`). |
-| `acknowledge` | `dispatch <id> acknowledged: `, then `its worker's edits are saved at <ref>, never committed, and its checkout is back where it started; ` for a commit kind whose worker left something, or `nothing of its worker's is committed; `, then `the same step is issued again. Go on with: <cli> run <run dir>`, shell-quoted. For a run that had ended on an outcome `run` won't resume (any but `blocked`), instead: `the run had ended <outcome>[ (<qualifier>)], so nothing is issued again. The branch release its ending skipped is made`, then `: the run worktree is detached from <branch>.` or `, detaching nothing: <reason>.`. Then, when its second look could not cover something, ` Its second look could not cover what follows, which the operator's word covers: <gap>; <gap>.` (a census line lost, a mechanism that answers nothing or that nothing vouches for, a process recorded that can't be looked for, an unguarded run). While the run's lock is taken it prints the ownership line alone on stderr, as `run` does, exit 3 (section 12). Section 8, "The operator's acknowledgment", says what it does. |
+| `acknowledge` | `dispatch <id> acknowledged: `, then `its worker's edits are saved at <ref>, never committed, and its checkout is back where it started; ` for a commit kind whose worker left something, or `nothing of its worker's is committed; `, then `the same step is issued again. Go on with: <cli> run <run dir>`, shell-quoted. For a run that had ended on an outcome `run` won't resume (any but `blocked`), instead: `the run had ended <outcome>[ (<qualifier>)], so nothing is issued again. The branch release its ending skipped is made`, then `: the run worktree is detached from <branch>.` or `, detaching nothing: <reason>.`. Then, when its second look could not cover something, ` Its second look could not cover what follows, which the operator's word covers: <gap>; <gap>.` (a census line lost, a mechanism that answers nothing or that nothing vouches for, a process recorded that can't be looked for, an unguarded run). For a dispatch of an open integration, `integration <id> stays open, and its replay is written again from its record; ` comes before `the same step is issued again`. With `--integration`: `integration <id> acknowledged: the next step commits exactly the tree <tree>, or nothing if the checkout has changed by then. Go on with: <cli> run <run dir>`, or, for a run that had ended on an outcome `run` won't resume, `integration <id> acknowledged: the run had ended <outcome>[ (<qualifier>)], so nothing is committed.`, then the second look's sentence the same way. While the run's lock is taken it prints the ownership line alone on stderr, as `run` does, exit 3 (section 12). Section 8, "The operator's acknowledgment", says what it does. |
 | `run` | On stderr, for an unguarded launch, the attended-use warning naming the sandbox exclusion. When the CLI path contains whitespace, also `leadhand: warning: the leadhand CLI path contains whitespace (<cli>); the sandbox exclusion may not match; install leadhand under a path without spaces.` A refused launch prints its refusal instead (section 11). |
 
 Other lines:
@@ -283,6 +283,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `pause`, `cancel` | `pause`, `cancel` | Flag files, JSON `{requested_at, by_pid}`. Their existence is the request. |
 | `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. `fix.diff` is Git's diff of the fix's two commits read from leadhand's copy of the run's commits, with no external diff or textconv driver run (`--no-ext-diff --no-textconv`). Attributes from outside the commits still apply, though no diff driver they name runs: the operator's own attributes files (the global `core.attributesFile`, or, when none is set, the default `$XDG_CONFIG_HOME/git/attributes`, and the system one); a tree the operator's own `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it (a `GIT_ATTR_SOURCE` the copy lacks fails the diff: `fatal: bad --attr-source or GIT_ATTR_SOURCE`); and any planted in the copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree` names (on Git 2.43.0 to 2.45.2, the 2.43 and 2.44 maintenance releases included, also the tree of a `HEAD` planted in the copy). The commits' own attributes apply only through such a tree, so a `.gitattributes` in a worker's commit (`-diff`, `binary`, a diff driver) shortens it only when such a tree is that commit's: a planted `attr.tree` can name a taken commit (`docs/compatibility.md`, the copy under the known limits). Run-level dispatches use `cards/run/<dispatch id>/`. |
 | `workers/<dispatch id>/` | `dispatch` and the runner | The Codex worker folder. See item 5. |
+| `integrations/<integration id>.json` | `next`, when a card's rebase conflicts, before `integration_recorded` and before anything changes (0.4.0) | JSON, written once: `base`, `run_tip` and `card_tip` (the merge's three commits), `merge` (what `git merge-tree` reported: `exit`, `tree`, `conflicted` as `{mode, object, stage, path}` for each stage of each conflicted path, and `messages`, Git's informational records as `{paths, kind, message}`), `replay` (every path where the merge's tree differs from the run tip, with what the replay writes there) and `sides` (`{path, stage, scratch}`: the scratch file name of each side of each conflicted path). Section 8, "A conflicting card's integration". |
 | `dispatches/<dispatch id>/refs.json` | `next`, when it issues the dispatch, before its `dispatch_requested` (0.4.0) | JSON: `{refs}`, every ref outside the run's own when the dispatch was issued, mapped to what it held: its object, or `ref:<target>` for a symbolic one (never followed; a dangling one under `refs/replace/` included). The run's own are as for `refs-at-start.json`. The dispatch's handback compares it with the refs then: see `violation` in section 8. In a run 0.4.0 started (with `requires_leadhand_0_4`), a handback whose file is missing or isn't such a snapshot stops `next` with an error naming it, and the command that starts a new run of the deck (`start <deck> --repo <repo> --new`) alone on the last line. In a run a leadhand before 0.4.0 started, a dispatch that leadhand issued has no file: its handback voids the attempt, with a `violation` whose `why` names the missing snapshot, and the attempt issued in its place has one. |
 | `leadhand-run-dir`, outside the run directory: in the admin folder of each worktree the run makes (`<git common dir>/worktrees/<name>`, as `git_dirs` records it) | `start` for the run's worktree; the step that adds the evidence base worktree for that one | The run record: the run directory's path, its bytes, then a newline. A worker can write it, so it is untrusted: it only chooses among the runs whose worktree holds the current directory (section 1, rule 5). It is a file of its own, beside the evidence base worktree's marker `leadhand-run`, which selection never reads. |
 
@@ -471,12 +472,15 @@ run ends again (a resumed blocked run):
   - The wrap-up removes it after `report_written` once the run has ended `complete`, `failed`
     or cancelled; a blocked run keeps it, and so does a run that ends `incomplete` without
     being cancelled. Any run keeps it while a dispatch is blocked until the operator
-    acknowledges it (section 8), and the wrap-up the acknowledgment opens removes it. A run
+    acknowledges it (section 8), and the wrap-up the acknowledgment opens removes it. Any run
+    keeps it as well while an integration is open with a conflict leadhand can't verify, until
+    the operator acknowledges its tree (section 8): the tree is computed in the copy. A run
     started before leadhand kept copies has none, and nothing is removed. Once a run has ended
-    other than blocked, and every dispatch blocked on its worker's processes is acknowledged,
-    deleting the copy by hand is safe: a wrap-up that finds no copy removes nothing and says
-    nothing. Until then the acknowledgment needs it: without it, acknowledging a blocked check
-    fails with `leadhand's copy of this run's commits is missing: <path>`.
+    other than blocked, every dispatch blocked on its worker's processes is acknowledged, and
+    no integration waits on an acknowledgment, deleting the copy by hand is safe: a wrap-up
+    that finds no copy removes nothing and says nothing. Until then the acknowledgment needs
+    it: without it, acknowledging a blocked check, or an integration's tree, fails with
+    `leadhand's copy of this run's commits is missing: <path>`.
 - **Refs under `refs/leadhand/<run id>/`:**
 
   | Ref | What it holds |
@@ -488,7 +492,8 @@ run ends again (a resumed blocked run):
   | `violations/<n>-base` | The evidence base worktree's state, when a gate worker changed it. |
   | `violations/<n>-final` | Work kept off the fix review. |
   | `leftovers/<n>` | An implementer's uncommitted leftovers, kept before the next check. |
-  | `integration/<card>-<k>` | The card tip before its k-th integration (rebase onto the run tip). |
+  | `integration/<card>-<k>` | The card tip before its k-th integration (rebase onto the run tip). When the rebase conflicts, the card's commits stay on it while the card branch is put at the run tip for the replay (section 8). |
+  | `integration/<integration id>` | The same, for an integration recorded when the card's tip was no longer the one its last rebase started from (a conflict a leadhand before 0.4.0 left behind, a branch that moved since). |
   | `final/<wave>` | The final branch's tip before fix wave `<wave>`. |
 
 - **Saved commits.** A saved commit (`violations/<n>`, `leftovers/<n>`) is stash-shaped:
@@ -528,7 +533,11 @@ run ends again (a resumed blocked run):
   in parts), stop `next` the same way, naming the ref, or the folder it is under; the same read of
   `refs/replace/` stops `start` too.
 - **The scratch folder** is `<ws>/.leadhand/<card or run>/<dispatch id>/`. It holds
-  `brief.md`, `report.md` and `reply.txt`. It is never reached through a symlink (L2).
+  `brief.md`, `report.md` and `reply.txt`. It is never reached through a symlink (L2). An
+  integrate dispatch's also holds, for the `k`-th conflicted path of its integration, the bytes
+  of each side that is there: `side-<k>-base` (the merge base), `side-<k>-run` (the run tip)
+  and `side-<k>-card` (the card). They are for the worker to read; leadhand never reads them
+  back.
 - **Excludes.** `.worktrees/` and `.leadhand/` are each added once to
   `<git common dir>/info/exclude`.
 - **The evidence base worktree** is `<repo>/.worktrees/<workspace name>--base`. Its run marker
@@ -536,7 +545,10 @@ run ends again (a resumed blocked run):
   both the marker and `base_worktree_ready` (R60).
 - **Commits.** Every commit leadhand makes is unsigned (`-c commit.gpgsign=false`) and runs no
   hook. Commits of a worker's work (the runner's for Codex, a cancel's partial commit for
-  Claude) carry the trailer `Leadhand-Dispatch: <dispatch id>`.
+  Claude) carry the trailer `Leadhand-Dispatch: <dispatch id>`. An integration's one commit
+  carries the trailer of the dispatch whose handback it is made for: the integrate, or the
+  answer or continuation of it, that settled the last conflict, and after the operator's
+  acknowledgment of its tree, the last of the integration's dispatches that handed back.
 - **How leadhand runs Git.** Every Git call leadhand makes:
   - sets `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1` and `GIT_NO_REPLACE_OBJECTS=1`;
   - drops inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
@@ -579,6 +591,10 @@ only in some cases.
 | `integration_started` | `card`, `onto`, `tip`, `keep` (the `integration/<card>-<k>` ref) |
 | `rebased` | `card`, `tip`, `onto`; *opt* `dispatch_id` |
 | `conflict` | `card`, `onto`, `paths` |
+| `integration_recorded` | (0.4.0) `card`, `id` (`c<card>-i<k>`, `k` counting the card's integrations from 1), `onto` (the run tip), `tip` (the card's tip), `base` (their merge base), `keep` (the ref that holds the card's tip), `tree` (the merge's tree). Appended once `integrations/<id>.json` is written. |
+| `replay_written` | (0.4.0) `card`, `id`, `tip` (the run tip: the card branch is there, and that is the card's recorded tip from here on). The merge's tree is in the checkout. Appended again each time the replay is written again. |
+| `integration_resolved` | (0.4.0) `card`, `id`, `dispatch_id` (the dispatch the commit's trailer names), `commit` (the integration's one commit, the card's recorded tip from here on) |
+| `integration_open` | (0.4.0) `card`, `id`, `dispatch_id` (the handback that left it open), `tree`, `unverifiable`, `refused`; *opt* `error`. What the handback found is in one of them: `refused`, each path or line leadhand refused as `{path, reason}` (`path` `null` for a line), else an empty list; `error`, why the report's `## Resolutions` could not be read or why the tree could not be staged as it is; or `tree` and `unverifiable`, the tree leadhand would commit (`null` in the other two cases) and each reported conflict it can't verify, else an empty list, as `{record, kind, message, paths, unchecked, line}` (`record` counts Git's informational records from 1; `unchecked` is the paths of it no resolution checks, left out when there is none; `line` is the worker's `record <n>` line, left out when it wrote none), or `{record: null}` for a conflict Git's exit status alone reported. |
 | `accept_started` | `card`, `target`; *opt* `dispatch_id`, `wave` |
 | `accepted` | `card`, `sha`; *opt* `dispatch_id`, `wave` (`card` is `final` for a fix wave) |
 | `parked` | `card`, `reason`; *opt* `decision`, `cap_dispatch`, `cap_kind` |
@@ -597,13 +613,17 @@ only in some cases.
 | `base_worktree_ready` | `path` |
 | `requires_leadhand_0_4` | `run_id`. `start` appends it right after `run_started` (section 11, "The launch history"). |
 | `recovery_blocked` | `dispatch_id`, `gaps` (as `result_recorded`'s). Recovery found the dispatch's Claude worker dead and could not account for every process it could have left writing: nothing was staged or committed, and the checkout is as found, until the operator acknowledges it. Appended once per dispatch. |
-| `acknowledged` | `dispatch_id`, `note` (the operator's, or `null`). The operator's acknowledgment of a dispatch blocked that way, at its handback or in recovery. |
+| `acknowledged` | `dispatch_id`, `note` (the operator's, or `null`). The operator's acknowledgment of a dispatch blocked that way, at its handback or in recovery. Or, in place of `dispatch_id`, `integration_id` and `tree`: the operator's acknowledgment of the tree an open integration would commit (`--integration`). |
 | `launched` | `run_id`, `launch` (the nonce `holder.json` gets), `guard` (`on` or `off`), `passed` (for an unguarded launch, the guard's refusals it passed: the first refusal the launch history gave, one of `no_mark`, `unguarded_launch`, `unrecorded_launch`, `work_before_launch` and `resumed_without_launch`, when it gave one, then `guard_not_built`; empty for a guarded one) |
 
 Events come in intent and completion pairs around every side effect:
 
 - `dispatch_requested` → `worker_started` → `result_recorded`;
 - `integration_started` → `rebased` or `conflict`;
+- `conflict` → `integration_recorded` → `replay_written` → the integrate's
+  `dispatch_requested`; then, at each handback of the integration and before its
+  `result_recorded`, `integration_resolved`, `integration_open`, or the `violation` that voids
+  the attempt ("A conflicting card's integration", below);
 - `accept_started` → `accepted`;
 - `gate_started` → `gate_result`;
 - `base_worktree_added` → `base_worktree_ready`.
@@ -629,8 +649,8 @@ the dispatch with the `acknowledge` command, and `status` names them too.
 
 `acknowledge RUN --dispatch ID` is the one way past such a block. It takes `run.lock` as `run`
 does (section 12), so it is refused while any launch holds the run. It is refused, changing
-nothing, for a dispatch the run doesn't have, one not blocked this way, one acknowledged
-already, and an integration's. Under the lock it looks again, signalling nothing, for every
+nothing, for a dispatch the run doesn't have, one not blocked this way, and one acknowledged
+already. Under the lock it looks again, signalling nothing, for every
 writer leadhand knows of: each process recorded for the dispatch (by pid and start time, in its
 worker's census lines and its recorded gaps), the members of a recorded process group or
 session (but one whose recorded leader's pid is another process's now), what carries the run's
@@ -691,6 +711,113 @@ The outcome event itself is never rewritten. `status` names the
 save as `Edits of the <kind> worker of dispatch <id> on card <n>, whose block the operator
 acknowledged: saved at <ref>, never committed — next: inspect <ref>`.
 
+A blocked dispatch of an open integration (below) is acknowledged the same way: its worker's
+partial resolution is what is saved at `leftovers/<n>`, the checkout goes back on the run tip,
+where the integration's replay starts, the integration stays open, and the next `next` writes
+the replay again from the integration's record (`replay_written`) before it issues the same
+step again.
+
+### A conflicting card's integration
+
+(0.4.0) When a card's rebase onto the run tip conflicts (`conflict`), the rebase is aborted and
+no worker rebases. leadhand integrates the card itself, in steps each recorded before the next:
+
+1. **The record.** The three-way merge of the run tip and the card's tip is made in the run's
+   copy (`git merge-tree`), its conflict markers labelled with the full IDs of the run tip, the
+   card's tip and the merge base. What Git reported and the replay set (every path where the
+   merge's tree differs from the run tip) are written to `integrations/<id>.json` (section 4),
+   then `integration_recorded`. The ID is `c<card>-i<k>`. Nothing in the workspace has changed.
+2. **The replay.** The card branch is put at the run tip, its commits kept on the
+   integration's `keep` ref, and the merge's tree is written into the checkout as
+   `git checkout-index` would write it (an untouched gitlink of the card's is a folder),
+   staging nothing; then `replay_written`. It is written once, and again only after the
+   checkout was kept and put back: after a violation voided an attempt, and after the operator
+   acknowledged a blocked dispatch of the integration.
+3. **The dispatch.** An `integrate` dispatch, always on the role's Claude route. Its brief
+   names the run tip, each conflicted path with the scratch file that holds each of its sides
+   (section 7), and each of Git's informational records with its number, counted from 1,
+   `Auto-merging` records included. It tells the worker to run no Git command that changes
+   anything, and to say what it did in a `## Resolutions` section of its report. A question's
+   `answer`, an interrupted worker's `continue` and every later `integrate` attempt work on
+   the same integration, in the same checkout, until it is committed.
+4. **The handback**, of any dispatch of the integration, whatever its kind, once its worker
+   is accounted for and stopped. leadhand lists every path where the checkout differs from the
+   run tip, reads `## Resolutions`, and classifies every path. Then one of:
+   - Every conflicted path is resolved, every other change is the replay's own or a
+     `worker edit` line's inside the card's allowed paths, and Git reported no conflict
+     leadhand can't verify. leadhand makes one commit of exactly those paths on the card
+     branch, a new test file of the card's included, records `integration_resolved`, and the
+     card goes on as after a rebase (`rebased`, with `dispatch_id`).
+   - Something is unresolved (a conflicted path with no line or with two different ones, a
+     conflict marker of the integration left, a path said to be `edited` that is still as the
+     replay wrote it, a `kept …` or `deleted` line the checkout doesn't bear out, a line for a
+     path or a record that isn't there, a path where a gitlink is involved and anything but the
+     run tip's entry is asked for), or `## Resolutions` can't be read. Nothing is
+     staged, the branch does not move, and the checkout stays as the worker left it:
+     `integration_open` with `refused` or `error`. A worker that reported `READY` is followed
+     by the next `integrate` attempt, one rung up the ladder; when the ladder is exhausted the
+     card is parked. The same holds when Git's own staging of those paths would give another
+     tree than the one leadhand computed from the checkout's bytes (a filter, a line-ending
+     conversion or an ignore rule of the workspace): `error` says so.
+   - A change leadhand can't admit: a path changed with no line for it, or a `worker edit`
+     outside the card's allowed paths (any, on a card with none). The attempt is voided as a
+     check's violation is: `violation` `found` with `why` and `untracked`, the checkout kept
+     at `violations/<n>`, its untracked files included, and put back on the run tip. The replay
+     is written again before the step is issued again.
+   - Everything else is resolved, and Git reported a conflict whose resolution leadhand can't
+     verify: an informational record of a conflict that names a path outside the conflicted
+     files, or no path; or an exit status that reports a conflict with no conflicted file.
+     Nothing is committed: `integration_open` with `tree`, the tree leadhand would commit, and
+     `unverifiable`. The run ends `blocked` (`decision needed`), and only the operator's
+     acknowledgment of that tree lets the integration be committed.
+
+Nothing of an integration is committed partially. A cancel, a stop, and a recovery that finds
+a dead worker with no report make no partial commit for a dispatch of an integration: the
+checkout stays as it is, and the next attempt is briefed with the same record. A recovery that
+finds the dead worker's report takes the handback above. While an integration's replay is in
+the checkout, the workspace is that card's: an ending neither compares it with the run head
+nor puts it back, a leftovers clearing does not sweep it, and a parked card whose integration
+is open ends the run `blocked` (`decision needed`) before any other card is worked on, with the
+reason `card <n> is parked (<reason>) while its integration <id> is open: its resolution so far
+is in the workspace, in no commit, so no other card can use the workspace. Resume it with a
+note for its next worker: <cli> unpark <run dir> <n> --note TEXT`.
+
+The reasons of a run blocked on a conflict leadhand can't verify, which `status` shows too,
+each on its own line:
+
+- `integration <id> of card <n> is blocked (decision needed): Git reported a conflict whose
+  resolution leadhand can't verify, so nothing is committed until the operator acknowledges the
+  tree leadhand would commit`;
+- for each such record, `integration <id>: Git's record <n> (<type>): <message>`, then
+  `; leadhand can't check <paths>, outside the conflicted files` or `; it names no file`, then
+  `; the worker's line for it: <text>` or `; the worker wrote no line for it`; and for the exit
+  status, `integration <id>: Git reported a conflict it named no file or message for`, or,
+  beside such records, `integration <id>: Git's exit status reported a conflict, and it listed
+  no conflicted file`;
+- `integration <id>: the tree leadhand would commit: <tree>`;
+- `integration <id>: next, once you have checked that tree: <cli> acknowledge <run dir>
+  --integration <id> --tree <tree>`.
+
+`acknowledge RUN --integration ID --tree TREE` is the one way past it. It takes the run's lock
+and makes the second look as `--dispatch` does, here for every dispatch of the integration. It
+is refused, exit 1, with nothing recorded: for an ID that is no integration of the run
+(`error: this run has no integration <id>`); while a dispatch of the integration is blocked and
+not acknowledged (the refusal gives its `--dispatch` command, which comes first); for one
+acknowledged already; for one not left open that way; and when `TREE` is not the tree leadhand
+would commit at that moment: `error: integration <id>: <TREE> is not the tree leadhand would
+commit now, which is <tree>; nothing was changed. Once you have checked that tree: <command>`.
+It records `acknowledged` with `integration_id`, `tree` and `note`, and commits nothing itself.
+The next `next` computes the tree again. If it is the acknowledged tree, exactly that tree is
+committed on the card branch (`integration_resolved`), the commit's trailer naming the last
+dispatch of the integration that handed back. If the checkout has changed since, nothing is
+committed, `integration_open` records the new tree, the run ends blocked as before naming it,
+and the earlier acknowledgment no longer counts. From the acknowledgment on, the outcome's
+reasons show one line in place of the integration's: `integration <id> was acknowledged by the
+operator at the tree <tree>: the next step commits exactly that tree, or nothing if the
+checkout has changed — next: <cli> run <run dir>`. For a run that had ended other than
+`blocked`, the acknowledgment commits nothing (`…: the run had ended <outcome>, so nothing is
+committed`) and opens the wrap-up again, which then removes the run's copy.
+
 ### Values
 
 - **Card states:** `pending`, `cut`, `requested`, `started`, `reported`, `reviewing`,
@@ -714,6 +841,10 @@ A testing build exits 97 at a crash point when `LEADHAND_CRASH_AT` names it:
 | `after_worker_launch` | the runner, after it records Codex |
 | `before_rebase` | integration, before the rebase |
 | `after_rebase` | integration, after the rebase |
+| `before_integration_record` | a conflicting card's integration, before its record is made or written |
+| `before_replay` | the replay, the card branch at the run tip, nothing written yet |
+| `after_replay` | the replay written, before `replay_written` |
+| `after_integrate_request` | after the `dispatch_requested` of an integration's integrate dispatch, before the action is printed |
 | `before_fast_forward` | acceptance, before the run branch moves |
 | `after_fast_forward` | acceptance, after the run branch moves, before `accepted` |
 | `before_result_record` | `record result` and the engine's result recording, before anything |
@@ -845,6 +976,7 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_RUN_PROGRAM` | The program run at that point, with the point's name as its one argument and no stdin; the CLI waits for it, and a program that can't be run or fails ends the command with an error. |
 | `LEADHAND_TEST_SUBREAPER` | `fails`: the runner cannot become a child subreaper, on macOS too. It says so in `runner.err` and goes on (docs/compatibility.md, "processes that escape a stop"). |
 | `LEADHAND_TEST_COVERAGE` | `covers`: a test coverage mechanism stands in for the platform's, holding every process the census records for a Claude dispatch, so a handback whose census and transcript account for every call is accounted for; `none`: there is no coverage mechanism, as by rule in an unguarded launch, so a Claude handback is accounted for by what the census attributes to its worker, and its recovery is blocked. Unset, the platform's own answer stands (only a guarded run on macOS has one). Any other value is an error. |
+| `LEADHAND_TEST_MERGE_RECORD` | A file's path: the JSON object in it replaces fields of what Git's merge reported for an integration (`exit`, `conflicted`, `messages`; a field left out keeps Git's), so a test can stand in a conflict Git names only by a record with a path outside the conflicted files, or only by its exit status. |
 
 **The crash protocol.** A testing build must honour it in every process: the CLI and the
 detached runners alike. The contract suite's crash matrix depends on that. At each crash point

@@ -208,18 +208,41 @@ pub enum Command {
     #[command(
         about = "let a dispatch blocked because its worker's processes could not be accounted \
                  for go on, once nothing of its worker's runs: its edits are saved, never \
-                 committed, and the step is issued again",
+                 committed, and the step is issued again; or, with --integration and --tree, \
+                 let an integration whose conflict leadhand can't verify be committed at \
+                 exactly the tree status shows for it",
         after_help = "Example:\n  leadhand acknowledge ~/.leadhand/myapp/runs/2026-11-10-retry-uploads \
                       --dispatch c2-a1-implement-1 --note 'its terminal was closed'"
     )]
     Acknowledge {
         #[arg(help = ACKNOWLEDGE_RUN_HELP)]
         run_dir: OsString,
-        #[arg(long, help = "the ID of the blocked dispatch, as status names it")]
-        dispatch: String,
         #[arg(
             long,
-            help = "why the operator knows nothing of its worker's runs; - reads stdin"
+            required_unless_present = "integration",
+            conflicts_with = "integration",
+            help = "the ID of the blocked dispatch, as status names it"
+        )]
+        dispatch: Option<String>,
+        #[arg(
+            long,
+            requires = "tree",
+            help = "the ID of the integration left open with a conflict leadhand can't \
+                    verify, as status names it; with --tree"
+        )]
+        integration: Option<String>,
+        #[arg(
+            long,
+            requires = "integration",
+            conflicts_with = "dispatch",
+            help = "with --integration: the tree leadhand would commit, as status shows it; \
+                    only that tree is committed"
+        )]
+        tree: Option<String>,
+        #[arg(
+            long,
+            help = "why the operator knows nothing of its worker's runs, or why the tree is \
+                    right; - reads stdin"
         )]
         note: Option<OsString>,
     },
@@ -513,8 +536,24 @@ fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
         Command::Acknowledge {
             run_dir,
             dispatch,
+            integration,
+            tree,
             note,
-        } => crate::engine::acknowledge::command(&run_dir, &dispatch, note.as_deref()),
+        } => {
+            use crate::engine::acknowledge::{Target, command};
+            // The parser lets through exactly one of a dispatch and an integration with its
+            // tree.
+            let target = match (&dispatch, &integration, &tree) {
+                (Some(id), None, None) => Target::Dispatch(id),
+                (None, Some(id), Some(tree)) => Target::Integration { id, tree },
+                _ => {
+                    return Err(Error::msg(
+                        "acknowledge takes --dispatch ID, or --integration ID with --tree TREE",
+                    ));
+                }
+            };
+            command(&run_dir, target, note.as_deref())
+        }
     }
 }
 
@@ -822,10 +861,12 @@ mod tests {
             Command::Acknowledge {
                 run_dir,
                 dispatch,
+                integration: None,
+                tree: None,
                 note: None,
             } => assert_eq!(
-                (run_dir, dispatch.as_str()),
-                (os("/r"), "c1-a1-implement-1")
+                (run_dir, dispatch.as_deref()),
+                (os("/r"), Some("c1-a1-implement-1"))
             ),
             other => panic!("{other:?}"),
         }
@@ -837,6 +878,50 @@ mod tests {
         for args in [
             &["acknowledge", "/r"][..],
             &["acknowledge", "--dispatch", "d"],
+        ] {
+            assert_eq!(usage_error(args).exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn acknowledge_takes_an_integration_with_its_tree_in_place_of_a_dispatch() {
+        match parse_ok(&[
+            "acknowledge",
+            "/r",
+            "--integration",
+            "c1-i1",
+            "--tree",
+            "abc",
+        ])
+        .0
+        {
+            Command::Acknowledge {
+                run_dir,
+                dispatch: None,
+                integration,
+                tree,
+                note: None,
+            } => assert_eq!(
+                (run_dir, integration.as_deref(), tree.as_deref()),
+                (os("/r"), Some("c1-i1"), Some("abc"))
+            ),
+            other => panic!("{other:?}"),
+        }
+        // Exactly one of the two is named; the tree goes with the integration, and only it.
+        for args in [
+            &["acknowledge", "/r", "--integration", "c1-i1"][..],
+            &["acknowledge", "/r", "--tree", "abc"],
+            &["acknowledge", "/r", "--dispatch", "d", "--tree", "abc"],
+            &[
+                "acknowledge",
+                "/r",
+                "--dispatch",
+                "d",
+                "--integration",
+                "c1-i1",
+                "--tree",
+                "abc",
+            ],
         ] {
             assert_eq!(usage_error(args).exit_code(), 2, "{args:?}");
         }

@@ -543,14 +543,16 @@ fn commit_steps(
     }
     let earlier: Vec<PyStr> = snap.clone().flatten().unwrap_or_default();
     // A path the worker's sparse checkout took out of the worktree is no deletion of its: the
-    // eligible changes leave it out, it is marked skip-worktree again once staged (Git stages
-    // nothing while any entry is so marked), and the engine's leftovers rule (R30) sets it
-    // aside and puts the file back, as anything else they leave out. Kept beside the intent
-    // first, for a retry after a crash before it is marked again.
-    let removed = match staging {
-        Staging::Eligible => sparse_removed_kept(&calls.at()?, &records.sparse_removed)?,
-        Staging::Exactly(_) => Vec::new(),
-    };
+    // commit leaves it out, it is marked skip-worktree again once staged (Git stages nothing
+    // while any entry is so marked), and the engine's leftovers rule (R30) sets it aside and
+    // puts the file back, as anything else a commit leaves out. Kept beside the intent first,
+    // for a retry after a crash before it is marked again.
+    let mut removed = sparse_removed_kept(&calls.at()?, &records.sparse_removed)?;
+    if let Staging::Exactly(paths) = staging {
+        // A path leadhand chose is staged as it stands, its absence included; any other is
+        // left out as the eligible changes leave it out.
+        removed.retain(|p| !paths.contains(&PyStr::from_os(OsStr::from_bytes(p))));
+    }
     // An edit the worker hid behind assume-unchanged or skip-worktree is its work too.
     unhide_index_entries(&calls.at()?)?;
     if !removed.is_empty() {
@@ -566,7 +568,12 @@ fn commit_steps(
         }
         Some(None) => Vec::new(),
     };
-    *changes = tracked || !new.is_empty();
+    *changes = match staging {
+        Staging::Eligible => tracked || !new.is_empty(),
+        // An integration's paths are leadhand's choice: a file that was untracked when the
+        // dispatch started counts too, since the replay wrote it (D22).
+        Staging::Exactly(paths) => tracked || loose.iter().any(|p| paths.contains(p)),
+    };
     let head_now = stripped(&calls.run(&["rev-parse", "--verify", "HEAD"], false)?.stdout);
     let intent = read_json_object(&records.intent)?;
     if let Some(intent) = &intent {
@@ -1007,6 +1014,76 @@ mod tests {
             w.f.git(&w.ws, &["status", "--porcelain"]),
             "?? src/other.py"
         );
+    }
+
+    /// D22: an integration's paths are leadhand's choice, so a file that was untracked when
+    /// the dispatch started (the replay wrote it) is committed, alone or not.
+    #[test]
+    fn staging_exactly_takes_a_file_that_was_untracked_when_the_dispatch_started() {
+        let w = World::new();
+        let req = w.request();
+        w.f.write(&w.ws, &[("src/chosen.py", "CHOSEN = 1\n")]);
+        let records = Records {
+            untracked: &|| Ok(Some(Some(vec!["src/chosen.py".into()]))),
+            intent: w.wd().join(COMMIT_INTENT),
+            sparse_removed: w.wd().join(SPARSE_REMOVED),
+        };
+        let staging = Staging::Exactly(vec!["src/chosen.py".into()]);
+        let out = commit_with(&req, &records, &staging, None, &|git, args| {
+            git.output_or_timeout(args)
+        });
+        assert_eq!(out.committed.as_deref(), Some(w.head().as_str()), "{out:?}");
+        assert_eq!(
+            w.f.git(&w.ws, &["show", "--name-only", "--format=", "HEAD"]),
+            "src/chosen.py"
+        );
+    }
+
+    /// The sparse-checkout ruling, for a commit of exactly the paths named: what the worker's
+    /// sparse checkout took out of the worktree is left out and marked again, unless leadhand
+    /// named it, whose absence is then the deletion it chose.
+    #[test]
+    fn staging_exactly_leaves_what_a_sparse_checkout_hid_marked_unless_it_is_named() {
+        for named in [false, true] {
+            let w = World::new();
+            let req = w.request();
+            w.f.git(&w.ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+            assert!(!w.ws.join("README.md").exists());
+            w.f.write(&w.ws, &[("src/chosen.py", "CHOSEN = 1\n")]);
+            let records = Records {
+                untracked: &|| Ok(Some(Some(Vec::new()))),
+                intent: w.wd().join(COMMIT_INTENT),
+                sparse_removed: w.wd().join(SPARSE_REMOVED),
+            };
+            let mut paths: Vec<PyStr> = vec!["src/chosen.py".into()];
+            if named {
+                paths.push("README.md".into());
+            }
+            let out = commit_with(
+                &req,
+                &records,
+                &Staging::Exactly(paths),
+                None,
+                &|git, args| git.output_or_timeout(args),
+            );
+            assert_eq!(out.committed.as_deref(), Some(w.head().as_str()), "{out:?}");
+            let (changed, marks) = if named {
+                ("D\tREADME.md\nA\tsrc/chosen.py", "")
+            } else {
+                ("A\tsrc/chosen.py", "S README.md")
+            };
+            assert_eq!(
+                w.f.git(&w.ws, &["show", "--name-status", "--format=", "HEAD"]),
+                changed,
+                "{named}"
+            );
+            assert_eq!(
+                w.f.git(&w.ws, &["ls-files", "-v", "README.md"]),
+                marks,
+                "{named}"
+            );
+            assert!(!w.wd().join(SPARSE_REMOVED).exists(), "{named}");
+        }
     }
 
     /// R64 with the ruling of 2026-12-12: a worker's sparse checkout takes README.md out of
