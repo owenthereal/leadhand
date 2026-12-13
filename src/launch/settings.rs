@@ -380,27 +380,39 @@ fn cli_text(cli: &Path) -> Result<&str> {
 
 /// Refuses an operator's carried denial that would deny a folder the run's workers must
 /// write, or one that holds it (D10): never dropped, and never left for the grant to win.
-/// Their sandbox `denyWrite` entries and their `deny` rules of the file-editing tools, which
-/// hold sandboxed commands too, are each matched against the grants and every folder above
-/// them, as a pattern where it is one (`*` and `?` within a name, `**` across names); one with
-/// a bracket, a brace or a `..` is taken to deny everything under its literal start.
 fn refuse_carried(t: &Trusted, carried: &Carried) -> Result<()> {
+    let deny_write = carried_texts(carried, "sandbox.filesystem.denyWrite");
+    let rules = carried_texts(carried, "permissions.deny");
+    match denied_grant(t, &deny_write, &rules) {
+        None => Ok(()),
+        Some((entry, key, root)) => Err(Error::msg(format!(
+            "your Claude Code settings deny {entry} ({key}), which would deny {}, a folder the \
+             run's workers must write",
+            shown(&root)
+        ))),
+    }
+}
+
+/// The first of the absolute sandbox `denyWrite` entries `deny_write`, then of the `deny`
+/// `rules` of the file-editing tools, which hold sandboxed commands too, that would deny a
+/// folder the run's workers must write, or one that holds it: the entry, its key and the
+/// folder. Each is matched against the grants and every folder above them, as a pattern where
+/// it is one (`*` and `?` within a name, `**` across names); one with a bracket, a brace or a
+/// `..` is taken to deny everything under its literal start.
+pub(crate) fn denied_grant<'e>(
+    t: &Trusted,
+    deny_write: &[&'e str],
+    rules: &[&'e str],
+) -> Option<(&'e str, &'static str, PathBuf)> {
     let roots: Vec<PathBuf> = t.writable.iter().cloned().chain(t.granted()).collect();
     let workspace = t.workspace.to_string_lossy();
     let home = t.home().to_string_lossy();
-    let refused = |entry: &str, key: &str, root: &Path| {
-        Error::msg(format!(
-            "your Claude Code settings deny {entry} ({key}), which would deny {}, a folder the \
-             run's workers must write",
-            shown(root)
-        ))
-    };
-    for entry in carried_texts(carried, "sandbox.filesystem.denyWrite") {
+    for entry in deny_write {
         if let Some(root) = denied_root(entry, &roots) {
-            return Err(refused(entry, "sandbox.filesystem.denyWrite", root));
+            return Some((*entry, "sandbox.filesystem.denyWrite", root.clone()));
         }
     }
-    for rule in carried_texts(carried, "permissions.deny") {
+    for rule in rules {
         let (tool, spec) = match rule.split_once('(') {
             Some((tool, rest)) => (tool.trim(), rest.strip_suffix(')').unwrap_or(rest)),
             None => (rule.trim(), ""),
@@ -424,10 +436,10 @@ fn refuse_carried(t: &Trusted, carried: &Carried) -> Result<()> {
             format!("{workspace}/{}", spec.strip_prefix("./").unwrap_or(spec))
         };
         if let Some(root) = denied_root(&pattern, &roots) {
-            return Err(refused(rule, "permissions.deny", root));
+            return Some((*rule, "permissions.deny", root.clone()));
         }
     }
-    Ok(())
+    None
 }
 
 /// The first of `roots` the absolute `pattern` denies: it matches the root or a folder above

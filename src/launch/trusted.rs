@@ -645,14 +645,14 @@ fn path_var(get: Var, name: &str) -> Result<Option<PathBuf>> {
     }
 }
 
-fn home_in(get: Var) -> Result<PathBuf> {
+pub(crate) fn home_in(get: Var) -> Result<PathBuf> {
     path_var(get, "HOME")?.ok_or_else(|| {
         Error::msg("HOME is not set, so the operator's configuration folders can't be found")
     })
 }
 
 /// Claude Code's folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
-fn claude_dir_in(get: Var, home: &Path) -> Result<PathBuf> {
+pub(crate) fn claude_dir_in(get: Var, home: &Path) -> Result<PathBuf> {
     Ok(path_var(get, "CLAUDE_CONFIG_DIR")?.unwrap_or_else(|| home.join(".claude")))
 }
 
