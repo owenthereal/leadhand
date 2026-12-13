@@ -1,6 +1,15 @@
 //! The launch's refusals (spec 1.7, C40; D3, D14): what decides, before the supervisor starts,
 //! whether a guarded launch may go on.
 //!
+//! **The platform** (`platform_problem`, D14): a guarded launch is refused anywhere but macOS
+//! until a live probe has observed the run guard there. A testing build's
+//! `LEADHAND_TEST_PLATFORM` names the system it takes this one for.
+//!
+//! **Claude Code's version** (`versions`): `claude --version`, run as the session's `claude`
+//! runs, must name `MIN_CLAUDE` or later; a version it can't tell is refused too. Codex's floor
+//! is the Codex route's (PR 2): a guarded launch with any Codex route is refused before
+//! versions are read (D3).
+//!
 //! **The managed policy** (`policy_problem`): every managed source Claude Code reads on this
 //! platform, which leadhand must be able to read and find compatible. A cached policy a server
 //! delivered (`remote-settings.json` or `policy-limits.json` in Claude Code's folder), an MDM
@@ -30,14 +39,27 @@
 //! know (`CANNOT_TELL`). `docs/compatibility.md`, "The launch's refusals", cites the
 //! documentation each rule comes from.
 
-use std::ffi::OsString;
-use std::io::ErrorKind;
+use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
 use super::settings::denied_grant;
 use super::trusted::{Trusted, claude_dir_in, home_in, shown};
+use super::{CLAUDE_BIN, SIGNING_SOCKETS};
+use crate::error::{Error, Result};
+use crate::testing;
+
+/// The oldest Claude Code a guarded launch takes.
+pub const MIN_CLAUDE: &str = "2.1.322";
+/// The refusal off macOS (D14).
+pub const NOT_OBSERVED: &str = "the run guard has not been observed on Linux yet";
+/// How long `claude --version` and `claude auth status` may take each.
+const ASK_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The refusal of a login leadhand can't place.
 pub const CANNOT_TELL: &str = "cannot tell whether this login can receive managed settings";
@@ -62,6 +84,126 @@ const MDM_PROFILE: &str = "com.anthropic.claudecode.plist";
 
 /// A variable of the session's environment, by name.
 type Var<'e> = &'e dyn Fn(&str) -> Option<OsString>;
+
+/// Why a guarded launch can't run on this system: anywhere but macOS (D14). A testing build's
+/// `LEADHAND_TEST_PLATFORM` names the system it takes this one for.
+pub fn platform_problem() -> Option<String> {
+    platform_problem_on(testing::platform().unwrap_or(std::env::consts::OS))
+}
+
+fn platform_problem_on(os: &str) -> Option<String> {
+    (os != "macos").then(|| NOT_OBSERVED.to_string())
+}
+
+/// Refuses a Claude Code older than `MIN_CLAUDE`, or one whose version can't be told: the
+/// error is the refusal's text. `claude --version` runs as the session's `claude` does, with
+/// `env` set over the launcher's environment (`ask`).
+pub fn versions(env: &[(OsString, OsString)]) -> Result<()> {
+    let printed = ask(OsStr::new(CLAUDE_BIN), &["--version"], env, ASK_DEADLINE)
+        .map_err(|why| Error::msg(format!("cannot tell Claude Code's version: {why}")))?;
+    match version_problem(&printed) {
+        None => Ok(()),
+        Some(text) => Err(Error::msg(text)),
+    }
+}
+
+/// Why the version `claude --version` printed (`printed`) isn't one a guarded launch takes.
+fn version_problem(printed: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(printed);
+    let word = text.split_whitespace().next().unwrap_or("");
+    let (Some(version), Some(floor)) = (triple(word), triple(MIN_CLAUDE)) else {
+        return Some(format!(
+            "cannot tell Claude Code's version: `claude --version` printed {:?}",
+            text.trim_end()
+        ));
+    };
+    (version < floor).then(|| {
+        format!(
+            "Claude Code {word} is older than {MIN_CLAUDE}, the oldest a guarded launch takes; \
+             update it with: claude update"
+        )
+    })
+}
+
+/// `major.minor.patch`, each a plain number.
+fn triple(word: &str) -> Option<[u64; 3]> {
+    let mut parts = word.split('.').map(|p| {
+        p.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| p.parse::<u64>().ok())
+            .flatten()
+    });
+    let triple = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(triple)
+}
+
+/// What `program args` printed on its standard output, run as the session's `claude` runs: the
+/// launcher's environment with `env` set over it and the signing sockets removed. It runs in
+/// `/`, where no project's settings apply (the guarded session reads none), with nothing on
+/// its standard input and its standard error dropped. The reason as text when it can't be run,
+/// exits unsuccessfully, or doesn't finish and close its output within `deadline`.
+fn ask(
+    program: &OsStr,
+    args: &[&str],
+    env: &[(OsString, OsString)],
+    deadline: Duration,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut words = vec![program.to_string_lossy().into_owned()];
+    words.extend(args.iter().map(|a| a.to_string()));
+    let named = format!("`{}`", words.join(" "));
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for name in SIGNING_SOCKETS {
+        cmd.env_remove(name);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{named} can't be run: {e}"))?;
+    let mut out = child.stdout.take().expect("its output is piped");
+    let (tx, rx) = mpsc::channel();
+    // Read apart, so an answer longer than the pipe holds can't stall the program.
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = tx.send(out.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    let end = Instant::now() + deadline;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{named} did not finish within {} s",
+                    deadline.as_secs_f64()
+                ));
+            }
+            Err(e) => return Err(format!("{named} can't be waited for: {e}")),
+        }
+    };
+    // Something it started may still hold its output open.
+    let left = end.saturating_duration_since(Instant::now());
+    let bytes = match rx.recv_timeout(left.max(Duration::from_secs(1))) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => return Err(format!("{named}'s output can't be read: {e}")),
+        Err(_) => {
+            return Err(format!(
+                "{named} did not finish within {} s",
+                deadline.as_secs_f64()
+            ));
+        }
+    };
+    if !status.success() {
+        return Err(format!("{named} failed ({status})"));
+    }
+    Ok(bytes)
+}
 
 /// Where this platform keeps the managed policy: the system folder of the managed settings
 /// files and the managed MCP configuration, and macOS's managed preferences folder.
@@ -998,5 +1140,104 @@ mod tests {
         p.refused(&[text(&first), "model"]);
         fs::write(&first, "{}").unwrap();
         p.refused(&["10-a.json", "disableAllHooks"]);
+    }
+
+    // -- The platform, the version, and asking `claude`
+
+    #[test]
+    fn a_system_other_than_macos_is_refused() {
+        assert_eq!(platform_problem_on("macos"), None);
+        for os in ["linux", "freebsd", ""] {
+            assert_eq!(
+                platform_problem_on(os).as_deref(),
+                Some(NOT_OBSERVED),
+                "{os}"
+            );
+        }
+        assert_eq!(
+            NOT_OBSERVED,
+            "the run guard has not been observed on Linux yet"
+        );
+    }
+
+    #[test]
+    fn a_claude_code_older_than_the_floor_or_of_a_version_it_cant_tell_is_refused() {
+        assert_eq!(MIN_CLAUDE, "2.1.322");
+        for printed in [
+            "2.1.322 (Claude Code)\n",
+            "2.1.346 (Claude Code)\n",
+            "2.2.0 (Claude Code)",
+            "3.0.0\n",
+            "2.1.1000 (Claude Code)\n",
+        ] {
+            assert_eq!(version_problem(printed.as_bytes()), None, "{printed}");
+        }
+        for printed in [
+            "2.1.321 (Claude Code)\n",
+            "2.0.999 (Claude Code)",
+            "1.9.400",
+        ] {
+            let text = version_problem(printed.as_bytes()).expect(printed);
+            let shown = printed.split(' ').next().unwrap().trim();
+            assert_eq!(
+                text,
+                format!(
+                    "Claude Code {shown} is older than {MIN_CLAUDE}, the oldest a guarded \
+                     launch takes; update it with: claude update"
+                ),
+                "{printed}"
+            );
+        }
+        for printed in [
+            "",
+            "Claude Code\n",
+            "2.1 (Claude Code)",
+            "2.1.x",
+            "v2.1.346",
+            "2.1.346.1",
+        ] {
+            let text = version_problem(printed.as_bytes()).expect(printed);
+            assert!(
+                text.starts_with("cannot tell Claude Code's version: "),
+                "{printed:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn asking_takes_the_answer_of_a_command_that_finishes_and_refuses_any_other() {
+        let sh = OsStr::new("/bin/sh");
+        let env = [(
+            OsString::from("ANSWER"),
+            OsString::from("2.1.346 (Claude Code)"),
+        )];
+        let second = Duration::from_secs(10);
+        // The variables set over the launcher's, in `/`.
+        let out = ask(
+            sh,
+            &["-c", "printf '%s|%s' \"$ANSWER\" \"$PWD\""],
+            &env,
+            second,
+        );
+        assert_eq!(out.unwrap(), b"2.1.346 (Claude Code)|/");
+        // An unsuccessful exit, a program that can't run, and one that doesn't finish in time.
+        let why = ask(sh, &["-c", "echo answer; exit 3"], &env, second).unwrap_err();
+        assert!(why.contains("exit"), "{why}");
+        let why = ask(
+            OsStr::new("/nonexistent/claude"),
+            &["--version"],
+            &env,
+            second,
+        )
+        .unwrap_err();
+        assert!(why.contains("/nonexistent/claude"), "{why}");
+        let started = Instant::now();
+        let why = ask(sh, &["-c", "sleep 30"], &env, Duration::from_millis(300)).unwrap_err();
+        assert!(why.contains("did not finish"), "{why}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

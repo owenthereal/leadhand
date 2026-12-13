@@ -110,6 +110,13 @@ pub fn guard_built() -> bool {
     guard_built_in(&process_env)
 }
 
+/// `LEADHAND_TEST_PLATFORM`: `macos` or `linux`, the system the launch's platform check
+/// (`launch::checks::platform_problem`) takes this one for, and nothing else does. `None` when
+/// the hook is off or the variable is unset: the system's own.
+pub fn platform() -> Option<&'static str> {
+    platform_in(&process_env).unwrap_or_else(|e| fail_loudly(e))
+}
+
 /// Fault injection, with `state.crash_point`'s protocol: exits at once with code 97 when
 /// `LEADHAND_CRASH_AT` names this point.
 /// - `LEADHAND_CRASH_LOG=<file>`: every point passed appends its name there, crash or not.
@@ -299,6 +306,20 @@ fn proc_table_unreadable_in(env: Env) -> bool {
 
 fn guard_built_in(env: Env) -> bool {
     hook(env, "LEADHAND_TEST_GUARD_BUILT").as_deref() == Some(OsStr::new("1"))
+}
+
+fn platform_in(env: Env) -> Result<Option<&'static str>> {
+    let Some(value) = hook_set(env, "LEADHAND_TEST_PLATFORM") else {
+        return Ok(None);
+    };
+    match value.to_str() {
+        Some("macos") => Ok(Some("macos")),
+        Some("linux") => Ok(Some("linux")),
+        _ => Err(Error::msg(format!(
+            "LEADHAND_TEST_PLATFORM must be macos or linux, not {:?}",
+            value.to_string_lossy()
+        ))),
+    }
 }
 
 fn subreaper_fails_in(env: Env) -> bool {
@@ -784,6 +805,32 @@ mod tests {
                 ("LEADHAND_TEST_GUARD_BUILT", other),
             ];
             assert!(!built(&pairs), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_platform_hook_names_macos_or_linux_and_refuses_anything_else() {
+        let on = |value: &str| platform_in(&lookup(&hooked(&[("LEADHAND_TEST_PLATFORM", value)])));
+        // Unset, empty, or without LEADHAND_TESTING=1, the system's own.
+        assert_eq!(platform_in(&lookup(&hooked(&[]))).unwrap(), None);
+        assert_eq!(on("").unwrap(), None);
+        let off: HashMap<String, OsString> = [(
+            "LEADHAND_TEST_PLATFORM".to_string(),
+            OsString::from("linux"),
+        )]
+        .into();
+        assert_eq!(platform_in(&lookup(&off)).unwrap(), None);
+        if cfg!(feature = "testing") {
+            assert_eq!(on("macos").unwrap(), Some("macos"));
+            assert_eq!(on("linux").unwrap(), Some("linux"));
+            for bad in ["darwin", "Linux", "macos ", "windows"] {
+                let e = on(bad).unwrap_err();
+                assert!(e.message.contains("macos or linux"), "{bad}: {e}");
+            }
+        } else {
+            for value in ["macos", "linux", "windows"] {
+                assert_eq!(on(value).unwrap(), None, "{value}");
+            }
         }
     }
 
