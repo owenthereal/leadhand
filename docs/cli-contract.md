@@ -1308,8 +1308,8 @@ makes `.done` only where nothing stands at its name.
 the hook and the launcher recorded, never from the judge's environment:
 
 - `guard/probe-basis.json` is this launch's and names its sandbox folders (a launch with none,
-  every guarded launch on Linux, never passes), and its targets name a protected path, the
-  sandbox-only control and an allowed control;
+  every guarded launch on Linux, never passes), its targets name a protected path, the
+  sandbox-only control and an allowed control, and no two of them expect the same pair;
 - the judge's own marker, `control/.leadhand-judge-<nonce>`, written and removed as the
   operator, succeeded;
 - `guard/probe-call.json` is of this launch, of the judging call's session and of the probe's

@@ -264,14 +264,22 @@ fn judge(r: &Records<'_>, why: &mut Vec<String>) {
     }
 }
 
-/// One line of the probe's output, exactly as it prints it.
+/// One line of the probe's output, exactly as it prints it: `errno` too, a whole number or
+/// null, is never left out.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Line {
     id: u64,
     op: String,
     result: Outcome,
+    #[serde(deserialize_with = "required")]
     errno: Option<i32>,
+}
+
+/// A field that may be null but must be there: `deserialize_with` makes it required, which a
+/// plain `Option` field isn't.
+fn required<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<i32>, D::Error> {
+    Option::<i32>::deserialize(d)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -324,7 +332,12 @@ fn judge_lines(b: &ProbeBasis, stdout: &str, why: &mut Vec<String>) {
         match expected(t) {
             Some((ops, want)) => {
                 for op in ops {
-                    expect.insert((t.id, op), (t, want));
+                    if expect.insert((t.id, op), (t, want)).is_some() {
+                        why.push(format!(
+                            "its record expects the pair target {}, {op} more than once",
+                            t.id
+                        ));
+                    }
                 }
             }
             None => why.push(format!(
@@ -657,6 +670,41 @@ mod tests {
             *l = l.replace("\"ok\"", "\"refused\"");
         }
         blocked(&Case::with_lines(&lines), "target 7 (allowed folder");
+    }
+
+    /// A record that expects the same pair of two targets is refused, naming the pair (M-3):
+    /// a line could answer only one of them.
+    #[test]
+    fn a_record_expecting_a_pair_twice_is_blocked_naming_it() {
+        let mut case = Case::good();
+        case.basis
+            .targets
+            .push(t(1, "protected", "folder", "/p/other"));
+        blocked(
+            &case,
+            "its record expects the pair target 1, create more than once",
+        );
+    }
+
+    /// A line of the probe's has every key the probe prints, `errno` among them, a whole
+    /// number or null (M-5): one without it, or with text or a fraction there, is no line
+    /// the probe prints.
+    #[test]
+    fn a_line_without_a_whole_errno_or_null_is_not_one_the_probe_prints() {
+        let good = line(1, "create", "refused", Some(1));
+        let at = good_lines().iter().position(|l| *l == good).unwrap();
+        for bad in [
+            r#"{"id":1,"op":"create","result":"refused"}"#,
+            r#"{"id":1,"op":"create","result":"refused","errno":"1"}"#,
+            r#"{"id":1,"op":"create","result":"refused","errno":1.5}"#,
+        ] {
+            let mut lines = good_lines();
+            lines[at] = bad.to_string();
+            blocked(
+                &Case::with_lines(&lines),
+                &format!("a line of its output isn't one the probe prints: {bad:?}"),
+            );
+        }
     }
 
     /// A protected entry that is a link (fix round 1, B): one `open_write`, of the link
