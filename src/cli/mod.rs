@@ -1507,15 +1507,65 @@ mod tests {
             run_dir: None,
             run_id: None,
         });
-        for (args, want) in cases {
+        let given_for = |args: &[&str]| {
             let given = std::cell::RefCell::new(None);
             let gate = |_: caller::Kind, run: Option<&Path>| {
                 given.replace(Some(run.map(Path::to_path_buf)));
                 Err(Error::msg("checked"))
             };
-            let e = run(parse_ok(&args).0, &caller, &gate).unwrap_err();
+            let e = run(parse_ok(args).0, &caller, &gate).unwrap_err();
             assert_eq!(e.message, "checked", "{args:?}");
-            assert_eq!(given.into_inner(), Some(want), "{args:?}");
+            given.into_inner().expect("the gate was given a run")
+        };
+        for (args, want) in cases {
+            assert_eq!(given_for(&args), want, "{args:?}");
+        }
+        // An empty run is no run named: the one found from the current directory, as for a
+        // `status` that names none.
+        assert_eq!(given_for(&["status", ""]), given_for(&["status"]));
+        // The same folder named by a relative path, from the current directory: each command
+        // is given it as that command spells it.
+        let here = std::env::current_dir().unwrap();
+        let up = "../".repeat(here.components().count() - 1);
+        let rel = format!("{up}{}", name.trim_start_matches('/'));
+        let rel_deck = format!("{rel}/deck.md");
+        let rel_worker = format!("{rel}/workers/c1-a1-implement-1");
+        let rel_elsewhere = format!("{rel}/cards/c1-a1-implement-1");
+        let joined = Some(here.join(&rel));
+        let as_typed = Some(PathBuf::from(&rel));
+        let mut rel_dispatch = dispatch;
+        rel_dispatch[2] = &rel;
+        let cases: Vec<(Vec<&str>, Option<PathBuf>)> = vec![
+            (vec!["next", &rel], joined.clone()),
+            (vec!["timer", &rel, "--dispatch", "d1"], joined.clone()),
+            (
+                vec!["stop-dispatch", &rel, "--dispatch", "d1"],
+                real.clone(),
+            ),
+            (vec!["record", &rel, "park", "--card", "1"], joined.clone()),
+            (rel_dispatch.to_vec(), real.clone()),
+            (vec!["dispatch-runner", &rel_worker], at.clone()),
+            (vec!["dispatch-runner", &rel_elsewhere], None),
+            (vec!["status", &rel], as_typed.clone()),
+            (vec!["status", &rel_deck], as_typed.clone()),
+            (vec!["report", &rel], as_typed.clone()),
+            (vec!["pause", &rel], as_typed.clone()),
+            (vec!["cancel", &rel_deck], as_typed.clone()),
+            (
+                vec!["unpark", &rel, "--card", "1", "--note", "n"],
+                as_typed.clone(),
+            ),
+            (
+                vec!["acknowledge", &rel, "--dispatch", "d1"],
+                as_typed.clone(),
+            ),
+            (vec!["run", &rel_deck], at.clone()),
+            (vec!["launch-line", &rel], at.clone()),
+            (vec!["start", &rel_deck], None),
+            (vec!["check", &rel_deck], None),
+        ];
+        for (args, want) in cases {
+            assert_eq!(given_for(&args), want, "{args:?}");
         }
     }
 
