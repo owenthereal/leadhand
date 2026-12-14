@@ -110,7 +110,15 @@ that worker. Only if you have lost them, run `next`: a `wait` names
    the file already exists, Read it, then write it.
 2. Record it with one plain command:
    `<cli> record <run_dir> result --dispatch <dispatch_id> --worker <agent id> --reply-file '<reply_file>'`
+   This is the handback: before the command returns, leadhand checks the
+   worker's processes and commits its work itself (the event it prints names
+   the commit, `committed`). Wait for it to return before anything else:
+   start, resume or stop no worker meanwhile.
 3. Run `next`.
+
+The worker's reply is never the commit: not its READY, not its `## Commits`.
+A finished Agent call or a TaskStop does not show that a worker's processes
+have stopped either; leadhand finds that out itself at the handback.
 
 For a Codex route the engine takes the result from the Codex runner, not from
 the proxy's reply. If the runner is still running, `record result` prints a
@@ -174,6 +182,13 @@ Print the first ten lines of the file the action's `report` names (Read
 tool, 10 lines). If `report` is null, print the action's `outcome`,
 `qualifier` and `reasons` instead. Then stop.
 
+If `outcome` is `blocked` and `qualifier` is `environment`, and a reason
+names a dispatch (`dispatch <id> is blocked: …`), leadhand could not account
+for that worker's processes and committed nothing of its work: also print
+the action's `reasons` verbatim, among them the operator's `acknowledge`
+command, then stop. Never run `acknowledge` yourself: it is the operator's,
+and the CLI refuses it inside a run.
+
 ## Hygiene
 
 - Never read worker transcripts. A worker's reply and the files the engine
@@ -182,7 +197,9 @@ tool, 10 lines). If `report` is null, print the action's `outcome`,
 - Never edit code, or any file in the workspace. Workers do the work. The one
   file you write is a dispatch's `reply_file` (in the git-ignored scratch
   folder), with the worker's reply verbatim.
-- Never run `git push`, `gh pr` or `gh merge`.
+- Never run Git, and never stage or commit anything: leadhand commits every
+  worker's work at its handback. Never run `gh` either.
+- Never run `acknowledge`: it is the operator's.
 - Record every ruling with `record ruling`. Never answer a worker any other
   way.
 - If you are unsure whether a worker was started, run `next` before starting

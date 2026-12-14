@@ -1086,7 +1086,7 @@ fn supervisor(input: &HookInput, facts: &Facts) -> Result<Decision, Refusal> {
 
 /// The commands of the CLI the run skill calls. `run`, `start`, `launch-line`, `dispatch`,
 /// `stop-dispatch` and `guard` are not among them.
-const SUPERVISOR_COMMANDS: [&str; 8] = [
+pub const SUPERVISOR_COMMANDS: [&str; 8] = [
     "next", "record", "timer", "pause", "cancel", "unpark", "status", "report",
 ];
 

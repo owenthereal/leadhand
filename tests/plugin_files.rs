@@ -379,6 +379,99 @@ mod supervisor_files {
         );
     }
 
+    #[test]
+    fn test_run_skill_calls_only_what_the_guard_approves_and_the_timer_plainly() {
+        // Each `<cli>` call is one of the commands the guard approves for the supervisor, and
+        // matches the sandbox's exclusion as written: the timer above all, which runs in the
+        // background, is the plain command and nothing else.
+        let (_, body) = split(&skill());
+        let calls = cli_calls(&body);
+        for (name, args) in &calls {
+            assert!(
+                leadhand::guard::rules::SUPERVISOR_COMMANDS.contains(&name.as_str()),
+                "<cli> {name}{args}"
+            );
+        }
+        let timers: Vec<&String> = calls
+            .iter()
+            .filter(|(name, _)| name == "timer")
+            .map(|(_, args)| args)
+            .collect();
+        assert_eq!(timers.len(), 3, "{timers:?}");
+        for args in timers {
+            assert_eq!(args, " <run_dir> --dispatch <dispatch_id>");
+        }
+    }
+
+    #[test]
+    fn test_run_skill_waits_for_leadhands_commit_at_the_handback() {
+        // E1: `record result` is the handback, where leadhand commits the worker's work; the
+        // supervisor waits for it, and never takes a worker's words, a finished Agent call or a
+        // TaskStop as the commit or as the worker having stopped.
+        let (_, body) = split(&skill());
+        let notice = section(&body, "### A worker's completion notice");
+        let words = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+        let record = words
+            .find("<cli> record <run_dir> result --dispatch <dispatch_id> --worker <agent id> --reply-file '<reply_file>'")
+            .expect("the handback's record");
+        let waits = words
+            .find("leadhand checks the worker's processes and commits its work itself")
+            .expect("the handback's commit");
+        let next = words.find("3. Run `next`.").expect("the next step");
+        assert!(record < waits && waits < next, "{words}");
+        for phrase in [
+            "Wait for it to return before anything else",
+            "The worker's reply is never the commit: not its READY, not its `## Commits`.",
+            "A finished Agent call or a TaskStop does not show that a worker's processes have stopped",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+        let hygiene = section(&body, "## Hygiene");
+        let words = hygiene.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("Never run Git, and never stage or commit anything"),
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn test_run_skill_stops_on_a_blocked_dispatch_and_never_acknowledges() {
+        // A dispatch leadhand could not account for ends the run blocked (environment) naming
+        // it with the operator's `acknowledge` command: the supervisor prints it and stops,
+        // and never runs it (the CLI refuses it inside a run).
+        let (_, body) = split(&skill());
+        let done = section(&body, "### `done`");
+        let words = done.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "If `outcome` is `blocked` and `qualifier` is `environment`",
+            "`dispatch <id> is blocked: …`",
+            "also print the action's `reasons` verbatim",
+            "the operator's `acknowledge` command",
+            "Never run `acknowledge` yourself",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+        assert!(
+            !cli_calls(&body)
+                .iter()
+                .any(|(name, _)| name == "acknowledge"),
+            "the skill gives the supervisor an acknowledge call"
+        );
+        let hygiene = section(&body, "## Hygiene");
+        assert!(hygiene.contains("Never run `acknowledge`"), "{hygiene}");
+        let (_, supervisor_body) = split(&supervisor());
+        let words = supervisor_body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in [
+            "leadhand commits every worker's work itself, at the handback `record result` makes",
+            "You never stage, commit or run Git, and you never run `acknowledge`",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+    }
+
     /// `re.sub(r"<[a-z_ ]+>", "", text)`.
     fn drop_placeholders(text: &str) -> String {
         let mut out = String::new();
