@@ -366,12 +366,13 @@ mod supervisor_files {
             .find("<cli> record <run_dir> result --dispatch <dispatch_id> --worker <agent id> --reply-file '<reply_file>'")
             .expect("the handback's record");
         let waits = words
-            .find("leadhand checks the worker's processes and commits its work itself")
+            .find("leadhand checks the worker's processes and, for a worker that edits, commits its work itself")
             .expect("the handback's commit");
         let next = words.find("3. Run `next`.").expect("the next step");
         assert!(record < waits && waits < next, "{words}");
         for phrase in [
             "Wait for it to return before anything else",
+            "A read-only worker's result (a review, a check, a scout's answer) has no `committed`: nothing of it is committed.",
             "The worker's reply is never the commit: not its READY, not its `## Commits`.",
             "A finished Agent call or a TaskStop does not show that a worker's processes have stopped",
         ] {

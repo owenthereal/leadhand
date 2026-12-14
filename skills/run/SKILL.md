@@ -111,9 +111,11 @@ that worker. Only if you have lost them, run `next`: a `wait` names
 2. Record it with one plain command:
    `<cli> record <run_dir> result --dispatch <dispatch_id> --worker <agent id> --reply-file '<reply_file>'`
    This is the handback: before the command returns, leadhand checks the
-   worker's processes and commits its work itself (the event it prints names
-   the commit, `committed`). Wait for it to return before anything else:
-   start, resume or stop no worker meanwhile.
+   worker's processes and, for a worker that edits, commits its work itself;
+   the event it prints names the commit, `committed`. A read-only worker's
+   result (a review, a check, a scout's answer) has no `committed`: nothing
+   of it is committed. Wait for it to return before anything else: start,
+   resume or stop no worker meanwhile.
 3. Run `next`.
 
 The worker's reply is never the commit: not its READY, not its `## Commits`.
