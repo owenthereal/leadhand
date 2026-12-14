@@ -233,39 +233,8 @@ impl Session {
                 .map(|a| quoted(a.to_str().expect("UTF-8 arguments"))),
         );
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        let session = self.session_id();
-        let transcript = format!("/h/.claude/projects/ws/{session}.jsonl");
-        let input = Json::object([
-            ("session_id", Json::from(session.as_str())),
-            ("transcript_path", Json::from(transcript.as_str())),
-            (
-                "cwd",
-                Json::Str(json::from_os(self.cwd.as_os_str().as_encoded_bytes())),
-            ),
-            ("permission_mode", Json::from("auto")),
-            ("agent_type", Json::from("leadhand:supervisor")),
-            ("hook_event_name", Json::from("PreToolUse")),
-            ("tool_name", Json::from("Bash")),
-            (
-                "tool_input",
-                Json::object([
-                    ("command", Json::from(words.join(" ").as_str())),
-                    ("description", Json::from("Run it")),
-                ]),
-            ),
-            (
-                "tool_use_id",
-                Json::from(format!("toolu_session_{n}").as_str()),
-            ),
-        ]);
-        let stdin = json::dumps(&input);
-        let r = cli_with(
-            &[OsStr::new("guard")],
-            &self.call_env(),
-            &self.cwd,
-            Some(&stdin),
-            TIMEOUT,
-        );
+        let id = format!("toolu_session_{n}");
+        let r = self.hook("PreToolUse", "Bash", &id, &bash(&words.join(" ")), &[]);
         let decision = json::try_parse(&r.stdout).ok().and_then(|out| {
             let rewritten = out
                 .get("hookSpecificOutput")?
@@ -277,6 +246,47 @@ impl Session {
             Some(command) if r.code == 0 => command,
             _ => panic!("the hook did not approve the call\n{r}"),
         }
+    }
+
+    /// The run guard's hook (`guard`, run as this test process's child, as `holder.json` must
+    /// have it), given the supervisor's call of `tool` with `tool_input` (a Bash call's:
+    /// `bash`) at `event`, as Claude Code gives it in this session: with the call ID
+    /// `tool_use_id`, and the input's other top-level fields `extra` (a PostToolUse's
+    /// `tool_response`, say).
+    #[track_caller]
+    pub fn hook(
+        &self,
+        event: &str,
+        tool: &str,
+        tool_use_id: &str,
+        tool_input: &Json,
+        extra: &[(&str, Json)],
+    ) -> Out {
+        let session = self.session_id();
+        let transcript = format!("/h/.claude/projects/ws/{session}.jsonl");
+        let mut input = vec![
+            ("session_id", Json::from(session.as_str())),
+            ("transcript_path", Json::from(transcript.as_str())),
+            (
+                "cwd",
+                Json::Str(json::from_os(self.cwd.as_os_str().as_encoded_bytes())),
+            ),
+            ("permission_mode", Json::from("auto")),
+            ("agent_type", Json::from("leadhand:supervisor")),
+            ("hook_event_name", Json::from(event)),
+            ("tool_name", Json::from(tool)),
+            ("tool_input", tool_input.clone()),
+            ("tool_use_id", Json::from(tool_use_id)),
+        ];
+        input.extend(extra.iter().map(|(k, v)| (*k, v.clone())));
+        let stdin = json::dumps(&Json::object(input));
+        cli_with(
+            &[OsStr::new("guard")],
+            &self.call_env(),
+            &self.cwd,
+            Some(&stdin),
+            TIMEOUT,
+        )
     }
 
     /// `command`, a command line, as this session's Bash call runs one: by `/bin/sh`, which
@@ -305,6 +315,14 @@ impl Session {
         });
         now.as_secs_f64() + offset
     }
+}
+
+/// A Bash call's `tool_input`: `command`, as Claude Code gives it.
+pub fn bash(command: &str) -> Json {
+    Json::object([
+        ("command", Json::from(command)),
+        ("description", Json::from("Run it")),
+    ])
 }
 
 /// `word` as a shell, and the run guard's hook, read it back: as it is when it is made of

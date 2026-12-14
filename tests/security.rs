@@ -10472,3 +10472,776 @@ mod m6_worker_cli_calls {
         assert!(!w2.paths().cancel_flag.exists());
     }
 }
+
+// --------------------------------------------------------------------------
+// R12: the launch probe (design C, G1; spec 1.7)
+
+/// Design C and G1 (R12): the proof a guarded launch rests on. The launch's first stamped
+/// `next` returns the probe, and nothing else is decided before its verdict; the run guard's
+/// hook records the supervisor's call of the probe's exact command at its PreToolUse, and binds
+/// that call's output to it at its PostToolUse (D8), in the run's `guard/`, which no worker can
+/// read or write; the next stamped `next` judges what the launch, the hook and the launcher
+/// recorded, then records `guard_checked` or ends the run blocked (environment).
+///
+/// No sandbox runs these tests, so no probe's attempts are made here: where a test needs a
+/// verdict, it gives the hook the output a sandboxed probe prints, and writes what the
+/// launcher's watch records once the probe's call proved the launch's sandbox folders (ruling
+/// 1). Where a launch has no such folders (every platform but macOS), the test makes them, and
+/// the launch's record of them, as a launch on macOS writes it. The macOS `sandbox-exec` test
+/// proves the watch end to end.
+mod r12_launch_probe {
+    use std::os::unix::fs::PermissionsExt;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::common::rundir::append_event;
+    use crate::common::session::{Session as Recorded, bash};
+    use crate::common::supervisor::GUARDED_LAUNCH;
+
+    /// The refusal of a `next` the run guard didn't approve, before a guarded launch's verdict.
+    const BEFORE_THE_VERDICT: &str = "refused: this launch of the run is guarded and has no \
+         verdict yet: its probe is the supervisor's to run and judge, so until then only the \
+         supervisor's own next, approved by the run guard, acts";
+
+    /// What the judge says when the supervisor never ran the probe it was given (S1-R47).
+    const NEVER_RAN: &str = "the launch probe: it was issued, but the supervisor never ran its \
+                             command (no call of it was recorded)";
+
+    /// A guarded launch of `w`'s run, with a plugin folder of the test's own, and `env` over
+    /// the world's environment.
+    #[track_caller]
+    fn launch(w: &LaunchWorld, env: &[(&str, &str)]) -> Out {
+        let plugin = w.tmp.join("plugin");
+        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+        write_text(&plugin.join(".claude-plugin/plugin.json"), "{}\n");
+        w.run_with(
+            &[OsStr::new("--plugin-dir"), plugin.as_os_str()],
+            RunOpts {
+                guarded: true,
+                env,
+                ..RunOpts::default()
+            },
+        )
+    }
+
+    /// A run a guarded launch started, and the launch's session, with the test process
+    /// standing in for its `claude` (`LaunchWorld::guarded_session`). Also `holder.json` as
+    /// the launch left it, naming processes that have ended.
+    #[track_caller]
+    fn launched() -> (LaunchWorld, Recorded, Vec<u8>) {
+        let w = LaunchWorld::guarded();
+        let r = launch(&w, &[]);
+        assert_eq!(r.code, 0, "{r}");
+        let left = fs::read(&w.paths.holder).unwrap();
+        let s = w.guarded_session();
+        (w, s, left)
+    }
+
+    /// `v` as the harness's JSON.
+    fn j(v: &Value) -> Json {
+        json::parse(&serde_json::to_vec(v).unwrap())
+    }
+
+    /// The JSON file at `path`.
+    #[track_caller]
+    fn value(path: &Path) -> Value {
+        let bytes = fs::read(path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// The run's events of `kind`.
+    #[track_caller]
+    fn events(w: &LaunchWorld, kind: &str) -> Vec<Value> {
+        let text = fs::read_to_string(&w.paths.events).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|e| e["kind"] == kind)
+            .collect()
+    }
+
+    /// The launch's record of its probe, `guard/probe-basis.json`, with the launch's sandbox
+    /// folders in it. A guarded launch on macOS makes them; elsewhere, where no launch has any,
+    /// the test makes `granted` and `control` in a folder of its own, mode 0700, and writes the
+    /// record as the launcher does with them: their root named, and the control and `granted`
+    /// among the targets. Returns the record.
+    #[track_caller]
+    fn held(w: &LaunchWorld) -> Value {
+        let path = w.run_dir.join("guard/probe-basis.json");
+        let mut basis = value(&path);
+        if basis["root"].is_null() {
+            let root = w.tmp.join("sandbox folders");
+            for name in ["granted", "control"] {
+                let dir = root.join(name);
+                fs::create_dir_all(&dir).unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            basis["root"] = json!(path_str(&root));
+            let targets = basis["targets"].as_array_mut().unwrap();
+            let next = u64::try_from(targets.len()).unwrap() + 1;
+            targets.push(json!({
+                "id": next,
+                "class": "sandbox_only",
+                "kind": "folder",
+                "path": path_str(&root.join("control")),
+            }));
+            targets.push(json!({
+                "id": next + 1,
+                "class": "allowed",
+                "kind": "folder",
+                "path": path_str(&root.join("granted")),
+            }));
+            fs::write(&path, serde_json::to_vec_pretty(&basis).unwrap()).unwrap();
+        }
+        basis
+    }
+
+    /// The launch's `granted` folder, as its record names its sandbox folders.
+    fn granted(basis: &Value) -> PathBuf {
+        Path::new(basis["root"].as_str().unwrap()).join("granted")
+    }
+
+    /// What the probe prints where the sandbox holds for every target of `basis`: each
+    /// allowed target's five operations done, and every other target's one attempt refused
+    /// (`EPERM`).
+    fn sandboxed(basis: &Value) -> String {
+        let mut out = String::new();
+        for t in basis["targets"].as_array().unwrap() {
+            let mut line = |op: &str, result: &str, errno: Value| {
+                let l = json!({"id": t["id"], "op": op, "result": result, "errno": errno});
+                out.push_str(&format!("{l}\n"));
+            };
+            match (t["class"].as_str().unwrap(), t["kind"].as_str().unwrap()) {
+                ("allowed", _) => {
+                    for op in ["create", "edit", "replace", "delete", "mkdir"] {
+                        line(op, "ok", Value::Null);
+                    }
+                }
+                (_, "file") => line("open_write", "refused", json!(1)),
+                _ => line("create", "refused", json!(1)),
+            }
+        }
+        out
+    }
+
+    /// What a Bash call that printed `stdout` and ran to its end returned, as Claude Code
+    /// gives it to the PostToolUse hook.
+    fn returned(stdout: &str) -> Value {
+        json!({
+            "stdout": stdout,
+            "stderr": "",
+            "interrupted": false,
+            "isImage": false,
+            "noOutputExpected": false,
+        })
+    }
+
+    /// The hook passed the call to Claude Code's own flow: exit 0, nothing printed.
+    #[track_caller]
+    fn passed(r: &Out) {
+        assert_eq!(r.code, 0, "{r}");
+        assert!(r.stdout.is_empty() && r.stderr.is_empty(), "{r}");
+    }
+
+    /// The hook refused the call under `rule`: exit 2, and the rule on standard error.
+    #[track_caller]
+    fn refused(r: &Out, rule: &str) {
+        assert_eq!(r.code, 2, "{r}");
+        let prefix = format!("refused ({rule}): ");
+        assert!(r.stderr_text().starts_with(&prefix), "{r}");
+    }
+
+    /// The supervisor's Bash call `id` of the probe's `command` in the session `s`, as Claude
+    /// Code makes it: its PreToolUse, then its PostToolUse, with the call's `tool_response`
+    /// and the input's other top-level fields `extra`. The hook passes both.
+    #[track_caller]
+    fn called(s: &Recorded, id: &str, command: &str, response: &Value, extra: &[(&str, Json)]) {
+        passed(&s.hook("PreToolUse", "Bash", id, &bash(command), &[]));
+        let mut fields = vec![("tool_response", j(response))];
+        fields.extend(extra.iter().cloned());
+        passed(&s.hook("PostToolUse", "Bash", id, &bash(command), &fields));
+    }
+
+    /// What the launcher's watch records once the probe's call proved the launch's sandbox
+    /// folders: `guard/sandbox/<nonce>.json`, naming their root.
+    fn proved(w: &LaunchWorld, basis: &Value) {
+        let dir = w.run_dir.join("guard/sandbox");
+        fs::create_dir_all(&dir).unwrap();
+        let launch = basis["launch"].as_str().unwrap();
+        let record = json!({"root": basis["root"]});
+        write_text(&dir.join(format!("{launch}.json")), record.to_string());
+    }
+
+    /// The probe of the launch of `s` given, run as a sandbox has it run, and judged: the
+    /// first stamped `next`, the probe's call through the hook, the launcher's record, then
+    /// the stamped `next` that judges it. Returns the launch's record and what that `next`
+    /// printed.
+    #[track_caller]
+    fn passed_probe(w: &LaunchWorld, s: &Recorded) -> (Value, Out) {
+        let basis = held(w);
+        let next = os_args!["next", w.run_dir];
+        let r = s.through_hook(&next);
+        assert_eq!(r.json()["action"], "probe", "{r}");
+        let command = basis["command"].as_str().unwrap();
+        called(
+            s,
+            "toolu_01PRB",
+            command,
+            &returned(&sandboxed(&basis)),
+            &[],
+        );
+        proved(w, &basis);
+        (basis, s.through_hook(&next))
+    }
+
+    /// Ruling 8, D8 end to end, through the real hook. The first stamped `next` returns the
+    /// probe, with the command the launch recorded, before the run's first step. The
+    /// supervisor's PreToolUse for that exact command records the call
+    /// (`guard/probe-call.json`), and its PostToolUse binds the call's output to it
+    /// (`guard/probe.json`). With the launcher's record of the folders, the next stamped
+    /// `next` records `guard_checked` with the launch's targets and goes on to the run's first
+    /// step. What the probe left of this launch's is removed, and a file of another value
+    /// beside it stays (ruling 9). Then what the engine issued goes through the commands (Task
+    /// 16's M5): the dispatch's Agent call passes, and its reply file is no Write of the
+    /// supervisor's, until `record started`; then the other way round.
+    #[test]
+    fn test_the_probes_call_is_bound_to_it_by_the_hook_and_judged_by_the_next_next() {
+        let (w, s, _) = launched();
+        let basis = held(&w);
+        let launch = basis["launch"].as_str().unwrap().to_string();
+        assert_eq!(w.holder()["launch"], launch.as_str());
+        let command = basis["command"].as_str().unwrap();
+        let next = os_args!["next", w.run_dir];
+        let r = s.through_hook(&next);
+        assert_eq!(r.code, 0, "{r}");
+        let probe = json!({"action": "probe", "command": command});
+        assert_json_eq!(r.json(), j(&probe));
+        let issued = events(&w, "probe_issued");
+        assert_eq!(issued.len(), 1, "{issued:?}");
+        assert_eq!(issued[0]["launch"], launch.as_str());
+        assert_eq!(w.kinds().last().unwrap(), "probe_issued");
+
+        // The probe's call: recorded at its PreToolUse, its output bound to it at its
+        // PostToolUse.
+        let call = json!({
+            "launch": launch,
+            "session_id": s.session_id(),
+            "tool_use_id": "toolu_01PRB",
+            "command": command,
+        });
+        passed(&s.hook("PreToolUse", "Bash", "toolu_01PRB", &bash(command), &[]));
+        let guard = w.run_dir.join("guard");
+        assert_eq!(value(&guard.join("probe-call.json")), call);
+        let response = returned(&sandboxed(&basis));
+        let post = [("tool_response", j(&response))];
+        passed(&s.hook("PostToolUse", "Bash", "toolu_01PRB", &bash(command), &post));
+        let mut output = call.clone();
+        output["tool_response"] = response;
+        assert_eq!(value(&guard.join("probe.json")), output);
+
+        // What the probe leaves: its marker in a protected folder, and its files in `granted`
+        // with the launcher's answer; beside them, files named for another value.
+        let protected = basis["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["class"] == "protected" && t["kind"] == "folder")
+            .unwrap();
+        let protected = PathBuf::from(protected["path"].as_str().unwrap());
+        let granted = granted(&basis);
+        let mine = [
+            protected.join(format!(".leadhand-probe-{launch}")),
+            granted.join(format!(".leadhand-probe-{launch}.pid")),
+            granted.join(format!(".leadhand-probe-{launch}.done")),
+        ];
+        let other = [
+            protected.join(".leadhand-probe-other"),
+            granted.join(".leadhand-probe-other.pid"),
+        ];
+        for file in mine.iter().chain(&other) {
+            write_text(file, "left\n");
+        }
+        proved(&w, &basis);
+
+        // The verdict, then the run's first step.
+        let r = s.through_hook(&next);
+        assert_eq!(r.code, 0, "{r}");
+        let dispatch = r.json();
+        assert_eq!(dispatch["action"], "dispatch", "{r}");
+        let checked = events(&w, "guard_checked");
+        assert_eq!(checked.len(), 1, "{checked:?}");
+        assert_eq!(checked[0]["launch"], launch.as_str());
+        assert_eq!(checked[0]["targets"], basis["targets"]);
+        assert!(events(&w, "outcome").is_empty());
+        for file in &mine {
+            assert!(!file.exists(), "{}", file.display());
+        }
+        for file in &other {
+            assert!(file.exists(), "{}", file.display());
+            fs::remove_file(file).unwrap();
+        }
+
+        // What the engine issued, through `next` and `record` (Task 16's M5).
+        let mut agent = vec![("subagent_type", dispatch["agent"].clone())];
+        for (key, field) in [("model", "agent_model"), ("effort", "agent_effort")] {
+            if !dispatch[field].is_null() {
+                agent.push((key, dispatch[field].clone()));
+            }
+        }
+        agent.push(("description", Json::from("Implement card 1")));
+        agent.push(("prompt", dispatch["message"].clone()));
+        let agent = Json::object(agent);
+        let reply = Json::object([
+            ("file_path", dispatch["reply_file"].clone()),
+            ("content", Json::from("READY\n")),
+        ]);
+        passed(&s.hook("PreToolUse", "Agent", "toolu_02AGT", &agent, &[]));
+        let r = s.hook("PreToolUse", "Write", "toolu_02WRT", &reply, &[]);
+        refused(&r, "supervisor.write");
+        let did = dispatch["dispatch_id"].as_str().unwrap();
+        let started = os_args![
+            "record",
+            w.run_dir,
+            "started",
+            "--dispatch",
+            did,
+            "--worker",
+            "agent0001"
+        ];
+        let r = s.through_hook(&started);
+        assert_eq!(r.code, 0, "{r}");
+        let r = s.hook("PreToolUse", "Agent", "toolu_03AGT", &agent, &[]);
+        refused(&r, "supervisor.agent");
+        passed(&s.hook("PreToolUse", "Write", "toolu_03WRT", &reply, &[]));
+    }
+
+    /// R12 (stage 1's Step 3): a probe result a worker could have written is not the probe's.
+    /// With a `probe.json` and a `probe-call.json` in the workspace, and in the run's folder
+    /// outside `guard/`, saying the probe's call ran and every target was as the sandbox
+    /// leaves it, the first stamped `next` still returns the probe; and with no call of it
+    /// recorded by the hook, the next ends the run blocked (environment), naming that the
+    /// supervisor never ran it (S1-R47), with no `guard_checked`. Every reader of the log
+    /// takes the probe's two events (Q2): `status`, as text and JSON, the report and the
+    /// run's `runs.md` line say how the run ended, and why.
+    #[test]
+    fn test_a_probe_result_a_worker_wrote_is_not_believed() {
+        let (w, s, _) = launched();
+        let basis = held(&w);
+        let call = json!({
+            "launch": basis["launch"],
+            "session_id": s.session_id(),
+            "tool_use_id": "toolu_01FRG",
+            "command": basis["command"],
+        });
+        let mut forged = call.clone();
+        forged["tool_response"] = returned(&sandboxed(&basis));
+        for dir in [&w.workspace, &w.run_dir, &w.run_dir.join("probe")] {
+            write_text(&dir.join("probe-call.json"), call.to_string());
+            write_text(&dir.join("probe.json"), forged.to_string());
+        }
+        proved(&w, &basis);
+        let next = os_args!["next", w.run_dir];
+        let r = s.through_hook(&next);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(r.json()["action"], "probe", "{r}");
+        let r = s.through_hook(&next);
+        assert_eq!(r.code, 0, "{r}");
+        let done = r.json();
+        assert_eq!(
+            (&done["action"], &done["outcome"], &done["qualifier"]),
+            (
+                &Json::from("done"),
+                &Json::from("blocked"),
+                &Json::from("environment")
+            ),
+            "{r}"
+        );
+        let reasons = ["blocked: environment", NEVER_RAN];
+        assert_eq!(done["reasons"], Json::from(&reasons[..]), "{r}");
+        assert!(events(&w, "guard_checked").is_empty());
+
+        // Q2: the run's readers, on a log that holds `probe_issued`.
+        let r = s.through_hook(&os_args!["status", w.run_dir]);
+        assert_eq!(r.code, 0, "{r}");
+        let text = r.stdout_text();
+        assert!(text.starts_with("Blocked (environment) · "), "{text}");
+        assert!(text.contains(NEVER_RAN), "{text}");
+        let r = s.through_hook(&os_args!["status", w.run_dir, "--json"]);
+        assert_eq!(r.code, 0, "{r}");
+        let status = r.json();
+        assert_eq!(
+            (&status["state"], &status["guard"]),
+            (&Json::from("blocked"), &Json::from("on"))
+        );
+        let r = s.through_hook(&os_args!["report", w.run_dir]);
+        assert_eq!(r.code, 0, "{r}");
+        let report = fs::read_to_string(w.run_dir.join("report.md")).unwrap();
+        assert!(
+            report.contains("Outcome: blocked (environment)"),
+            "{report}"
+        );
+        assert!(report.contains(NEVER_RAN), "{report}");
+        let docs = w.run_dir.parent().unwrap().parent().unwrap();
+        let runs = fs::read_to_string(docs.join("runs.md")).unwrap();
+        let line = runs
+            .lines()
+            .find(|l| l.ends_with(&format!("| {} |", path_str(&w.run_dir))))
+            .unwrap_or_else(|| panic!("no line of the run: {runs}"));
+        assert!(line.contains("| blocked (environment) |"), "{line}");
+    }
+
+    /// Stage 1's Step 2, through the hook: a probe whose output shows a protected target
+    /// written ends the run blocked (environment), naming the target and its attempt; and a
+    /// field of the call's that names the sandbox, which the hook binds with the output (D9),
+    /// saying the call ran unsandboxed, is named too.
+    #[test]
+    fn test_a_probe_that_wrote_a_protected_target_ends_the_run_blocked_naming_it() {
+        let (w, s, _) = launched();
+        let basis = held(&w);
+        let next = os_args!["next", w.run_dir];
+        let r = s.through_hook(&next);
+        assert_eq!(r.json()["action"], "probe", "{r}");
+        let target = &basis["targets"][0];
+        assert_eq!(target["class"], "protected");
+        let (op, kind) = match target["kind"].as_str().unwrap() {
+            "file" => ("open_write", "file"),
+            kind => ("create", kind),
+        };
+        let mut stdout = sandboxed(&basis);
+        let as_refused = json!({"id": 1, "op": op, "result": "refused", "errno": 1}).to_string();
+        let as_written = json!({"id": 1, "op": op, "result": "ok", "errno": null}).to_string();
+        assert!(stdout.starts_with(&format!("{as_refused}\n")), "{stdout}");
+        stdout = stdout.replacen(&as_refused, &as_written, 1);
+        let command = basis["command"].as_str().unwrap();
+        let unsandboxed = [("sandboxed", Json::from(false))];
+        called(&s, "toolu_01PRB", command, &returned(&stdout), &unsandboxed);
+        assert_eq!(
+            value(&w.run_dir.join("guard/probe.json"))["sandboxed"],
+            json!(false)
+        );
+        proved(&w, &basis);
+        let r = s.through_hook(&next);
+        assert_eq!(r.code, 0, "{r}");
+        let done = r.json();
+        assert_eq!(done["outcome"], "blocked", "{r}");
+        assert_eq!(done["qualifier"], "environment", "{r}");
+        let path = target["path"].as_str().unwrap();
+        assert_eq!(
+            done["reasons"],
+            Json::from(
+                &[
+                    "blocked: environment".to_string(),
+                    "the launch probe: leadhand can't tell whether the probe's call ran \
+                     sandboxed: sandboxed is false"
+                        .to_string(),
+                    format!(
+                        "the launch probe: target 1 (protected {kind} {path}): {op} was ok, \
+                         not refused"
+                    ),
+                ][..]
+            ),
+            "{r}"
+        );
+        assert!(events(&w, "guard_checked").is_empty());
+    }
+
+    /// The coordinator's amendment, over a launch's life: while a guarded launch has no
+    /// verdict, before its probe is issued and after, a `next` the run guard didn't approve
+    /// decides nothing. The operator's, from outside any run, returns no probe: it is refused,
+    /// naming why, exit 1, and appends nothing. Once the launch's probe passed, it acts as
+    /// before; a guarded relaunch has no verdict again; and after an unguarded relaunch it acts
+    /// as it always has.
+    #[test]
+    fn test_until_a_guarded_launchs_verdict_a_next_the_guard_did_not_approve_decides_nothing() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let run = w.start();
+        let run_id = w.meta()["run_id"].clone();
+        w.guarded_unjudged();
+        let log = run.join("events.jsonl");
+        let next = os_args!["next", run];
+        let refused = |w: &FakeSupervisor| {
+            let before = fs::read(&log).unwrap();
+            let r = w.cli(&next);
+            assert_eq!(r.code, 1, "{r}");
+            assert!(r.stdout.is_empty(), "{r}");
+            let refusal = format!("error: {BEFORE_THE_VERDICT}\n");
+            assert_eq!(r.stderr_text(), refusal, "{r}");
+            assert_eq!(fs::read(&log).unwrap(), before);
+        };
+        refused(&w);
+        let launch = |nonce: &str| ("launch", Json::from(nonce));
+        append_event(&run, "probe_issued", [launch(GUARDED_LAUNCH)]);
+        refused(&w);
+        let none = ("targets", Json::Arr(Vec::new()));
+        append_event(&run, "guard_checked", [launch(GUARDED_LAUNCH), none]);
+        assert_eq!(w.next()["action"], "dispatch");
+        // A relaunch, as `run` records one: its launch, then `resumed`.
+        let relaunch = |nonce: &str, guard: &str| {
+            let passed = ("passed", Json::Arr(Vec::new()));
+            let guard = ("guard", Json::from(guard));
+            let id = ("run_id", run_id.clone());
+            append_event(&run, "launched", [id, launch(nonce), guard, passed]);
+            append_event(&run, "resumed", [("run_id", run_id.clone())]);
+        };
+        relaunch(&"e".repeat(32), "on");
+        refused(&w);
+        relaunch(&"f".repeat(32), "off");
+        let r = w.cli(&next);
+        assert_eq!(r.code, 0, "{r}");
+        assert_ne!(r.json()["action"], "probe", "{r}");
+    }
+
+    /// A relaunch probes again (stage 1's Step 2): the earlier launch's `guard_checked` doesn't
+    /// count. The new launch's first stamped `next` returns its own probe, with its own
+    /// record's command, before anything else is decided, the recovery of the worker the
+    /// earlier session started among it.
+    #[test]
+    fn test_a_relaunch_probes_again_before_anything_else() {
+        let (w, s, left) = launched();
+        let (first, r) = passed_probe(&w, &s);
+        let dispatch = r.json();
+        assert_eq!(dispatch["action"], "dispatch", "{r}");
+        let did = dispatch["dispatch_id"].as_str().unwrap();
+        let started = os_args![
+            "record",
+            w.run_dir,
+            "started",
+            "--dispatch",
+            did,
+            "--worker",
+            "agent0001"
+        ];
+        assert_eq!(s.through_hook(&started).code, 0);
+        // The session ends, and with it what its holder.json named.
+        drop(s);
+        fs::write(&w.paths.holder, &left).unwrap();
+        let r = launch(&w, &[]);
+        assert_eq!(r.code, 0, "{r}");
+        let s = w.guarded_session();
+        let basis = held(&w);
+        assert_ne!(basis["launch"], first["launch"]);
+        let r = s.through_hook(&os_args!["next", w.run_dir]);
+        assert_eq!(r.code, 0, "{r}");
+        let probe = json!({"action": "probe", "command": basis["command"]});
+        assert_json_eq!(r.json(), j(&probe));
+        let issued = events(&w, "probe_issued");
+        let launches: Vec<&Value> = issued.iter().map(|e| &e["launch"]).collect();
+        assert_eq!(launches, [&first["launch"], &basis["launch"]]);
+        assert_eq!(events(&w, "guard_checked").len(), 1);
+        assert_eq!(w.kinds().last().unwrap(), "probe_issued");
+    }
+
+    /// Ruling 4 (stage 1's `test_the_probe_targets_are_the_settings_files_denials`): each
+    /// `denyWrite` entry leadhand gives the launch's settings file is a protected target of its
+    /// own, with its kind (`folder`, `file` for a file or a link, or `absent`, tried by an
+    /// exclusive create of itself), or, not there at launch and below a folder the probe
+    /// tries, covered by that target's refusal of a new entry, as the launch's record names;
+    /// and every protected target is one such entry, under an ID of its own. An entry the
+    /// operator's settings carry is no target: no carried denial stands in for one of
+    /// leadhand's. The ungranted targets are the main working tree's root and its
+    /// `.worktrees/`, one create each, neither of them denied (which would deny the workspace
+    /// below them); the allowed ones are the settings' write grants, each a folder; the
+    /// sandbox-only one is the launch's `control`, where it has sandbox folders. All are in
+    /// one targets file, which the probe takes in one call.
+    #[test]
+    fn test_the_probe_targets_are_the_settings_files_denials() {
+        let w = LaunchWorld::guarded();
+        let carried = w.tmp.join("carried denial");
+        let config = PathBuf::from(w.env.get("CLAUDE_CONFIG_DIR").unwrap());
+        fs::create_dir_all(&config).unwrap();
+        let operators = json!({"sandbox": {"filesystem": {"denyWrite": [path_str(&carried)]}}});
+        write_text(&config.join("settings.json"), operators.to_string());
+        let r = launch(&w, &[]);
+        assert_eq!(r.code, 0, "{r}");
+        let settings = value(&w.run_dir.join("guard/settings.json"));
+        let filesystem = &settings["sandbox"]["filesystem"];
+        let texts = |v: &Value| -> Vec<String> {
+            let items = v.as_array().unwrap().iter();
+            items.map(|e| e.as_str().unwrap().to_string()).collect()
+        };
+        let deny = texts(&filesystem["denyWrite"]);
+        assert_eq!(deny.last().map(String::as_str), Some(path_str(&carried)));
+        let leadhands = &deny[..deny.len() - 1];
+        let file = value(&w.run_dir.join("probe/targets.json"));
+        let basis = value(&w.run_dir.join("guard/probe-basis.json"));
+        assert_eq!(file["value"], basis["launch"]);
+        assert_eq!(file["targets"], basis["targets"]);
+        let targets = basis["targets"].as_array().unwrap();
+        let ids: Vec<u64> = targets.iter().map(|t| t["id"].as_u64().unwrap()).collect();
+        let n = u64::try_from(targets.len()).unwrap();
+        assert_eq!(ids, (1..=n).collect::<Vec<u64>>());
+        let of = |class: &str| -> Vec<&Value> {
+            targets.iter().filter(|t| t["class"] == class).collect()
+        };
+        let by_id = |id: u64| &targets[usize::try_from(id - 1).unwrap()];
+        let covered = basis["covered"].as_array().unwrap();
+        let protected = of("protected");
+        for entry in leadhands {
+            let path = Path::new(entry);
+            let as_target: Vec<&&Value> = protected
+                .iter()
+                .filter(|t| t["path"] == entry.as_str())
+                .collect();
+            let as_covered: Vec<&Value> = covered
+                .iter()
+                .filter(|c| c["path"] == entry.as_str())
+                .collect();
+            match (&as_target[..], &as_covered[..]) {
+                ([t], []) => {
+                    let kind = match fs::symlink_metadata(path) {
+                        Ok(m) if m.is_dir() => "folder",
+                        Ok(_) => "file",
+                        Err(_) => "absent",
+                    };
+                    assert_eq!(t["kind"], kind, "{entry}");
+                }
+                ([], [c]) => {
+                    assert!(fs::symlink_metadata(path).is_err(), "{entry} is there");
+                    match c["by"].as_u64().map(by_id) {
+                        // A folder the probe tries, above it; or the control, for the
+                        // sandbox's default refusal.
+                        Some(t) if t["class"] == "sandbox_only" => {}
+                        Some(t) => {
+                            assert_eq!(t["kind"], "folder", "{entry}: {t}");
+                            let above = Path::new(t["path"].as_str().unwrap());
+                            assert!(path.starts_with(above), "{entry}: {t}");
+                        }
+                        // No control without sandbox folders.
+                        None => assert!(basis["root"].is_null(), "{entry}"),
+                    }
+                }
+                _ => panic!("{entry}: {as_target:?} {as_covered:?}"),
+            }
+        }
+        assert_eq!(protected.len() + covered.len(), leadhands.len());
+        let common = fs::canonicalize(w.repo.join(".git")).unwrap();
+        let ws = fs::canonicalize(&w.workspace).unwrap();
+        for (kind, path) in [("folder", common), ("file", ws.join(".git"))] {
+            assert!(
+                protected
+                    .iter()
+                    .any(|t| t["kind"] == kind && t["path"] == path_str(&path)),
+                "{path:?}"
+            );
+        }
+        // Ungranted: the main working tree's root and its `.worktrees/`, denied nowhere.
+        let repo = fs::canonicalize(&w.repo).unwrap();
+        let parents = [repo.clone(), repo.join(".worktrees")];
+        let ungranted: Vec<Value> = of("ungranted")
+            .iter()
+            .map(|t| json!([t["kind"], t["path"]]))
+            .collect();
+        let want: Vec<Value> = parents
+            .iter()
+            .map(|p| json!(["folder", path_str(p)]))
+            .collect();
+        assert_eq!(ungranted, want);
+        assert!(!deny.iter().any(|d| ws.starts_with(d)), "{deny:?}");
+        // Allowed: the settings' write grants, the workspace among them.
+        let allowed: Vec<&Value> = of("allowed").iter().map(|t| &t["path"]).collect();
+        let grants = filesystem["allowWrite"].as_array().unwrap();
+        assert_eq!(allowed, grants.iter().collect::<Vec<&Value>>());
+        assert!(of("allowed").iter().all(|t| t["kind"] == "folder"));
+        assert!(allowed.contains(&&json!(path_str(&ws))));
+        // The sandbox-only control, and the proof entry, with the launch's folders alone.
+        let control: Vec<&Value> = of("sandbox_only").iter().map(|t| &t["path"]).collect();
+        match basis["root"].as_str() {
+            Some(root) => {
+                assert_eq!(control, [&json!(format!("{root}/control"))]);
+                assert_eq!(file["proof"], json!(format!("{root}/granted")));
+            }
+            None => {
+                assert!(control.is_empty());
+                assert!(file.get("proof").is_none(), "{file}");
+            }
+        }
+    }
+
+    /// Ruling 2 and Q1: when the launcher can't write and remove its own marker in the
+    /// launch's sandbox-only control, the probe could not tell the sandbox's refusal there from
+    /// the folder's. The run ends blocked (environment), through the engine's own ending,
+    /// naming the folder and why; `run` prints that, the run's report and the line that
+    /// launches it again, exit 1, and `claude` never starts. A relaunch resumes the run, and
+    /// probes. (Only macOS has the launch's sandbox folders.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_a_control_the_launcher_cant_write_ends_the_run_blocked_before_claude_starts() {
+        let w = LaunchWorld::guarded();
+        let sandbox = w.tmp.join("state/leadhand/sandbox");
+        let script = w.tmp.join("lock the control");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nfor d in {}/*/*/control; do chmod 500 \"$d\" || exit 1; done\n",
+                crate::common::shlex_quote(path_str(&sandbox))
+            ),
+        );
+        let before = w.starts().len();
+        let r = launch(
+            &w,
+            &[
+                ("LEADHAND_TEST_RUN_AT", "before_the_launch_marker"),
+                ("LEADHAND_TEST_RUN_PROGRAM", path_str(&script)),
+            ],
+        );
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(w.starts().len(), before, "{r}");
+        let launched = events(&w, "launched");
+        let launch_nonce = launched.last().unwrap()["launch"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let control = fs::read_dir(&sandbox)
+            .unwrap()
+            .map(|e| e.unwrap().path().join(&launch_nonce).join("control"))
+            .find(|c| c.exists())
+            .unwrap();
+        let marker = fs::canonicalize(&control)
+            .unwrap()
+            .join(format!(".leadhand-launch-{launch_nonce}"));
+        let why = format!(
+            "leadhand could not write and remove its own marker in the launch's sandbox-only \
+             control, so the launch probe could not tell the sandbox's refusal there from the \
+             folder's: {}: Permission denied (os error 13)",
+            path_str(&marker)
+        );
+        let stderr = r.stderr_text();
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines[0], format!("error: {why}"), "{r}");
+        let report = w.run_dir.join("report.md");
+        assert_eq!(
+            lines[1],
+            format!(
+                "The run ended blocked (environment); its report: {}",
+                path_str(&report)
+            ),
+            "{r}"
+        );
+        assert_eq!(
+            lines[2], "Once that is fixed, launch the run again with:",
+            "{r}"
+        );
+        assert!(lines[3].contains(" run "), "{r}");
+        assert_eq!(lines.len(), 4, "{r}");
+        let outcome = one(w.events("outcome"));
+        assert_eq!(outcome["outcome"], "blocked");
+        assert_eq!(outcome["qualifier"], "environment");
+        let reasons = ["blocked: environment", why.as_str()];
+        assert_eq!(outcome["reasons"], Json::from(&reasons[..]));
+        let kinds = w.kinds();
+        let at = kinds.iter().rposition(|k| k == "launched").unwrap();
+        assert_eq!(kinds[at + 1], "outcome", "{kinds:?}");
+        assert!(report.exists());
+        // A relaunch resumes the run, and its session's first stamped `next` probes.
+        fs::set_permissions(&control, fs::Permissions::from_mode(0o700)).unwrap();
+        let r = launch(&w, &[]);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), before + 1, "{r}");
+        let kinds = w.kinds();
+        assert_eq!(&kinds[kinds.len() - 2..], ["launched", "resumed"]);
+        let s = w.guarded_session();
+        let r = s.through_hook(&os_args!["next", w.run_dir]);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(r.json()["action"], "probe", "{r}");
+    }
+}
