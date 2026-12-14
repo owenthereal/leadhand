@@ -481,6 +481,39 @@ mod briefs {
     }
 
     #[test]
+    fn test_no_brief_tells_its_worker_to_commit() {
+        // E1: a worker leaves its changes in the working tree and leadhand commits them, so
+        // every brief of a kind that edits says so, and no brief tells its worker to commit.
+        let w = gates_world();
+        let mut seen = BTreeSet::new();
+        for (did, a, brief) in w.briefs() {
+            let kind = text(&a["kind"]).to_string();
+            let words = brief.split_whitespace().collect::<Vec<_>>().join(" ");
+            let lower = words.to_lowercase();
+            for order in ["commit on", "commit your", "commit everything"] {
+                assert!(!lower.contains(order), "{did}: {order:?} in {brief}");
+            }
+            let edits = ["implement", "fix", "answer", "continue", "final_fix"];
+            if edits.contains(&kind.as_str()) {
+                assert!(
+                    words.contains("for leadhand to commit")
+                        || words.contains("where leadhand commits them"),
+                    "{did}: {brief}"
+                );
+            }
+            seen.insert(kind);
+        }
+        for kind in ["implement", "fix", "answer", "final_fix"] {
+            assert!(seen.contains(kind), "{kind} not in {seen:?}");
+        }
+        // The continue brief, which this run doesn't issue, from its template.
+        let cont = read_text(&common::plugin::root().join("templates/brief-continue.md"));
+        let words = cont.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("for leadhand to commit"), "{cont}");
+        assert!(!words.to_lowercase().contains("commit on"), "{cont}");
+    }
+
+    #[test]
     fn test_evidence_brief_copies_a_new_test_into_the_base_worktree_with_bash() {
         // D24: a test the base lacks is copied with Bash into the registered base worktree the
         // brief names and run there; nothing else is written there, never its Git entry.
@@ -906,10 +939,7 @@ mod briefs {
         }
         assert!(has(&review, "- Branch: leadhand/demo"), "{review:?}");
         let (_, fix) = w.brief("run-w1-final_fix-1");
-        assert!(
-            has(&fix, "- Commit on: leadhand/demo--card-final"),
-            "{fix:?}"
-        );
+        assert!(has(&fix, "- Work on: leadhand/demo--card-final"), "{fix:?}");
         assert!(
             has(&fix, "- Allowed paths: src/, tests/, lib/b.py"),
             "{fix:?}"
