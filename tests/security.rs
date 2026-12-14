@@ -6853,6 +6853,182 @@ mod d27_recovery_and_acknowledgment {
         assert_eq!(w.branch_tip(CARD1), tip);
     }
 
+    /// The dead session's `timer` for a dispatch, which the guard approved and which took its
+    /// stamp, and a stand-in for the shell its Bash call ran it in; killed with their process
+    /// group when dropped.
+    struct Timer {
+        shell: std::process::Child,
+        /// The used stamp's record of who took the stamp: the timer and its shell.
+        taken: PathBuf,
+        timer: (i32, String),
+        parent: (i32, String),
+    }
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if let Some(group) = rustix::process::Pid::from_raw(self.parent.0) {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+            let _ = self.shell.wait();
+        }
+    }
+
+    /// Starts the session's `timer` for dispatch `did`, stamped, below a stand-in for the shell
+    /// its Bash call ran it in, in a process group of their own, both carrying the session's
+    /// variables, and waits for it to take its stamp. The stand-in is the fake `claude`, which
+    /// starts the timer and stays (`FAKE_CLAUDE_SPAWN`): macOS keeps the environment of a
+    /// program of its own, `/bin/sh` say, from every program that isn't one, leadhand's
+    /// included, so there no tag sweep finds such a shell. The session is the one the launcher
+    /// recorded while the timer takes its stamp (the test process stands in for its `claude`),
+    /// and is dead once it has: `holder.json` is as it was.
+    #[track_caller]
+    fn stamped_timer(w: &mut FakeSupervisor, did: &str) -> Timer {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::process::CommandExt;
+
+        let holder = fs::read(&w.paths().holder).unwrap();
+        let s = w.as_session();
+        let run = run_dir(w);
+        let args = os_args!["timer", run, "--dispatch", did];
+        let token = s.stamp(&args);
+        let digest: String = Sha256::digest(token.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let taken = run.join("guard/used").join(format!("{digest}.by.json"));
+        let bin = crate::common::bin();
+        let call: Vec<Json> = std::iter::once(bin.as_os_str())
+            .chain(args.iter().copied())
+            .chain([OsStr::new("--guard-token"), OsStr::new(&token)])
+            .map(|word| Json::from(word.to_str().unwrap()))
+            .collect();
+        let env = s.call_env();
+        let stand_in = fs::read_link(env.fakes().join("claude")).unwrap();
+        let shell = std::process::Command::new(stand_in)
+            .env_clear()
+            .envs(env.vars())
+            .env("FAKE_CLAUDE_SPAWN", Json::Arr(call).to_string())
+            .env("FAKE_CLAUDE_SLEEP", "300")
+            .current_dir(&w.tmp)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("starting the timer's shell");
+        let parent = (i32::try_from(shell.id()).unwrap(), String::new());
+        let mut timer = Timer {
+            shell,
+            taken,
+            timer: (0, String::new()),
+            parent,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !timer.taken.is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the timer took no stamp"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let by = read_json(&timer.taken);
+        let id = |pid: &str, start: &str| {
+            let pid = i32::try_from(by[pid].as_i64().unwrap()).unwrap();
+            (pid, text(&by[start]).to_string())
+        };
+        timer.timer = id("pid", "start");
+        timer.parent = id("parent_pid", "parent_start");
+        assert_eq!(timer.parent.0, i32::try_from(timer.shell.id()).unwrap());
+        fs::write(&w.paths().holder, holder).unwrap();
+        timer
+    }
+
+    /// The gaps `recovery_blocked` records, each as its words and the pid it names.
+    fn gap_pids(blocked: &Json) -> Vec<(String, i64)> {
+        let mut gaps: Vec<(String, i64)> = blocked["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|gap| {
+                let pid = gap["process"]["pid"].as_i64().unwrap_or(0);
+                (text(&gap["why"]).to_string(), pid)
+            })
+            .collect();
+        gaps.sort();
+        gaps
+    }
+
+    /// The supervisor's own CLI call in a guarded run (design E2; spec 1.6): its dead session
+    /// left its `timer` running, approved and stamped, with the shell it ran in, both carrying
+    /// the run's variables outside the session's tree, which the tag sweep finds. A used stamp
+    /// names the two: recovery leaves both alone, and commits the dispatch once its worker's
+    /// writers are accounted for. With the record of who took the stamp gone, nothing shows
+    /// them to be the supervisor's: recovery still signals neither, and blocks, naming both.
+    /// Either way the timer ends by itself once the dispatch's result is recorded.
+    #[test]
+    fn test_a_guarded_recovery_leaves_the_supervisors_stamped_timer_and_its_shell_alone() {
+        for used in [true, false] {
+            let Dead { mut w, did, .. } = dead(true);
+            let timer = stamped_timer(&mut w, &did);
+            if !used {
+                fs::remove_file(&timer.taken).unwrap();
+            }
+            resume_guarded(&mut w);
+            if used {
+                let nxt = w.next();
+                assert_eq!(nxt["dispatch_id"], "c1-a1-review-1", "{nxt}");
+                let res = result_of(&w, &did);
+                assert_eq!(res["status"], "READY", "{res}");
+                assert_eq!(res["committed"], w.branch_tip(CARD1).as_str(), "{res}");
+                assert!(w.events("recovery_blocked").is_empty());
+            } else {
+                ends_blocked(&w);
+                let blocked = one(w.events("recovery_blocked"));
+                let (pid, start) = &timer.timer;
+                let (shell, shell_start) = &timer.parent;
+                let mut want = vec![
+                    (
+                        format!(
+                            "a process can't be told to be the worker's or not: pid {pid} \
+                             (started {start})"
+                        ),
+                        i64::from(*pid),
+                    ),
+                    (
+                        format!(
+                            "a process of the worker's is still alive: pid {shell} (started \
+                             {shell_start})"
+                        ),
+                        i64::from(*shell),
+                    ),
+                ];
+                want.sort();
+                assert_eq!(gap_pids(&blocked), want, "{blocked}");
+            }
+            for (pid, start) in [&timer.timer, &timer.parent] {
+                assert!(
+                    crate::common::same_process(*pid, Some(start.as_str())),
+                    "used: {used}: {pid} was signalled"
+                );
+            }
+            // The dispatch's result is recorded: the timer ends by itself, its shell stays.
+            let (pid, start) = &timer.timer;
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while crate::common::same_process(*pid, Some(start.as_str())) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "used: {used}: the timer never ended"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let (shell, shell_start) = &timer.parent;
+            assert!(
+                crate::common::same_process(*shell, Some(shell_start.as_str())),
+                "used: {used}: the shell was signalled"
+            );
+        }
+    }
+
     /// Recovery can't account for a process the census records (this test's own, alive): the
     /// dispatch is blocked, `recovery_blocked` names the process, nothing is staged or
     /// committed and the checkout is exactly as found; the outcome and the status name the
@@ -9060,5 +9236,553 @@ m=0; while [ ! -e "$ready" ]; do m=$((m + 1)); if [ "$m" -gt 1500 ]; then exit 9
                 "{line}"
             );
         }
+    }
+}
+
+// --------------------------------------------------------------------------
+// M6: a call of the CLI from inside a run (spec 1.6, C30)
+
+/// Spec 1.6, C30 (M6): the CLI's caller check, the layer that holds when the session's
+/// sandbox and the run guard's hook are wrong. A call inside a guarded run (one carrying
+/// `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` or `LEADHAND_DISPATCH_TAG`, or started below a
+/// process the run records) needs the token the hook gave it, the last of its arguments, for
+/// exactly the rest of them, and takes the stamp the token names, once; `run`, `start` and
+/// `launch-line` are refused there, and a runner goes on only once its worker folder's
+/// `spawn.json` names it. `acknowledge` is refused inside any run. Outside a run, and in a run
+/// launched unguarded, the CLI acts as 0.3.0's did.
+mod m6_worker_cli_calls {
+    use std::sync::Barrier;
+
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::common::session::Session as Recorded;
+    use crate::common::{Group, Spawn, TIMEOUT, cli, start_time, try_run_process};
+
+    /// The caller check's refusal of a call the run guard did not approve.
+    const NOT_APPROVED: &str = "refused: the run guard did not approve this call";
+
+    /// A run a guarded launch started, and the launch's session, with the test process
+    /// standing in for its `claude` (`LaunchWorld::guarded_session`).
+    #[track_caller]
+    fn launched() -> (LaunchWorld, Recorded) {
+        let w = LaunchWorld::guarded();
+        let plugin = w.tmp.join("plugin");
+        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+        write_text(&plugin.join(".claude-plugin/plugin.json"), "{}\n");
+        let r = w.run_with(
+            &[OsStr::new("--plugin-dir"), plugin.as_os_str()],
+            RunOpts {
+                guarded: true,
+                ..RunOpts::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{r}");
+        let s = w.guarded_session();
+        (w, s)
+    }
+
+    /// A run marked guarded (`FakeSupervisor::guarded`), and a session the launcher recorded
+    /// for it (`FakeSupervisor::as_session`).
+    #[track_caller]
+    fn guarded() -> (FakeSupervisor, Recorded) {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.guarded();
+        let s = w.as_session();
+        (w, s)
+    }
+
+    /// `r` is the caller check's refusal of a call the guard did not approve, for a reason
+    /// that starts with `why`: exit 1, and the refusal, its reason and its likely causes on
+    /// stderr.
+    #[track_caller]
+    fn not_approved(r: &Out, why: &str) {
+        assert_eq!(r.code, 1, "{r}");
+        let stderr = r.stderr_text();
+        assert!(
+            stderr.starts_with(&format!("error: {NOT_APPROVED} ({why}")),
+            "{r}"
+        );
+        let likely = "), likely because the run wasn't started with the leadhand launch command, \
+                      the command isn't the one the guard approved, or it ran more than a minute \
+                      after the guard approved it\n";
+        assert!(stderr.ends_with(likely), "{r}");
+    }
+
+    /// `not_approved`, and no word of the token `token` is in what it printed.
+    #[track_caller]
+    fn not_approved_with(r: &Out, token: &str, why: &str) {
+        not_approved(r, why);
+        assert!(!r.stderr_text().contains(token), "{r}");
+        assert!(!r.stdout_text().contains(token), "{r}");
+    }
+
+    /// `r` is the caller check's refusal of `name` inside a run.
+    #[track_caller]
+    fn inside_a_run(r: &Out, name: &str) {
+        assert_eq!(r.code, 1, "{r}");
+        let refusal = format!("error: refused: {name} cannot run inside a run\n");
+        assert_eq!(r.stderr_text(), refusal, "{r}");
+    }
+
+    /// The run's event log.
+    fn log_of(run: &Path) -> Vec<u8> {
+        fs::read(run.join("events.jsonl")).unwrap()
+    }
+
+    /// The names in the run's `guard/<folder>`, sorted; none when it isn't there.
+    fn names_in(run: &Path, folder: &str) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(run.join("guard").join(folder)) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The stamp file of the token `token` in the run at `run`.
+    fn stamp_file(run: &Path, token: &str) -> PathBuf {
+        let digest: String = Sha256::digest(token.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        run.join("guard/stamps").join(format!("{digest}.json"))
+    }
+
+    /// A call with the arguments of one the hook approved, but without its token, is refused
+    /// and changes nothing: no event, and the stamp still waits for the call the hook
+    /// approved, which then goes on.
+    #[test]
+    fn test_a_call_with_an_approved_calls_arguments_but_no_token_is_refused() {
+        let (w, s) = launched();
+        let args = os_args!["next", w.run_dir];
+        let line = s.approve(&args);
+        let before = log_of(&w.run_dir);
+        not_approved(&s.cli(&args), "it carries no token from the guard");
+        assert_eq!(log_of(&w.run_dir), before);
+        assert_eq!(names_in(&w.run_dir, "stamps").len(), 1);
+        let r = s.line(&line);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(r.json()["action"], "dispatch", "{r}");
+        assert_ne!(log_of(&w.run_dir), before);
+        assert!(names_in(&w.run_dir, "stamps").is_empty());
+    }
+
+    /// A stamp is taken once: the command the hook rewrote, run again, is refused. Of two
+    /// made at once, exactly one takes the stamp, twenty times over.
+    #[test]
+    fn test_a_stamp_is_taken_once() {
+        let (w, s) = launched();
+        let args = os_args!["status", w.run_dir];
+        let line = s.approve(&args);
+        let first = s.line(&line);
+        assert_eq!(first.code, 0, "{first}");
+        let token = line.rsplit(' ').next().unwrap();
+        not_approved_with(&s.line(&line), token, "no stamp has its token");
+        for round in 1..=20 {
+            let line = s.approve(&args);
+            let both = Barrier::new(2);
+            let outs: Vec<Out> = std::thread::scope(|scope| {
+                let calls: Vec<_> = (0..2)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            both.wait();
+                            s.line(&line)
+                        })
+                    })
+                    .collect();
+                calls.into_iter().map(|call| call.join().unwrap()).collect()
+            });
+            let took = outs.iter().filter(|r| r.code == 0).count();
+            assert_eq!(took, 1, "round {round}: {outs:#?}");
+            let refused = outs.iter().find(|r| r.code != 0).unwrap();
+            assert_eq!(refused.code, 1, "round {round}: {refused}");
+            assert!(
+                refused
+                    .stderr_text()
+                    .starts_with(&format!("error: {NOT_APPROVED} (")),
+                "round {round}: {refused}"
+            );
+        }
+        assert!(names_in(&w.run_dir, "stamps").is_empty());
+        assert_eq!(names_in(&w.run_dir, "used").len(), 2 * 21);
+    }
+
+    /// A relaunch records a launch of its own: a stamp the hook wrote under the launch before
+    /// it is refused, and left where it was.
+    #[test]
+    fn test_a_stamp_from_an_earlier_launch_is_refused() {
+        let (w, s) = launched();
+        let line = s.approve(&os_args!["status", w.run_dir]);
+        let mut holder = read_json(&w.paths.holder);
+        *at(&mut holder, &["launch"]) = "fedcba9876543210fedcba9876543210".into();
+        write_text(&w.paths.holder, json::dumps(&holder));
+        let token = line.rsplit(' ').next().unwrap();
+        not_approved_with(&s.line(&line), token, "its stamp is for another launch");
+        assert!(stamp_file(&w.run_dir, token).is_file());
+    }
+
+    /// A token is good for the stamp it names only when that stamp is for this run, this
+    /// session and exactly the call's other arguments: else the call is refused, and the
+    /// stamp left where it was.
+    #[test]
+    fn test_a_stamp_for_other_arguments_another_run_or_another_session_is_refused() {
+        let (w, s) = guarded();
+        let run = run_dir(&w);
+        let args = os_args!["status", run];
+        let token = s.stamp(&args);
+        let more = os_args!["status", run, "--json"];
+        let why = "its stamp is for other arguments";
+        not_approved_with(&s.with_token(&more, &token), &token, why);
+        let another_run = s.stamp_with(&args, &[("run_id", "another-run".into())]);
+        let why = "its stamp is for another run";
+        not_approved_with(&s.with_token(&args, &another_run), &another_run, why);
+        let session = "44444444-4444-4444-8444-444444444444";
+        let another_session = s.stamp_with(&args, &[("session_id", session.into())]);
+        let why = "its stamp is for another session";
+        not_approved_with(
+            &s.with_token(&args, &another_session),
+            &another_session,
+            why,
+        );
+        for token in [&token, &another_run, &another_session] {
+            assert!(stamp_file(&run, token).is_file());
+        }
+        // The call it is for is approved.
+        assert_eq!(s.with_token(&args, &token).code, 0);
+        assert!(!stamp_file(&run, &token).exists());
+    }
+
+    /// A stamp is taken only within its life, 60 s from its approval by the CLI's clock: one
+    /// older, or approved later than now, is refused and left where it was.
+    #[test]
+    fn test_a_stamp_older_than_its_life_or_from_the_future_is_refused() {
+        let (w, s) = guarded();
+        let run = run_dir(&w);
+        let args = os_args!["status", run];
+        let approved = |ago: f64| Json::Num(json::json_float(s.now() - ago));
+        for (ago, why) in [
+            (61.0, "its stamp is older than its life of 60 s"),
+            (-5.0, "its stamp was approved later than now"),
+        ] {
+            let token = s.stamp_with(&args, &[("at", approved(ago))]);
+            not_approved_with(&s.with_token(&args, &token), &token, why);
+            assert!(stamp_file(&run, &token).is_file());
+        }
+        let token = s.stamp_with(&args, &[("at", approved(50.0))]);
+        assert_eq!(s.with_token(&args, &token).code, 0);
+    }
+
+    /// A stamp cut short, a symlink, a folder in its place, and `guard/used/` missing or a
+    /// file: each refuses the call, with no panic, and leaves the stamp it can't take.
+    #[test]
+    fn test_a_broken_stamp_folder_refuses() {
+        let (w, s) = guarded();
+        let run = run_dir(&w);
+        let args = os_args!["status", run];
+        let no_panic = |r: &Out| assert!(!r.stderr_text().contains("panicked"), "{r}");
+
+        let token = s.stamp(&args);
+        let file = stamp_file(&run, &token);
+        let text = fs::read(&file).unwrap();
+        fs::write(&file, &text[..text.len() / 2]).unwrap();
+        let r = s.with_token(&args, &token);
+        not_approved_with(&r, &token, "its stamp is not one the guard writes");
+        no_panic(&r);
+
+        let token = s.stamp(&args);
+        let file = stamp_file(&run, &token);
+        let aside = w.tmp.join("a stamp, aside");
+        fs::rename(&file, &aside).unwrap();
+        symlink(&aside, &file);
+        let r = s.with_token(&args, &token);
+        not_approved_with(&r, &token, "its stamp can't be read");
+        no_panic(&r);
+        assert!(aside.is_file());
+
+        let token = s.stamp(&args);
+        let file = stamp_file(&run, &token);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let r = s.with_token(&args, &token);
+        not_approved_with(&r, &token, "its stamp can't be read");
+        no_panic(&r);
+
+        let token = s.stamp(&args);
+        let used = run.join("guard/used");
+        fs::remove_dir(&used).unwrap();
+        let r = s.with_token(&args, &token);
+        let why = format!("[Errno 2] No such file or directory: '{}'", used.display());
+        not_approved_with(&r, &token, &why);
+        no_panic(&r);
+        assert!(stamp_file(&run, &token).is_file());
+        write_text(&used, "");
+        let r = s.with_token(&args, &token);
+        let why = format!("{} is not a plain folder", used.display());
+        not_approved_with(&r, &token, &why);
+        no_panic(&r);
+        assert!(stamp_file(&run, &token).is_file());
+    }
+
+    /// The binary with `args`, in `env`, from `cwd`, below a process the run at `run` records
+    /// as dispatch `d1`'s Codex (`workers/d1/runner.json`): a shell, recorded before it starts
+    /// the binary, as a call of Codex's tool shell is.
+    #[track_caller]
+    fn below_codex(run: &Path, args: &[&OsStr], env: &Env, cwd: &Path) -> Out {
+        let wd = run.join("workers/d1");
+        fs::create_dir_all(&wd).unwrap();
+        let go = cwd.join("codex may start");
+        let _ = fs::remove_file(&go);
+        let script = "n=0; while [ ! -e \"$1\" ]; do n=$((n + 1)); \
+                      if [ \"$n\" -gt 1500 ]; then exit 99; fi; sleep 0.02; done; \
+                      shift; \"$0\" \"$@\"; status=$?; exit \"$status\"";
+        let on_spawn = |pid: u32| {
+            let pid = i32::try_from(pid).unwrap();
+            let start = start_time(pid).expect("the shell's start");
+            let codex = Json::object([("pid", pid.into()), ("start", start.as_str().into())]);
+            let runner = Json::object([
+                ("runner", Json::Null),
+                ("codex", codex),
+                ("generation", 1.into()),
+            ]);
+            write_text(&wd.join("runner.json"), json::dumps(&runner));
+            fs::write(&go, "").unwrap();
+        };
+        let bin = crate::common::bin();
+        let mut argv = vec![
+            OsStr::new("/bin/sh"),
+            OsStr::new("-c"),
+            OsStr::new(script),
+            bin.as_os_str(),
+            go.as_os_str(),
+        ];
+        argv.extend_from_slice(args);
+        let spawn = Spawn {
+            group: Group::Own,
+            on_spawn: Some(&on_spawn),
+        };
+        match try_run_process(&argv, env.vars(), cwd, None, TIMEOUT, spawn) {
+            Ok(Ok(out)) => out,
+            Ok(Err(out)) => panic!("the call ran past its timeout\n{out}"),
+            Err(e) => panic!("the shell could not start: {e}"),
+        }
+    }
+
+    /// A call from a Codex tool shell of a guarded run is inside the run, by the variables
+    /// Codex's shells carry (`dispatch::env::codex_overrides`), and with them all removed, by
+    /// the process it was started below: refused with no token, for `next`, `record`, `status`
+    /// and `dispatch`, and nothing appended. (Unreachable from a guarded launch, which refuses
+    /// a run whose roles can resolve to Codex.)
+    #[test]
+    fn test_a_cli_call_from_a_codex_shell_is_refused() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.guarded();
+        let run = run_dir(&w);
+        let run_id = text(&w.meta()["run_id"]).to_string();
+        let ws = w.workspace();
+        let brief = ws.join(".leadhand/1/d1/brief.md");
+        let report = ws.join(".leadhand/1/d1/report.md");
+        let words =
+            |args: &[&OsStr]| -> Vec<OsString> { args.iter().map(|&a| a.to_os_string()).collect() };
+        let calls = [
+            words(&os_args!["next", run]),
+            words(&os_args![
+                "record",
+                run,
+                "started",
+                "--dispatch",
+                "d1",
+                "--worker",
+                "agent0001"
+            ]),
+            words(&os_args!["status", run]),
+            words(&os_args![
+                "dispatch",
+                "--run",
+                run,
+                "--dispatch-id",
+                "d1",
+                "--attempt",
+                "1",
+                "--role",
+                "implementer",
+                "--model",
+                "gpt-6-luna",
+                "--effort",
+                "low",
+                "--brief",
+                brief,
+                "--report",
+                report,
+                "--cwd",
+                ws
+            ]),
+        ];
+        let before = log_of(&run);
+        let codex = w
+            .clock_env()
+            .with("LEADHAND_RUN_ID", &run_id)
+            .with("LEADHAND_DISPATCH_TAG", format!("{run_id}:d1:1"));
+        for args in &calls {
+            let r = cli(&os_refs(args), &codex, &w.tmp);
+            not_approved(&r, "it carries no token from the guard");
+        }
+        let bare = w.clock_env();
+        assert!(
+            bare.vars()
+                .all(|(k, _)| !k.to_string_lossy().starts_with("LEADHAND_RUN"))
+        );
+        for args in &calls {
+            let r = below_codex(&run, &os_refs(args), &bare, &w.tmp);
+            not_approved(&r, "it carries no token from the guard");
+        }
+        assert_eq!(log_of(&run), before);
+    }
+
+    /// `run`, `start` and `launch-line` are refused inside a guarded run, though the guard
+    /// approved the call: none of them is a call of a run's.
+    #[test]
+    fn test_run_start_and_launch_line_refuse_inside_a_run() {
+        let (w, s) = guarded();
+        let run = run_dir(&w);
+        let meta = w.meta();
+        let deck = text(&meta["deck_source"]).to_string();
+        let repo = text(&meta["repo"]).to_string();
+        let before = log_of(&run);
+        inside_a_run(&s.stamped(&os_args!["run", run]), "run");
+        inside_a_run(
+            &s.stamped(&os_args!["start", deck, "--repo", repo, "--new"]),
+            "start",
+        );
+        inside_a_run(&s.stamped(&os_args!["launch-line", run]), "launch-line");
+        assert_eq!(log_of(&run), before);
+        assert_eq!(names_in(&run, "stamps").len(), 3);
+    }
+
+    /// The runner's own proof that a `dispatch` started it (spec 1.6): in a guarded run a
+    /// runner started any other way, with no `spawn.json` or one that names another process,
+    /// exits non-zero once its wait is up, and starts no Codex. (Unreachable from a guarded
+    /// launch, as a Codex dispatch is.)
+    #[test]
+    fn test_a_runner_nobody_stamped_does_not_start() {
+        let mut s = Anchored::in_session();
+        s.w.sup.guarded();
+        let wd = s.run_dir.join("workers").join("y");
+        mkdir_new(&wd);
+        write_text(
+            &wd.join("request.json"),
+            json::dumps(&s.w.request_json("y")),
+        );
+        // Refused once its wait for the proof (10 s) is up: not before, and not long after.
+        let unproven = |s: &Anchored, session: Session| {
+            let began = std::time::Instant::now();
+            let r = s.cli(&os_args!["dispatch-runner", wd], session);
+            let waited = began.elapsed();
+            assert_refused!(r.clone());
+            let why = "error: refused: no dispatch started this runner: ";
+            assert!(r.stderr_text().starts_with(why), "{r}");
+            let wait = Duration::from_secs(10);
+            assert!(wait <= waited && waited < 3 * wait, "{waited:?}\n{r}");
+        };
+        unproven(&s, Session::Set);
+        let decoy = s.decoy();
+        let spawn = Json::object([
+            ("pid", decoy["pid"].clone()),
+            ("start", decoy["start"].clone()),
+            ("at", Json::from(1.0)),
+        ]);
+        write_text(&wd.join("spawn.json"), json::dumps(&spawn));
+        unproven(&s, Session::Unset);
+        assert!(!wd.join("runner.json").exists());
+        assert!(!wd.join("result.json").exists());
+        assert_nothing_ran!(s);
+    }
+
+    /// `acknowledge` is the operator's (D27): refused inside any run, guarded or not, approved
+    /// by the guard or not, for a dispatch or an integration; from the operator's terminal
+    /// the caller check lets it go on.
+    #[test]
+    fn test_acknowledge_is_refused_inside_any_run() {
+        for guarded in [true, false] {
+            let mut w = FakeSupervisor::new(&[card(1)]);
+            w.start();
+            if guarded {
+                w.guarded();
+            }
+            let run = run_dir(&w);
+            let dispatch = os_args!["acknowledge", run, "--dispatch", "c1-a1-implement-1"];
+            let integration = os_args!["acknowledge", run, "--integration", "i1", "--tree", "0a"];
+            for args in [&dispatch[..], &integration[..]] {
+                let r = w.cli(args);
+                assert!(!r.stderr_text().contains("cannot run inside a run"), "{r}");
+            }
+            let before = log_of(&run);
+            let s = w.as_session();
+            for args in [&dispatch[..], &integration[..]] {
+                inside_a_run(&s.cli(args), "acknowledge");
+                if guarded {
+                    inside_a_run(&s.stamped(args), "acknowledge");
+                }
+            }
+            assert_eq!(log_of(&run), before, "guarded: {guarded}");
+        }
+    }
+
+    /// Outside a run nothing changed: from the operator's terminal, with no run variable and
+    /// below no process the run records, `next`, `record`, `status` and `cancel` act on a
+    /// guarded run with no token, as 0.3.0's did; `guard` and `version` go on anywhere.
+    #[test]
+    fn test_outside_a_run_nothing_changed() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.guarded();
+        let run = run_dir(&w);
+        let a = w.next();
+        assert_eq!(a["action"], "dispatch", "{a}");
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = "agent0001";
+        let started = w.cli(&os_args![
+            "record",
+            run,
+            "started",
+            "--dispatch",
+            did,
+            "--worker",
+            worker
+        ]);
+        assert_eq!(started.code, 0, "{started}");
+        assert_eq!(w.events("worker_started").len(), 1);
+        assert_eq!(w.cli(&os_args!["status", run]).code, 0);
+        let cancelled = w.cli(&os_args!["cancel", run]);
+        assert_eq!(cancelled.code, 0, "{cancelled}");
+        assert!(w.paths().cancel_flag.exists());
+        // Inside the run, unapproved, `version` and `guard` go on: the hook refuses its empty
+        // input itself, as a hook does.
+        let s = w.as_session();
+        let version = s.cli(&os_args!["version"]);
+        assert_eq!(version.code, 0, "{version}");
+        let guard = s.cli(&os_args!["guard"]);
+        assert_eq!(guard.code, 2, "{guard}");
+        assert!(!guard.stderr_text().contains(NOT_APPROVED), "{guard}");
+    }
+
+    /// In a run launched unguarded, a session's calls need no token, and `launch-line` is
+    /// 0.3.0's: the CLI acts as 0.3.0's did.
+    #[test]
+    fn test_an_unguarded_runs_session_needs_no_token() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let run = run_dir(&w);
+        let s = w.as_session();
+        let a = s.cli(&os_args!["next", run]);
+        assert_eq!(a.code, 0, "{a}");
+        assert_eq!(a.json()["action"], "dispatch", "{a}");
+        assert_eq!(s.cli(&os_args!["status", run]).code, 0);
+        let line = s.cli(&os_args!["launch-line", run]);
+        assert_eq!(line.code, 0, "{line}");
     }
 }
