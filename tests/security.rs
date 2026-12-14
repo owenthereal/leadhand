@@ -9368,7 +9368,7 @@ mod m6_worker_cli_calls {
         assert_eq!(names_in(&w.run_dir, "stamps").len(), 1);
         let r = s.line(&line);
         assert_eq!(r.code, 0, "{r}");
-        assert_eq!(r.json()["action"], "dispatch", "{r}");
+        assert_eq!(r.json()["action"], "probe", "{r}");
         assert_ne!(log_of(&w.run_dir), before);
         assert!(names_in(&w.run_dir, "stamps").is_empty());
     }

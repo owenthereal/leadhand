@@ -370,7 +370,7 @@ mod release_build {
     use crate::common::supervisor::{FakeSupervisor, run_dir};
     use crate::common::{Env, TIMEOUT, TempRoot, cli, jv, patch_env, py_str, run_argv};
 
-    pub(super) const HOOKS: [&str; 21] = [
+    pub(super) const HOOKS: [&str; 20] = [
         "LEADHAND_TESTING",
         "LEADHAND_CRASH_AT",
         "LEADHAND_CRASH_LOG",
@@ -388,7 +388,6 @@ mod release_build {
         "LEADHAND_TEST_SUBREAPER",
         "LEADHAND_TEST_COVERAGE",
         "LEADHAND_TEST_MERGE_RECORD",
-        "LEADHAND_TEST_GUARD_BUILT",
         "LEADHAND_TEST_PLATFORM",
         "LEADHAND_TEST_MANAGED_DIR",
         "LEADHAND_TEST_GUARD_PANIC",
@@ -512,7 +511,6 @@ mod release_build {
             .set("LEADHAND_TEST_SUBREAPER", "fails")
             .set("LEADHAND_TEST_COVERAGE", "none")
             .set("LEADHAND_TEST_MERGE_RECORD", "/x/merge record.json")
-            .set("LEADHAND_TEST_GUARD_BUILT", "1")
             .set("LEADHAND_TEST_PLATFORM", "linux")
             .set("LEADHAND_TEST_MANAGED_DIR", "/x/managed")
             .set("LEADHAND_TEST_GUARD_PANIC", "1");
@@ -1085,7 +1083,6 @@ mod release_build_commands {
                     .set("LEADHAND_TEST_SUBREAPER", "fails")
                     .set("LEADHAND_TEST_COVERAGE", "none")
                     .set("LEADHAND_TEST_MERGE_RECORD", "/x/merge record.json")
-                    .set("LEADHAND_TEST_GUARD_BUILT", "1")
                     .set("LEADHAND_TEST_PLATFORM", "linux")
                     .set("LEADHAND_TEST_MANAGED_DIR", "/x/managed")
                     .set("LEADHAND_TEST_GUARD_PANIC", "1");

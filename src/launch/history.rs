@@ -45,12 +45,6 @@ pub enum HistoryRefusal {
     ResumedWithoutLaunch { seq: u64 },
 }
 
-/// The guard refusal of a launch history no supervisor could have reached yet, which today's
-/// guarded launch makes for every run (Task 19 removes it, once every layer exists).
-pub const NOT_BUILT: &str = "the run guard is not built yet";
-/// Its ID among a `launched` event's `passed`.
-pub const NOT_BUILT_ID: &str = "guard_not_built";
-
 impl HistoryRefusal {
     /// Its ID among a `launched` event's `passed`.
     pub fn id(&self) -> &'static str {

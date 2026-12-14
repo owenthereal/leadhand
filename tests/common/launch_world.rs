@@ -421,8 +421,7 @@ impl World {
         World::made(config, None)
     }
 
-    /// A world a guarded launch can take but for the guard, which isn't built yet: the
-    /// claude-only preset (D3), macOS as its system (`LEADHAND_TEST_PLATFORM`, D14), Claude
+    /// A world a guarded launch can take: the claude-only preset (D3), macOS as its system (`LEADHAND_TEST_PLATFORM`, D14), Claude
     /// Code's managed sources in the temp root's `managed` folder, empty, in place of the
     /// machine's (`LEADHAND_TEST_MANAGED_DIR`), its temp root outside Claude Code's own
     /// temporary folder (`guarded_temp_dir`), leadhand's configuration in a folder of its own
@@ -451,13 +450,10 @@ impl World {
         w
     }
 
-    /// A world a guarded launch can take, past the refusal that the guard is not built yet
-    /// (`LEADHAND_TEST_GUARD_BUILT`): `guardable`'s.
+    /// A world a guarded launch takes: `guardable`'s.
     #[track_caller]
     pub fn guarded() -> World {
-        let mut w = World::guardable();
-        w.env.set("LEADHAND_TEST_GUARD_BUILT", "1");
-        w
+        World::guardable()
     }
 
     #[track_caller]

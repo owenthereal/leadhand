@@ -22,9 +22,11 @@ use serde_json::value::RawValue;
 
 use super::cards::{Dispatch, Log, Run, card_branch, current_session, heads, session_env};
 use super::finish::{self, copy_failure};
+use super::next::guard::{ProbeState::Due, Records, probe_state, verdict};
 use super::next::{Decision, DiffCheck, Ending, Need, Observations, Request, RunState, decide};
 use super::protocol::{
-    Action, CHECK_KINDS, CheckDiffAction, IMPLEMENTER_KINDS, MAX_STEPS, REPLY_FILE, now, tag,
+    Action, CHECK_KINDS, CheckDiffAction, IMPLEMENTER_KINDS, MAX_STEPS, ProbeAction, REPLY_FILE,
+    now, tag,
 };
 use super::record::{cancel_codex, store_result};
 use super::recover::{self, Flag};
@@ -32,6 +34,7 @@ use super::report_text::read_text;
 use super::violations::{self, copy_check, copy_check_before_check, ensure_clean, find_violation};
 use super::{gates, integrate};
 use crate::briefs_write::{BriefSpec, remove_scratch_file, write_brief};
+use crate::cli::caller::Approved;
 use crate::config::{Route, limits_key};
 use crate::dispatch::{DispatchResult, ExitReason, load_result};
 use crate::error::{Error, Result};
@@ -41,10 +44,11 @@ use crate::git::cards::{
 };
 use crate::git::workspace::head;
 use crate::git::{Copy, Git, untracked_files};
+use crate::launch::probe::{self as launch_probe, ProbeBasis, read_basis};
 use crate::procs;
 use crate::pytext::path_text;
 use crate::state::events::{self, Opt, given};
-use crate::state::{CardRef, CardStage, Event, append_event, two_phase, two_phase_resume};
+use crate::state::{Blocked, CardRef, CardStage, Event, append_event, two_phase, two_phase_resume};
 use crate::store::{state_lock, write_file_atomic, write_json_atomic};
 use crate::usage::{
     ChargeSource, Source, charge, charged_checkpoint, claude_session_transcript, new_claude_usage,
@@ -53,21 +57,28 @@ use crate::usage::{
 use crate::wire::{PyMap, PyStr};
 
 /// `leadhand next RUN_DIR`: the supervisor's next action, as one line of ASCII JSON.
-pub fn command(run_dir: &OsStr) -> Result<ExitCode> {
-    let action = next_action(Path::new(run_dir))?;
+/// `approved` is the call, when the run guard approved it (a stamped `next`).
+pub fn command(run_dir: &OsStr, approved: Option<&Approved>) -> Result<ExitCode> {
+    let action = next_action(Path::new(run_dir), approved)?;
     crate::cli::human::print_or_json("", &action, true)?;
     Ok(ExitCode::SUCCESS)
 }
 
 /// Performs every mechanical step that is due, then returns the supervisor's next action
 /// (`engine.next_action`). `status.json` is rewritten afterwards, whatever happened.
-pub fn next_action(run_dir: &Path) -> Result<Action> {
-    let out = next_action_steps(run_dir);
+pub fn next_action(run_dir: &Path, approved: Option<&Approved>) -> Result<Action> {
+    let out = next_action_steps(run_dir, approved);
     crate::status::checkpoint(run_dir);
     out
 }
 
-fn next_action_steps(run_dir: &Path) -> Result<Action> {
+/// The refusal of a `next` the run guard didn't approve, in a guarded launch with no verdict
+/// yet.
+pub const BEFORE_THE_VERDICT: &str = "refused: this launch of the run is guarded and has no \
+     verdict yet: its probe is the supervisor's to run and judge, so until then only the \
+     supervisor's own next, approved by the run guard, acts";
+
+fn next_action_steps(run_dir: &Path, approved: Option<&Approved>) -> Result<Action> {
     let run = Run::load(run_dir)?;
     // A run started before 0.3.0 records no Git paths: refused before anything asks for its
     // tree or its copy (spec 1.9).
@@ -77,6 +88,11 @@ fn next_action_steps(run_dir: &Path) -> Result<Action> {
     // Every step acts on the workspace, so an in-place run, or a workspace that is not the
     // run's own worktree (S2-R54), is refused before the first.
     run.check_worktree()?;
+    // Before a guarded launch's verdict, a `next` the run guard didn't approve decides
+    // nothing (design C): the probe is the supervisor's to run and judge.
+    if approved.is_none() && matches!(probe_state(&Log::read(&run.paths)?.events), Due { .. }) {
+        return Err(Error::msg(BEFORE_THE_VERDICT));
+    }
     let deck_problem = run.deck_problem();
     charge_supervisor(&run)?;
     let session = current_session(&run);
@@ -89,6 +105,7 @@ fn next_action_steps(run_dir: &Path) -> Result<Action> {
         deck_problem,
         card_loop_only: crate::testing::card_loop_only(),
         cli: crate::testing::self_path(),
+        approved: approved.cloned(),
         ..Observations::default()
     };
     for _ in 0..MAX_STEPS {
@@ -414,9 +431,174 @@ fn execute(st: &RunState, obs: &Observations, decision: Decision) -> Result<Opti
             target,
             started,
         } => gates::accept_fix(run, &dispatch_id, wave, &target, started).map(|()| None),
+        Decision::IssueProbe { launch } => issue_probe(st, obs, &launch),
+        Decision::JudgeProbe { launch } => judge_probe(st, obs, &launch).map(|()| None),
         Decision::Fail(e) => Err(e),
         Decision::Need(need) => Err(Error::msg(format!("unanswered: {need:?}"))),
     }
+}
+
+/// The approved call that issues or judges the probe of launch `launch`: refused when there is
+/// none, or when it is another launch's.
+fn approved_for<'o>(obs: &'o Observations, launch: &str) -> Result<&'o Approved> {
+    match &obs.approved {
+        Some(a) if a.launch == launch => Ok(a),
+        Some(a) => Err(Error::msg(format!(
+            "refused: this call was approved for the launch {}, and the run's latest launch is \
+             {launch}",
+            a.launch
+        ))),
+        None => Err(Error::msg(BEFORE_THE_VERDICT)),
+    }
+}
+
+/// Ends the run blocked (environment), each of `why` a reason (design C).
+fn end_blocked_by(st: &RunState, why: Vec<String>) -> Result<()> {
+    let ending = Ending {
+        blocked: Some(Blocked::Environment),
+        why: why.iter().map(|w| PyStr::from(w.as_str())).collect(),
+        ..Ending::default()
+    };
+    finish::end(st, &ending)
+}
+
+/// The launch's probe record, when it is launch `launch`'s; else why it can't be used.
+fn basis_of(st: &RunState, launch: &str) -> std::result::Result<ProbeBasis, String> {
+    match read_basis(&st.run.paths) {
+        Ok(Some(basis)) if basis.launch == launch => Ok(basis),
+        Ok(Some(basis)) => Err(format!(
+            "the launch probe: its record is of the launch {}, not this one ({launch})",
+            basis.launch
+        )),
+        Ok(None) => Err(format!(
+            "the launch probe: this launch recorded none ({} is missing)",
+            st.run.paths.guard_probe_basis.display()
+        )),
+        Err(e) => Err(format!(
+            "the launch probe: its record can't be read: {}",
+            e.message
+        )),
+    }
+}
+
+/// Issues launch `launch`'s probe (design C, S1-R47): `probe_issued`, then the `probe` action
+/// with the command the launch recorded. A launch whose record can't be used ends the run
+/// blocked (environment), naming why.
+fn issue_probe(st: &RunState, obs: &Observations, launch: &str) -> Result<Option<Action>> {
+    approved_for(obs, launch)?;
+    let basis = match basis_of(st, launch) {
+        Ok(basis) => basis,
+        Err(why) => return end_blocked_by(st, vec![why]).map(|()| None),
+    };
+    append_event(
+        &st.run.paths,
+        Event::ProbeIssued(events::ProbeIssued {
+            launch: Some(launch.to_string()),
+            ..events::ProbeIssued::default()
+        }),
+    )?;
+    Ok(Some(Action::Probe(ProbeAction {
+        action: tag::Probe,
+        command: basis.command,
+    })))
+}
+
+/// Judges launch `launch`'s probe (design C): the judge's own marker in the sandbox-only
+/// control first, then what the launch, the hook and the launcher recorded
+/// (`next::guard::verdict`); `guard_checked` when it passes, else the run's end, blocked
+/// (environment), naming every reason. A record that can't be read is a reason, never no
+/// record. Then what the probe left of this launch's is removed (ruling 9).
+fn judge_probe(st: &RunState, obs: &Observations, launch: &str) -> Result<()> {
+    let approved = approved_for(obs, launch)?;
+    let paths = &st.run.paths;
+    let basis = match basis_of(st, launch) {
+        Ok(basis) => basis,
+        Err(why) => return end_blocked_by(st, vec![why]),
+    };
+    let judge_wrote = match basis.root() {
+        Ok(Some(root)) => {
+            launch_probe::mark(&root.join("control"), launch_probe::JUDGE_MARK, launch)
+        }
+        // The verdict names the folders' absence, or why they can't be read.
+        Ok(None) | Err(_) => Ok(()),
+    };
+    let mut unreadable = Vec::new();
+    let mut read = |path: &Path| match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            unreadable.push(format!(
+                "the launch probe: {} can't be read: {e}",
+                path.display()
+            ));
+            None
+        }
+    };
+    let call = read(&paths.guard_probe_call);
+    let output = read(&paths.guard_probe);
+    let recorded = match crate::quiesce::coverage::folders_of(paths, launch) {
+        Ok(folders) => folders.map(|f| f.root().to_path_buf()),
+        Err(e) => {
+            unreadable.push(format!(
+                "the launch probe: the record of its folders can't be read: {}",
+                e.message
+            ));
+            None
+        }
+    };
+    let unproven = launch_probe::read_unproven(paths, launch).unwrap_or_else(|e| {
+        unreadable.push(format!(
+            "the launch probe: why the launcher could not prove its call can't be read: {}",
+            e.message
+        ));
+        None
+    });
+    let verdict = if unreadable.is_empty() {
+        verdict(&Records {
+            launch,
+            session: &approved.session_id,
+            basis: &basis,
+            call: call.as_deref(),
+            output: output.as_deref(),
+            recorded_root: recorded.as_deref(),
+            unproven: unproven.as_deref(),
+            judge_wrote,
+        })
+    } else {
+        Err(unreadable.iter().map(|w| PyStr::from(w.as_str())).collect())
+    };
+    launch_probe::clean(&basis);
+    match verdict {
+        Ok(targets) => append_event(
+            paths,
+            Event::GuardChecked(events::GuardChecked {
+                launch: Some(launch.to_string()),
+                targets: Some(targets),
+                ..events::GuardChecked::default()
+            }),
+        )
+        .map(drop),
+        Err(why) => finish::end(
+            st,
+            &Ending {
+                blocked: Some(Blocked::Environment),
+                why,
+                ..Ending::default()
+            },
+        ),
+    }
+}
+
+/// Ends the run in `run_dir` blocked (environment) with the reason `why`, then wraps it up, as
+/// a `next` that blocks does: for a launcher whose launch can't go on before its session
+/// starts (design C's control, ruling 2). Returns the `done` action.
+pub fn end_blocked(run_dir: &Path, why: &str) -> Result<Action> {
+    let run = Run::load(run_dir)?;
+    let st = RunState::new(&run, Log::read(&run.paths)?);
+    end_blocked_by(&st, vec![why.to_string()])?;
+    let done = finish::wrap_up(&run);
+    crate::status::checkpoint(run_dir);
+    done
 }
 
 fn dispatch_of<'l>(st: &'l RunState, id: &str) -> Result<Dispatch<'l>> {
@@ -1044,7 +1226,7 @@ mod tests {
         let (root, repo, _) = run_dir(&f, true);
         // `next_action`'s body, without its status.json checkpoint (which reads the Codex meter
         // from the operator's home).
-        let e = next_action_steps(&root).unwrap_err();
+        let e = next_action_steps(&root, None).unwrap_err();
         let start = crate::cli::human::command_line(&[
             crate::testing::self_path().into_os_string(),
             "start".into(),
@@ -1112,7 +1294,7 @@ mod tests {
             repo.clone().into_os_string(),
             "--new".into(),
         ]);
-        let e = next_action_steps(&root).unwrap_err();
+        let e = next_action_steps(&root, None).unwrap_err();
         assert_eq!(
             String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),
             String::from_utf8_lossy(&refusal("Start a new run of the deck with:", &start))
@@ -1124,7 +1306,7 @@ mod tests {
         // With the worktree's record pruned too, a fresh run is still the valid remedy.
         f.git(&repo, &["worktree", "prune"]);
         let before = f.checkout_state(&repo);
-        let e = next_action_steps(&root).unwrap_err();
+        let e = next_action_steps(&root, None).unwrap_err();
         assert_eq!(
             String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),
             String::from_utf8_lossy(&refusal("Start a new run of the deck with:", &start))

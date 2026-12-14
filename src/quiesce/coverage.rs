@@ -182,6 +182,11 @@ impl SandboxFolders {
         Ok(folders)
     }
 
+    /// The launch's own folder, by its real path.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// The folder the launch's settings grant.
     pub fn granted(&self) -> PathBuf {
         self.root.join("granted")
@@ -2046,6 +2051,54 @@ pub(crate) mod tests {
         assert_eq!(proof(&from_above), Some(Unproven::ControlGranted));
         assert_eq!(proof(&another), Some(Unproven::GrantedRefused));
         assert_eq!(proof(&operators), Some(Unproven::NotSandboxed));
+
+        // The launcher's watch, end to end (Task 19's ruling 1): a probe of the launch's, in
+        // its sandbox, a child of this process (which stands in for the launch's `claude`),
+        // writes its pid in `granted` and waits for the answer, as the probe program does; the
+        // watch proves the launch's folders by it while it waits, records them, and answers.
+        let run = tempfile::tempdir().unwrap();
+        let watch = crate::launch::probe::Watch {
+            folders: made.folders.clone(),
+            paths: crate::state::run_paths(run.path()),
+            launch: NONCE.to_string(),
+        };
+        let pid_file = granted.join(format!(".leadhand-probe-{NONCE}.pid"));
+        let done_file = granted.join(format!(".leadhand-probe-{NONCE}.done"));
+        let script = "printf '%s\\n' \"$$\" > \"$1\"; n=0; \
+                      while [ ! -e \"$2\" ]; do n=$((n + 1)); \
+                      if [ \"$n\" -gt 600 ]; then exit 9; fi; sleep 0.05; done; \
+                      rm -f \"$1\" \"$2\"";
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        let under = profile(&[&granted, &workspace, &tmp]);
+        cmd.args(["-p", &under, "/bin/sh", "-c", script, "sh"])
+            .arg(&pid_file)
+            .arg(&done_file)
+            .stdin(Stdio::null());
+        let mut probe = Kid(cmd.spawn().expect("spawn"));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let ended = std::thread::scope(|scope| {
+            let watching = scope.spawn(|| watch.run(me, &stop));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+            let ended = loop {
+                match probe.0.try_wait().expect("wait") {
+                    Some(status) => break Some(status),
+                    None if std::time::Instant::now() > deadline => break None,
+                    None => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            };
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            watching.join().unwrap();
+            ended
+        });
+        assert!(
+            ended.is_some_and(|s| s.success()),
+            "the probe was not answered: {ended:?}"
+        );
+        let recorded = folders_of(&watch.paths, NONCE).unwrap();
+        assert_eq!(recorded.map(|f| f.root), Some(made.root().to_path_buf()));
+        let unproven = crate::launch::probe::read_unproven(&watch.paths, NONCE).unwrap();
+        assert_eq!(unproven, None);
+        assert!(!pid_file.exists() && !done_file.exists());
     }
 
     #[test]

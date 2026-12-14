@@ -14,16 +14,14 @@
 //! the launch history (`history::admit_guarded`, D20); the platform, the Codex routes, what the
 //! session can't be planned for (`plan_session`: the trusted list, the operator's carried
 //! settings, the session's environment), Claude Code's version, the managed policy and the
-//! login (`checks::before_launch`, spec 1.7); until every layer of the guard exists, the guard
-//! itself (a testing build's `LEADHAND_TEST_GUARD_BUILT` lets a test past that alone); then
-//! what the composed settings can't be relied on for (`settings::compose`: the operator's
-//! carried denials, the CLI's path). Before every refusal has passed, a launch makes nothing
-//! and runs nothing but `claude --version` and `claude auth status`. An unguarded launch makes
-//! the same checks and refuses none of them: it records each a guarded launch would have
-//! refused, one it can't make included (ruling 5). Only once it owns the run, and past every
-//! refusal, does a launch append `launched` (its nonce, its mode and the refusals it passed),
-//! then `resumed` when the supervisor has worked the run, both under one hold of the state
-//! lock; one that can't append them starts nothing.
+//! login (`checks::before_launch`, spec 1.7); then what the composed settings can't be relied
+//! on for (`settings::compose`: the operator's carried denials, the CLI's path). Before every
+//! refusal has passed, a launch makes nothing and runs nothing but `claude --version` and
+//! `claude auth status`. An unguarded launch makes the same checks and refuses none of them: it
+//! records each a guarded launch would have refused, one it can't make included (ruling 5).
+//! Only once it owns the run, and past every refusal, does a launch append `launched` (its
+//! nonce, its mode and the refusals it passed), then `resumed` when the supervisor has worked
+//! the run, both under one hold of the state lock; one that can't append them starts nothing.
 //!
 //! The supervisor, `claude` (`argv`: contract item 11), runs in the run's workspace with
 //! `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and `LEADHAND_CLI` set. An unguarded launch gives it
@@ -34,13 +32,18 @@
 //! verified the managed policy against, `checks::PolicyBasis`), once it has made the evidence
 //! base worktree's folder and the launch's sandbox folders that file grants, and emptied
 //! `guard/stamps/`; and it sets the operator's carried `env` and the guard's variables
-//! (`guard_env`) for `claude`, then removes the signing sockets. The launcher holds the lock
-//! for its own lifetime and passes its descriptor to nobody (spec 1.10), and, as Python's
-//! `Popen(close_fds=True)`, nothing the launcher inherited reaches `claude` or the keep-awake
-//! process beside it (`awake`). Once `claude` has started, `holder.json` records it with this
-//! launch's nonce, which is what a command of its session must find (`lock::recorded_session`):
-//! a `claude` that cannot be recorded is stopped and the launch fails. SIGINT and SIGTERM are
-//! forwarded to it while it runs; the lock is released once it has exited.
+//! (`guard_env`) for `claude`, then removes the signing sockets. Before `claude` starts it
+//! writes and removes a marker of its own in the sandbox-only control (design C, D7): when it
+//! can't, the run ends blocked (environment) through the engine's own end and wrap-up, and no
+//! session starts. Then it writes the launch probe's files (`probe`), and while `claude` runs
+//! it watches for the probe's call, to prove the sandbox folders by it (`probe::Watch`). The
+//! launcher holds the lock for its own lifetime and passes its descriptor to nobody (spec
+//! 1.10), and, as Python's `Popen(close_fds=True)`, nothing the launcher inherited reaches
+//! `claude` or the keep-awake process beside it (`awake`). Once `claude` has started,
+//! `holder.json` records it with this launch's nonce, which is what a command of its session
+//! must find (`lock::recorded_session`): a `claude` that cannot be recorded is stopped and the
+//! launch fails. SIGINT and SIGTERM are forwarded to it while it runs; the lock is released
+//! once it has exited.
 //!
 //! In-place runs are refused (deliberate change 1): the checkout claim the Python takes for
 //! one is gone, so a run whose workspace is the repository's checkout does not launch. Nor
@@ -572,7 +575,6 @@ fn launch_owned(
             let mut passed: Vec<String> =
                 admitted.err().map(|r| r.id().into()).into_iter().collect();
             passed.extend(would_refuse(root, &cli, plugin.as_deref(), lock.launch()));
-            passed.push(history::NOT_BUILT_ID.into());
             (None, passed)
         }
     };
@@ -610,11 +612,32 @@ fn launch_owned(
     }
     drop(state);
 
-    // Kept for the launch's life: Task 19 records and proves them.
-    let _folders = match &guarded {
+    let folders = match &guarded {
         Some(g) => g.prepare(paths)?,
         None => None,
     };
+    if let Some(g) = &guarded {
+        testing::run_point("before_the_launch_marker");
+        // A refusal of the probe's write in the control must be the sandbox's, never the
+        // folder's: the launch's own marker there comes first (design C, D7).
+        if let Some(f) = &folders
+            && let Err(e) = probe::mark(&f.control(), probe::LAUNCHER_MARK, lock.launch())
+        {
+            let why = format!(
+                "leadhand could not write and remove its own marker in the launch's \
+                 sandbox-only control, so the launch probe could not tell the sandbox's \
+                 refusal there from the folder's: {e}"
+            );
+            return blocked_at_launch(root, &why, plugin.as_deref());
+        }
+        probe::write(paths, &g.trusted, folders.as_ref(), lock.launch(), &cli)?;
+    }
+    // Kept for the launch's life: the launcher proves them by the probe's call.
+    let watch = folders.map(|folders| probe::Watch {
+        folders,
+        paths: paths.clone(),
+        launch: lock.launch().to_string(),
+    });
     let message = first_message(root, &cli);
     let overlay;
     let settings = match &guarded {
@@ -657,7 +680,27 @@ fn launch_owned(
         warn(&cli)?;
     }
     std::io::stdout().flush()?;
-    supervise(lock, cmd, plugin.as_deref())
+    supervise(lock, cmd, plugin.as_deref(), watch.as_ref())
+}
+
+/// A guarded launch that can't go on before its session starts (ruling 2): the run ends
+/// blocked (environment) with `why`, as a `next` that blocks ends it, and `run` prints
+/// `error: <why>`, the run's report and the line that launches it again; exit 1, with no
+/// `claude` started.
+fn blocked_at_launch(root: &Path, why: &str, plugin_dir: Option<&Path>) -> Result<u8> {
+    let done = crate::engine::shell::end_blocked(root, why)?;
+    let mut text = format!("error: {why}\n").into_bytes();
+    if let crate::engine::protocol::Action::Done(done) = &done
+        && let Some(report) = &done.report
+    {
+        text.extend_from_slice(b"The run ended blocked (environment); its report: ");
+        text.extend_from_slice(report.to_os_lossy().as_bytes());
+        text.push(b'\n');
+    }
+    text.extend_from_slice(b"Once that is fixed, launch the run again with:\n");
+    text.extend_from_slice(launch_line(root, plugin_dir, GuardMode::On)?.as_bytes());
+    text.push(b'\n');
+    refuse(&text)
 }
 
 /// What a guarded launch adds to 0.3.0's (spec 1.2), all worked out before it appends
@@ -716,8 +759,8 @@ fn plan_session(run: &Run, cli: &Path, plugin_dir: &Path, launch: &str) -> Resul
 
 /// A guarded launch of the run in `run_dir` by the CLI `cli`, as launch `launch`, with the
 /// plugin in `plugin_dir` (else the one the CLI sits in), once its history admits it: the
-/// launch's refusals in their order (`checks::before_launch`), then the guard itself until
-/// every layer exists, then the session's settings, composed (D10).
+/// launch's refusals in their order (`checks::before_launch`), then the session's settings,
+/// composed (D10).
 fn plan_guarded(
     run_dir: &Path,
     cli: &Path,
@@ -737,11 +780,6 @@ fn plan_guarded(
         (None, Err(text)) => return refused(text, false),
         (None, Ok(session)) => session,
     };
-    // Until every layer of the guard exists; a testing build's hook lets a test past this
-    // refusal alone (Task 19 removes both).
-    if !testing::guard_built() {
-        return refused(history::NOT_BUILT.into(), false);
-    }
     // As `checks::before_launch` made it to verify the managed policy, which the hook checks
     // again at every call.
     let env = |name: &str| session.session_env.get(name).map(OsStr::to_os_string);
@@ -920,9 +958,15 @@ fn warn(cli: &Path) -> Result<()> {
 
 /// Starts the supervisor, records it in `holder.json`, forwards SIGINT and SIGTERM to it, and
 /// waits for it (`_supervise`). Returns only once it has exited, with its exit code. One it
-/// cannot record is stopped at once, and that is the error.
-fn supervise(lock: &RunLock, cmd: Command, plugin_dir: Option<&Path>) -> Result<u8> {
-    supervise_with(lock, cmd, plugin_dir, &mut false, &|_| {})
+/// cannot record is stopped at once, and that is the error. With `watch`, a guarded launch's,
+/// the launcher watches for the probe's call while the supervisor runs (`probe::Watch`).
+fn supervise(
+    lock: &RunLock,
+    cmd: Command,
+    plugin_dir: Option<&Path>,
+    watch: Option<&probe::Watch>,
+) -> Result<u8> {
+    supervise_with(lock, cmd, plugin_dir, watch, &mut false, &|_| {})
 }
 
 /// `supervise`, with `supervisor_alive` true from the supervisor's start until it has been
@@ -932,6 +976,7 @@ fn supervise_with(
     lock: &RunLock,
     mut cmd: Command,
     plugin_dir: Option<&Path>,
+    watch: Option<&probe::Watch>,
     supervisor_alive: &mut bool,
     after_exit: &dyn Fn(&Forwarding),
 ) -> Result<u8> {
@@ -975,7 +1020,15 @@ fn supervise_with(
         )));
     }
     let keep_awake = awake::start(pid.as_raw_pid());
-    let status = wait_forwarding(&fwd, &mut child, after_exit);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let status = std::thread::scope(|scope| {
+        if let Some(watch) = watch {
+            scope.spawn(|| watch.run(pid.as_raw_pid(), &stop));
+        }
+        let status = wait_forwarding(&fwd, &mut child, after_exit);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        status
+    });
     if status.is_ok() {
         *supervisor_alive = false;
     }
@@ -1061,7 +1114,7 @@ mod tests {
             deltas.set(Some((h - handled, f - forwarded)));
         };
         let mut alive = true;
-        let code = supervise_with(&lock, cmd, None, &mut alive, &after_exit).unwrap();
+        let code = supervise_with(&lock, cmd, None, None, &mut alive, &after_exit).unwrap();
         let holder = lock::read_holder(&paths).unwrap();
         let recorded = field::<i64>(&holder, "supervisor_pid").is_some();
         lock.release();
@@ -1128,13 +1181,16 @@ mod tests {
         let unguarded = format!("{cli} run '/runs/my run' --unguarded");
         let new_run = format!("{cli} start '/d/my deck.md' --repo /r --new");
         let only = LaunchRefusal::GuardOnly {
-            text: history::NOT_BUILT.into(),
+            text: "Claude Code's version can't be read".into(),
             start_new: false,
         }
         .render(&run, &start);
         let only = String::from_utf8(only).unwrap();
         let lines: Vec<&str> = only.lines().collect();
-        assert_eq!(lines[0], "error: the run guard is not built yet", "{only}");
+        assert_eq!(
+            lines[0], "error: Claude Code's version can't be read",
+            "{only}"
+        );
         assert_eq!(lines.last(), Some(&unguarded.as_str()), "{only}");
         assert!(!only.contains("--new"), "{only}");
         assert!(only.ends_with('\n'), "{only:?}");

@@ -76,14 +76,16 @@ pub fn resume_as(w: &mut FakeSupervisor, session: &str) {
 }
 
 /// A guarded relaunch of a guarded world (`FakeSupervisor::guarded`), as `run` records one: a
-/// new supervisor session "supervisor-2", its launch, then `resumed`. `resume` is unguarded,
-/// and an unguarded run's recovery blocks every Claude dispatch it finds dead (D19).
+/// new supervisor session "supervisor-2", its launch, then `resumed`, then its probe's passed
+/// verdict (`FakeSupervisor::judged`). `resume` is unguarded, and an unguarded run's recovery
+/// blocks every Claude dispatch it finds dead (D19).
 #[track_caller]
 pub fn resume_guarded(w: &mut FakeSupervisor) {
     w.session("supervisor-2");
-    w.guarded();
+    w.guarded_unjudged();
     let run_id = w.meta()["run_id"].clone();
     super::rundir::append_event(&run_dir(w), "resumed", [("run_id", run_id)]);
+    w.judged();
 }
 
 /// The fake Codex's log file.

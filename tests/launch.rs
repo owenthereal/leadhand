@@ -1420,8 +1420,6 @@ mod launch_history {
     use common::supervisor::GUARDED_LAUNCH;
     use common::{Out, lines, read_json, shlex_split, write_text};
 
-    const NOT_BUILT: &str = "error: the run guard is not built yet";
-
     /// `run TARGET`, guarded: no `--unguarded`.
     #[track_caller]
     fn guarded(w: &World) -> Out {
@@ -1599,12 +1597,10 @@ mod launch_history {
             assert_eq!(e["run_id"], w.run_id.as_str(), "{e}");
             assert_eq!(e["guard"], "off", "{e}");
         }
-        // What a guarded launch would have refused, and the operator passed.
-        assert_eq!(launched[0]["passed"], Json::from(&["guard_not_built"][..]));
-        assert_eq!(
-            launched[1]["passed"],
-            Json::from(&["unguarded_launch", "guard_not_built"][..])
-        );
+        // What a guarded launch would have refused, and the operator passed: nothing at
+        // first, then the unguarded launch before.
+        assert_eq!(launched[0]["passed"], Json::Arr(Vec::new()));
+        assert_eq!(launched[1]["passed"], Json::from(&["unguarded_launch"][..]));
     }
 
     #[test]
@@ -1622,15 +1618,29 @@ mod launch_history {
         assert_eq!(fs::read(&w.paths.events).unwrap(), log);
     }
 
+    /// A guarded launch of a fresh run takes it: its session starts, and the supervisor's first
+    /// stamped `next` returns the launch probe, the command the launch recorded (design C).
     #[test]
-    fn test_a_guarded_launch_of_a_fresh_run_is_refused_until_the_guard_is_built() {
+    fn test_a_guarded_launch_of_a_fresh_run_starts_its_session_with_the_probe_first() {
         let w = World::guardable();
         let was = before(&w);
         assert_eq!(was.0, ["run_started", "requires_leadhand_0_4"]);
         let r = guarded(&w);
-        let stderr = assert_guard_refusal(&w, &r, &was, false);
-        assert_eq!(stderr[0], NOT_BUILT, "{r}");
-        assert!(!w.paths.holder.exists());
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), 1, "{r}");
+        assert_eq!(
+            w.kinds(),
+            ["run_started", "requires_leadhand_0_4", "launched"],
+            "{r}"
+        );
+        assert!(w.paths.holder.exists());
+        let session = w.guarded_session();
+        let next = [OsStr::new("next"), w.run_dir.as_os_str()];
+        let probe = session.stamped(&next).ok().json();
+        let basis = read_json(&w.run_dir.join("guard/probe-basis.json"));
+        assert_eq!(probe["action"], "probe", "{probe}");
+        assert_eq!(probe["command"], basis["command"], "{probe}");
+        assert_eq!(w.kinds().last().map(String::as_str), Some("probe_issued"));
     }
 
     #[test]
@@ -1647,10 +1657,7 @@ mod launch_history {
         assert_eq!(w.run(&[]).code, 0);
         let launched = w.events("launched");
         assert_eq!(launched.len(), 1);
-        assert_eq!(
-            launched[0]["passed"],
-            Json::from(&["no_mark", "guard_not_built"][..])
-        );
+        assert_eq!(launched[0]["passed"], Json::from(&["no_mark"][..]));
     }
 
     #[test]
@@ -1677,26 +1684,31 @@ mod launch_history {
         let r = guarded(&w);
         let stderr = assert_guard_refusal(&w, &r, &was, true);
         assert!(stderr[0].contains(&nonce), "{r}");
-        // The nonce of the guarded launch the world recorded is one a launch carries.
+        // The nonce of the guarded launch the world recorded is one a launch carries: the
+        // launch takes the run.
         w.write_holder(&w.holder_with("launch", Json::from(GUARDED_LAUNCH)));
         let r = guarded(&w);
-        assert_eq!(assert_guard_refusal(&w, &r, &was, false)[0], NOT_BUILT);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), was.1 + 1, "{r}");
+        assert_eq!(w.events("launched").len(), 2, "{r}");
     }
 
     #[test]
     fn test_a_guarded_run_relaunched_unguarded_is_unguarded_from_then_on() {
         let mut w = World::guardable();
         w.sup.guarded();
-        // Admitted: its whole history is guarded.
-        let was = before(&w);
+        // Admitted: its whole history is guarded, and the launch takes it.
         let r = guarded(&w);
-        assert_eq!(assert_guard_refusal(&w, &r, &was, false)[0], NOT_BUILT);
+        assert_eq!(r.code, 0, "{r}");
         // `--unguarded` is accepted while attended, guarded run or not.
         assert_eq!(w.run(&[]).code, 0);
         let launched = w.events("launched");
         let guards: Vec<&Json> = launched.iter().map(|e| &e["guard"]).collect();
-        assert_eq!(guards, [&Json::from("on"), &Json::from("off")]);
-        assert_eq!(launched[1]["passed"], Json::from(&["guard_not_built"][..]));
+        assert_eq!(
+            guards,
+            [&Json::from("on"), &Json::from("on"), &Json::from("off")]
+        );
+        assert_eq!(launched[2]["passed"], Json::Arr(Vec::new()));
         let status = |args: &[&OsStr]| {
             let mut argv = vec![OsStr::new("status"), w.run_dir.as_os_str()];
             argv.extend_from_slice(args);
@@ -1710,7 +1722,7 @@ mod launch_history {
         let was = before(&w);
         let r = guarded(&w);
         let stderr = assert_guard_refusal(&w, &r, &was, true);
-        let seq = launched[1]["seq"].as_i64().unwrap();
+        let seq = launched[2]["seq"].as_i64().unwrap();
         assert!(
             stderr[0].contains(&format!("an unguarded launch (event {seq})")),
             "{r}"
@@ -1738,9 +1750,8 @@ mod launch_history {
         }
     }
 
-    // -- A guarded launch past the refusal that the guard is not built yet: the testing
-    // build's hook `LEADHAND_TEST_GUARD_BUILT`, which `World::guarded` sets (spec 1.2,
-    // design B, D10, D24).
+    // -- A guarded launch that its history admits and its checks pass (spec 1.2, design B,
+    // D10, D24).
 
     /// A made-up leadhand plugin folder, `<dir>/plugin` with its manifest.
     fn made_plugin(dir: &Path) -> PathBuf {
@@ -2272,7 +2283,7 @@ To launch guarded, choose the claude-only preset: set preset = \"claude-only\" i
     }
 
     /// Ruling 4: each refusal is the first of those left, in the module's order; each names
-    /// only what it found, and with all of them gone the guard itself is what refuses.
+    /// only what it found, and with all of them gone the launch takes the run.
     #[test]
     fn test_a_guarded_launchs_refusals_come_in_their_order() {
         // The session can't be planned: Claude Code's records would be kept where the guard
@@ -2345,12 +2356,9 @@ To launch guarded, choose the claude-only preset: set preset = \"claude-only\" i
         );
         w.env.remove("FAKE_CLAUDE_AUTH_STATUS");
         let r = guarded(&w);
-        assert_eq!(
-            assert_guard_refusal(&w, &r, &was, false)[0],
-            NOT_BUILT,
-            "{r}"
-        );
-        assert_nothing_made(&w);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), was.1 + 1, "{r}");
+        assert_eq!(w.events("launched").len(), 1, "{r}");
     }
 
     /// A version or a login the launch can't tell is refused (ruling 6): `claude auth status`
@@ -2460,8 +2468,7 @@ To launch guarded, choose the claude-only preset: set preset = \"claude-only\" i
                     "codex_routes",
                     "claude_version",
                     "managed_policy",
-                    "login",
-                    "guard_not_built"
+                    "login"
                 ][..]
             )
         );
@@ -2485,7 +2492,7 @@ To launch guarded, choose the claude-only preset: set preset = \"claude-only\" i
         let launched = w.events("launched");
         assert_eq!(
             launched[0]["passed"],
-            Json::from(&["claude_version", "login", "guard_not_built"][..])
+            Json::from(&["claude_version", "login"][..])
         );
     }
 }

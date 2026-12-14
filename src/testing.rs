@@ -102,14 +102,6 @@ pub fn merge_record() -> Option<PathBuf> {
     merge_record_in(&process_env)
 }
 
-/// `LEADHAND_TEST_GUARD_BUILT=1`: a guarded launch its history admits is let past the refusal
-/// that the run guard is not built yet (`launch::history::NOT_BUILT`), and past nothing else,
-/// so a test can run the guarded launch through the fake `claude`. It goes when that refusal
-/// goes.
-pub fn guard_built() -> bool {
-    guard_built_in(&process_env)
-}
-
 /// `LEADHAND_TEST_PLATFORM`: `macos` or `linux`, the system the launch's platform check
 /// (`launch::checks::platform_problem`) takes this one for, and nothing else does. `None` when
 /// the hook is off or the variable is unset: the system's own.
@@ -327,10 +319,6 @@ fn proc_table_unreadable_in(env: Env) -> bool {
 
 fn managed_dir_in(env: Env) -> Option<PathBuf> {
     hook_set(env, "LEADHAND_TEST_MANAGED_DIR").map(PathBuf::from)
-}
-
-fn guard_built_in(env: Env) -> bool {
-    hook(env, "LEADHAND_TEST_GUARD_BUILT").as_deref() == Some(OsStr::new("1"))
 }
 
 fn guard_panics_in(env: Env) -> bool {
@@ -805,39 +793,6 @@ mod tests {
         for value in ["covers", "maybe"] {
             let off = hooked(&[("LEADHAND_TEST_COVERAGE", value), ("LEADHAND_TESTING", "0")]);
             assert_eq!(test_coverage_in(&lookup(&off)).unwrap(), None);
-        }
-    }
-
-    #[test]
-    fn the_guard_built_hook_is_one_value_honoured_only_in_a_testing_build_under_leadhand_testing() {
-        let env = |pairs: &[(&str, &str)]| -> HashMap<String, OsString> {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), OsString::from(v)))
-                .collect()
-        };
-        let built = |pairs: &[(&str, &str)]| guard_built_in(&lookup(&env(pairs)));
-        // Unset, or without LEADHAND_TESTING=1, the refusal stands.
-        assert!(!built(&[]));
-        assert!(!built(&[("LEADHAND_TESTING", "1")]));
-        for testing in [None, Some("0"), Some(""), Some("true")] {
-            let mut pairs = vec![("LEADHAND_TEST_GUARD_BUILT", "1")];
-            pairs.extend(testing.map(|t| ("LEADHAND_TESTING", t)));
-            assert!(!built(&pairs), "LEADHAND_TESTING={testing:?}");
-        }
-        // Under LEADHAND_TESTING=1, `1` alone lets a launch past it, and only in a testing
-        // build.
-        let on = [
-            ("LEADHAND_TESTING", "1"),
-            ("LEADHAND_TEST_GUARD_BUILT", "1"),
-        ];
-        assert_eq!(built(&on), cfg!(feature = "testing"));
-        for other in ["", "0", "true", "yes", " 1", "1\n"] {
-            let pairs = [
-                ("LEADHAND_TESTING", "1"),
-                ("LEADHAND_TEST_GUARD_BUILT", other),
-            ];
-            assert!(!built(&pairs), "{other:?}");
         }
     }
 

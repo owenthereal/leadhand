@@ -444,8 +444,8 @@ pub fn main(argv: Vec<OsString>) -> ExitCode {
     let caller = resolve_caller();
     let gate: &Gate =
         &|kind, run| match caller::check(kind, run, &argv, guard_token.as_deref(), &caller)? {
-            caller::Pass::AsBefore => recorded_caller(kind, &caller),
-            caller::Pass::Approved => Ok(()),
+            caller::Pass::AsBefore => recorded_caller(kind, &caller).map(|()| None),
+            caller::Pass::Approved(approved) => Ok(Some(approved)),
         };
     match run(command, &caller, gate) {
         Ok(code) => code,
@@ -491,8 +491,9 @@ fn parse_cli(
 }
 
 /// The caller check of a command of the kind given, acting on the run given (`None` when it
-/// acts on none that can be found): `Ok` when the command may go on.
-type Gate<'a> = dyn Fn(caller::Kind<'_>, Option<&Path>) -> Result<()> + 'a;
+/// acts on none that can be found): `Ok` when the command may go on, with the call the run
+/// guard approved, if it is one.
+type Gate<'a> = dyn Fn(caller::Kind<'_>, Option<&Path>) -> Result<Option<caller::Approved>> + 'a;
 
 /// Runs `command` once `gate` lets it act on the run it acts on, found as the command finds
 /// it (spec 1.6: the run the caller check judges is the run the command acts on). A command
@@ -562,8 +563,8 @@ fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCod
             crate::engine::start::command(&deck, &repo, new, json)
         }
         Command::Next { run_dir } => {
-            gate(Kind::Stamped, Some(&py_absolute(Path::new(&run_dir))?))?;
-            crate::engine::shell::command(&run_dir)
+            let approved = gate(Kind::Stamped, Some(&py_absolute(Path::new(&run_dir))?))?;
+            crate::engine::shell::command(&run_dir, approved.as_ref())
         }
         Command::Record(args) => {
             gate(Kind::Stamped, Some(&py_absolute(Path::new(&args.run_dir))?))?;
@@ -1431,7 +1432,7 @@ mod tests {
             run_dir: None,
             run_id: None,
         });
-        let e = run(command, &caller, &|_, _| Ok(())).unwrap_err();
+        let e = run(command, &caller, &|_, _| Ok(None)).unwrap_err();
         assert_eq!(
             (e.message.as_str(), e.exit),
             ("not a run directory (no run.json): /no/such/run dir", 1)

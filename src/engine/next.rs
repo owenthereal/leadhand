@@ -89,6 +89,9 @@ pub struct Observations {
     pub installed: Vec<String>,
     /// The supervisor session making this call (`engine._current_session`).
     pub session: Option<PyStr>,
+    /// The call, when the run guard approved it (a stamped `next`): only such a call issues
+    /// and judges a guarded launch's probe (design C).
+    pub approved: Option<crate::cli::caller::Approved>,
     /// The run branch's commit; `None` when the workspace or the branch is missing.
     pub run_tip: Option<String>,
     /// Why the source deck no longer matches the run's (`engine._deck_problem`).
@@ -360,6 +363,12 @@ pub enum Decision {
         codex: Vec<String>,
         then: Box<Decision>,
     },
+    /// A guarded launch's probe is due and not issued (design C): append `probe_issued`, then
+    /// return the `probe` action with the command the launch recorded.
+    IssueProbe { launch: String },
+    /// The launch's probe was issued: judge what the hook and the launcher recorded, then
+    /// record `guard_checked`, or end the run blocked (environment), naming every reason.
+    JudgeProbe { launch: String },
     /// The step cannot be taken.
     Fail(Error),
 }
@@ -389,6 +398,20 @@ pub fn decide(st: &RunState, obs: &Observations) -> Decision {
 }
 
 fn decide_step(st: &RunState, obs: &Observations) -> Step<Decision> {
+    // A guarded launch decides nothing before its verdict (design C): its supervisor's first
+    // stamped `next` issues the probe, and the next one judges it. (The shell refuses any
+    // other `next` until then.)
+    match guard::probe_state(&st.log.events) {
+        guard::ProbeState::Due {
+            launch,
+            issued: false,
+        } => return Ok(Decision::IssueProbe { launch }),
+        guard::ProbeState::Due {
+            launch,
+            issued: true,
+        } => return Ok(Decision::JudgeProbe { launch }),
+        guard::ProbeState::None | guard::ProbeState::Judged => {}
+    }
     if st.log.ended().is_some() {
         return Ok(Decision::WrapUp);
     }

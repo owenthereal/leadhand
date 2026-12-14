@@ -1411,12 +1411,9 @@ mod fix_round1 {
         let census = run_dir(&w).join("guard").join("census.jsonl");
         fs::create_dir_all(&census).unwrap(); // a folder: it can't be read
         w.cli(&os_args!["cancel", run_dir(&w)]).ok();
-        // A guarded relaunch, as `run` records one (its launch, then `resumed`): the harness's
-        // `relaunch` is unguarded, since the guard's launch is not built.
-        w.session("supervisor-2");
-        w.guarded();
-        let run_id = w.meta()["run_id"].clone();
-        common::rundir::append_event(&run_dir(&w), "resumed", [("run_id", run_id)]);
+        // A guarded relaunch, as `run` records one (its launch, then `resumed`, then its
+        // probe's verdict): the harness's `relaunch` is unguarded.
+        resume_guarded(&mut w);
         let done = w.next(); // no stop needed: it died with the session
         assert_json_eq!(
             pick(&done, &["outcome", "qualifier"]),
@@ -1464,11 +1461,9 @@ mod fix_round1 {
         run_git(&ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
         assert!(!ws.join("README.md").exists());
         w.cli(&os_args!["cancel", run_dir(&w)]).ok();
-        // A guarded relaunch, as `run` records one (its launch, then `resumed`).
-        w.session("supervisor-2");
-        w.guarded();
-        let run_id = w.meta()["run_id"].clone();
-        common::rundir::append_event(&run_dir(&w), "resumed", [("run_id", run_id)]);
+        // A guarded relaunch, as `run` records one (its launch, then `resumed`, then its
+        // probe's verdict).
+        resume_guarded(&mut w);
         let r = w.cli_with(
             &os_args!["next", run_dir(&w)],
             CliOpts {

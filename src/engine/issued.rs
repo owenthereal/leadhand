@@ -8,13 +8,33 @@
 use std::path::PathBuf;
 
 use super::cards::{Log, Run};
+use super::next::guard::{ProbeState, probe_state};
 use super::next::{Observations, RunState};
 use crate::error::Result;
 use crate::guard::{Issued, IssuedDispatch, IssuedResume};
+use crate::launch::probe::read_basis;
 
-/// What the engine has issued in `run` and not yet seen answered, as `next` prints it.
+/// What the engine has issued in `run` and not yet seen answered, as `next` prints it. Until
+/// a guarded launch's verdict, that is its probe alone, once issued, with the command the
+/// launch recorded (design C): no earlier launch's dispatch, resume, Codex line or reply file.
+/// A record that isn't this launch's, or can't be read, gives no probe: the hook passes none,
+/// and the `next` that judges the probe ends the run blocked, naming why.
 pub fn read(run: &Run) -> Result<Issued> {
     let st = RunState::new(run, Log::read(&run.paths)?);
+    match probe_state(&st.log.events) {
+        ProbeState::Due { issued: false, .. } => return Ok(Issued::default()),
+        ProbeState::Due {
+            launch,
+            issued: true,
+        } => {
+            let basis = read_basis(&run.paths).ok().flatten();
+            return Ok(Issued {
+                probe: basis.filter(|b| b.launch == launch).map(|b| b.command),
+                ..Issued::default()
+            });
+        }
+        ProbeState::None | ProbeState::Judged => {}
+    }
     // Of what the engine shell observes, the entries rest on the path that names the CLI
     // alone: a Codex dispatch's line starts with it.
     let obs = Observations {
@@ -202,5 +222,79 @@ mod tests {
                 ..Issued::default()
             }
         );
+    }
+
+    /// Until a guarded launch's verdict, `read` lists its probe alone, once issued, with the
+    /// command the launch recorded, and nothing an earlier launch issued. A record that isn't
+    /// this launch's, or can't be read, gives no probe at all: the hook passes none, and the
+    /// `next` that judges it ends the run blocked, naming why.
+    #[test]
+    fn until_a_guarded_launchs_verdict_read_lists_its_probe_alone_as_the_launch_recorded_it() {
+        const L1: &str = "11111111111111111111111111111111";
+        const L2: &str = "22222222222222222222222222222222";
+        let w = world("");
+        let paths = &w.run.paths;
+        std::fs::create_dir_all(paths.guard_probe_basis.parent().unwrap()).unwrap();
+        let on = |nonce: &str| format!(r#""launch":"{nonce}","guard":"on","passed":[]"#);
+        let of_launch = |nonce: &str| format!(r#""launch":"{nonce}""#);
+        let checked = |nonce: &str| format!(r#""launch":"{nonce}","targets":[]"#);
+        let req = requested(ID, "implement", 1, SONNET);
+        let (on1, on2) = (on(L1), on(L2));
+        let (l1, l2) = (of_launch(L1), of_launch(L2));
+        let (checked1, checked2) = (checked(L1), checked(L2));
+        let mut lines = vec![
+            ("launched", on1.as_str()),
+            ("probe_issued", l1.as_str()),
+            ("guard_checked", checked1.as_str()),
+            CUT,
+            ("dispatch_requested", req.as_str()),
+            ("launched", on2.as_str()),
+        ];
+        let read_with = |lines: &[(&str, &str)], basis: Option<&str>| {
+            let text: String = lines
+                .iter()
+                .enumerate()
+                .map(|(i, (kind, fields))| {
+                    format!(
+                        "{{\"seq\":{},\"ts\":\"2026-11-14T00:00:00.000Z\",\"kind\":\"{kind}\",{fields}}}\n",
+                        i + 1
+                    )
+                })
+                .collect();
+            std::fs::write(&paths.events, text).unwrap();
+            match basis {
+                Some(b) => std::fs::write(&paths.guard_probe_basis, b).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&paths.guard_probe_basis);
+                }
+            }
+            read(&w.run).unwrap()
+        };
+        let basis = |nonce: &str| {
+            format!(
+                r#"{{"launch":"{nonce}","command":"probe {nonce}","root":null,"targets":[],"covered":[]}}"#
+            )
+        };
+        let probe = |command: &str| Issued {
+            probe: Some(command.to_string()),
+            ..Issued::default()
+        };
+        // Due, not issued: nothing, the earlier launch's dispatch neither.
+        let (b1, b2) = (basis(L1), basis(L2));
+        assert_eq!(read_with(&lines, Some(&b2)), Issued::default());
+        // Issued: the probe alone, as the launch recorded it.
+        lines.push(("probe_issued", l2.as_str()));
+        assert_eq!(read_with(&lines, Some(&b2)), probe(&format!("probe {L2}")));
+        // Another launch's record, none, or one that can't be read: no probe.
+        for unusable in [Some(b1.as_str()), None, Some("not json"), Some("{}")] {
+            assert_eq!(
+                read_with(&lines, unusable),
+                Issued::default(),
+                "{unusable:?}"
+            );
+        }
+        // Judged: what the engine issued, as before.
+        lines.push(("guard_checked", checked2.as_str()));
+        assert_eq!(read_with(&lines, Some(&b2)).dispatches.len(), 1);
     }
 }

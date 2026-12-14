@@ -114,13 +114,21 @@ pub enum Kind<'a> {
 }
 
 /// What the caller check lets a command do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pass {
     /// What 0.3.0 did: the check that the session is the recorded one (`recorded_caller`),
     /// then the command.
     AsBefore,
     /// The command at once: its session is the recorded one, and its call's stamp is taken.
-    Approved,
+    Approved(Approved),
+}
+
+/// A call the run guard approved, as its stamp was taken: the launch the launcher recorded,
+/// and the call's session. Only such a `next` issues and judges a launch's probe (design C).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approved {
+    pub launch: String,
+    pub session_id: String,
 }
 
 /// Whether a call is inside a run (spec 1.6): it is when `env` has `LEADHAND_RUN_DIR`,
@@ -636,10 +644,7 @@ fn judge(
             }
             Ok(Pass::AsBefore)
         }
-        _ => {
-            approved(argv, token, &run_paths(&judged))?;
-            Ok(Pass::Approved)
-        }
+        _ => approved(argv, token, &run_paths(&judged)).map(Pass::Approved),
     }
 }
 
@@ -775,7 +780,7 @@ fn names(file: &Path, me: &ProcId) -> bool {
 /// the session of the run at `run`: its token is the last of its arguments, after
 /// `--guard-token`, the session is the one the launcher recorded, and the stamp the token
 /// names is for this run, launch, session and the rest of the arguments, and is taken now.
-fn approved(argv: &[OsString], token: Option<&OsStr>, run: &RunPaths) -> Result<()> {
+fn approved(argv: &[OsString], token: Option<&OsStr>, run: &RunPaths) -> Result<Approved> {
     let refused = |why: &str| Error::msg(format!("{NOT_APPROVED} ({why}), {LIKELY}"));
     let Some(token) = token else {
         return Err(refused("it carries no token from the guard"));
@@ -811,7 +816,11 @@ fn approved(argv: &[OsString], token: Option<&OsStr>, run: &RunPaths) -> Result<
         argv,
         at: now,
     };
-    stamp::take(run, token, &mine, now).map_err(|e| refused(&e.message))
+    stamp::take(run, token, &mine, now).map_err(|e| refused(&e.message))?;
+    Ok(Approved {
+        launch: mine.launch,
+        session_id: mine.session_id,
+    })
 }
 
 #[cfg(test)]

@@ -705,12 +705,38 @@ impl FakeSupervisor {
         panic!("leadhand start printed no `run: <dir>` line\n{r}");
     }
 
+    /// Makes the run a guarded one whose launch passed its verdict: `guarded_unjudged`, then
+    /// `judged`, the only state in which a guarded launch's supervisor does any work. Returns
+    /// the `launched` event.
+    #[track_caller]
+    pub fn guarded(&mut self) -> Json {
+        let launched = self.guarded_unjudged();
+        self.judged();
+        launched
+    }
+
+    /// The probe of the world's guarded launch, issued and passed, as its supervisor's
+    /// stamped `next`s record it (design C): `probe_issued`, then `guard_checked`. Returns
+    /// the `guard_checked` event.
+    #[track_caller]
+    pub fn judged(&mut self) -> Json {
+        let root = self.paths().root;
+        let launch = || ("launch", Json::from(GUARDED_LAUNCH));
+        super::rundir::append_event(&root, "probe_issued", [launch()]);
+        super::rundir::append_event(
+            &root,
+            "guard_checked",
+            [launch(), ("targets", Json::Arr(Vec::new()))],
+        )
+    }
+
     /// Makes the run a guarded one: appends a `launched` event with `guard: "on"`, as a
     /// guarded launch would (D2), and stands the test coverage mechanism in for the sandbox's,
     /// which a guarded launch has and this world doesn't (`LEADHAND_TEST_COVERAGE=covers`). A
-    /// world without it is unguarded, as 0.3.0's are, with no mechanism by rule.
+    /// world without it is unguarded, as 0.3.0's are, with no mechanism by rule. The launch has
+    /// no verdict yet: only its supervisor's stamped `next` acts, and issues its probe.
     #[track_caller]
-    pub fn guarded(&mut self) -> Json {
+    pub fn guarded_unjudged(&mut self) -> Json {
         self.env.set("LEADHAND_TEST_COVERAGE", "covers");
         let run_id = self.meta()["run_id"].clone();
         super::rundir::append_event(
