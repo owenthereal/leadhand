@@ -39,8 +39,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustix::process::getpid;
+use serde::de::IgnoredAny;
 use serde_json::Value;
-use serde_json::value::RawValue;
 
 use super::Caller;
 use crate::error::{Error, Result};
@@ -244,7 +244,9 @@ fn json_record(path: &Path) -> Option<Option<serde_json::Map<String, Value>>> {
 }
 
 /// The process `record` names at `pid` and `start`: `Some(None)` when it names none (no pid,
-/// or a null one), `None` when what it holds there isn't a pid and a start time.
+/// or a null one), `None` when what it holds there isn't a pid and a start time. An empty
+/// start time is none, as `procs::presence` reads it. The one reader of the records that name
+/// a run's processes: `membership`'s and a runner's proof (`names`).
 fn proc_of(
     record: &serde_json::Map<String, Value>,
     pid: &str,
@@ -256,7 +258,7 @@ fn proc_of(
     };
     let start = match record.get(start) {
         None | Some(Value::Null) => None,
-        Some(Value::String(start)) => Some(start.clone()),
+        Some(Value::String(start)) => Some(start.clone()).filter(|start| !start.is_empty()),
         Some(_) => return None,
     };
     Some(Some((pid, start)))
@@ -404,9 +406,10 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 }
 
 /// The mode of the run in `dir` (`history::run_mode`), from its event log read whole without
-/// the state lock, which another of the run's commands may hold while this call runs: a line
-/// still being appended is not yet whole, and is left out, as `store::read_jsonl` leaves it.
-/// A run with no log has had no launch, and is `Off`. An error when the log can't be read.
+/// the state lock, which another of the run's commands may hold while this call runs, and
+/// parsed as `store::read_jsonl` parses it (`store::parse_jsonl`): a line still being appended
+/// is not yet whole, and is left out. A run with no log has had no launch, and is `Off`. An
+/// error when the log can't be read.
 fn mode_of(dir: &Path) -> Result<GuardMode> {
     let paths = run_paths(dir);
     let bytes = match std::fs::read(&paths.events) {
@@ -414,18 +417,11 @@ fn mode_of(dir: &Path) -> Result<GuardMode> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(GuardMode::Off),
         Err(e) => return Err(Error::io(&paths.events, e)),
     };
-    let mut lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
-    lines.pop();
-    let blank = |line: &&[u8]| {
-        line.iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C))
-    };
-    let mut events = Vec::new();
-    for line in lines.into_iter().filter(|line| !blank(line)) {
-        let raw: Box<RawValue> = serde_json::from_slice(line)
-            .map_err(|e| Error::msg(format!("corrupt record in events.jsonl: {e}")))?;
-        events.push(crate::state::events::decode_event(raw)?.0);
-    }
+    let lines: Vec<(IgnoredAny, _)> = crate::store::parse_jsonl(&bytes, &paths.events)?;
+    let events = lines
+        .into_iter()
+        .map(|(_, raw)| Ok(crate::state::events::decode_event(raw)?.0))
+        .collect::<Result<Vec<_>>>()?;
     Ok(history::run_mode(&events))
 }
 
@@ -456,13 +452,13 @@ fn spawn_proof(worker_dir: &Path) -> Result<()> {
     }
 }
 
-/// Whether the `spawn.json` at `file` names the process `me`.
+/// Whether the `spawn.json` at `file` names the process `me`, read as `membership` reads it.
 fn names(file: &Path, me: &ProcId) -> bool {
-    let Ok(Some(spawn)) = crate::dispatch::read_json_object(file) else {
+    let Some(Some(spawn)) = json_record(file) else {
         return false;
     };
-    crate::dispatch::proc_record_in(&spawn)
-        .is_some_and(|p| p.pid == me.pid && p.start.as_deref() == Some(me.start.as_str()))
+    let named = proc_of(&spawn, "pid", "start");
+    named == Some(Some((me.pid, Some(me.start.clone()))))
 }
 
 /// Whether the call `argv`, with the token `token`, is one the run guard's hook approved for
@@ -724,6 +720,39 @@ mod tests {
             gone.display()
         );
         assert_eq!(both.unwrap_err().message, want);
+    }
+
+    #[test]
+    fn a_record_with_an_empty_start_time_has_none() {
+        let me = procs::identify(getpid().as_raw_pid()).unwrap();
+        let kid = Kid::new();
+        let (_tmp, paths) = run_dir();
+        let holder =
+            serde_json::json!({"run_id": "r", "supervisor_pid": me.pid, "supervisor_start": ""});
+        write(&paths.holder, &holder);
+        let no_start = format!(
+            "{} names pid {}, one of this call's ancestors, with no start time",
+            paths.holder.display(),
+            me.pid
+        );
+        let inside = membership(&no_env, kid.pid(), Some(&paths));
+        assert_eq!(inside, Membership::Untold(no_start));
+        // A runner is never proven by a record with no start time.
+        let spawn = paths
+            .workers_dir
+            .join("c1-a1-implement-1")
+            .join("spawn.json");
+        write(
+            &spawn,
+            &serde_json::json!({"pid": me.pid, "start": "", "at": 1.0}),
+        );
+        assert!(!names(
+            &spawn,
+            &ProcId {
+                pid: me.pid,
+                start: String::new()
+            }
+        ));
     }
 
     #[test]

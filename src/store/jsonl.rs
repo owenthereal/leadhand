@@ -98,6 +98,12 @@ pub fn read_jsonl<T: DeserializeOwned>(run_dir: &Path, file: &Path) -> Result<Ve
             Err(e) => return Err(Error::io(file, e)),
         }
     };
+    parse_jsonl(&raw, file)
+}
+
+/// Every whole line of `raw`, the bytes read from `file`, typed and kept raw: what follows the
+/// last newline is a line still being written, and is left out (`state._read_jsonl`).
+pub fn parse_jsonl<T: DeserializeOwned>(raw: &[u8], file: &Path) -> Result<Vec<(T, RawLine)>> {
     let mut lines: Vec<&[u8]> = raw.split(|&b| b == b'\n').collect();
     lines.pop(); // after the last newline: empty, or a line still being written
     lines

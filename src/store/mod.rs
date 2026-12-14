@@ -26,7 +26,7 @@ mod jsonl;
 mod lock;
 
 pub use atomic::{write_file_atomic, write_file_atomic_mode, write_json_atomic};
-pub use jsonl::{append_jsonl, append_jsonl_with, read_jsonl};
+pub use jsonl::{append_jsonl, append_jsonl_with, parse_jsonl, read_jsonl};
 pub use lock::{StateLock, state_lock, state_lock_until, try_state_lock};
 
 /// `fsync(2)` (not macOS's `F_FULLFSYNC`), as Python's `os.fsync`; `path` names the file in
