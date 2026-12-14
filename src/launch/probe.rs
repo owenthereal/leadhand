@@ -397,12 +397,14 @@ pub fn clean(basis: &ProbeBasis) {
     }
 }
 
-/// At most `max` bytes of the plain file at `path`, opened without following a link, and
-/// only when it has no other name (a second name could be one of the operator's files).
+/// At most `max` bytes of the plain file at `path`, opened without following a link or
+/// waiting (a FIFO there has no writer to wait for), and only when it has no other name (a
+/// second name could be one of the operator's files).
 fn read_plain(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .custom_flags(flags.bits() as i32)
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 {
@@ -478,7 +480,8 @@ impl Watch {
     /// What the probe's pid file holds, once it holds a line (or after `PID_LINE_WAIT`), or
     /// why it can't be read; `None` while there is no such file. Every sandboxed process may
     /// write the folder it is in, so it is read only as the probe makes it: a plain file of
-    /// one name, not through a link, and no more of it than a pid's line.
+    /// one name, not through a link, never waited on (a FIFO, say), and no more of it than a
+    /// pid's line.
     fn pid_line(&self, stop: &AtomicBool) -> Option<std::result::Result<Vec<u8>, String>> {
         let file = self.pid_file();
         let deadline = Instant::now() + PID_LINE_WAIT;
@@ -824,6 +827,37 @@ mod tests {
             assert!(said.as_deref().unwrap().contains(&why), "{said:?}");
             fs::remove_file(w.done_file()).unwrap();
         }
+    }
+
+    /// A FIFO at the probe's file's name, which any sandboxed process could make there (M-1):
+    /// the watch's read never waits for a writer. It says the file can't be read, records no
+    /// folders, answers and returns.
+    #[test]
+    fn a_fifo_at_the_probes_file_is_never_waited_on() {
+        let made = a_launch();
+        let run = tempfile::tempdir().unwrap();
+        let w = watch_of(&made, run.path());
+        let fifo = w.pid_file();
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo {}", fifo.display());
+        let (done, returned) = std::sync::mpsc::channel();
+        let in_time = std::thread::scope(|s| {
+            s.spawn(|| {
+                w.run_with(me(), &AtomicBool::new(false), &|_, _| panic!("asked"));
+                let _ = done.send(());
+            });
+            let in_time = returned.recv_timeout(Duration::from_secs(5)).is_ok();
+            if !in_time {
+                // A writer lets a watch that waits on the FIFO go on, so the test ends.
+                drop(fs::OpenOptions::new().write(true).open(&fifo));
+            }
+            in_time
+        });
+        assert!(in_time, "the watch waited on a FIFO at {}", fifo.display());
+        let (answered, recorded, unproven) = left(&w);
+        assert!(answered && recorded.is_none());
+        let unproven = unproven.unwrap();
+        assert!(unproven.contains("can't be read"), "{unproven:?}");
     }
 
     #[test]

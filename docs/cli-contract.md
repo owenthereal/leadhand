@@ -1301,8 +1301,8 @@ sandbox folders by it while it waits (the sandbox's own answer about that proces
 them in `guard/sandbox/<nonce>.json`, else writes why in `guard/sandbox/<nonce>.unproven`; then,
 whatever came of it, it writes the `.done` file the probe waits for. Every sandboxed process
 may write `granted/`, so the launcher reads the `.pid` file only as the probe makes it (a plain
-file of one name, not through a link, a pid's line at most), never shows what it holds, and
-makes `.done` only where nothing stands at its name.
+file of one name, not through a link, never waited on, a pid's line at most), never shows what
+it holds, and makes `.done` only where nothing stands at its name.
 
 **The verdict** is `guard_checked` only when all of these hold, each read from what the launch,
 the hook and the launcher recorded, never from the judge's environment:
