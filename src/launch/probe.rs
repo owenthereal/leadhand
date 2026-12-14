@@ -339,6 +339,19 @@ pub fn write(
     Ok(basis)
 }
 
+/// Removes an earlier launch's records of its probe's call, `guard/probe-call.json` and
+/// `guard/probe.json`, as its stamps are cleared (M-6): a launch's judge reads only its own
+/// probe's, and one never run is judged so.
+pub fn forget_calls(paths: &RunPaths) -> Result<()> {
+    for file in [&paths.guard_probe_call, &paths.guard_probe] {
+        match fs::remove_file(file) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::io(file, e)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Writes and removes `<control>/<mark><launch>`, as this process's user (design C, D7), so
 /// that a refusal of the probe's write there can only be the sandbox's; or why it couldn't.
 pub fn mark(control: &Path, mark: &str, launch: &str) -> std::result::Result<(), String> {

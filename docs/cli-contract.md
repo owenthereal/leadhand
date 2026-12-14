@@ -1555,8 +1555,10 @@ differences:
   it made with mode 0700 and the folder itself left unwritable; `guard/` with mode 0700; the
   settings file, then beside it `guard/policy-basis.json` (section 4), what the launch's
   `managed_policy` check verified the managed policy against, each with mode 0600 and written
-  atomically; `guard/stamps/`, empty; and `guard/used/` with mode 0700 when it isn't there,
-  keeping what the calls of earlier launches took. Nothing removes the sandbox folders.
+  atomically; `guard/stamps/`, empty, and no `guard/probe-call.json` or `guard/probe.json`,
+  an earlier launch's record of its probe's call; and `guard/used/` with mode 0700 when it
+  isn't there, keeping what the calls of earlier launches took. Nothing removes the sandbox
+  folders.
 - **The launch probe**, then: on macOS its marker in the sandbox-only control, which ends the
   run `blocked (environment)` with no `claude` started when it can't be written and removed;
   the probe's link and targets file and `guard/probe-basis.json`; and, while `claude` runs,

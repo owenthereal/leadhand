@@ -11055,6 +11055,46 @@ mod r12_launch_probe {
         assert_eq!(w.kinds().last().unwrap(), "probe_issued");
     }
 
+    /// A relaunch removes the earlier launch's records of its probe's call
+    /// (`guard/probe-call.json`, `guard/probe.json`) before `claude` starts, as it clears the
+    /// stamps (M-6): when the new launch's probe is issued and never run, the judge says just
+    /// that, and never judges the earlier launch's records.
+    #[test]
+    fn test_a_relaunchs_probe_that_never_ran_is_judged_so_not_by_an_earlier_launchs_records() {
+        let (w, s, left) = launched();
+        let (_, r) = passed_probe(&w, &s);
+        assert_eq!(r.json()["action"], "dispatch", "{r}");
+        let records = [
+            w.run_dir.join("guard/probe-call.json"),
+            w.run_dir.join("guard/probe.json"),
+        ];
+        for record in &records {
+            assert!(record.exists(), "{}", record.display());
+        }
+        drop(s);
+        fs::write(&w.paths.holder, &left).unwrap();
+        let r = launch(&w, &[]);
+        assert_eq!(r.code, 0, "{r}");
+        for record in &records {
+            assert!(!record.exists(), "{} outlived its launch", record.display());
+        }
+        let s = w.guarded_session();
+        held(&w);
+        let next = os_args!["next", w.run_dir];
+        let r = s.through_hook(&next);
+        assert_eq!(r.json()["action"], "probe", "{r}");
+        let r = s.through_hook(&next);
+        assert_eq!(r.code, 0, "{r}");
+        let done = r.json();
+        assert_eq!(
+            (&done["action"], &done["outcome"]),
+            (&Json::from("done"), &Json::from("blocked")),
+            "{r}"
+        );
+        let reasons = ["blocked: environment", NEVER_RAN];
+        assert_eq!(done["reasons"], Json::from(&reasons[..]), "{r}");
+    }
+
     /// Ruling 4 (stage 1's `test_the_probe_targets_are_the_settings_files_denials`), as
     /// amended: each `denyWrite` entry leadhand gives the launch's settings file that is there
     /// is a protected target of its own, with its kind (`folder`, `file`, or `link` for a link,

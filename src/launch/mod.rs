@@ -825,8 +825,8 @@ impl Guarded {
     /// folder, empty, when it is missing, so the settings grant it by its real path (D24);
     /// the launch's sandbox folders, which must be where the settings grant them; the settings
     /// file, with the record of what the managed policy was verified against beside it; an
-    /// empty `guard/stamps/`; and `guard/used/`, as earlier launches left it. Returns the
-    /// sandbox folders.
+    /// empty `guard/stamps/`, and no earlier launch's record of its probe's call; and
+    /// `guard/used/`, as earlier launches left it. Returns the sandbox folders.
     fn prepare(&self, paths: &RunPaths) -> Result<Option<SandboxFolders>> {
         let base = &self.trusted.base_worktree;
         if std::fs::symlink_metadata(base).is_err() {
@@ -855,6 +855,7 @@ impl Guarded {
         settings::write(paths, &self.settings)?;
         self.policy.write(paths)?;
         settings::clear_stamps(paths)?;
+        probe::forget_calls(paths)?;
         settings::used_folder(paths)?;
         Ok(folders)
     }
