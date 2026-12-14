@@ -1,15 +1,23 @@
 //! The managed policy (`policy_problem`, spec 1.7, C40): every managed source Claude Code reads
-//! on this platform, as the parent module's doc describes them.
+//! on this platform, as the parent module's doc describes them, checked against the session's
+//! Claude Code folder and the trusted list's grants (`PolicyBasis`). A guarded launch records
+//! the basis it checked in `guard/policy-basis.json`, and the run guard's hook checks the
+//! policy again against that record at every call (`basis_problem`), never against an
+//! environment of its own.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::Var;
-use crate::launch::settings::denied_grant;
+use crate::error::{Error, Result};
+use crate::launch::settings::{Grants, denied_grant};
 use crate::launch::trusted::{Trusted, claude_dir_in, home_in, shown};
+use crate::state::RunPaths;
 use crate::testing;
+use crate::wire::{self, PyStr};
 
 /// The cached policies a server delivers, in Claude Code's folder.
 const SERVER_CACHES: [&str; 2] = ["remote-settings.json", "policy-limits.json"];
@@ -46,6 +54,89 @@ impl ManagedPlaces {
     }
 }
 
+/// What the managed policy is checked against: Claude Code's folder, where a server's cached
+/// policy is kept, and the trusted list's grants, which no managed denial may take away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PolicyBasis {
+    /// Claude Code's folder as the session has it: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+    pub claude_dir: PathBuf,
+    pub grants: Grants,
+}
+
+/// A `PolicyBasis` as `guard/policy-basis.json` holds it, each path's bytes as text.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    claude_dir: PyStr,
+    home: PyStr,
+    workspace: PyStr,
+    grants: Vec<PyStr>,
+}
+
+impl PolicyBasis {
+    /// The basis of a session with the trusted list `t` and the environment `env`.
+    pub(crate) fn of(t: &Trusted, env: Var) -> Result<PolicyBasis> {
+        Ok(PolicyBasis {
+            claude_dir: claude_dir_in(env, &home_in(env)?)?,
+            grants: Grants::of(t),
+        })
+    }
+
+    /// Records the basis in `guard/policy-basis.json`, atomically, readable by the owner alone.
+    pub(crate) fn write(&self, paths: &RunPaths) -> Result<()> {
+        let text = |p: &Path| PyStr::from_os(p.as_os_str());
+        let record = Record {
+            claude_dir: text(&self.claude_dir),
+            home: text(&self.grants.home),
+            workspace: text(&self.grants.workspace),
+            grants: self.grants.roots.iter().map(|p| text(p)).collect(),
+        };
+        let mut data = wire::to_pretty(&record)?.into_bytes();
+        data.push(b'\n');
+        crate::store::write_file_atomic_mode(&paths.guard_policy_basis, &data, 0o600)
+    }
+
+    /// The basis a guarded launch recorded in `guard/policy-basis.json`. A record that is
+    /// missing, can't be read, or isn't one a launch writes (every path absolute, a grant at
+    /// least) is an error.
+    pub(crate) fn read(paths: &RunPaths) -> Result<PolicyBasis> {
+        let file = &paths.guard_policy_basis;
+        let bytes = std::fs::read(file).map_err(|e| Error::io(file, e))?;
+        let bad = |why: String| Error::msg(format!("{}: {why}", shown(file)));
+        let record: Record = serde_json::from_slice(&bytes)
+            .map_err(|e| bad(format!("it isn't the launch's record ({e})")))?;
+        let place = |text: &PyStr| -> Result<PathBuf> {
+            let path = PathBuf::from(text.to_os().map_err(|e| bad(e.message))?);
+            if path.is_absolute() {
+                Ok(path)
+            } else {
+                Err(bad(format!("{} is not an absolute path", shown(&path))))
+            }
+        };
+        let roots = record
+            .grants
+            .iter()
+            .map(place)
+            .collect::<Result<Vec<_>>>()?;
+        if roots.is_empty() {
+            return Err(bad("it names no folder the run's workers must write".into()));
+        }
+        Ok(PolicyBasis {
+            claude_dir: place(&record.claude_dir)?,
+            grants: Grants {
+                roots,
+                workspace: place(&record.workspace)?,
+                home: place(&record.home)?,
+            },
+        })
+    }
+}
+
+/// The start of every reason the managed policy can't be verified.
+fn cannot_verify(what: &str) -> String {
+    format!("leadhand can't verify the managed policy: {what}")
+}
+
 /// Why the managed policy can't be verified for a session with the trusted list `t` and the
 /// environment `env`, read from every managed source of this platform; `None` when it can.
 pub fn policy_problem(t: &Trusted, env: Var) -> Option<String> {
@@ -54,12 +145,24 @@ pub fn policy_problem(t: &Trusted, env: Var) -> Option<String> {
 
 /// `policy_problem`, with the managed sources in `places`.
 pub(crate) fn policy_problem_at(t: &Trusted, env: Var, places: &ManagedPlaces) -> Option<String> {
-    let found = |what: String| Some(format!("leadhand can't verify the managed policy: {what}"));
+    match PolicyBasis::of(t, env) {
+        Ok(basis) => basis_problem_at(&basis, places),
+        Err(e) => Some(cannot_verify(&e.message)),
+    }
+}
+
+/// Why the managed policy can't be verified against `basis`, read from every managed source of
+/// this platform; `None` when it can. The run guard's hook asks it at every call, of the basis
+/// its launch recorded.
+pub(crate) fn basis_problem(basis: &PolicyBasis) -> Option<String> {
+    basis_problem_at(basis, &ManagedPlaces::here())
+}
+
+/// `basis_problem`, with the managed sources in `places`.
+fn basis_problem_at(basis: &PolicyBasis, places: &ManagedPlaces) -> Option<String> {
+    let found = |what: String| Some(cannot_verify(&what));
     // What a server delivered, kept in Claude Code's folder.
-    let claude = match home_in(env).and_then(|home| claude_dir_in(env, &home)) {
-        Ok(dir) => dir,
-        Err(e) => return found(e.message),
-    };
+    let claude = &basis.claude_dir;
     for name in SERVER_CACHES {
         let path = claude.join(name);
         match present(&path) {
@@ -128,7 +231,7 @@ pub(crate) fn policy_problem_at(t: &Trusted, env: Var, places: &ManagedPlaces) -
         Err(why) => return found(why),
     };
     for (path, doc) in &documents {
-        if let Some(why) = document_problem(t, doc) {
+        if let Some(why) = document_problem(&basis.grants, doc) {
             return found(format!("{} {why}", shown(path)));
         }
     }
@@ -198,9 +301,9 @@ const NESTED: [&str; 4] = [
     "sandbox.network",
 ];
 
-/// Why the managed settings `doc` can't be verified for a session with the trusted list `t`,
-/// as the end of a sentence naming its file; `None` when it only takes away.
-fn document_problem(t: &Trusted, doc: &Map<String, Value>) -> Option<String> {
+/// Why the managed settings `doc` can't be verified for a session with the grants `g`, as the
+/// end of a sentence naming its file; `None` when it only takes away.
+fn document_problem(g: &Grants, doc: &Map<String, Value>) -> Option<String> {
     let mut leaves = Vec::new();
     flatten("", doc, &mut leaves);
     for (key, v) in &leaves {
@@ -229,7 +332,7 @@ fn document_problem(t: &Trusted, doc: &Map<String, Value>) -> Option<String> {
             ));
         }
     }
-    let home = t.home().to_string_lossy();
+    let home = g.home.to_string_lossy();
     let absolute: Vec<String> = deny_write
         .iter()
         .map(|entry| match entry.strip_prefix("//") {
@@ -242,7 +345,7 @@ fn document_problem(t: &Trusted, doc: &Map<String, Value>) -> Option<String> {
         })
         .collect();
     let absolute: Vec<&str> = absolute.iter().map(String::as_str).collect();
-    let (entry, key, root) = denied_grant(t, &absolute, &rules)?;
+    let (entry, key, root) = denied_grant(g, &absolute, &rules)?;
     let written = deny_write
         .iter()
         .zip(&absolute)
@@ -669,5 +772,85 @@ mod tests {
         p.refused(&[text(&first), "model"]);
         fs::write(&first, "{}").unwrap();
         p.refused(&["10-a.json", "disableAllHooks"]);
+    }
+
+    // -- The basis a guarded launch records for the hook
+
+    /// The paths of a run folder in `p`'s world, its `guard/` made as `settings::write` makes
+    /// it.
+    fn guard_paths(p: &Policy) -> RunPaths {
+        let run = p.w.f.root().join("run");
+        fs::create_dir_all(run.join("guard")).unwrap();
+        crate::state::run_paths(&run)
+    }
+
+    /// What the launch verified the managed policy against is Claude Code's folder and the
+    /// trusted list's grants, and reads back from its record as it was, byte for byte, from a
+    /// file only the owner can read.
+    #[test]
+    fn the_recorded_basis_reads_back_as_the_launch_made_it() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let p = Policy::new();
+        let paths = guard_paths(&p);
+        let basis = PolicyBasis::of(&p.t, &|name| p.env.get(name).cloned()).unwrap();
+        assert_eq!(basis.claude_dir, p.claude);
+        assert_eq!(basis.grants, Grants::of(&p.t));
+        basis.write(&paths).unwrap();
+        assert_eq!(PolicyBasis::read(&paths).unwrap(), basis);
+        let mode = fs::metadata(&paths.guard_policy_basis)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o600);
+        // A path that isn't UTF-8 is kept as its bytes.
+        let odd = PolicyBasis {
+            claude_dir: PathBuf::from(OsStr::from_bytes(b"/c/\xffclaude")),
+            ..basis
+        };
+        odd.write(&paths).unwrap();
+        assert_eq!(PolicyBasis::read(&paths).unwrap(), odd);
+    }
+
+    /// A record that is missing, isn't JSON, or isn't one a launch writes (a key it doesn't
+    /// write, one missing, a path that isn't absolute, no grant) is an error naming it.
+    #[test]
+    fn a_record_the_launch_did_not_write_is_an_error() {
+        let p = Policy::new();
+        let paths = guard_paths(&p);
+        let file = &paths.guard_policy_basis;
+        let named = |text: &str| {
+            let e = PolicyBasis::read(&paths).expect_err(text);
+            assert!(
+                e.message.contains("policy-basis.json"),
+                "{text}: {}",
+                e.message
+            );
+        };
+        named("missing");
+        let good = json!({"claude_dir": "/c", "home": "/h", "workspace": "/w", "grants": ["/w"]});
+        fs::write(file, good.to_string()).unwrap();
+        assert!(PolicyBasis::read(&paths).is_ok());
+        let mut cases = vec!["not json".to_string(), "{}".to_string()];
+        for (key, value) in [
+            ("extra", json!(1)),
+            ("claude_dir", json!("c")),
+            ("home", json!("")),
+            ("workspace", json!(7)),
+            ("grants", json!([])),
+            ("grants", json!(["/w", "w"])),
+        ] {
+            let mut v = good.clone();
+            v[key] = value;
+            cases.push(v.to_string());
+        }
+        let mut v = good.clone();
+        v.as_object_mut().unwrap().remove("home");
+        cases.push(v.to_string());
+        for text in cases {
+            fs::write(file, &text).unwrap();
+            named(&text);
+        }
     }
 }

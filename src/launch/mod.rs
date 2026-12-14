@@ -28,10 +28,11 @@
 //! The supervisor, `claude` (`argv`: contract item 11), runs in the run's workspace with
 //! `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and `LEADHAND_CLI` set. An unguarded launch gives it
 //! 0.3.0's one-entry `--settings` overlay and prints the attended-use warning. A guarded one
-//! (spec 1.2) gives it no settings source, no MCP server, the plugin by its folder (the one
-//! the CLI sits in when `--plugin-dir` names none) and `<run>/guard/settings.json`
-//! (`settings`), which it writes after `launched`, once it has made the evidence base
-//! worktree's folder and the launch's sandbox folders that file grants, and emptied
+//! (spec 1.2) gives it no settings source, no MCP server, the plugin by its folder (the one the
+//! CLI sits in when `--plugin-dir` names none) and `<run>/guard/settings.json` (`settings`),
+//! which it writes after `launched`, with `guard/policy-basis.json` beside it (what its check
+//! verified the managed policy against, `checks::PolicyBasis`), once it has made the evidence
+//! base worktree's folder and the launch's sandbox folders that file grants, and emptied
 //! `guard/stamps/`; and it sets the operator's carried `env` and the guard's variables
 //! (`guard_env`) for `claude`, then removes the signing sockets. The launcher holds the lock
 //! for its own lifetime and passes its descriptor to nobody (spec 1.10), and, as Python's
@@ -642,6 +643,8 @@ struct Guarded {
     trusted: Trusted,
     /// The session's settings, `guard/settings.json`.
     settings: serde_json::Value,
+    /// What the launch verified the managed policy against, `guard/policy-basis.json`.
+    policy: checks::PolicyBasis,
     /// Set for `claude`: the operator's carried `env`, then the guard's own variables.
     env: Vec<(OsString, OsString)>,
 }
@@ -714,11 +717,16 @@ fn plan_guarded(
     if !testing::guard_built() {
         return refused(history::NOT_BUILT.into(), false);
     }
+    // As `checks::before_launch` made it to verify the managed policy, which the hook checks
+    // again at every call.
+    let env = |name: &str| session.session_env.get(name).map(OsStr::to_os_string);
+    let policy = checks::PolicyBasis::of(&session.trusted, &env)?;
     match settings::compose(&session.trusted, &session.carried) {
         Ok(composed) => Ok(Ok(Guarded {
             plugin_dir: session.plugin_dir,
             trusted: session.trusted,
             settings: composed,
+            policy,
             env: session.env,
         })),
         Err(e) => refused(e.message, false),
@@ -753,7 +761,8 @@ impl Guarded {
     /// Makes what `claude` must find, past every refusal: the evidence base worktree's
     /// folder, empty, when it is missing, so the settings grant it by its real path (D24);
     /// the launch's sandbox folders, which must be where the settings grant them; the settings
-    /// file; and an empty `guard/stamps/`. Returns the sandbox folders.
+    /// file, with the record of what the managed policy was verified against beside it; and an
+    /// empty `guard/stamps/`. Returns the sandbox folders.
     fn prepare(&self, paths: &RunPaths) -> Result<Option<SandboxFolders>> {
         let base = &self.trusted.base_worktree;
         if std::fs::symlink_metadata(base).is_err() {
@@ -780,6 +789,7 @@ impl Guarded {
             }
         };
         settings::write(paths, &self.settings)?;
+        self.policy.write(paths)?;
         settings::clear_stamps(paths)?;
         Ok(folders)
     }

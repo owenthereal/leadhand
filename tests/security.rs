@@ -8658,6 +8658,69 @@ mod guard_hook {
         assert_eq!(census[0]["event"], json!({"kind": "refused"}));
     }
 
+    /// The policy is checked against what the launch verified it against, as the launch
+    /// recorded it (`guard/policy-basis.json`), never against the hook's own environment, which
+    /// can differ from the launcher's: Claude Code's folder that only the carried `env` names
+    /// is still checked, and a policy a server delivered there since the launch refuses the
+    /// call (`policy.changed`).
+    #[test]
+    fn test_the_policy_is_checked_in_the_folder_only_the_carried_env_names() {
+        let h = Hooked::launched(|w| {
+            let dir = w.tmp.join("carried claude");
+            fs::create_dir_all(&dir).unwrap();
+            Some(json!({"env": {"CLAUDE_CONFIG_DIR": path_str(&dir)}}).to_string())
+        });
+        let dir = h.w.tmp.join("carried claude");
+        assert_ne!(h.env.get("CLAUDE_CONFIG_DIR"), Some(dir.as_os_str()));
+        let readme = json!({"file_path": path_str(&h.w.workspace.join("README.md"))});
+        let call = supervisor("PreToolUse", "toolu_01SUP", "Read", readme);
+        passed(&h.call(&call));
+        let cache = dir.join("policy-limits.json");
+        write_text(&cache, "{}\n");
+        let reason = refused(&h.call(&call), "policy.changed");
+        assert!(reason.contains(path_str(&cache)), "{reason}");
+        assert!(reason.contains("a server delivered"), "{reason}");
+    }
+
+    /// Nor does a variable that only the hook's environment has refuse anything, though the
+    /// launch would have refused it (`CLAUDE_CODE_PROJECT_DIR_NAME`): calls go on as the
+    /// launch's record has them.
+    #[test]
+    fn test_a_variable_only_the_hooks_environment_has_refuses_nothing() {
+        let h = Hooked::new();
+        let env = h.env.with("CLAUDE_CODE_PROJECT_DIR_NAME", "work");
+        let readme = json!({"file_path": path_str(&h.w.workspace.join("README.md"))});
+        let calls = [
+            supervisor("PreToolUse", "toolu_01SUP", "Read", readme),
+            worker("PreToolUse", "toolu_01WRK", "Bash", bash("ls")),
+        ];
+        for call in &calls {
+            passed(&h.run(&serde_json::to_vec(call).unwrap(), &env, ""));
+        }
+        assert!(h.denials().is_empty());
+    }
+
+    /// A policy record that is missing, or that isn't JSON, can't be checked against: the call
+    /// is refused (`guard.failed`), naming it, and logged.
+    #[test]
+    fn test_a_missing_or_unreadable_policy_record_refuses_the_call() {
+        let h = Hooked::new();
+        let record = h.guard("policy-basis.json");
+        fs::remove_file(&record).unwrap();
+        let reason = refused(&h.call(&h.cli_call("toolu_01CLI")), "guard.failed");
+        assert!(reason.contains(path_str(&record)), "{reason}");
+        write_text(&record, "not json\n");
+        let reason = refused(&h.call(&h.cli_call("toolu_01CLJ")), "guard.failed");
+        assert!(reason.contains(path_str(&record)), "{reason}");
+        assert!(h.stamps().is_empty());
+        let denials = h.denials();
+        assert_eq!(denials.len(), 2, "{denials:?}");
+        assert!(
+            denials.iter().all(|d| d["rule"] == "guard.failed"),
+            "{denials:?}"
+        );
+    }
+
     /// The supervisor's end events write nothing for a call that isn't the pending launch
     /// probe's (D8), and there is none pending here.
     #[test]

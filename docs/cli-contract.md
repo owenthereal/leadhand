@@ -210,9 +210,11 @@ unread. The caller is the supervisor when `agent_type` is `leadhand:supervisor` 
    (`docs/compatibility.md`, "The guarded session's settings"); any other the hook can't place
    as a path (one that isn't absolute, say) refuses a worker's Read.
 5. The managed policy, read again as the launch's `managed_policy` check reads it (section 11,
-   "The launch's checks"), with the trusted list made again as the launch made it: a source
-   that check would refuse now refuses every call, the supervisor's and the workers', with
-   `policy.changed` and what it found.
+   "The launch's checks"), against what that check verified it against, as the launch recorded
+   it in `guard/policy-basis.json` (section 4), and never against the hook's own environment:
+   a source that check would refuse now refuses every call, the supervisor's and the workers',
+   with `policy.changed` and what it found. A record that is missing, can't be read or isn't
+   one a launch writes refuses the call, `guard.failed`.
 
 **Then the rules** (spec 1.3 to 1.5) decide a PreToolUse, with what the engine has issued and
 not yet seen answered, read under `state.lock`. Each refusal, the rules' and the hook's own,
@@ -388,7 +390,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `handoff.md` | a blocked end (pause and others) | Markdown. |
 | `run.lock` | `run` | A lock file, held by the launcher for its own life (see "Locks"). |
 | `holder.json` | `run` | JSON: `run_id`, `launcher_pid`, `launcher_start`, `supervisor_pid`, `supervisor_start`, `started_at`, `launch` (the launch's nonce: 32 hex digits, new at each launch), and `plugin_dir` when given. The two `*_start` fields use the process start-time format; `supervisor_start` is never null. |
-| `guard/` | a guarded `run`; the run guard's hook (`guard`) | A folder of mode 0700: `settings.json` (mode 0600), the session's settings, and `stamps/`, emptied at each guarded launch (section 11, "A guarded launch"). The hook writes the rest: see "The guard's files", below. |
+| `guard/` | a guarded `run`; the run guard's hook (`guard`) | A folder of mode 0700: `settings.json` (mode 0600), the session's settings; `policy-basis.json` (mode 0600), what the launch verified the managed policy against, which the hook checks it against again at each call (section 1, "The run guard's hook"): JSON `claude_dir` (Claude Code's folder as the session has it, where a server's policy is cached), `home` and `workspace` (the session's home and working folder) and `grants` (the folders the run's workers must write, as the settings grant them), each path's bytes as section 13 gives them; and `stamps/`, emptied at each guarded launch (section 11, "A guarded launch"). The hook writes the rest: see "The guard's files", below. |
 | `pause`, `cancel` | `pause`, `cancel` | Flag files, JSON `{requested_at, by_pid}`. Their existence is the request. |
 | `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. `fix.diff` is Git's diff of the fix's two commits read from leadhand's copy of the run's commits, with no external diff or textconv driver run (`--no-ext-diff --no-textconv`). Attributes from outside the commits still apply, though no diff driver they name runs: the operator's own attributes files (the global `core.attributesFile`, or, when none is set, the default `$XDG_CONFIG_HOME/git/attributes`, and the system one); a tree the operator's own `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it (a `GIT_ATTR_SOURCE` the copy lacks fails the diff: `fatal: bad --attr-source or GIT_ATTR_SOURCE`); and any planted in the copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree` names (on Git 2.43.0 to 2.45.2, the 2.43 and 2.44 maintenance releases included, also the tree of a `HEAD` planted in the copy). The commits' own attributes apply only through such a tree, so a `.gitattributes` in a worker's commit (`-diff`, `binary`, a diff driver) shortens it only when such a tree is that commit's: a planted `attr.tree` can name a taken commit (`docs/compatibility.md`, the copy under the known limits). Run-level dispatches use `cards/run/<dispatch id>/`. |
 | `workers/<dispatch id>/` | `dispatch` and the runner | The Codex worker folder. See item 5. |
@@ -1095,7 +1097,6 @@ Read by leadhand:
 | `CLAUDE_CODE_SESSION_ID` | `next`, `record` | The supervisor's session, recorded in run.json and charged. |
 | `LEADHAND_RUN_DIR` | every command but `version`, `dispatch-runner` and `guard`, first | Whether the caller is a command of the session the launcher recorded. See "Locks". |
 | `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` | `guard` | The run and its ID, which the hook needs both of: without either, every call is refused (section 1, "The run guard's hook"). |
-| What a guarded `run` reads to make its trusted list and check the managed policy | `guard` | The same, from the session's environment, to check the managed policy again at each call (section 1, "The run guard's hook"). |
 | `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` | `dispatch`, `stop-dispatch`, `dispatch-runner` | The run anchor (H2, M1). See below. |
 | `PATH` | `run`, `dispatch`, `route` | `claude`, `codex` (always found on `PATH`, never named by request.json, R49), the keep-awake tool, and installed-vendor detection. |
 
@@ -1289,9 +1290,10 @@ differences:
   `<state>/leadhand/sandbox/<run id>/<launch nonce>/` with `granted/` and `control/` in it,
   where `<state>` is the launcher's `XDG_STATE_HOME` when it is absolute, else
   `~/.local/state` (outside the operator's `$TMPDIR`, which macOS cleans), the folders above
-  it made with mode 0700 and the folder itself left unwritable; `guard/` with mode 0700 and
-  the settings file with mode 0600, written atomically; and `guard/stamps/`, empty. Nothing
-  removes the sandbox folders.
+  it made with mode 0700 and the folder itself left unwritable; `guard/` with mode 0700; the
+  settings file, then beside it `guard/policy-basis.json` (section 4), what the launch's
+  `managed_policy` check verified the managed policy against, each with mode 0600 and written
+  atomically; and `guard/stamps/`, empty. Nothing removes the sandbox folders.
 - **The environment** is the launcher's, then each variable of the operator's user settings'
   `env` (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`), then
   `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`, `GIT_NO_REPLACE_OBJECTS=1`, Git's

@@ -1874,6 +1874,41 @@ mod launch_history {
         );
     }
 
+    /// Before `claude` starts, beside its settings file, a guarded launch records what it
+    /// verified the managed policy against, for the hook's check at each call: Claude Code's
+    /// folder as the session has it (here the carried `env`'s, over the operator's), the
+    /// session's home and working folder, and the folders the settings grant; readable by the
+    /// owner alone.
+    #[test]
+    fn test_a_guarded_launch_records_what_it_verified_the_managed_policy_against() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let carried = w.tmp.join("carried claude");
+        fs::create_dir_all(&carried).unwrap();
+        let env = format!(
+            r#"{{"env": {{"CLAUDE_CONFIG_DIR": "{}"}}}}"#,
+            path_str(&carried)
+        );
+        user_settings(&w, &env);
+        let file = w.run_dir.join("guard/policy-basis.json");
+        let look = json::dumps(&Json::Arr(vec![Json::from(path_str(&file))]));
+        let r = guarded_with(&w, &plugin, &[("FAKE_CLAUDE_LOOK", look.as_str())]);
+        assert_eq!(r.code, 0, "{r}");
+        let looked = w.starts()[0].rec["looked"].as_array().unwrap().to_vec();
+        assert_eq!(looked[0]["kind"], "file", "{looked:?}");
+        assert_eq!(looked[0]["mode"], Json::from(0o600), "{looked:?}");
+        let record = read_json(&file);
+        assert_eq!(record.keys(), ["claude_dir", "home", "workspace", "grants"]);
+        assert_eq!(record["claude_dir"], path_str(&carried));
+        assert_eq!(record["home"], w.env.get_str("HOME"));
+        assert_eq!(record["workspace"], path_str(&realpath(&w.workspace)));
+        let settings = read_json(&settings_file(&w));
+        assert!(
+            record["grants"] == settings["sandbox"]["filesystem"]["allowWrite"],
+            "{record:?}"
+        );
+    }
+
     /// `claude` runs with the guard's variables (spec 1.2) over the operator's own and their
     /// user settings' `env`, which never reaches the settings file; Git's signing is turned
     /// off after the entries the operator's environment already has.

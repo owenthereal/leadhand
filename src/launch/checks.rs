@@ -73,6 +73,7 @@ mod policy;
 pub(crate) use policy::ManagedPlaces;
 use policy::managed_documents;
 pub use policy::policy_problem;
+pub(crate) use policy::{PolicyBasis, basis_problem};
 
 /// The refusals' IDs, as an unguarded launch records them in `launched`'s `passed`.
 pub const PLATFORM_ID: &str = "unobserved_platform";

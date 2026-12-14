@@ -383,7 +383,7 @@ fn cli_text(cli: &Path) -> Result<&str> {
 fn refuse_carried(t: &Trusted, carried: &Carried) -> Result<()> {
     let deny_write = carried_texts(carried, "sandbox.filesystem.denyWrite");
     let rules = carried_texts(carried, "permissions.deny");
-    match denied_grant(t, &deny_write, &rules) {
+    match denied_grant(&Grants::of(t), &deny_write, &rules) {
         None => Ok(()),
         Some((entry, key, root)) => Err(Error::msg(format!(
             "your Claude Code settings deny {entry} ({key}), which would deny {}, a folder the \
@@ -393,22 +393,46 @@ fn refuse_carried(t: &Trusted, carried: &Carried) -> Result<()> {
     }
 }
 
+/// What a denial is checked against (`denied_grant`): the folders the run's workers must
+/// write, and where a rule's path is anchored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Grants {
+    /// Every folder the run's workers must write: the grants (the workspace, then the evidence
+    /// base worktree), then the launch's granted sandbox folder where it has one.
+    pub roots: Vec<PathBuf>,
+    /// The session's working folder, where a rule's `/path` and relative path point.
+    pub workspace: PathBuf,
+    /// The session's home folder, where `~` points.
+    pub home: PathBuf,
+}
+
+impl Grants {
+    /// The grants of the trusted list `t`.
+    pub(crate) fn of(t: &Trusted) -> Grants {
+        Grants {
+            roots: t.writable.iter().cloned().chain(t.granted()).collect(),
+            workspace: t.workspace.clone(),
+            home: t.home().to_path_buf(),
+        }
+    }
+}
+
 /// The first of the absolute sandbox `denyWrite` entries `deny_write`, then of the `deny`
 /// `rules` of the file-editing tools, which hold sandboxed commands too, that would deny a
-/// folder the run's workers must write, or one that holds it: the entry, its key and the
-/// folder. Each is matched against the grants and every folder above them, as a pattern where
-/// it is one (`*` and `?` within a name, `**` across names); one with a bracket, a brace or a
-/// `..` is taken to deny everything under its literal start.
+/// folder the run's workers must write (one of `g.roots`), or one that holds it: the entry,
+/// its key and the folder. Each is matched against the grants and every folder above them, as
+/// a pattern where it is one (`*` and `?` within a name, `**` across names); one with a
+/// bracket, a brace or a `..` is taken to deny everything under its literal start.
 pub(crate) fn denied_grant<'e>(
-    t: &Trusted,
+    g: &Grants,
     deny_write: &[&'e str],
     rules: &[&'e str],
 ) -> Option<(&'e str, &'static str, PathBuf)> {
-    let roots: Vec<PathBuf> = t.writable.iter().cloned().chain(t.granted()).collect();
-    let workspace = t.workspace.to_string_lossy();
-    let home = t.home().to_string_lossy();
+    let roots = g.roots.as_slice();
+    let workspace = g.workspace.to_string_lossy();
+    let home = g.home.to_string_lossy();
     for entry in deny_write {
-        if let Some(root) = denied_root(entry, &roots) {
+        if let Some(root) = denied_root(entry, roots) {
             return Some((*entry, "sandbox.filesystem.denyWrite", root.clone()));
         }
     }
@@ -435,7 +459,7 @@ pub(crate) fn denied_grant<'e>(
         } else {
             format!("{workspace}/{}", spec.strip_prefix("./").unwrap_or(spec))
         };
-        if let Some(root) = denied_root(&pattern, &roots) {
+        if let Some(root) = denied_root(&pattern, roots) {
             return Some((*rule, "permissions.deny", root.clone()));
         }
     }

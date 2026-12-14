@@ -38,6 +38,9 @@ pub struct RunPaths {
     pub guard_dir: PathBuf,
     /// `guard/settings.json`: the session's settings a guarded launch composes (spec 1.2).
     pub guard_settings: PathBuf,
+    /// `guard/policy-basis.json`: what a guarded launch verified the managed policy against
+    /// (`launch::checks::PolicyBasis`), which the hook checks it against again at each call.
+    pub guard_policy_basis: PathBuf,
     /// `guard/denials.jsonl`: one line for each refusal the guard makes (spec C11).
     pub guard_denials: PathBuf,
     /// `guard/stamps/`: the stamps the hook writes for the CLI calls it approves (spec 1.6),
@@ -142,6 +145,7 @@ pub fn run_paths(root: &Path) -> RunPaths {
         guard_census: join("guard/census.jsonl"),
         guard_dir: join("guard"),
         guard_settings: join("guard/settings.json"),
+        guard_policy_basis: join("guard/policy-basis.json"),
         guard_denials: join("guard/denials.jsonl"),
         guard_stamps: join("guard/stamps"),
         guard_used: join("guard/used"),
@@ -279,6 +283,19 @@ mod tests {
                 assert_eq!(f.parent(), Some(p.guard_dir.as_path()), "{}", f.display());
             }
         }
+    }
+
+    #[test]
+    fn the_policy_basis_is_recorded_in_the_guard_folder() {
+        let root = Path::new("/tmp/run with spaces");
+        assert_eq!(
+            run_paths(root).guard_policy_basis,
+            root.join("guard/policy-basis.json")
+        );
+        assert_eq!(
+            run_paths(Path::new(".")).guard_policy_basis,
+            Path::new("guard/policy-basis.json")
+        );
     }
 
     #[test]

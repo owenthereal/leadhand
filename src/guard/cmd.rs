@@ -18,7 +18,9 @@
 //! paths a worker's Read may not reach come from `guard/settings.json`, so the session's policy
 //! has one statement (spec 1.2); a carried `denyRead` pattern, which can't be applied to a path,
 //! is left to the sandbox, which applies it to Bash. The managed policy is read again at every
-//! call, as the launch read it: one that changed since refuses every call (`policy.changed`).
+//! call and checked against what the launch verified it against, as the launch recorded that
+//! in `guard/policy-basis.json` (`launch::checks::PolicyBasis`), never against the hook's own
+//! environment: one that changed since refuses every call (`policy.changed`).
 //!
 //! What it writes, each before it answers, so that no call is let go whose record failed:
 //! - a worker's census line (design E2, `quiesce::census`): the start of each call it lets go,
@@ -57,22 +59,18 @@ use super::input::{self, HookEvent, HookInput, LAUNCH, Who};
 use super::rules::{self, Decision, Facts, HANDBACK, TOKEN_FLAG};
 use super::stamp::{self, Stamp};
 use super::{Refusal, rule};
-use crate::dispatch::field;
 use crate::display::shown;
 use crate::engine::cards::Run;
 use crate::engine::{issued, protocol};
 use crate::error::{Error, Result};
-use crate::launch::GuardMode;
-use crate::launch::checks;
+use crate::launch::checks::{self, PolicyBasis};
 use crate::launch::lock::{self, Holder};
 use crate::launch::settings::HOOK_TIMEOUT_S;
-use crate::launch::trusted::{SessionEnv, Trusted};
 use crate::quiesce::census::{self, CensusEvent, Line, ProcRecord};
-use crate::quiesce::coverage::{self, Mechanism};
 use crate::state::{RunPaths, run_paths};
 use crate::store::{self, StateLock};
 use crate::sys::{self, Life, ProcInfo};
-use crate::wire::{self, PyStr};
+use crate::wire;
 use crate::{procs, quiesce, testing};
 
 /// How long the hook waits for the run's state lock: past it the call is refused, with three
@@ -179,7 +177,9 @@ fn answer(seen: &mut Seen, began: Instant) -> Result<Answer> {
         )));
     }
     let settings = read_settings(&paths)?;
-    if let Some(why) = policy_problem(&run, &settings.cli, &holder, &launch)? {
+    // Against what the launch verified it against, never the hook's own environment, which
+    // can differ from the launcher's.
+    if let Some(why) = checks::basis_problem(&PolicyBasis::read(&paths)?) {
         let refusal = Refusal {
             rule: rule::POLICY_CHANGED,
             reason: why,
@@ -319,23 +319,6 @@ fn read_settings(paths: &RunPaths) -> Result<Settings> {
         }
     }
     Ok(Settings { cli, deny_read })
-}
-
-/// Why the managed policy can't be verified now, by the launch's own check (`checks::
-/// policy_problem`): the launch verified it, so anything found has changed since. The trusted
-/// list is made as the launch made it, from the run, the CLI, the plugin folder `holder.json`
-/// records (else the one the CLI sits in) and the launch's sandbox folders.
-fn policy_problem(run: &Run, cli: &Path, holder: &Holder, launch: &str) -> Result<Option<String>> {
-    let plugin_dir = match field::<PyStr>(holder, "plugin_dir").filter(|dir| !dir.is_empty()) {
-        Some(dir) => PathBuf::from(dir.to_os()?),
-        None => crate::launch::plugin_root(cli)?,
-    };
-    let env = SessionEnv::new(std::env::vars_os(), &[]);
-    let folders = coverage::for_mode(GuardMode::On) == Mechanism::SandboxProfile;
-    let trusted = Trusted::for_run(run, cli, &plugin_dir, &env, folders.then_some(launch))?;
-    Ok(checks::policy_problem(&trusted, &|name| {
-        std::env::var_os(name)
-    }))
 }
 
 /// Whether the census line of `input` lists the worker's live processes (E2): at the end of a
