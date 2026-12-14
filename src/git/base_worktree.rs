@@ -205,18 +205,91 @@ fn in_place(b: &BaseWorktree) -> Result<()> {
 /// Refuses a base worktree path that, right after `git worktree add`, isn't a plain folder in
 /// place: a guarded session may write the path (D24), so a worker could have made it a symlink
 /// between the check and the add, which then filled the folder the symlink names. Nothing at
-/// the path is used: no registration, no marker, no reset.
+/// the path is used: no registration, no marker, no reset. The refusal names what it found, and
+/// ends with the command that clears it: the worktree was added with `--lock`, which a plain
+/// `git worktree remove` refuses.
 fn added_in_place(b: &BaseWorktree) -> Result<()> {
-    let plain = std::fs::symlink_metadata(b.path).is_ok_and(|m| m.is_dir());
-    if plain && resolves_in_place(b.repo, b.path) {
+    let found = std::fs::symlink_metadata(b.path);
+    if found.as_ref().is_ok_and(|m| m.is_dir()) && resolves_in_place(b.repo, b.path) {
         return Ok(());
     }
-    Err(Error::msg(format!(
-        "{} is not the plain folder git worktree add made there: it is a symlink, lies behind \
-         one or is no folder, so nothing in it is used. Move it aside (git worktree remove), \
-         then run next again",
-        b.path.display()
-    )))
+    let word = |w: &OsStr| {
+        crate::cli::human::shell_quote(w)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let worktree = |action: &str| {
+        format!(
+            "git -C {} worktree {action} {}",
+            word(b.repo.as_os_str()),
+            word(b.path.as_os_str())
+        )
+    };
+    let remove = worktree("remove --force --force");
+    let path = b.path.display();
+    let (head, fix) = match found {
+        Ok(m) if m.is_symlink() => {
+            let target = std::fs::read_link(b.path).unwrap_or_default();
+            (
+                format!(
+                    "{path} is a symlink to {target}, not the plain folder git worktree add made \
+                     there, so nothing in it is used. The command below removes the worktree git \
+                     added through it, deleting {target} (git adds only into a folder that is \
+                     empty or missing), and then the symlink; then run next again",
+                    target = target.display()
+                ),
+                format!("{remove} && rm {}", word(b.path.as_os_str())),
+            )
+        }
+        Ok(m) if m.is_dir() => {
+            let link = symlinked_ancestor(b.repo, b.path);
+            let behind = link.map_or_else(
+                || "a symlink".to_string(),
+                |l| {
+                    let target = std::fs::read_link(&l).unwrap_or_default();
+                    format!("the symlink {} (to {})", l.display(), target.display())
+                },
+            );
+            (
+                format!(
+                    "{path} lies behind {behind}, so nothing in it is used. The command below \
+                     removes the worktree git added there, deleting the folder it made; then put \
+                     a plain folder back in the symlink's place and run next again"
+                ),
+                remove,
+            )
+        }
+        Ok(_) => (
+            format!(
+                "{path} is no folder, not the plain folder git worktree add made there, so \
+                 nothing in it is used. The command below unlocks the worktree git added and \
+                 removes what is at the path (next drops the worktree's record itself); then \
+                 run next again"
+            ),
+            format!("{} && rm {}", worktree("unlock"), word(b.path.as_os_str())),
+        ),
+        Err(_) => (
+            format!(
+                "{path} is missing right after git worktree add made it, so nothing is used. \
+                 The command below removes the worktree's record; then run next again"
+            ),
+            remove,
+        ),
+    };
+    Err(Error::msg(head).with_fix(fix))
+}
+
+/// The first folder below `repo` on the way to `path` that is a symlink, if any.
+fn symlinked_ancestor(repo: &Path, path: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(repo).ok()?;
+    let mut at = repo.to_path_buf();
+    for part in rel.parent()?.components() {
+        at.push(part);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_symlink()) {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// Whether `path` is a plain folder holding nothing.

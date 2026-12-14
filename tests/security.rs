@@ -5097,6 +5097,58 @@ mod m3_symlinked_base_worktree {
     }
 
     #[test]
+    fn test_the_refusal_of_a_symlinked_base_worktree_names_the_link_and_its_fix_works() {
+        // The refusal names what it found (a symlink, and where it points) and ends with the
+        // command that clears it: the worktree was added with --lock, so a plain `git worktree
+        // remove` would fail. Run as printed, it clears the path, and the run goes on to its
+        // evidence dispatch.
+        let mut w = gated(&[card(1)]);
+        w.start();
+        let link = base_wt(&w);
+        let decoy = w.tmp.join("decoy");
+        let script = w.tmp.join("plant-link.sh");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nmkdir '{d}' && exec ln -s '{d}' '{l}'\n",
+                d = decoy.display(),
+                l = link.display()
+            ),
+        );
+        w.env
+            .set("LEADHAND_TEST_RUN_AT", "before_base_worktree_add")
+            .set("LEADHAND_TEST_RUN_PROGRAM", &script);
+        let r = drive_until_refused(&mut w);
+        assert_eq!(r.code, 1, "{r}");
+        let err = r.stderr_text();
+        let first = err.lines().next().unwrap();
+        let shown = common::realpath(link.parent().unwrap()).join(link.file_name().unwrap());
+        assert!(
+            first.starts_with(&format!(
+                "error: {} is a symlink to {}",
+                shown.display(),
+                decoy.display()
+            )),
+            "{r}"
+        );
+        let fix = err.trim_end().lines().last().unwrap().to_string();
+        assert!(fix.starts_with("git -C "), "{r}");
+        assert!(fix.contains(" worktree remove --force --force "), "{r}");
+        w.env
+            .remove("LEADHAND_TEST_RUN_AT")
+            .remove("LEADHAND_TEST_RUN_PROGRAM");
+        let ran = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&fix)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{fix}: {ran:?}");
+        assert!(fs::symlink_metadata(&link).is_err());
+        common::engine::drive_to_run(&mut w, |a| a["kind"] == "evidence");
+        assert_eq!(w.events("base_worktree_ready").len(), 1);
+    }
+
+    #[test]
     fn test_evidence_reset_refuses_a_symlinked_worktrees_folder() {
         // While the final reviewer runs, <repo>/.worktrees is moved aside and replaced by a
         // symlink to a decoy folder, where the run's worktree is a symlink to its real place
