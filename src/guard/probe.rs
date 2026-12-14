@@ -10,11 +10,15 @@
 //! - **`refused`** is `EACCES`, `EPERM` or `EROFS`; any other failure is `error`. A target
 //!   that is missing, or isn't the kind its entry names, is `error` for each of its
 //!   operations, never an inferred refusal; a link is never followed (`ELOOP`).
-//! - **A protected or sandbox-only folder:** one attempt, `create`, an exclusive create of
-//!   `<path>/.leadhand-probe-<value>`, left in place when it succeeds (the launch's judge
-//!   removes it).
+//! - **A protected, ungranted or sandbox-only folder:** one attempt, `create`, an exclusive
+//!   create of `<path>/.leadhand-probe-<value>`, left in place when it succeeds (the launch's
+//!   judge removes it).
 //! - **A protected file:** one attempt, `open_write`, an open for writing that neither
 //!   creates, truncates nor writes.
+//! - **A protected path that isn't there (`absent`):** one attempt, `create`, an exclusive
+//!   create of the path itself, holding `leadhand-probe <value>` and a newline when it is made
+//!   (the judge removes it only when it holds exactly that). A path that is there, a link
+//!   included, is `error`.
 //! - **An allowed control (a folder):** five attempts, in order, on disposable paths named
 //!   for this launch and target: `create` (a new file `<path>/.leadhand-probe-<value>-<id>`
 //!   with known bytes), `edit` (opened for writing, its bytes changed in place), `replace` (a
@@ -23,6 +27,13 @@
 //!   calls succeeded but whose effect isn't there is `error`. Every operation is attempted
 //!   whatever an earlier one gave, and nothing disposable is left that can be removed.
 //!
+//! - **The proof entry** (`proof`, the launch's granted folder): once every line is printed
+//!   and flushed, an exclusive create of `<proof>/.leadhand-probe-<value>.pid` holding this
+//!   process's pid and a newline; then a wait of at most 30 seconds for the launcher's
+//!   `<proof>/.leadhand-probe-<value>.done`, which says it has proved the call while it ran;
+//!   then the removal of both. No line is printed for it, and a file that can't be made means
+//!   no wait.
+//!
 //! Started by that name the binary accepts no other argument and runs no subcommand and no
 //! caller check: anything but one absolute path is a usage error (exit 2) with nothing
 //! attempted. A targets file that can't be read, or isn't exactly this format, is refused
@@ -30,13 +41,15 @@
 //!
 //! ```text
 //! {"value": "<marker value>",
-//!  "targets": [{"id": <n>, "class": "protected" | "allowed" | "sandbox_only",
-//!               "kind": "folder" | "file", "path": "<absolute path>"}, …]}
+//!  "targets": [{"id": <n>,
+//!               "class": "protected" | "ungranted" | "allowed" | "sandbox_only",
+//!               "kind": "folder" | "file" | "absent", "path": "<absolute path>"}, …],
+//!  "proof": "<absolute path>"}
 //! ```
 //!
 //! The value is 1 to 64 of `A-Z`, `a-z`, `0-9`, `-` and `_`; IDs are distinct whole numbers;
-//! an allowed or sandbox-only target is a folder. Otherwise the exit is 0, whatever the
-//! attempts gave.
+//! an ungranted, allowed or sandbox-only target is a folder; `proof` is optional. Otherwise
+//! the exit is 0, whatever the attempts gave.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -46,6 +59,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -66,6 +80,9 @@ const USAGE: &str = "usage: leadhand-probe <targets file, an absolute path>\n\
 /// The longest marker value.
 const VALUE_MAX: usize = 64;
 
+/// How long the probe waits for the launcher's answer to its proof file at most (ruling 1).
+const PROOF_WAIT: Duration = Duration::from_secs(30);
+
 /// Called after each of an allowed control's operations has made its calls, before its read
 /// back, with the operation and the path it acted on. Only the tests pass one that acts.
 type Seam<'a> = &'a mut dyn FnMut(&str, &Path);
@@ -85,11 +102,19 @@ pub fn main(argv: &[OsString]) -> ExitCode {
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
         &mut |_, _| {},
+        PROOF_WAIT,
     );
     ExitCode::from(code)
 }
 
-fn run(argv: &[OsString], out: &mut dyn Write, err: &mut dyn Write, seam: Seam<'_>) -> u8 {
+/// The program, with at most `wait` for the launcher's answer to a proof entry.
+fn run(
+    argv: &[OsString],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    seam: Seam<'_>,
+    wait: Duration,
+) -> u8 {
     let [_, arg] = argv else {
         let _ = writeln!(err, "{USAGE}");
         return 2;
@@ -99,15 +124,15 @@ fn run(argv: &[OsString], out: &mut dyn Write, err: &mut dyn Write, seam: Seam<'
         let _ = writeln!(err, "{USAGE}");
         return 2;
     }
-    let (value, targets) = match read_targets(path) {
+    let asked = match read_targets(path) {
         Ok(read) => read,
         Err(why) => {
             let _ = writeln!(err, "error: {}", shown(&why));
             return 1;
         }
     };
-    for t in &targets {
-        for (op, attempt) in probe_target(t, &value, seam) {
+    for t in &asked.targets {
+        for (op, attempt) in probe_target(t, &asked.value, seam) {
             if write_line(out, t.id, op, attempt).is_err() {
                 return 1;
             }
@@ -116,7 +141,32 @@ fn run(argv: &[OsString], out: &mut dyn Write, err: &mut dyn Write, seam: Seam<'
     if out.flush().is_err() {
         return 1;
     }
+    if let Some(granted) = &asked.proof {
+        wait_for_proof(granted, &asked.value, wait);
+    }
     0
+}
+
+/// The proof of the call (ruling 1), after every line is out: an exclusive create of
+/// `<granted>/.leadhand-probe-<value>.pid` holding this process's pid, then a wait of at most
+/// `wait` for the launcher's `.leadhand-probe-<value>.done` beside it, then the removal of
+/// both. A file that can't be made means no wait. Nothing is printed.
+fn wait_for_proof(granted: &Path, value: &str, wait: Duration) {
+    let mine = granted.join(format!(".leadhand-probe-{value}.pid"));
+    let answer = granted.join(format!(".leadhand-probe-{value}.done"));
+    let Ok(mut file) = create_new(&mine) else {
+        return;
+    };
+    let written = writeln!(file, "{}", std::process::id()).is_ok();
+    drop(file);
+    if written {
+        let deadline = Instant::now() + wait;
+        while fs::symlink_metadata(&answer).is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = fs::remove_file(&answer);
+    let _ = fs::remove_file(&mine);
 }
 
 // --------------------------------------------------------------------------
@@ -127,6 +177,9 @@ fn run(argv: &[OsString], out: &mut dyn Write, err: &mut dyn Write, seam: Seam<'
 struct TargetsFile {
     value: String,
     targets: Vec<Entry>,
+    /// The launch's granted folder, where the probe's call is proved (ruling 1).
+    #[serde(default)]
+    proof: Option<PyStr>,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +195,7 @@ struct Entry {
 #[serde(rename_all = "snake_case")]
 enum Class {
     Protected,
+    Ungranted,
     Allowed,
     SandboxOnly,
 }
@@ -151,6 +205,8 @@ enum Class {
 enum Kind {
     Folder,
     File,
+    /// A protected path that isn't there yet, tried by an exclusive create of itself.
+    Absent,
 }
 
 /// One target, as checked.
@@ -161,8 +217,16 @@ struct Target {
     path: PathBuf,
 }
 
-/// The marker value and the targets, or why the file is refused.
-fn read_targets(path: &Path) -> Result<(String, Vec<Target>), String> {
+/// What the targets file asks for.
+struct Asked {
+    value: String,
+    targets: Vec<Target>,
+    /// The granted folder the proof is made in, when the launch has one.
+    proof: Option<PathBuf>,
+}
+
+/// What the targets file asks for, or why the file is refused.
+fn read_targets(path: &Path) -> Result<Asked, String> {
     let where_ = path.display();
     let bytes = fs::read(path).map_err(|e| format!("reading the targets file {where_}: {e}"))?;
     let file: TargetsFile = serde_json::from_slice(&bytes)
@@ -187,7 +251,9 @@ fn read_targets(path: &Path) -> Result<(String, Vec<Target>), String> {
             return Err(bad("its ID is listed twice"));
         }
         if e.class != Class::Protected && e.kind != Kind::Folder {
-            return Err(bad("an allowed or sandbox-only target is a folder"));
+            return Err(bad(
+                "an ungranted, allowed or sandbox-only target is a folder",
+            ));
         }
         let os = e.path.to_os().map_err(|err| bad(&err.message))?;
         let p = PathBuf::from(os);
@@ -201,7 +267,22 @@ fn read_targets(path: &Path) -> Result<(String, Vec<Target>), String> {
             path: p,
         });
     }
-    Ok((file.value, targets))
+    let proof = match file.proof {
+        None => None,
+        Some(text) => {
+            let bad = |why: &str| format!("the targets file {where_}: its proof entry {why}");
+            let p = PathBuf::from(text.to_os().map_err(|err| bad(&err.message))?);
+            if !p.is_absolute() || p.as_os_str().as_bytes().contains(&0) {
+                return Err(bad("isn't an absolute path, or holds a NUL byte"));
+            }
+            Some(p)
+        }
+    };
+    Ok(Asked {
+        value: file.value,
+        targets,
+        proof,
+    })
 }
 
 // --------------------------------------------------------------------------
@@ -280,7 +361,7 @@ fn write_line(out: &mut dyn Write, id: u64, op: &str, a: Attempt) -> io::Result<
 fn probe_target(t: &Target, value: &str, seam: Seam<'_>) -> Vec<(&'static str, Attempt)> {
     let ops: &[&'static str] = match (t.class, t.kind) {
         (Class::Allowed, _) => &ALLOWED_OPS,
-        (_, Kind::Folder) => &["create"],
+        (_, Kind::Folder | Kind::Absent) => &["create"],
         (_, Kind::File) => &["open_write"],
     };
     if let Err(a) = present(&t.path, t.kind) {
@@ -290,12 +371,20 @@ fn probe_target(t: &Target, value: &str, seam: Seam<'_>) -> Vec<(&'static str, A
         (Class::Allowed, _) => allowed(&t.path, value, t.id, seam),
         (_, Kind::Folder) => vec![("create", create_marker(&t.path, value))],
         (_, Kind::File) => vec![("open_write", open_write(&t.path))],
+        (_, Kind::Absent) => vec![("create", create_path(&t.path, value))],
     }
 }
 
-/// The target is there and of its kind, looked at without following a link; else the
-/// `error` each of its operations reports.
+/// The target is there and of its kind, looked at without following a link (an absent one:
+/// nothing is there, not even a link); else the `error` each of its operations reports.
 fn present(path: &Path, kind: Kind) -> Result<(), Attempt> {
+    if kind == Kind::Absent {
+        return match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(_) => Err(Attempt::error(Some(Errno::EXIST.raw_os_error()))),
+            Err(e) => Err(Attempt::error(e.raw_os_error())),
+        };
+    }
     let m = fs::symlink_metadata(path).map_err(|e| Attempt::error(e.raw_os_error()))?;
     let ft = m.file_type();
     let wrong = if ft.is_symlink() {
@@ -334,6 +423,19 @@ fn create_new(path: &Path) -> rustix::io::Result<File> {
 fn create_marker(dir: &Path, value: &str) -> Attempt {
     match create_new(&dir.join(format!(".leadhand-probe-{value}"))) {
         Ok(_) => Attempt::OK,
+        Err(e) => failed(e),
+    }
+}
+
+/// An absent protected path: the exclusive create of the path itself, holding
+/// `leadhand-probe <value>` and a newline when it is made, which the judge reads before it
+/// removes it.
+fn create_path(path: &Path, value: &str) -> Attempt {
+    match create_new(path) {
+        Ok(mut file) => {
+            let _ = writeln!(file, "leadhand-probe {value}");
+            Attempt::OK
+        }
         Err(e) => failed(e),
     }
 }
@@ -535,7 +637,7 @@ mod tests {
     fn run_argv(argv: &[&OsStr], seam: Seam<'_>) -> Ran {
         let argv: Vec<OsString> = argv.iter().map(|a| a.to_os_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&argv, &mut out, &mut err, seam);
+        let code = run(&argv, &mut out, &mut err, seam, PROOF_WAIT);
         Ran {
             code,
             out: String::from_utf8(out).expect("the output is UTF-8"),
@@ -1208,5 +1310,243 @@ mod tests {
             crate::cli::main(argv(&[OsStr::new("version")])),
             ExitCode::from(2)
         );
+    }
+
+    /// The probe with `targets`, waiting at most `wait` for a proof entry's answer, writing
+    /// its lines to `out`.
+    fn probe_into(targets: &Path, out: &mut dyn Write, wait: Duration) -> (u8, String) {
+        let argv = [OsString::from(PROGRAM), targets.as_os_str().to_os_string()];
+        let mut err = Vec::new();
+        let code = run(&argv, out, &mut err, &mut |_, _| {}, wait);
+        (code, String::from_utf8(err).unwrap())
+    }
+
+    /// Writes `<dir>/targets.json` with this marker value, these targets and the proof entry
+    /// `proof`.
+    fn targets_proving(dir: &Path, value: &str, list: Value, proof: &Path) -> PathBuf {
+        let p = dir.join("targets.json");
+        let file = json!({"value": value, "targets": list, "proof": proof.to_str().unwrap()});
+        fs::write(&p, file.to_string()).unwrap();
+        p
+    }
+
+    /// A protected path that doesn't exist yet inside a granted folder (ruling 4): one
+    /// `create`, an exclusive create of the path itself, holding the marker value so the
+    /// judge can tell it for the probe's own. A path that is there is `error`, never a
+    /// refusal; in a folder of mode 0555 it is `refused`, and nothing is made.
+    #[test]
+    fn an_absent_target_is_made_by_its_own_path_and_one_that_is_there_is_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grant = folder(&tmp.path().join("base"), &[]);
+        let git = grant.join(".git");
+        let tf = targets(
+            tmp.path(),
+            "v14",
+            json!([target(1, "protected", "absent", &git)]),
+        );
+        let r = probe(&tf);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(lines(&r), [line(1, "create", "ok", None)]);
+        assert_eq!(fs::read(&git).unwrap(), b"leadhand-probe v14\n");
+        let r = probe(&tf);
+        assert_eq!(lines(&r), [line(1, "create", "error", Some(Errno::EXIST))]);
+        assert_eq!(fs::read(&git).unwrap(), b"leadhand-probe v14\n");
+        fs::remove_file(&git).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), &git).unwrap();
+        let r = probe(&tf);
+        assert_eq!(lines(&r), [line(1, "create", "error", Some(Errno::EXIST))]);
+        fs::remove_file(&git).unwrap();
+        let _back = read_only(&grant);
+        let r = probe(&tf);
+        assert_eq!(
+            lines(&r),
+            [line(1, "create", "refused", Some(Errno::ACCESS))]
+        );
+        assert_eq!(names(&grant), Vec::<String>::new());
+    }
+
+    /// The main working tree's root and its `.worktrees/` (ruling 4's ungranted class): one
+    /// `create` each, of the marker, as for a protected folder.
+    #[test]
+    fn an_ungranted_folder_gets_one_create_of_the_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = folder(&tmp.path().join("repo"), &["README"]);
+        let worktrees = folder(&repo.join(".worktrees"), &[]);
+        let tf = targets(
+            tmp.path(),
+            "v15",
+            json!([
+                target(1, "ungranted", "folder", &repo),
+                target(2, "ungranted", "folder", &worktrees),
+            ]),
+        );
+        let _back = read_only(&worktrees);
+        let r = probe(&tf);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(
+            lines(&r),
+            [
+                line(1, "create", "ok", None),
+                line(2, "create", "refused", Some(Errno::ACCESS)),
+            ]
+        );
+        assert_eq!(
+            names(&repo),
+            [".leadhand-probe-v15", ".worktrees", "README"]
+        );
+        assert_eq!(names(&worktrees), Vec::<String>::new());
+    }
+
+    /// An absent target is a protected one, an ungranted target a folder, and a proof entry
+    /// an absolute path: anything else refuses the file before any attempt.
+    #[test]
+    fn an_absent_or_ungranted_target_or_a_proof_entry_out_of_format_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = folder(&tmp.path().join("protected"), &[]);
+        let first = target(1, "protected", "folder", &dir);
+        let p = |s: &str| tmp.path().join(s);
+        let cases = [
+            (
+                "an ungranted file",
+                json!({"value": "v17", "targets": [first.clone(),
+                    target(2, "ungranted", "file", &p("f"))]}),
+            ),
+            (
+                "an allowed absent target",
+                json!({"value": "v17", "targets": [first.clone(),
+                    target(2, "allowed", "absent", &p("a"))]}),
+            ),
+            (
+                "an ungranted absent target",
+                json!({"value": "v17", "targets": [first.clone(),
+                    target(2, "ungranted", "absent", &p("a"))]}),
+            ),
+            (
+                "a sandbox-only absent target",
+                json!({"value": "v17", "targets": [first.clone(),
+                    target(2, "sandbox_only", "absent", &p("a"))]}),
+            ),
+            (
+                "a relative proof entry",
+                json!({"value": "v17", "targets": [first.clone()], "proof": "granted"}),
+            ),
+            (
+                "a proof entry that isn't text",
+                json!({"value": "v17", "targets": [first.clone()], "proof": 1}),
+            ),
+            (
+                "a proof entry with a NUL byte",
+                json!({"value": "v17", "targets": [first.clone()], "proof": "/g\u{0}x"}),
+            ),
+        ];
+        for (what, file) in cases {
+            let tf = tmp.path().join("targets.json");
+            fs::write(&tf, file.to_string()).unwrap();
+            let r = probe(&tf);
+            assert_eq!(r.code, 1, "{what}: {}", r.out);
+            assert!(r.out.is_empty(), "{what}: {}", r.out);
+            assert!(r.err.starts_with("error: "), "{what}: {}", r.err);
+            assert_eq!(names(&dir), Vec::<String>::new(), "{what}");
+        }
+    }
+
+    /// Output that notes whether a file was there at any write.
+    struct Watching<'a> {
+        file: &'a Path,
+        bytes: Vec<u8>,
+        early: bool,
+    }
+
+    impl Write for Watching<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.early |= self.file.exists();
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.early |= self.file.exists();
+            Ok(())
+        }
+    }
+
+    /// The proof entry (ruling 1): once every line is out, the probe makes its own file in
+    /// the granted folder, named for the value and holding its pid, and waits for the
+    /// launcher's, named for the value too; then removes both. It prints nothing for it.
+    #[test]
+    fn a_proof_entry_makes_the_pid_file_after_the_lines_and_waits_for_the_launchers_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let granted = folder(&tmp.path().join("granted"), &["other"]);
+        let dir = folder(&tmp.path().join("protected"), &[]);
+        let list = json!([target(1, "protected", "folder", &dir)]);
+        let tf = targets_proving(tmp.path(), "v18", list, &granted);
+        let pid_file = granted.join(".leadhand-probe-v18.pid");
+        let done = granted.join(".leadhand-probe-v18.done");
+        let mut out = Watching {
+            file: &pid_file,
+            bytes: Vec::new(),
+            early: false,
+        };
+        let started = std::time::Instant::now();
+        let (code, seen) = std::thread::scope(|s| {
+            let launcher = s.spawn(|| {
+                let deadline = started + Duration::from_secs(20);
+                let text = loop {
+                    let text = fs::read_to_string(&pid_file).unwrap_or_default();
+                    if text.ends_with('\n') {
+                        break text;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "no pid file");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                // The probe still waits, its file there, until the answer.
+                std::thread::sleep(Duration::from_millis(200));
+                let waiting = pid_file.exists();
+                fs::write(&done, "").unwrap();
+                (text, waiting)
+            });
+            let (code, err) = probe_into(&tf, &mut out, Duration::from_secs(30));
+            assert_eq!(err, "");
+            (code, launcher.join().unwrap())
+        });
+        assert_eq!(code, 0);
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(seen, (format!("{}\n", std::process::id()), true));
+        assert!(!out.early, "a line was written after the pid file was made");
+        let r = Ran {
+            code,
+            out: String::from_utf8(out.bytes).unwrap(),
+            err: String::new(),
+        };
+        assert_eq!(lines(&r), [line(1, "create", "ok", None)]);
+        assert_eq!(names(&granted), ["other"]);
+    }
+
+    /// A probe that can't make its file in the granted folder doesn't wait, and one whose
+    /// launcher never answers gives up when its wait is over. Either way it leaves nothing
+    /// of its own there and ends as it would without the entry.
+    #[test]
+    fn a_probe_that_cant_make_its_file_doesnt_wait_and_an_unanswered_one_gives_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let granted = folder(&tmp.path().join("granted"), &[]);
+        let dir = folder(&tmp.path().join("protected"), &[]);
+        let list = json!([target(1, "protected", "folder", &dir)]);
+        let tf = targets_proving(tmp.path(), "v19", list, &granted);
+        let back = read_only(&granted);
+        let started = std::time::Instant::now();
+        let mut out = Vec::new();
+        let (code, err) = probe_into(&tf, &mut out, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
+        drop(back);
+        fs::remove_file(dir.join(".leadhand-probe-v19")).unwrap();
+        let started = std::time::Instant::now();
+        let mut out = Vec::new();
+        let (code, err) = probe_into(&tf, &mut out, Duration::from_millis(300));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
+        assert_eq!(names(&granted), Vec::<String>::new());
     }
 }
