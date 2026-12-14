@@ -421,12 +421,13 @@ impl World {
         World::made(config, None)
     }
 
-    /// A world a guarded launch can take: the claude-only preset (D3), macOS as its system (`LEADHAND_TEST_PLATFORM`, D14), Claude
-    /// Code's managed sources in the temp root's `managed` folder, empty, in place of the
-    /// machine's (`LEADHAND_TEST_MANAGED_DIR`), its temp root outside Claude Code's own
-    /// temporary folder (`guarded_temp_dir`), leadhand's configuration in a folder of its own
-    /// (the launch protects that folder, which must not hold the run's workspace), and the
-    /// launch's sandbox folders in the temp root's `state` folder.
+    /// A world a guarded launch can take: the claude-only preset (D3), macOS as its system
+    /// (`LEADHAND_TEST_PLATFORM`, D14), Claude Code's managed sources in the temp root's
+    /// `managed` folder, empty, in place of the machine's (`LEADHAND_TEST_MANAGED_DIR`), its
+    /// temp root outside Claude Code's own temporary folder (`guarded_temp_dir`), leadhand's
+    /// configuration in a folder of its own (the launch protects that folder, which must not
+    /// hold the run's workspace), and the launch's sandbox folders in the temp root's `state`
+    /// folder.
     #[track_caller]
     pub fn guardable() -> World {
         World::guardable_with(&format!("{CLAUDE_ONLY}{SUPERVISOR_ROUTE}"))
