@@ -2069,6 +2069,48 @@ mod launch_history {
         assert_eq!(looked[3]["mode"], Json::from(0o600), "{looked:?}");
     }
 
+    /// Spec 1.6, the whole path of a guarded session's CLI call: its `claude` gives the call to
+    /// the run guard's hook, which approves it and rewrites it to carry a token; run as
+    /// rewritten, the CLI's caller check takes the call's stamp, which leaves `guard/stamps/`
+    /// for `guard/used/`, beside the record of who took it: the CLI's process, and the shell
+    /// that ran it as its parent.
+    #[test]
+    fn test_a_guarded_sessions_cli_call_goes_through_the_hook_and_takes_its_stamp() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let words = ["status", path_str(&w.run_dir), "--json"];
+        let call = Json::Arr(words.iter().map(|&word| Json::from(word)).collect());
+        let calls = json::dumps(&Json::Arr(vec![call.clone()]));
+        let r = guarded_with(&w, &plugin, &[("FAKE_CLAUDE_CALLS", calls.as_str())]);
+        assert_eq!(r.code, 0, "{r}");
+        let made: Vec<Json> = w
+            .records()
+            .into_iter()
+            .filter(|rec| rec.get("call").is_some())
+            .collect();
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(made[0]["call"], call);
+        assert_eq!(made[0]["hook"]["code"], Json::from(0), "{}", made[0]);
+        let ran = &made[0]["ran"];
+        assert_eq!(ran["code"], Json::from(0), "{ran}");
+        assert!(ran["stdout"].as_str().unwrap().contains(&w.run_id), "{ran}");
+
+        let guard = w.run_dir.join("guard");
+        assert_eq!(fs::read_dir(guard.join("stamps")).unwrap().count(), 0);
+        let mut used: Vec<String> = fs::read_dir(guard.join("used"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        used.sort();
+        assert_eq!(used.len(), 2, "{used:?}");
+        let digest = used[0]
+            .strip_suffix(".by.json")
+            .unwrap_or_else(|| panic!("{used:?}"));
+        assert_eq!(used[1], format!("{digest}.json"), "{used:?}");
+        let by = read_json(&guard.join("used").join(&used[0]));
+        assert_eq!(by["parent_pid"], ran["shell"], "{by}");
+    }
+
     /// D10: a carried denial of a folder above a grant refuses the launch, naming both, with
     /// the guard's own way on; nothing is written.
     #[test]

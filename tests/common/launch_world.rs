@@ -41,6 +41,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use super::dispatch_world::{at, wait_for_with};
 use super::json::{self, Json};
 use super::rundir::{RunPaths, read_records, run_paths};
+use super::session::Session;
 use super::supervisor::{FakeSupervisor, Options, Proc, card};
 use super::{
     Env, Out, cli_with, hold_lock, names_bin, read_json, read_jsonl, same_process, started_by,
@@ -530,6 +531,14 @@ impl World {
         let a = self.sup.next();
         assert_eq!(a["action"], "dispatch", "{a}");
         a["dispatch_id"].as_str().unwrap().to_string()
+    }
+
+    /// The session of the guarded launch that started the world's run, which has ended, with
+    /// the test process standing in for its `claude` (`Session::launched`): its commands
+    /// carry the world's environment with the run's variables, and run from the workspace.
+    #[track_caller]
+    pub fn guarded_session(&self) -> Session {
+        Session::launched(&self.paths, &self.run_id, &self.env, &self.workspace)
     }
 
     /// `run TARGET ARGS --unguarded` in the foreground, from elsewhere.
