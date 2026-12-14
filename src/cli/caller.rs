@@ -314,7 +314,7 @@ fn judge(
     // A call that acts on no run that can be found, and has no session's run, is of the run
     // with its `$LEADHAND_RUN_ID` (a Codex shell's carries no `$LEADHAND_RUN_DIR`).
     let own = match (run, &session) {
-        (None, None) => run_of_id(),
+        (None, None) => run_of_id()?,
         _ => None,
     };
     let Some((judged, mode)) = guarded(session.as_deref(), run.or(own.as_deref()))? else {
@@ -357,11 +357,14 @@ const NO_RUN_FOUND: &str = "refused: this call carries a token from the run guar
                             has its $LEADHAND_RUN_ID";
 
 /// The run with the ID `$LEADHAND_RUN_ID` gives among the runs found from the working folder
-/// (`runsel::run_with_id`), if there is one.
-fn run_of_id() -> Option<PathBuf> {
-    let id = std::env::var("LEADHAND_RUN_ID").ok()?;
-    let cwd = std::env::current_dir().ok()?;
-    crate::runsel::run_with_id(&id, &cwd)
+/// (`runsel::run_with_id`), if there is one; the error reading that folder when it can't be
+/// read, which refuses the call.
+fn run_of_id() -> Result<Option<PathBuf>> {
+    let Ok(id) = std::env::var("LEADHAND_RUN_ID") else {
+        return Ok(None);
+    };
+    let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
+    Ok(crate::runsel::run_with_id(&id, &cwd))
 }
 
 /// The refusal of a call whose run's mode can't be told, for `why`.

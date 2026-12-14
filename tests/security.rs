@@ -10042,4 +10042,46 @@ mod m6_worker_cli_calls {
         );
         assert_eq!(r.stderr_text(), refusal, "{r}");
     }
+
+    /// A call inside a run by its variables alone that acts on no run that can be found, made
+    /// from a working folder that is gone: the run of its `LEADHAND_RUN_ID` can't be looked for,
+    /// and the call is refused with the error reading that folder gives, starting no run.
+    #[test]
+    fn test_a_call_judged_by_its_run_id_from_a_working_folder_that_is_gone_is_refused() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let id = text(&w.meta()["run_id"]).to_string();
+        let codex = w
+            .clock_env()
+            .with("LEADHAND_RUN_ID", &id)
+            .with("LEADHAND_DISPATCH_TAG", format!("{id}:d1:1"));
+        let deck = w.tmp.join("decks dir").join("another deck.md");
+        fs::copy(&w.deck_path, &deck).unwrap();
+        let gone = w.tmp.join("gone");
+        fs::create_dir(&gone).unwrap();
+        let script = "cd \"$1\" && rmdir \"$1\" && shift && exec \"$@\"";
+        let bin = crate::common::bin();
+        let argv = os_args![
+            "/bin/sh", "-c", script, "sh", gone, bin, "start", deck, "--repo", w.repo
+        ];
+        let runs = || fs::read_dir(w.docs.join("runs")).unwrap().count();
+        let before = runs();
+        let r = match try_run_process(
+            &argv,
+            codex.vars(),
+            &w.tmp,
+            None,
+            TIMEOUT,
+            Spawn::default_for(&codex),
+        ) {
+            Ok(Ok(out)) => out,
+            Ok(Err(out)) => panic!("the call ran past its timeout\n{out}"),
+            Err(e) => panic!("the shell could not start: {e}"),
+        };
+        assert!(!gone.exists());
+        assert_eq!(r.code, 1, "{r}");
+        let refusal = "error: [Errno 2] No such file or directory: '.'\n";
+        assert_eq!(r.stderr_text(), refusal, "{r}");
+        assert_eq!(runs(), before);
+    }
 }
