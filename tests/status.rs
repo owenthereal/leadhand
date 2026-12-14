@@ -1144,6 +1144,76 @@ mod guard {
         assert_eq!(status_json(&w)["headline"], running);
     }
 
+    /// Writes `guard/denials.jsonl` as the guard's hook logs its refusals (C11): three calls
+    /// refused, two under `worker.bash.publish` (the first one's reason holding an escape) and
+    /// one under `worker.tool`.
+    pub(crate) fn three_denials(root: &std::path::Path) {
+        let guard = root.join("guard");
+        std::fs::create_dir_all(&guard).unwrap();
+        let line = |rule: &str, reason: &str| {
+            Json::object([
+                ("at", Json::from(1.5)),
+                ("who", Json::from("worker")),
+                ("agent_type", Json::from("leadhand:implementer")),
+                ("agent_id", Json::from("a1")),
+                ("tool", Json::from("Bash")),
+                ("rule", Json::from(rule)),
+                ("reason", Json::from(reason)),
+                ("input", Json::from("{\"command\":\"git push\"}")),
+            ])
+        };
+        let lines = [
+            line("worker.bash.publish", "git push publishes \x1b[31mwork"),
+            line("worker.tool", "a worker may not call Grep"),
+            line("worker.bash.publish", "gh publishes work"),
+        ];
+        let text: String = lines
+            .iter()
+            .map(|l| format!("{}\n", common::json::dumps(l)))
+            .collect();
+        std::fs::write(guard.join("denials.jsonl"), text).unwrap();
+    }
+
+    /// The attention line that counts `three_denials`'s refusals.
+    pub(crate) const THREE_DENIALS: &str = "The run guard refused 3 calls; guard/denials.jsonl \
+                                            has each, by rule: worker.bash.publish 2, \
+                                            worker.tool 1";
+
+    #[test]
+    fn test_status_counts_the_guards_refusals_under_attention_and_json_has_them_by_rule() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on"));
+        three_denials(&w.root);
+        let lines = status(&w, None);
+        assert!(lines.iter().any(|l| l == THREE_DENIALS), "{lines:?}");
+        let s = status_json(&w);
+        assert_json_eq!(
+            s["denials"],
+            common::jv(r#"{"worker.bash.publish": 2, "worker.tool": 1}"#),
+            "{s}"
+        );
+        assert!(
+            s["attention"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == THREE_DENIALS),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn test_a_run_the_guard_refused_nothing_has_no_denials_in_its_status() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on"));
+        let s = status_json(&w);
+        assert_eq!(s.get("denials"), None, "{s}");
+        assert!(
+            !status(&w, None).iter().any(|l| l.contains("run guard")),
+            "{s}"
+        );
+    }
+
     #[test]
     fn test_a_run_started_before_0_4_shows_guard_off_from_the_start() {
         // No mark: no launch of it was ever guarded (D20), launched or not.

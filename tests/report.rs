@@ -592,6 +592,65 @@ mod guard {
         );
     }
 
+    /// Writes `guard/denials.jsonl` as the guard's hook logs its refusals (C11): `lines`, each
+    /// a rule and a reason, in order.
+    fn denials(root: &std::path::Path, lines: &[(&str, &str)]) {
+        let guard = root.join("guard");
+        fs::create_dir_all(&guard).unwrap();
+        let text: String = lines
+            .iter()
+            .map(|(rule, reason)| {
+                let line = Json::object([
+                    ("at", Json::from(1.5)),
+                    ("who", Json::from("worker")),
+                    ("agent_type", Json::from("leadhand:implementer")),
+                    ("agent_id", Json::from("a1")),
+                    ("tool", Json::from("Bash")),
+                    ("rule", Json::from(*rule)),
+                    ("reason", Json::from(*reason)),
+                    ("input", Json::from("{}")),
+                ]);
+                format!("{}\n", common::json::dumps(&line))
+            })
+            .collect();
+        fs::write(guard.join("denials.jsonl"), text).unwrap();
+    }
+
+    /// The report's "Needs your attention" has one line per rule the guard refused calls under,
+    /// with its count and its first reason, shown as text a person reads is (control
+    /// characters as visible escapes), in place of `status`'s one line that counts them.
+    #[test]
+    fn test_the_report_lists_the_guards_refusals_by_rule_with_the_first_reason() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on", &[]));
+        denials(
+            &w.root,
+            &[
+                ("worker.bash.publish", "git push publishes \x1b[31mwork"),
+                ("worker.tool", "a worker may not call Grep"),
+                ("worker.bash.publish", "gh publishes work"),
+            ],
+        );
+        let text = report(&w);
+        let attention = section(&text, "Needs your attention", Some("Result"));
+        let lines: Vec<&str> = attention.lines().collect();
+        assert!(
+            lines.contains(
+                &"- The run guard refused 2 calls under worker.bash.publish; the first: git push \
+                  publishes \\x1b[31mwork"
+            ),
+            "{attention}"
+        );
+        assert!(
+            lines.contains(
+                &"- The run guard refused 1 call under worker.tool; the first: a worker may not \
+                  call Grep"
+            ),
+            "{attention}"
+        );
+        assert!(!attention.contains("refused 3 calls"), "{attention}");
+    }
+
     #[test]
     fn test_a_guarded_runs_report_says_nothing_of_the_guard() {
         let w = RunDir::with_cards(1);

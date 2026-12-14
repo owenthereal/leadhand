@@ -6163,6 +6163,55 @@ mod e2_unaccounted_handback {
         );
     }
 
+    /// A refusal doesn't void the attempt (spec 1.3, C11): the call didn't happen, so there
+    /// is nothing to undo. A worker's call the guard refused is in its transcript with the
+    /// hook's error, on the census as refused, and in `denials.jsonl`: its dispatch still
+    /// records its result, the worker's work committed, nothing voided, and `status` counts
+    /// the refusal under attention.
+    #[test]
+    fn test_a_call_the_guard_refused_voids_nothing_and_its_dispatch_records_its_result() {
+        let h = handed_back(true);
+        let refused = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\
+                       [{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_refused\",\
+                       \"is_error\":true,\"content\":\"PreToolUse:Bash hook error: refused \
+                       (worker.bash.publish): git push publishes work\"}]}}\n";
+        append_to_transcript(&h, &format!("{}{refused}", bash_call("toolu_refused")));
+        let guard = run_dir(&h.w).join("guard");
+        fs::create_dir_all(&guard).unwrap();
+        let census = guard.join("census.jsonl");
+        let held = fs::read_to_string(&census).unwrap_or_default();
+        let seq = held.lines().count() as i64 + 1;
+        let line = census_line(&h, seq, "toolu_refused", jv(r#"{"kind": "refused"}"#), &[]);
+        fs::write(&census, held + &line).unwrap();
+        let denial = Json::object([
+            ("at", Json::from(1.0)),
+            ("who", Json::from("worker")),
+            ("agent_type", Json::from("leadhand:implementer")),
+            ("agent_id", Json::from(h.worker.as_str())),
+            ("tool", Json::from("Bash")),
+            ("rule", Json::from("worker.bash.publish")),
+            ("reason", Json::from("git push publishes work")),
+            ("input", Json::from("{\"command\":\"git push\"}")),
+        ]);
+        fs::write(
+            guard.join("denials.jsonl"),
+            format!("{}\n", json::dumps(&denial)),
+        )
+        .unwrap();
+        assert_committed(&h);
+        // The index the worker staged is undone and kept (G5), which voids nothing; nothing
+        // else is recorded against the attempt.
+        let violations = h.w.events("violation");
+        assert!(
+            violations.iter().all(|v| v["by"] == "kept"),
+            "{violations:?}"
+        );
+        let counted = "The run guard refused 1 call; guard/denials.jsonl has each, by rule: \
+                       worker.bash.publish 1";
+        let status = status_lines(&h.w);
+        assert!(status.iter().any(|l| l == counted), "{status:?}");
+    }
+
     /// An unguarded launch carries no hook, so it keeps no census: a call that returned is
     /// owed no record, and the handback is committed.
     #[test]

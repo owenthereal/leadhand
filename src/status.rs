@@ -216,8 +216,49 @@ pub struct Snapshot {
     pub events: Vec<Event>,
     pub attempts: Vec<AttemptRecord>,
     pub charges: Vec<Charge>,
+    /// The run guard's refusals, as `guard/denials.jsonl` logs them (C11), in order.
+    pub denials: Vec<Denial>,
     pub cards: BTreeMap<u32, CardState>,
     pub problems: Vec<PyStr>,
+}
+
+/// One refusal of the run guard's, as its line in `guard/denials.jsonl` gives it: the rule
+/// and the reason; the rest of the line is the hook's record alone.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Denial {
+    pub rule: PyStr,
+    pub reason: PyStr,
+}
+
+/// The run guard's refusals by rule, in the order each rule first refused a call: how many,
+/// and the first one's reason.
+pub fn denials_by_rule(denials: &[Denial]) -> PyMap<(u64, PyStr)> {
+    let mut out: PyMap<(u64, PyStr)> = PyMap::default();
+    for d in denials {
+        out.entry(&d.rule, || (0, d.reason.clone())).0 += 1;
+    }
+    out
+}
+
+/// `status`'s attention line that counts the run guard's refusals, by rule; `None` without
+/// one.
+pub fn denials_line(denials: &[Denial]) -> Option<PyStr> {
+    if denials.is_empty() {
+        return None;
+    }
+    let calls = if denials.len() == 1 { "call" } else { "calls" };
+    let mut line = PyStr::from(format!(
+        "The run guard refused {} {calls}; guard/denials.jsonl has each, by rule: ",
+        denials.len()
+    ));
+    for (i, (rule, (count, _))) in denials_by_rule(denials).0.iter().enumerate() {
+        if i > 0 {
+            line.push_str(", ");
+        }
+        line.push(rule);
+        line.push_str(&format!(" {count}"));
+    }
+    Some(line)
 }
 
 impl Snapshot {
@@ -247,6 +288,12 @@ pub fn load(run_dir: &Path) -> Snapshot {
     let events = read_event_log(&paths, &mut problems);
     let attempts = read_log(&paths, &paths.attempts, "attempt log", &mut problems);
     let charges = read_charge_log(&paths, &mut problems);
+    let denials = read_log(
+        &paths,
+        &paths.guard_denials,
+        "the run guard's refusal log",
+        &mut problems,
+    );
     let (title, numbers, titles) = match deck::parse_deck(&paths.deck) {
         Ok(deck) => (
             PyStr::from(deck.title.as_str()),
@@ -282,6 +329,7 @@ pub fn load(run_dir: &Path) -> Snapshot {
         events,
         attempts,
         charges,
+        denials,
         cards,
         problems,
     }
@@ -428,6 +476,9 @@ pub struct Status {
     pub activity: String,
     pub progress: Progress,
     pub attention: Vec<PyStr>,
+    /// The run guard's refusals, counted by rule (C11). Left out when it refused nothing.
+    #[serde(default, skip_serializing_if = "PyMap::is_empty")]
+    pub denials: PyMap<u64>,
     pub cards: Vec<CardRow>,
     pub usage: StatusUsage,
     pub updated_at: String,
@@ -880,6 +931,7 @@ pub fn build_status(
     }
     attention.extend(violation_lines(&snap.events));
     attention.extend(outside_changes(snap));
+    attention.extend(denials_line(&snap.denials));
     if outcome.is_none() {
         // A run that hasn't ended yet: its outcome will name them as well.
         let root = std::path::absolute(&snap.root).map_err(|e| Failure::io(&snap.root, e))?;
@@ -978,6 +1030,13 @@ pub fn build_status(
         activity: activity_text,
         progress: Progress { accepted, total },
         attention,
+        denials: PyMap(
+            denials_by_rule(&snap.denials)
+                .0
+                .into_iter()
+                .map(|(rule, (count, _))| (rule, count))
+                .collect(),
+        ),
         cards: rows,
         usage: StatusUsage {
             estimated_usd: summary.estimated_usd,

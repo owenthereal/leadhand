@@ -69,8 +69,26 @@ fn section(title: &str, lines: Vec<PyStr>) -> Vec<PyStr> {
     out
 }
 
+/// One line per rule the run guard refused calls under (C11), with how many and the first
+/// one's reason.
+fn denial_lines(snap: &Snapshot) -> Vec<PyStr> {
+    status::denials_by_rule(&snap.denials)
+        .0
+        .into_iter()
+        .map(|(rule, (count, reason))| {
+            let calls = if count == 1 { "call" } else { "calls" };
+            let mut line = PyStr::from(format!("- The run guard refused {count} {calls} under "));
+            line.push(&rule);
+            line.push_str("; the first: ");
+            line.push(&reason);
+            line
+        })
+        .collect()
+}
+
 /// A run a leadhand before 0.4.0 started, then each unguarded launch, first (D2, D20); then
-/// `status`'s attention items.
+/// `status`'s attention items, its line counting the run guard's refusals giving way to one
+/// line per rule (`denial_lines`).
 fn attention(snap: &Snapshot, status: &Status) -> Vec<PyStr> {
     let before_0_4 = (!history::marked(&snap.events)).then(|| {
         PyStr::from("- This run was started by a leadhand before 0.4.0, so it is unguarded")
@@ -89,11 +107,16 @@ fn attention(snap: &Snapshot, status: &Status) -> Vec<PyStr> {
                 l.ts, l.seq
             ))
         });
-    before_0_4
-        .into_iter()
-        .chain(launches)
-        .chain(status.attention.iter().map(|a| cat("- ", a)))
-        .collect()
+    let counted = status::denials_line(&snap.denials);
+    let mut out: Vec<PyStr> = before_0_4.into_iter().chain(launches).collect();
+    for a in &status.attention {
+        if Some(a) == counted.as_ref() {
+            out.extend(denial_lines(snap));
+        } else {
+            out.push(cat("- ", a));
+        }
+    }
+    out
 }
 
 fn result(snap: &Snapshot) -> Vec<PyStr> {
