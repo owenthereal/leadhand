@@ -421,11 +421,12 @@ impl World {
     }
 
     /// A world a guarded launch can take but for the guard, which isn't built yet: the
-    /// claude-only preset (D3), macOS as its system (`LEADHAND_TEST_PLATFORM`, D14), its temp
-    /// root outside Claude Code's own temporary folder (`guarded_temp_dir`), leadhand's
-    /// configuration in a folder of its own (the launch protects that folder, which must not
-    /// hold the run's workspace), and the launch's sandbox folders in the temp root's `state`
-    /// folder.
+    /// claude-only preset (D3), macOS as its system (`LEADHAND_TEST_PLATFORM`, D14), Claude
+    /// Code's managed sources in the temp root's `managed` folder, empty, in place of the
+    /// machine's (`LEADHAND_TEST_MANAGED_DIR`), its temp root outside Claude Code's own
+    /// temporary folder (`guarded_temp_dir`), leadhand's configuration in a folder of its own
+    /// (the launch protects that folder, which must not hold the run's workspace), and the
+    /// launch's sandbox folders in the temp root's `state` folder.
     #[track_caller]
     pub fn guardable() -> World {
         World::guardable_with(&format!("{CLAUDE_ONLY}{SUPERVISOR_ROUTE}"))
@@ -439,10 +440,13 @@ impl World {
         fs::create_dir(config.parent().unwrap()).unwrap();
         fs::copy(w.env.get("LEADHAND_CONFIG").unwrap(), &config).unwrap();
         let state = w.tmp.join("state");
+        let managed = w.tmp.join("managed");
+        fs::create_dir(&managed).unwrap();
         w.env
             .set("LEADHAND_CONFIG", &config)
             .set("XDG_STATE_HOME", &state)
-            .set("LEADHAND_TEST_PLATFORM", "macos");
+            .set("LEADHAND_TEST_PLATFORM", "macos")
+            .set("LEADHAND_TEST_MANAGED_DIR", &managed);
         w
     }
 

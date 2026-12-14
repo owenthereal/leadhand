@@ -117,6 +117,15 @@ pub fn platform() -> Option<&'static str> {
     platform_in(&process_env).unwrap_or_else(|e| fail_loudly(e))
 }
 
+/// `LEADHAND_TEST_MANAGED_DIR=<folder>`: the launch's checks read Claude Code's managed sources
+/// in this folder in place of the system's (`launch::checks::ManagedPlaces`): the managed
+/// settings folder `<folder>/ClaudeCode` and the managed preferences `<folder>/Managed
+/// Preferences`, so a test's launch reads no managed source of the machine it runs on. `None`
+/// when the hook is off or the variable is unset.
+pub fn managed_dir() -> Option<PathBuf> {
+    managed_dir_in(&process_env)
+}
+
 /// Fault injection, with `state.crash_point`'s protocol: exits at once with code 97 when
 /// `LEADHAND_CRASH_AT` names this point.
 /// - `LEADHAND_CRASH_LOG=<file>`: every point passed appends its name there, crash or not.
@@ -302,6 +311,10 @@ fn merge_record_in(env: Env) -> Option<PathBuf> {
 
 fn proc_table_unreadable_in(env: Env) -> bool {
     hook(env, "LEADHAND_TEST_PROC_TABLE").as_deref() == Some(OsStr::new("unreadable"))
+}
+
+fn managed_dir_in(env: Env) -> Option<PathBuf> {
+    hook_set(env, "LEADHAND_TEST_MANAGED_DIR").map(PathBuf::from)
 }
 
 fn guard_built_in(env: Env) -> bool {
@@ -832,6 +845,23 @@ mod tests {
                 assert_eq!(on(value).unwrap(), None, "{value}");
             }
         }
+    }
+
+    #[test]
+    fn the_managed_dir_hook_names_a_folder_only_in_a_testing_build() {
+        let on =
+            |value: &str| managed_dir_in(&lookup(&hooked(&[("LEADHAND_TEST_MANAGED_DIR", value)])));
+        // Unset, empty, or without LEADHAND_TESTING=1, the system's own.
+        assert_eq!(managed_dir_in(&lookup(&hooked(&[]))), None);
+        assert_eq!(on(""), None);
+        let off: HashMap<String, OsString> = [(
+            "LEADHAND_TEST_MANAGED_DIR".to_string(),
+            OsString::from("/x/managed"),
+        )]
+        .into();
+        assert_eq!(managed_dir_in(&lookup(&off)), None);
+        let want = cfg!(feature = "testing").then(|| PathBuf::from("/x/managed folder"));
+        assert_eq!(on("/x/managed folder"), want);
     }
 
     #[cfg(not(feature = "testing"))]

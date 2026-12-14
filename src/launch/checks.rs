@@ -420,9 +420,14 @@ pub(crate) struct ManagedPlaces {
 }
 
 impl ManagedPlaces {
-    /// This platform's.
+    /// This platform's, or a testing build's `LEADHAND_TEST_MANAGED_DIR`'s.
     pub(crate) fn here() -> ManagedPlaces {
-        if cfg!(target_os = "macos") {
+        if let Some(dir) = testing::managed_dir() {
+            ManagedPlaces {
+                folder: dir.join("ClaudeCode"),
+                preferences: Some(dir.join("Managed Preferences")),
+            }
+        } else if cfg!(target_os = "macos") {
             ManagedPlaces {
                 folder: "/Library/Application Support/ClaudeCode".into(),
                 preferences: Some("/Library/Managed Preferences".into()),

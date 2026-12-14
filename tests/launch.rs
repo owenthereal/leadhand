@@ -2147,6 +2147,16 @@ To launch guarded, choose the claude-only preset: set preset = \"claude-only\" i
         path
     }
 
+    /// The world's managed settings folder (`LEADHAND_TEST_MANAGED_DIR`'s), which the launch
+    /// reads in place of the machine's.
+    fn managed_settings(w: &World, text: &str) -> PathBuf {
+        let dir = PathBuf::from(w.env.get("LEADHAND_TEST_MANAGED_DIR").unwrap()).join("ClaudeCode");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("managed-settings.json");
+        write_text(&path, text);
+        path
+    }
+
     /// Nothing of the guarded session was made: no holder, no settings, no base folder.
     #[track_caller]
     fn assert_nothing_made(w: &World) {
@@ -2310,6 +2320,28 @@ To launch guarded, choose the claude-only preset: set preset = \"claude-only\" i
              an API key (authMethod \"api_key\")",
             "{r}"
         );
+    }
+
+    /// A managed settings file that sets what leadhand can't verify refuses the launch, naming
+    /// the file and the key; the launch reads the managed folder the testing hook names, so no
+    /// managed source of the machine the test runs on is read.
+    #[test]
+    fn test_a_guarded_launch_refuses_a_managed_settings_file_it_cant_verify() {
+        let w = World::guardable();
+        let path = managed_settings(&w, r#"{"sandbox": {"excludedCommands": ["make *"]}}"#);
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            format!(
+                "error: leadhand can't verify the managed policy: {} sets \
+                 sandbox.excludedCommands, which runs the commands it names outside the sandbox",
+                path_str(&path)
+            ),
+            "{r}"
+        );
+        assert_nothing_made(&w);
     }
 
     /// Ruling 5: an unguarded launch refuses none of them, and records in `passed` the ID of

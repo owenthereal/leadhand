@@ -1005,6 +1005,7 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_MERGE_RECORD` | A file's path: the JSON object in it replaces fields of what Git's merge reported for an integration (`exit`, `conflicted`, `messages`; a field left out keeps Git's), so a test can stand in a conflict Git names only by a record with a path outside the conflicted files, or only by its exit status. |
 | `LEADHAND_TEST_GUARD_BUILT` | `1`: a guarded launch its history admits is let past `error: the run guard is not built yet` (section 11), and past nothing else, so the guarded launch runs as it will once every layer exists. Any other value leaves the refusal standing. It goes when that refusal goes. |
 | `LEADHAND_TEST_PLATFORM` | `macos` or `linux`: the system the launch's platform check takes this one for (section 11, "The launch's checks"), and nothing else does. Any other value is an error. |
+| `LEADHAND_TEST_MANAGED_DIR` | A folder: the launch's checks read Claude Code's managed sources in it in place of the system's (section 11, "The launch's checks"): the managed settings folder `<folder>/ClaudeCode` and the managed preferences `<folder>/Managed Preferences`. |
 
 **The crash protocol.** A testing build must honour it in every process: the CLI and the
 detached runners alike. The contract suite's crash matrix depends on that. At each crash point
