@@ -157,6 +157,24 @@ mod agent_files {
     }
 
     #[test]
+    fn test_contract_lets_a_brief_forbid_git_that_only_reads() {
+        // The integration briefs forbid every Git command: the contract's read-only allowance
+        // gives way to them in its own words, in every file that carries it.
+        let contract = read(&contract());
+        let words = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains(
+                "Git commands that only read (`status`, `diff`, `log`, `show`) are fine, unless \
+                 your brief forbids them."
+            ),
+            "{words}"
+        );
+        for stem in CARRY_CONTRACT {
+            assert!(body(stem).contains(contract.trim()), "{stem}");
+        }
+    }
+
+    #[test]
     fn test_reviewer_reads_leadhands_evidence_and_adds_no_worktree() {
         // Ruling 6: the reviewer runs nothing at the base itself; it reads leadhand's evidence
         // where its brief gives it, and no Git worktree is added or removed for it.

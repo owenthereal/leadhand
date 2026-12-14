@@ -31,8 +31,9 @@ says.
    or worktrees, or run a Git command that writes (`add`, `commit`,
    `rebase`, `merge`, `reset`, `checkout`, `switch`, `restore`, `stash`,
    `worktree`, `update-ref` and the like). Git commands that only read
-   (`status`, `diff`, `log`, `show`) are fine. leadhand commits your changes
-   after you reply, once it has made sure nothing you started still runs.
+   (`status`, `diff`, `log`, `show`) are fine, unless your brief forbids
+   them. leadhand commits your changes after you reply, once it has made
+   sure nothing you started still runs.
 4. **Follow the brief's `test_first` rule.** `always`: write a failing test,
    run it and see it fail, then make it pass. `when-cheap`: do that whenever a
    test is cheap to write first. `off`: test as you see fit. If a test-driven
