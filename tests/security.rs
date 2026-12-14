@@ -8757,14 +8757,15 @@ mod guard_hook {
 
     /// The session must be the one the launcher recorded (spec 1.3): with no `holder.json`,
     /// with one that names a supervisor that is gone, or one that names a live process that
-    /// isn't the hook's ancestor, every call is refused, and no stamp is written.
+    /// isn't the hook's ancestor, every call is refused as a call from no session a guarded
+    /// launch started (`session.unknown`), and no stamp is written.
     #[test]
     fn test_a_session_the_launcher_did_not_record_is_refused() {
         let h = Hooked::new();
         let call = h.cli_call("toolu_01CLI");
         let not_recorded = "this session is not the one the launcher recorded for this run";
         fs::remove_file(&h.w.paths.holder).unwrap();
-        let reason = refused(&h.direct(&call), "guard.failed");
+        let reason = refused(&h.direct(&call), "session.unknown");
         assert!(reason.starts_with(not_recorded), "{reason}");
         let sleeper = || {
             std::process::Command::new("/bin/sleep")
@@ -8788,7 +8789,7 @@ mod guard_hook {
             holder["supervisor_pid"] = json!(pid);
             holder["supervisor_start"] = json!(start);
             fs::write(&h.w.paths.holder, serde_json::to_vec(&holder).unwrap()).unwrap();
-            let reason = refused(&h.direct(&call), "guard.failed");
+            let reason = refused(&h.direct(&call), "session.unknown");
             assert!(reason.starts_with(not_recorded), "{reason}");
         }
         other.kill().unwrap();
@@ -8840,24 +8841,34 @@ mod guard_hook {
 
     /// Input the hook can't read is refused with a reason, exit 2 and never another code
     /// (Review Focus 1): nothing, `[]`, `{}`, a `tool_input` that is text, 5 MB of JSON, and
-    /// bytes that aren't UTF-8. Each refusal is logged.
+    /// bytes that aren't UTF-8. Each refusal is logged: input that is no hook call as
+    /// `session.unknown`, and input past the guard's 4 MiB, which it fails to take, as
+    /// `guard.failed`.
     #[test]
     fn test_input_it_cant_read_is_refused_with_a_reason() {
         let h = Hooked::new();
         let mut big = h.cli_call("toolu_01BIG");
         big["tool_input"]["description"] = json!("a".repeat(5_000_000));
         let text_input = with(h.cli_call("toolu_01TXT"), "tool_input", json!("ls"));
-        let inputs: [(&str, Vec<u8>); 6] = [
-            ("nothing", Vec::new()),
-            ("[]", b"[]".to_vec()),
-            ("{}", b"{}".to_vec()),
-            ("text", serde_json::to_vec(&text_input).unwrap()),
-            ("5 MB", serde_json::to_vec(&big).unwrap()),
-            ("not UTF-8", b"{\"session_id\": \"\xff\xfe\"}".to_vec()),
+        let inputs: [(&str, Vec<u8>, &str); 6] = [
+            ("nothing", Vec::new(), "session.unknown"),
+            ("[]", b"[]".to_vec(), "session.unknown"),
+            ("{}", b"{}".to_vec(), "session.unknown"),
+            (
+                "text",
+                serde_json::to_vec(&text_input).unwrap(),
+                "session.unknown",
+            ),
+            ("5 MB", serde_json::to_vec(&big).unwrap(), "guard.failed"),
+            (
+                "not UTF-8",
+                b"{\"session_id\": \"\xff\xfe\"}".to_vec(),
+                "session.unknown",
+            ),
         ];
-        for (n, (what, stdin)) in inputs.iter().enumerate() {
+        for (n, (what, stdin, rule)) in inputs.iter().enumerate() {
             let r = h.run(stdin, &h.env, "");
-            let reason = refused(&r, "session.unknown");
+            let reason = refused(&r, rule);
             assert!(
                 reason.starts_with("the hook input can't be read: "),
                 "{what}: {r}"

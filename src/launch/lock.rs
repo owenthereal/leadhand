@@ -107,7 +107,8 @@ pub fn supervisor_presence(holder: &Holder) -> Presence {
 const LAUNCH_BYTES: usize = 16;
 
 /// The refusal of a command from a session the launcher did not record for its run.
-const NOT_RECORDED: &str = "refused: this session is not the one the launcher recorded for this \
+/// The refusal of a session the launcher didn't record (`recorded_in`).
+pub(crate) const NOT_RECORDED: &str = "refused: this session is not the one the launcher recorded for this \
                             run; start the run with the leadhand launch command";
 
 /// The launch the calling process `me` belongs to (spec 1.6, "The session must be the

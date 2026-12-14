@@ -199,14 +199,15 @@ unread. The caller is the supervisor when `agent_type` is `leadhand:supervisor` 
 1. The session's `LEADHAND_RUN_DIR` and `LEADHAND_RUN_ID` are set and not empty (R20), or:
    `refused (session.unknown): the session has no <variable>: start this run with the leadhand
    launch command`. With no run named, this refusal is logged nowhere.
-2. The input can be read (`session.unknown`, `the hook input can't be read: <why>`), and its
-   caller is the supervisor or a worker (`session.unknown`, `start this run with the leadhand
-   launch command`).
+2. The input can be read: standard input whole, 4 MiB at most (`guard.failed`, `the hook
+   input can't be read: <why>`), and a hook call (`session.unknown`, `the hook input can't be
+   read: <why>`); and its caller is the supervisor or a worker (`session.unknown`, `start this
+   run with the leadhand launch command`).
 3. holder.json names a supervisor that is alive with its recorded start time and is one of the
-   hook's ancestors, as every command's first check asks (section 12), or: `guard.failed`, with
-   that check's reason (`this session is not the one the launcher recorded for this run; start
-   the run with the leadhand launch command`, say). run.json gives the run the ID that
-   `LEADHAND_RUN_ID` names.
+   hook's ancestors, as every command's first check asks (section 12), or: `session.unknown`,
+   `this session is not the one the launcher recorded for this run; start the run with the
+   leadhand launch command`; or `guard.failed`, with that check's reason, where holder.json
+   can't be read or the process table can't tell. run.json gives the run the ID that `LEADHAND_RUN_ID` names.
 4. `guard/settings.json` holds `sandbox.excludedCommands` as a launch writes it, one entry,
    `<cli> *` with an absolute path, which gives the CLI's path; and the list
    `sandbox.filesystem.denyRead`, the paths a worker's Read may not reach. An entry with a
@@ -230,7 +231,7 @@ names its rule:
 
 | Rule | Refused |
 |---|---|
-| `session.unknown` | A call from no session a guarded launch started: the run's variables missing, input the hook can't read, or a caller that is neither the supervisor nor a worker. |
+| `session.unknown` | A call from no session a guarded launch started: the run's variables missing, a session other than the one the launcher recorded, input that is no hook call, or a caller that is neither the supervisor nor a worker. |
 | `worker.tool` | A worker's call of a tool its agent file doesn't list or the guard has no rule for, a worker's Grep or Glob, and a hand-back with input the guard doesn't know. |
 | `worker.bash.key` | A worker's Bash call with an input key the guard doesn't know. |
 | `worker.bash.cli` | A worker's command that names leadhand's CLI. |
@@ -245,7 +246,7 @@ names its rule:
 | `supervisor.write` | The supervisor's Write to anything but an open dispatch's reply file. |
 | `supervisor.skill` | The supervisor's Skill call for anything but the run skill. |
 | `policy.changed` | Every call, once a managed policy source has appeared or changed since the launch. |
-| `guard.failed` | Every call the hook itself fails on: a file, the run's state, the census or the process table it can't read, a file it can't write, `state.lock` held past its wait, a decision it can't print, or a panic anywhere, the giving of its answer included (`the guard panicked: <message>`, or on stderr `the guard panicked` alone should the message itself fail to be shown). |
+| `guard.failed` | Every call the hook itself fails on: its standard input it can't read or that is longer than 4 MiB, a file, the run's state, the census or the process table it can't read, a file it can't write, `state.lock` held past its wait, a decision it can't print, or a panic anywhere, the giving of its answer included (`the guard panicked: <message>`, or on stderr `the guard panicked` alone should the message itself fail to be shown). |
 
 **What it writes before it answers,** so that no call goes on whose record failed (a record it
 can't write refuses the call, `guard.failed`):

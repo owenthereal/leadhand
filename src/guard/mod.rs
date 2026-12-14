@@ -39,8 +39,9 @@ pub struct Refusal {
 
 /// The rules' names.
 pub mod rule {
-    /// The caller is neither the run's supervisor nor one of its workers, or the hook's input
-    /// can't be read at all.
+    /// A call from no session a guarded launch started: the run's variables missing, a session
+    /// other than the one the launcher recorded, input that is no hook call, or a caller that
+    /// is neither the run's supervisor nor one of its workers.
     pub const SESSION_UNKNOWN: &str = "session.unknown";
     /// A worker's call of a tool its agent file doesn't list, or one the guard has no rule
     /// for, a worker's Grep or Glob, and a hand-back with input the guard doesn't know.
@@ -72,7 +73,8 @@ pub mod rule {
     /// A managed policy source that has appeared or changed since the launch, so that the
     /// policy can't be verified (spec 1.7, C40): every call is refused.
     pub const POLICY_CHANGED: &str = "policy.changed";
-    /// The guard itself failed: a file, the run's state, the census or the process table it
-    /// can't read or write, the run's state lock held past its deadline, or a panic.
+    /// The guard itself failed: its standard input it can't read or that is past its 4 MiB, a
+    /// file, the run's state, the census or the process table it can't read or write, the
+    /// run's state lock held past its deadline, or a panic.
     pub const GUARD_FAILED: &str = "guard.failed";
 }

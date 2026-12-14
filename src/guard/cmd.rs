@@ -7,9 +7,11 @@
 //! It answers by its exit code. 0 with nothing printed lets the call go on to Claude Code's own
 //! permission flow; 0 with a decision allows a call of the CLI it approved, rewritten to carry
 //! the call's token (spec 1.6); 2 refuses it, with the rule and the reason on standard error,
-//! and logs the refusal in `guard/denials.jsonl` (C11). Every failure is a refusal: input,
-//! state, settings or a process table it can't read, a file it can't write, and a panic, each
-//! under the rule `guard.failed`. An end event can't stop a call that already ran: a refusal
+//! and logs the refusal in `guard/denials.jsonl` (C11). Every failure is a refusal: standard
+//! input it can't take whole, state, settings or a process table it can't read, a file it can't
+//! write, and a panic, each under the rule `guard.failed`. A call from no session a guarded
+//! launch started (the run's variables missing, a session the launcher didn't record, input
+//! that is no hook call) is refused under `session.unknown`. An end event can't stop a call that already ran: a refusal
 //! there says only that the hook failed.
 //!
 //! Before it decides, it checks the session: both of the run's variables (R20), `holder.json`
@@ -168,7 +170,16 @@ fn answer(seen: &mut Seen, began: Instant) -> Result<Answer> {
     };
     seen.who = Some(who);
     let me = getpid().as_raw_pid();
-    let (launch, holder) = lock::recorded_holder(&paths, me)?;
+    let (launch, holder) = match lock::recorded_holder(&paths, me) {
+        // A call from no session the launcher recorded is one no guarded launch started.
+        Err(e) if e.message == lock::NOT_RECORDED => {
+            return Ok(Answer::Refuse(Refusal {
+                rule: rule::SESSION_UNKNOWN,
+                reason: failed(&e.message).reason,
+            }));
+        }
+        recorded => recorded?,
+    };
     seen.launch = Some(launch.clone());
     let run = Run::load(&run_dir)?;
     if run.run_id.as_deref() != Some(run_id.as_str()) {
@@ -257,10 +268,11 @@ fn read_input() -> std::result::Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-/// The refusal of input the hook can't read, as `input::parse` words it.
+/// The refusal of input the hook fails to take (standard input it can't read, or more of it
+/// than `MAX_INPUT`), as `input::parse` words input it can't read: the guard's own failure.
 fn unreadable(why: &str) -> Refusal {
     Refusal {
-        rule: rule::SESSION_UNKNOWN,
+        rule: rule::GUARD_FAILED,
         reason: format!("the hook input can't be read: {why}"),
     }
 }
