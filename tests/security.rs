@@ -8633,6 +8633,37 @@ mod guard_hook {
         assert_eq!(denials[0]["rule"], "guard.failed");
     }
 
+    /// A panic where the hook gives the answer it decided is a refusal too (`guard.failed`,
+    /// exit 2, nothing on standard output), logged, whatever that answer was: the testing
+    /// build's `LEADHAND_TEST_GUARD_PANIC=finish` makes it panic there, for a call the rules
+    /// pass, one they approve and one they refuse.
+    #[test]
+    fn test_a_panic_while_the_guard_gives_its_answer_is_a_refusal() {
+        let h = Hooked::new();
+        let env = h.env.with("LEADHAND_TEST_GUARD_PANIC", "finish");
+        let readme = json!({"file_path": path_str(&h.w.workspace.join("README.md"))});
+        let write = json!({"file_path": "/etc/hosts", "content": "x"});
+        let calls = [
+            supervisor("PreToolUse", "toolu_01SUP", "Read", readme),
+            h.cli_call("toolu_01CLI"),
+            worker("PreToolUse", "toolu_01WRK", "Write", write),
+        ];
+        for call in &calls {
+            let r = h.run(&serde_json::to_vec(call).unwrap(), &env, "");
+            let reason = refused(&r, "guard.failed");
+            assert_eq!(
+                reason,
+                "the guard panicked: LEADHAND_TEST_GUARD_PANIC is finish"
+            );
+        }
+        let denials = h.denials();
+        assert_eq!(denials.len(), 3, "{denials:?}");
+        assert!(
+            denials.iter().all(|d| d["rule"] == "guard.failed"),
+            "{denials:?}"
+        );
+    }
+
     /// A managed policy source that appeared after the launch (here a managed MCP
     /// configuration) can't be verified: every call is refused (`policy.changed`, spec 1.7),
     /// the supervisor's approved CLI call, a worker's call and an end event alike.

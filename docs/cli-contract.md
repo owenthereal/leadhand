@@ -241,7 +241,7 @@ names its rule:
 | `supervisor.write` | The supervisor's Write to anything but an open dispatch's reply file. |
 | `supervisor.skill` | The supervisor's Skill call for anything but the run skill. |
 | `policy.changed` | Every call, once a managed policy source has appeared or changed since the launch. |
-| `guard.failed` | Every call the hook itself fails on: a file, the run's state, the census or the process table it can't read, a file it can't write, `state.lock` held past its wait, a decision it can't print, or a panic (`the guard panicked: <message>`). |
+| `guard.failed` | Every call the hook itself fails on: a file, the run's state, the census or the process table it can't read, a file it can't write, `state.lock` held past its wait, a decision it can't print, or a panic anywhere, the giving of its answer included (`the guard panicked: <message>`, or on stderr `the guard panicked` alone should the message itself fail to be shown). |
 
 **What it writes before it answers,** so that no call goes on whose record failed (a record it
 can't write refuses the call, `guard.failed`):
@@ -1147,7 +1147,7 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_GUARD_BUILT` | `1`: a guarded launch its history admits is let past `error: the run guard is not built yet` (section 11), and past nothing else, so the guarded launch runs as it will once every layer exists. Any other value leaves the refusal standing. It goes when that refusal goes. |
 | `LEADHAND_TEST_PLATFORM` | `macos` or `linux`: the system the launch's platform check takes this one for (section 11, "The launch's checks"), and nothing else does. Any other value is an error. |
 | `LEADHAND_TEST_MANAGED_DIR` | A folder: the launch's checks, and the run guard's hook at each call, read Claude Code's managed sources in it in place of the system's (section 11, "The launch's checks"): the managed settings folder `<folder>/ClaudeCode` and the managed preferences `<folder>/Managed Preferences`. |
-| `LEADHAND_TEST_GUARD_PANIC` | `1`: the run guard's hook panics where it would decide a PreToolUse, so a test can see a panic end as a refusal (`guard.failed`, exit 2). Any other value does nothing. |
+| `LEADHAND_TEST_GUARD_PANIC` | `1`: the run guard's hook panics where it would decide a PreToolUse; `finish`: it panics where it gives the answer it decided, at any event, before it prints a decision or says a refusal. Either way a test can see a panic end as a refusal (`guard.failed`, exit 2). Any other value does nothing. |
 
 **The crash protocol.** A testing build must honour it in every process: the CLI and the
 detached runners alike. The contract suite's crash matrix depends on that. At each crash point

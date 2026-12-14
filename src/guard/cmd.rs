@@ -89,7 +89,7 @@ const INPUT_SHOWN: usize = 200;
 const APPROVED: &str = "leadhand's run guard approved this call of its CLI";
 
 /// The `guard` command: reads the call on standard input, answers it, and exits 0 or 2. A panic
-/// anywhere in the answer is caught, and ends as a refusal.
+/// anywhere, in the answer or while it is given, is caught, and ends as a refusal.
 pub fn command() -> ExitCode {
     let began = Instant::now();
     // A panic's message goes into the refusal; Rust's own report of it would come first.
@@ -589,21 +589,47 @@ fn bind_probe_output(s: &Session, input: &HookInput, raw: &[u8]) -> Result<()> {
 }
 
 /// Gives `answer`: its decision printed, exit 0; or its refusal kept and said on standard
-/// error, exit 2. A decision that can't be printed is a refusal.
+/// error, exit 2. A decision that can't be printed is a refusal, and so is a panic while the
+/// answer is given (`guard.failed`): it ends in no other exit status.
 fn finish(answer: Answer, seen: &Seen, began: Instant) -> ExitCode {
+    let (refusal, line) = match panic::catch_unwind(AssertUnwindSafe(|| give(answer))) {
+        Ok(None) => return ExitCode::SUCCESS,
+        Ok(Some(refused)) => refused,
+        Err(panic) => {
+            let refusal = failed(&format!("the guard panicked: {}", panic_text(&*panic)));
+            // Should saying it panic too, it is said without its reason.
+            let line = panic::catch_unwind(AssertUnwindSafe(|| said(&refusal)))
+                .unwrap_or_else(|_| format!("refused ({}): the guard panicked\n", refusal.rule));
+            (refusal, line)
+        }
+    };
+    // The refusal's records are kept where they can be; it stands either way.
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| record_refusal(&refusal, seen, began)));
+    let _ = io::stderr().write_all(line.as_bytes());
+    ExitCode::from(2)
+}
+
+/// `answer` given as far as it can be before a refusal is kept: `None` once a call that goes on
+/// has its decision, where it has one, printed; else the refusal, with the line that says it.
+fn give(answer: Answer) -> Option<(Refusal, String)> {
+    if testing::guard_panics_in_finish() {
+        panic!("LEADHAND_TEST_GUARD_PANIC is finish");
+    }
     let refusal = match answer {
-        Answer::Pass => return ExitCode::SUCCESS,
+        Answer::Pass => return None,
         Answer::Allow(decision) => match print(&decision) {
-            Ok(()) => return ExitCode::SUCCESS,
+            Ok(()) => return None,
             Err(e) => failed(&e.message),
         },
         Answer::Refuse(refusal) => refusal,
     };
-    // The refusal's records are kept where they can be; it stands either way.
-    let _ = panic::catch_unwind(AssertUnwindSafe(|| record_refusal(&refusal, seen, began)));
-    let line = format!("refused ({}): {}\n", refusal.rule, shown(&refusal.reason));
-    let _ = io::stderr().write_all(line.as_bytes());
-    ExitCode::from(2)
+    let line = said(&refusal);
+    Some((refusal, line))
+}
+
+/// The line on standard error that says `refusal`.
+fn said(refusal: &Refusal) -> String {
+    format!("refused ({}): {}\n", refusal.rule, shown(&refusal.reason))
 }
 
 /// Prints `decision` on standard output, as one line.

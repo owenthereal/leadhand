@@ -132,6 +132,12 @@ pub fn guard_panics() -> bool {
     guard_panics_in(&process_env)
 }
 
+/// `LEADHAND_TEST_GUARD_PANIC=finish`: the `guard` command panics where it gives the answer it
+/// has decided, so a test can see that a panic there ends as a refusal too.
+pub fn guard_panics_in_finish() -> bool {
+    guard_finish_panics_in(&process_env)
+}
+
 /// Fault injection, with `state.crash_point`'s protocol: exits at once with code 97 when
 /// `LEADHAND_CRASH_AT` names this point.
 /// - `LEADHAND_CRASH_LOG=<file>`: every point passed appends its name there, crash or not.
@@ -329,6 +335,10 @@ fn guard_built_in(env: Env) -> bool {
 
 fn guard_panics_in(env: Env) -> bool {
     hook(env, "LEADHAND_TEST_GUARD_PANIC").as_deref() == Some(OsStr::new("1"))
+}
+
+fn guard_finish_panics_in(env: Env) -> bool {
+    hook(env, "LEADHAND_TEST_GUARD_PANIC").as_deref() == Some(OsStr::new("finish"))
 }
 
 fn platform_in(env: Env) -> Result<Option<&'static str>> {
@@ -853,6 +863,34 @@ mod tests {
                 ("LEADHAND_TEST_GUARD_PANIC", other),
             ];
             assert!(!panics(&pairs), "{other:?}");
+        }
+    }
+
+    /// The guard's other panic point, where it gives its answer, is `finish`, another value of
+    /// the same variable, which doesn't make it panic where it decides.
+    #[test]
+    fn the_guard_panic_hooks_finish_is_honoured_only_in_a_testing_build_under_leadhand_testing() {
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, OsString> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), OsString::from(v)))
+                .collect()
+        };
+        let finish = |pairs: &[(&str, &str)]| guard_finish_panics_in(&lookup(&env(pairs)));
+        assert!(!finish(&[]));
+        assert!(!finish(&[("LEADHAND_TEST_GUARD_PANIC", "finish")]));
+        let on = [
+            ("LEADHAND_TESTING", "1"),
+            ("LEADHAND_TEST_GUARD_PANIC", "finish"),
+        ];
+        assert_eq!(finish(&on), cfg!(feature = "testing"));
+        assert!(!guard_panics_in(&lookup(&env(&on))));
+        for other in ["", "1", "Finish", " finish", "finish "] {
+            let pairs = [
+                ("LEADHAND_TESTING", "1"),
+                ("LEADHAND_TEST_GUARD_PANIC", other),
+            ];
+            assert!(!finish(&pairs), "{other:?}");
         }
     }
 
