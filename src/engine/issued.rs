@@ -272,7 +272,7 @@ mod tests {
         };
         let basis = |nonce: &str| {
             format!(
-                r#"{{"launch":"{nonce}","command":"probe {nonce}","root":null,"targets":[],"covered":[]}}"#
+                r#"{{"launch":"{nonce}","command":"probe {nonce}","root":null,"targets":[],"covered":[],"absent":[]}}"#
             )
         };
         let probe = |command: &str| Issued {

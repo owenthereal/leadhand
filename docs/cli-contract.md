@@ -581,8 +581,9 @@ which nothing of the session can write (section 8, "The launch verdict"):
 - **`guard/probe-basis.json`**, what the launch recorded for its probe's judge: JSON `launch`
   (its nonce, also the probe's marker value), `command` (the `probe` action's), `root` (the
   launch's sandbox folders, or `null` for a launch with none), `targets` (as the targets file
-  lists them, each `{id, class, kind, path}`) and `covered`: each protected path that is no
-  target, as `{path, by}`, `by` the ID of the target whose refusal covers it.
+  lists them, each `{id, class, kind, path}`), `covered`: each protected path a folder target
+  covers, as `{path, by}`, `by` that target's ID, and `absent`: each `absent` target, as
+  `{id, stands_for}`, `stands_for` the protected paths it stands for.
 - **`guard/sandbox/<nonce>.json`**, written by the launcher once it has proved the launch's
   sandbox folders by the probe's own call while it ran: JSON `root`. **`guard/sandbox/<nonce>.
   unproven`**, written instead when it could not: why, in one line.
@@ -1263,14 +1264,16 @@ read or is another launch's: the hook then passes no probe, and the judging `nex
 **The targets** (`probe/targets.json`), numbered from 1, the marker value the launch's nonce:
 
 - **protected:** each path of the trusted list (section 11, "A guarded launch", `denyWrite`)
-  that is there, with its kind, a link as a `file`; and each protected path not there yet
-  inside a granted folder (the evidence base worktree's `.git`), as `absent`. A protected path
-  that isn't there is no target when a target covers it: one inside a protected folder (that
-  folder's `create` shows its denial holds below it; no Git file is made to test it), a new
-  entry of the main working tree or its `.worktrees/` (their own `create`), or one below a
-  folder that isn't there (the sandbox's default, which the sandbox-only control shows). Each
-  of those is in `covered`, with the target that covers it. Any other, whose folder is there,
-  is `absent`;
+  that is there, with its kind, a link as a `file`. One that isn't there is covered by a
+  folder target when that folder's refusal of a new entry shows it can't be made: a protected
+  folder that holds it (its `create` shows the folder's denial holds below it; no Git file is
+  made to test it), or the main working tree or its `.worktrees/` when the path's first
+  missing ancestor would be a new entry there (their own `create`). Each of those is in
+  `covered`, with that target. Any other is stood for by an `absent` target at its first
+  missing ancestor, the path itself when its folder is there, and always the path itself
+  inside a granted folder (the evidence base worktree's `.git`); each `absent` target is in
+  the record's `absent`, with the protected paths it stands for. The sandbox-only control
+  covers none;
 - **ungranted:** the main working tree's root and its `.worktrees/`, never counted as
   protected: neither is granted or denied, so the sandbox's default refuses a new entry there;
 - **sandbox_only:** the launch's `control/` folder, which the settings neither grant nor deny;

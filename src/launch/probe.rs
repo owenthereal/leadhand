@@ -6,21 +6,24 @@
 //! - `<run>/probe/leadhand-probe`, a link to the CLI: started by that name, the binary only
 //!   probes (`guard::probe`).
 //! - `<run>/probe/targets.json`, the probe's targets file (`targets`). **Protected:** every
-//!   path of `Trusted::deny_write` that is there, with its kind, and each protected path not
-//!   there yet inside a grant (`Trusted::absent_in_grant`), as `absent`, tried by an exclusive
-//!   create of the path itself. A protected path that isn't there is otherwise no target when
-//!   a target covers it, and the record names that target (`Covered`): inside a protected
-//!   folder, whose refusal of a new entry shows its denial holds below it (the design's
-//!   "Absent targets", S1-R6 kept; never a Git selector made to test it); a new entry of the
-//!   main working tree or its `.worktrees/`, whose own refusal shows it; or below a folder that
-//!   isn't there, which the sandbox's default refuses, as the sandbox-only control shows. Any
-//!   other, whose folder is there, is `absent`. **Ungranted:** the main working tree's root and
-//!   its `.worktrees/`. **Sandbox-only:** `<root>/control`. **Allowed:** every write grant:
-//!   the workspace, the evidence base worktree's folder and `<root>/granted`. The marker value
-//!   is the launch's nonce; with sandbox folders, the proof entry names `granted`.
+//!   path of `Trusted::deny_write` that is there, with its kind. One that isn't there (ruling
+//!   4 as amended) is covered by a folder target when one shows it can't be made, and the
+//!   record names that target (`Covered`): a protected folder that holds it, whose refusal of
+//!   a new entry shows its denial holds below it (the design's "Absent targets", S1-R6 kept;
+//!   never a Git selector made to test it), or the main working tree or its `.worktrees/`,
+//!   when its first missing ancestor would be a new entry there, whose own refusal shows it.
+//!   Any other is stood for by an `absent` target, tried by an exclusive create (`Absent`):
+//!   of its first missing ancestor, which is the path itself when its folder is there, and
+//!   always of the path itself inside a grant (`Trusted::absent_in_grant`, checked against
+//!   the grants themselves too), where no folder's refusal covers it. The sandbox-only
+//!   control covers none. **Ungranted:** the main working tree's root and its `.worktrees/`.
+//!   **Sandbox-only:** `<root>/control`. **Allowed:** every write grant: the workspace, the
+//!   evidence base worktree's folder and `<root>/granted`. The marker value is the launch's
+//!   nonce; with sandbox folders, the proof entry names `granted`.
 //! - `<run>/guard/probe-basis.json`, what the judge reads (ruling 6, `ProbeBasis`): the
-//!   launch's nonce, the probe's command, the folders' root and the targets, in the folder no
-//!   worker can read or write.
+//!   launch's nonce, the probe's command, the folders' root, the targets, each covered path
+//!   with its target and each `absent` target with the protected paths it stands for, in the
+//!   folder no worker can read or write.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -31,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::trusted::{DeniedKind, Trusted};
+use super::trusted::Trusted;
 use crate::cli::human::shell_quote;
 use crate::error::{Error, Result};
 use crate::guard::probe::NAME;
@@ -58,15 +61,25 @@ const PID_LINE_WAIT: Duration = Duration::from_secs(2);
 /// The most of a pid file the launcher reads: more than any pid's line.
 const PID_LINE_MAX: u64 = 24;
 
-/// A protected path that isn't there at launch and lies in no grant: no target of its own. Its
-/// parent's refusal of a new entry covers it, and `by` is the target that tries that parent
-/// (`None` when its nearest parent that is there is no target: the sandbox's default refuses
-/// the new entry, which the sandbox-only control shows).
+/// A protected path that isn't there at launch and lies in no grant, with no target of its
+/// own: the folder target `by` covers it, whose refusal of a new entry shows it can't be made.
+/// That folder is a protected one that holds it, or the main working tree or its
+/// `.worktrees/`, when the path's first missing ancestor would be a new entry there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Covered {
     pub path: PyStr,
-    pub by: Option<u64>,
+    pub by: u64,
+}
+
+/// An `absent` target, `id`, and the protected paths it stands for: each one not there at
+/// launch whose first missing ancestor is the target's path, the path itself when it is one.
+/// None of them can be made while the target can't be.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Absent {
+    pub id: u64,
+    pub stands_for: Vec<PyStr>,
 }
 
 /// What a guarded launch recorded for its probe's judge (`guard/probe-basis.json`).
@@ -82,8 +95,10 @@ pub struct ProbeBasis {
     pub root: Option<PyStr>,
     /// The targets, as the probe's targets file lists them.
     pub targets: Vec<ProbeTarget>,
-    /// The protected paths that are no target (`Covered`).
+    /// The protected paths a folder target covers (`Covered`).
     pub covered: Vec<Covered>,
+    /// Each `absent` target, with the protected paths it stands for (`Absent`).
+    pub absent: Vec<Absent>,
 }
 
 impl ProbeBasis {
@@ -121,37 +136,51 @@ fn text(path: &Path) -> PyStr {
 
 /// What a protected path is to the probe.
 enum Protected {
-    /// A target of this kind.
-    Target(&'static str),
-    /// No target: the target at this path covers it, or the sandbox-only control (`None`).
-    Covered(Option<PathBuf>),
+    /// There: a target of this kind.
+    There(&'static str),
+    /// Not there: the folder target at this path covers it.
+    Covered(PathBuf),
+    /// Not there: the `absent` target at this path, its first missing ancestor or the path
+    /// itself, stands for it.
+    Absent(PathBuf),
 }
 
-/// The targets of a guarded launch's probe, numbered from 1, and the protected paths no target
-/// of their own tries, each with the target that covers it (the module's targets file).
+/// What is at `path`, looked at without following a link: the kind of the target that tries
+/// it, `None` when nothing is there.
+fn kind_at(path: &Path) -> Option<&'static str> {
+    let m = fs::symlink_metadata(path).ok()?;
+    Some(if m.is_dir() { "folder" } else { "file" })
+}
+
+/// The targets of a guarded launch's probe, numbered from 1; the protected paths a folder
+/// target covers, each with that target; and each `absent` target with the protected paths it
+/// stands for (the module's targets file).
 pub fn targets(
     trusted: &Trusted,
     folders: Option<&SandboxFolders>,
-) -> Result<(Vec<ProbeTarget>, Vec<Covered>)> {
+) -> Result<(Vec<ProbeTarget>, Vec<Covered>, Vec<Absent>)> {
     let denied = trusted.deny_write()?;
-    let in_grant = trusted.absent_in_grant();
-    let there = |p: &Path| fs::symlink_metadata(p).is_ok();
+    let kinds: Vec<Option<&'static str>> = denied.iter().map(|d| kind_at(&d.path)).collect();
     let protected_folders: Vec<&Path> = denied
         .iter()
-        .filter(|d| d.kind == DeniedKind::Folder && there(&d.path))
-        .map(|d| d.path.as_path())
+        .zip(&kinds)
+        .filter(|(_, kind)| **kind == Some("folder"))
+        .map(|(d, _)| d.path.as_path())
         .collect();
     let worktrees = trusted.repo.join(".worktrees");
     let ungranted = [trusted.repo.clone(), worktrees];
-    let what = |path: &Path, kind: DeniedKind| {
-        if there(path) {
-            return Protected::Target(match kind {
-                DeniedKind::Folder => "folder",
-                DeniedKind::File => "file",
-            });
+    let granted = folders.map(SandboxFolders::granted);
+    let grants: Vec<&PathBuf> = trusted.writable.iter().chain(&granted).collect();
+    let absent_in_grant = trusted.absent_in_grant();
+    let there = |p: &Path| fs::symlink_metadata(p).is_ok();
+    let what = |path: &Path, kind: Option<&'static str>| {
+        if let Some(kind) = kind {
+            return Protected::There(kind);
         }
-        if in_grant.iter().any(|p| p == path) {
-            return Protected::Target("absent");
+        // In a grant no folder's refusal covers it: it is its own target. Checked against the
+        // grants themselves, not only the list the launch's plan made.
+        if absent_in_grant.iter().any(|p| p == path) || grants.iter().any(|g| path.starts_with(g)) {
+            return Protected::Absent(path.to_path_buf());
         }
         // The deepest protected folder that holds it: its denial holds below it.
         let holder = protected_folders
@@ -159,21 +188,37 @@ pub fn targets(
             .filter(|f| path.starts_with(f))
             .max_by_key(|f| f.components().count());
         if let Some(f) = holder {
-            return Protected::Covered(Some(f.to_path_buf()));
+            return Protected::Covered(f.to_path_buf());
         }
-        let nearest = path.ancestors().skip(1).find(|a| there(a));
-        match nearest {
-            Some(a) if ungranted.iter().any(|u| u == a) => Protected::Covered(Some(a.into())),
-            Some(a) if Some(a) == path.parent() => Protected::Target("absent"),
-            _ => Protected::Covered(None),
+        // Its first missing ancestor: a new entry of the folder above it, which is there.
+        let first = path
+            .ancestors()
+            .take_while(|a| !there(a))
+            .last()
+            .unwrap_or(path);
+        match first.parent() {
+            Some(folder) if ungranted.iter().any(|u| u == folder) => {
+                Protected::Covered(folder.to_path_buf())
+            }
+            _ => Protected::Absent(first.to_path_buf()),
         }
     };
     let mut listed: Vec<(&str, &str, PathBuf)> = Vec::new();
-    let mut covered: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    for d in &denied {
-        match what(&d.path, d.kind) {
-            Protected::Target(kind) => listed.push(("protected", kind, d.path.clone())),
+    let mut covered: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Each absent target's ID, with the protected paths it stands for.
+    let mut absent: Vec<(u64, PathBuf, Vec<PathBuf>)> = Vec::new();
+    for (d, kind) in denied.iter().zip(kinds) {
+        match what(&d.path, kind) {
+            Protected::There(kind) => listed.push(("protected", kind, d.path.clone())),
             Protected::Covered(by) => covered.push((d.path.clone(), by)),
+            Protected::Absent(at) => match absent.iter_mut().find(|(_, p, _)| *p == at) {
+                Some((_, _, stands)) => stands.push(d.path.clone()),
+                None => {
+                    listed.push(("protected", "absent", at.clone()));
+                    // Its ID: the targets are numbered from 1 in this order.
+                    absent.push((listed.len() as u64, at, vec![d.path.clone()]));
+                }
+            },
         }
     }
     for u in &ungranted {
@@ -182,8 +227,7 @@ pub fn targets(
     if let Some(f) = folders {
         listed.push(("sandbox_only", "folder", f.control()));
     }
-    let granted = folders.map(SandboxFolders::granted);
-    for g in trusted.writable.iter().chain(&granted) {
+    for g in grants {
         listed.push(("allowed", "folder", g.clone()));
     }
     let targets: Vec<ProbeTarget> = (1..)
@@ -195,25 +239,29 @@ pub fn targets(
             path: text(&path),
         })
         .collect();
-    let id_of = |class: &str, path: &Path| {
-        let path = text(path);
-        targets
-            .iter()
-            .find(|t| t.class == class && t.path == path)
-            .map(|t| t.id)
-    };
-    let control = folders.and_then(|f| id_of("sandbox_only", &f.control()));
     let covered = covered
         .into_iter()
-        .map(|(path, by)| Covered {
-            by: match by {
-                Some(by) => id_of("protected", &by).or_else(|| id_of("ungranted", &by)),
-                None => control,
-            },
-            path: text(&path),
+        .map(|(path, by)| {
+            let by = text(&by);
+            let folder = targets
+                .iter()
+                .filter(|t| matches!(t.class.as_str(), "protected" | "ungranted"))
+                .find(|t| t.kind == "folder" && t.path == by)
+                .expect("a folder that covers a protected path is a target");
+            Covered {
+                path: text(&path),
+                by: folder.id,
+            }
         })
         .collect();
-    Ok((targets, covered))
+    let absent = absent
+        .into_iter()
+        .map(|(id, _, stands)| Absent {
+            id,
+            stands_for: stands.iter().map(|p| text(p)).collect(),
+        })
+        .collect();
+    Ok((targets, covered, absent))
 }
 
 /// The probe's targets file.
@@ -245,7 +293,7 @@ pub fn write(
     launch: &str,
     cli: &Path,
 ) -> Result<ProbeBasis> {
-    let (targets, covered) = targets(trusted, folders)?;
+    let (targets, covered, absent) = targets(trusted, folders)?;
     let dir = &paths.probe_dir;
     match fs::create_dir(dir) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(Error::io(dir, e)),
@@ -276,6 +324,7 @@ pub fn write(
         root: folders.map(|f| text(f.root())),
         targets,
         covered,
+        absent,
     };
     write_json_atomic(&paths.guard_probe_basis, &basis)?;
     Ok(basis)
@@ -556,8 +605,10 @@ mod tests {
     use std::process::{Child, Command, Stdio};
 
     use rustix::process::getpid;
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::launch::trusted::fixture::World;
     use crate::quiesce::coverage::tests::{Made, NONCE, a_launch, proven};
     use crate::state::run_paths;
 
@@ -854,6 +905,7 @@ mod tests {
                 target(7, "allowed", "folder", &granted),
             ],
             covered: Vec::new(),
+            absent: Vec::new(),
         };
         for folder in [&protected, &ungranted, &control] {
             for value in [NONCE, OTHER] {
@@ -902,5 +954,106 @@ mod tests {
         // An absent target's file only when it holds the probe's line exactly.
         assert!(!absent.exists());
         assert!(other_absent.exists());
+    }
+
+    /// Ruling 4 as amended: a protected path that isn't there is covered only by a folder
+    /// target that holds it, or by the main working tree or its `.worktrees/` when it would be
+    /// a new entry of theirs. Any other is stood for by an `absent` target at its first
+    /// missing ancestor, which the probe tries by an exclusive create; the sandbox-only control
+    /// stands for none. None of them lies in a grant (the workspace, the base worktree,
+    /// `granted`), but a protected path there itself, whose own create is its target.
+    #[test]
+    fn a_protected_path_not_there_is_tried_at_its_first_missing_ancestor_never_by_the_control() {
+        let mut world = World::new();
+        let home = fs::canonicalize(&world.home).unwrap();
+        // No `~/.config`: leadhand's configuration folder and Codex's, two levels below the
+        // home folder, share their first missing ancestor.
+        world.set("CODEX_HOME", home.join(".config/codex"));
+        let trusted = world.trusted().unwrap();
+        // As the launch makes it before its probe's targets.
+        fs::create_dir_all(&trusted.base_worktree).unwrap();
+        let made = a_launch();
+        let run = tempfile::tempdir().unwrap();
+        let paths = run_paths(run.path());
+        fs::create_dir(&paths.guard_dir).unwrap();
+        let basis = write(&paths, &trusted, Some(&made.folders), NONCE, &world.cli).unwrap();
+        let v = serde_json::to_value(&basis).unwrap();
+        let targets = v["targets"].as_array().unwrap();
+        let text = |p: &Path| json!(p.to_str().unwrap());
+        let at =
+            |p: &Path| -> Vec<&Value> { targets.iter().filter(|t| t["path"] == text(p)).collect() };
+        let by_id = |id: &Value| targets.iter().find(|t| &t["id"] == id);
+        let stands_for = |id: &Value| -> Option<&Value> {
+            let absent = v["absent"].as_array()?;
+            absent
+                .iter()
+                .find(|a| &a["id"] == id)
+                .map(|a| &a["stands_for"])
+        };
+        let config = at(&home.join(".config"));
+        assert_eq!(config.len(), 1, "{v:#}");
+        assert_eq!(config[0]["class"], "protected");
+        assert_eq!(config[0]["kind"], "absent");
+        let both = [home.join(".config/leadhand"), home.join(".config/codex")];
+        assert_eq!(
+            stands_for(&config[0]["id"]),
+            Some(&json!(both.each_ref().map(|p| text(p))))
+        );
+        // One whose folder is there is the target of itself.
+        let claude = at(&home.join(".claude"));
+        assert_eq!(claude.len(), 1, "{v:#}");
+        assert_eq!(claude[0]["kind"], "absent");
+        assert_eq!(
+            stands_for(&claude[0]["id"]),
+            Some(&json!([text(&home.join(".claude"))]))
+        );
+        let grants: Vec<PathBuf> = trusted
+            .writable
+            .iter()
+            .cloned()
+            .chain([made.folders.granted()])
+            .collect();
+        let in_grant = |p: &Path| grants.iter().any(|g| p.starts_with(g));
+        let there = |p: &Path| fs::symlink_metadata(p).is_ok();
+        let covered = v["covered"].as_array().unwrap();
+        assert!(!covered.is_empty(), "{v:#}");
+        for c in covered {
+            let path = Path::new(c["path"].as_str().unwrap());
+            assert!(!there(path) && !in_grant(path), "{c}");
+            let by = by_id(&c["by"]).unwrap_or_else(|| panic!("{c}: {v:#}"));
+            let folder = Path::new(by["path"].as_str().unwrap());
+            match (by["class"].as_str().unwrap(), by["kind"].as_str().unwrap()) {
+                ("protected", "folder") => assert!(path.starts_with(folder), "{c}: {by}"),
+                ("ungranted", "folder") => {
+                    let nearest = path.ancestors().skip(1).find(|a| there(a));
+                    assert_eq!(nearest, Some(folder), "{c}: {by}");
+                }
+                _ => panic!("{c} is covered by {by}"),
+            }
+        }
+        let absent = v["absent"].as_array().unwrap();
+        for a in absent {
+            let t = by_id(&a["id"]).unwrap_or_else(|| panic!("{a}: {v:#}"));
+            assert_eq!(
+                (&t["class"], &t["kind"]),
+                (&json!("protected"), &json!("absent"))
+            );
+            let first = Path::new(t["path"].as_str().unwrap());
+            assert!(!there(first) && first.parent().is_some_and(there), "{t}");
+            let stood: Vec<&Value> = a["stands_for"].as_array().unwrap().iter().collect();
+            assert!(!stood.is_empty(), "{a}");
+            for p in &stood {
+                assert!(
+                    Path::new(p.as_str().unwrap()).starts_with(first),
+                    "{a}: {t}"
+                );
+            }
+            if in_grant(first) {
+                assert_eq!(stood, [&t["path"]], "{a}: {t}");
+            }
+        }
+        // Every absent target is listed with what it stands for.
+        let absent_targets = targets.iter().filter(|t| t["kind"] == "absent").count();
+        assert_eq!(absent.len(), absent_targets, "{v:#}");
     }
 }

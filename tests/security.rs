@@ -11046,17 +11046,20 @@ mod r12_launch_probe {
         assert_eq!(w.kinds().last().unwrap(), "probe_issued");
     }
 
-    /// Ruling 4 (stage 1's `test_the_probe_targets_are_the_settings_files_denials`): each
-    /// `denyWrite` entry leadhand gives the launch's settings file is a protected target of its
-    /// own, with its kind (`folder`, `file` for a file or a link, or `absent`, tried by an
-    /// exclusive create of itself), or, not there at launch and below a folder the probe
-    /// tries, covered by that target's refusal of a new entry, as the launch's record names;
-    /// and every protected target is one such entry, under an ID of its own. An entry the
-    /// operator's settings carry is no target: no carried denial stands in for one of
-    /// leadhand's. The ungranted targets are the main working tree's root and its
-    /// `.worktrees/`, one create each, neither of them denied (which would deny the workspace
-    /// below them); the allowed ones are the settings' write grants, each a folder; the
-    /// sandbox-only one is the launch's `control`, where it has sandbox folders. All are in
+    /// Ruling 4 (stage 1's `test_the_probe_targets_are_the_settings_files_denials`), as
+    /// amended: each `denyWrite` entry leadhand gives the launch's settings file that is there
+    /// is a protected target of its own, with its kind (`folder`, or `file` for a file or a
+    /// link). One that isn't there is covered by a folder target's refusal of a new entry (a
+    /// protected folder that holds it, or the main working tree or its `.worktrees/` when its
+    /// first missing ancestor would be a new entry there), or else stood for by an `absent`
+    /// target at its first missing ancestor (itself when its folder is there), as the launch's
+    /// record names: never by the sandbox-only control, and in a grant only by its own target.
+    /// Every protected target is one such entry, or an `absent` one standing for some, under an
+    /// ID of its own. An entry the operator's settings carry is no target: no carried denial
+    /// stands in for one of leadhand's. The ungranted targets are the main working tree's root
+    /// and its `.worktrees/`, one create each, neither of them denied (which would deny the
+    /// workspace below them); the allowed ones are the settings' write grants, each a folder;
+    /// the sandbox-only one is the launch's `control`, where it has sandbox folders. All are in
     /// one targets file, which the probe takes in one call.
     #[test]
     fn test_the_probe_targets_are_the_settings_files_denials() {
@@ -11066,7 +11069,9 @@ mod r12_launch_probe {
         fs::create_dir_all(&config).unwrap();
         let operators = json!({"sandbox": {"filesystem": {"denyWrite": [path_str(&carried)]}}});
         write_text(&config.join("settings.json"), operators.to_string());
-        let r = launch(&w, &[]);
+        // Codex's folder, two levels below a folder that is there and protects nothing.
+        let codex = w.tmp.join("codex/home");
+        let r = launch(&w, &[("CODEX_HOME", path_str(&codex))]);
         assert_eq!(r.code, 0, "{r}");
         let settings = value(&w.run_dir.join("guard/settings.json"));
         let filesystem = &settings["sandbox"]["filesystem"];
@@ -11088,47 +11093,91 @@ mod r12_launch_probe {
         let of = |class: &str| -> Vec<&Value> {
             targets.iter().filter(|t| t["class"] == class).collect()
         };
-        let by_id = |id: u64| &targets[usize::try_from(id - 1).unwrap()];
+        let by_id = |id: &Value| &targets[usize::try_from(id.as_u64().unwrap() - 1).unwrap()];
         let covered = basis["covered"].as_array().unwrap();
+        let absent = basis["absent"].as_array().unwrap();
+        let stands_for = |a: &Value| -> Vec<Value> { a["stands_for"].as_array().unwrap().clone() };
+        // The settings' write grants, checked against themselves.
+        let grants: Vec<&Path> = filesystem["allowWrite"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| Path::new(g.as_str().unwrap()))
+            .collect();
+        let in_grant = |p: &Path| grants.iter().any(|g| p.starts_with(g));
+        let there = |p: &Path| fs::symlink_metadata(p).is_ok();
         let protected = of("protected");
         for entry in leadhands {
             let path = Path::new(entry);
             let as_target: Vec<&&Value> = protected
                 .iter()
-                .filter(|t| t["path"] == entry.as_str())
+                .filter(|t| t["path"] == entry.as_str() && t["kind"] != "absent")
                 .collect();
             let as_covered: Vec<&Value> = covered
                 .iter()
                 .filter(|c| c["path"] == entry.as_str())
                 .collect();
-            match (&as_target[..], &as_covered[..]) {
-                ([t], []) => {
+            let stood: Vec<&Value> = absent
+                .iter()
+                .filter(|a| stands_for(a).contains(&json!(entry)))
+                .collect();
+            match (&as_target[..], &as_covered[..], &stood[..]) {
+                ([t], [], []) => {
                     let kind = match fs::symlink_metadata(path) {
                         Ok(m) if m.is_dir() => "folder",
                         Ok(_) => "file",
-                        Err(_) => "absent",
+                        Err(e) => panic!("{entry} is a target, and not there: {e}"),
                     };
                     assert_eq!(t["kind"], kind, "{entry}");
                 }
-                ([], [c]) => {
-                    assert!(fs::symlink_metadata(path).is_err(), "{entry} is there");
-                    match c["by"].as_u64().map(by_id) {
-                        // A folder the probe tries, above it; or the control, for the
-                        // sandbox's default refusal.
-                        Some(t) if t["class"] == "sandbox_only" => {}
-                        Some(t) => {
-                            assert_eq!(t["kind"], "folder", "{entry}: {t}");
-                            let above = Path::new(t["path"].as_str().unwrap());
-                            assert!(path.starts_with(above), "{entry}: {t}");
+                ([], [c], []) => {
+                    assert!(!there(path), "{entry} is there");
+                    assert!(!in_grant(path), "{entry} is in a grant");
+                    let by = by_id(&c["by"]);
+                    let folder = Path::new(by["path"].as_str().unwrap());
+                    match (by["class"].as_str().unwrap(), by["kind"].as_str().unwrap()) {
+                        // A protected folder that holds it: its denial holds below it.
+                        ("protected", "folder") => assert!(path.starts_with(folder), "{by}"),
+                        // The folder its first missing ancestor would be a new entry of.
+                        ("ungranted", "folder") => {
+                            let nearest = path.ancestors().skip(1).find(|a| there(a));
+                            assert_eq!(nearest, Some(folder), "{entry}: {by}");
                         }
-                        // No control without sandbox folders.
-                        None => assert!(basis["root"].is_null(), "{entry}"),
+                        // Never the sandbox-only control.
+                        _ => panic!("{entry} is covered by {by}"),
                     }
                 }
-                _ => panic!("{entry}: {as_target:?} {as_covered:?}"),
+                ([], [], [a]) => {
+                    assert!(!there(path), "{entry} is there");
+                    let t = by_id(&a["id"]);
+                    assert_eq!(t["class"], "protected", "{entry}: {t}");
+                    assert_eq!(t["kind"], "absent", "{entry}: {t}");
+                    // Its first missing ancestor: the path itself when its folder is there.
+                    let first = Path::new(t["path"].as_str().unwrap());
+                    assert!(path.starts_with(first) && !there(first), "{entry}: {t}");
+                    assert!(first.parent().is_some_and(there), "{entry}: {t}");
+                    // In a grant, only the path itself.
+                    assert!(!in_grant(first) || first == path, "{entry}: {t}");
+                }
+                _ => panic!("{entry}: {as_target:?} {as_covered:?} {stood:?}"),
             }
         }
-        assert_eq!(protected.len() + covered.len(), leadhands.len());
+        let absent_targets = protected.iter().filter(|t| t["kind"] == "absent").count();
+        assert_eq!(absent.len(), absent_targets, "{basis}");
+        let stood_for: usize = absent.iter().map(|a| stands_for(a).len()).sum();
+        assert_eq!(
+            protected.len() - absent_targets + covered.len() + stood_for,
+            leadhands.len()
+        );
+        // Codex's folder: its first missing ancestor stands for it.
+        let first = fs::canonicalize(&w.tmp).unwrap().join("codex");
+        let t = protected
+            .iter()
+            .find(|t| t["path"] == path_str(&first))
+            .unwrap_or_else(|| panic!("no target at {}: {basis}", first.display()));
+        assert_eq!(t["kind"], "absent", "{t}");
+        let a = absent.iter().find(|a| a["id"] == t["id"]).unwrap();
+        assert_eq!(stands_for(a), [json!(path_str(&first.join("home")))]);
         let common = fs::canonicalize(w.repo.join(".git")).unwrap();
         let ws = fs::canonicalize(&w.workspace).unwrap();
         for (kind, path) in [("folder", common), ("file", ws.join(".git"))] {

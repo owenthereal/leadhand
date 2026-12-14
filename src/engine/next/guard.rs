@@ -414,6 +414,7 @@ mod tests {
                 t(9, "allowed", "folder", "/s/root/granted"),
             ],
             covered: Vec::new(),
+            absent: Vec::new(),
         }
     }
 
