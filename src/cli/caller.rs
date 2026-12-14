@@ -2,15 +2,18 @@
 //! guarded run lets such a call do. It holds when the two layers before it, the session's
 //! sandbox and the run guard's hook, are wrong.
 //!
+//! The run the check judges is the run the command acts on: `cli::run` finds it once, as the
+//! command finds it, and hands it to both (`check`'s `run`).
+//!
 //! A call is inside a run (`membership`) when its environment carries `LEADHAND_RUN_DIR`,
 //! `LEADHAND_RUN_ID` or `LEADHAND_DISPATCH_TAG`, set to anything, or when one of its ancestors
-//! is, by pid and start time, a process the run recorded: its supervisor, a runner or a
-//! runner's Codex. Any other call is the operator's, outside every run, and the CLI acts as
-//! 0.3.0's did.
+//! is, by pid and start time, a process the run it acts on recorded: its supervisor, a runner
+//! or a runner's Codex. Any other call is the operator's, outside every run, and the CLI acts
+//! as 0.3.0's did. `check` and `route`, which read and change no run, are not checked.
 //!
 //! Inside a run, the run's mode decides (`launch::history::run_mode` of its event log, and of
-//! the session's run's when the call names another): in a run launched unguarded the CLI acts
-//! as 0.3.0's did too, but for `acknowledge`, the operator's alone (D27), which is refused
+//! the session's run's when the call acts on another): in a run launched unguarded the CLI
+//! acts as 0.3.0's did too, but for `acknowledge`, the operator's alone (D27), which is refused
 //! inside any run. In a guarded run:
 //!
 //! - `guard` and `version` go on, as they do anywhere;
@@ -27,19 +30,18 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustix::process::getpid;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use super::{Caller, Command};
+use super::Caller;
 use crate::error::{Error, Result};
 use crate::guard::stamp::{self, Stamp};
 use crate::launch::history::{self, GuardMode};
 use crate::procs::{self, Presence, ProcId};
-use crate::runsel::RunArg;
 use crate::state::{RunPaths, run_paths};
 
 /// The refusal of a call the run guard's hook did not approve.
@@ -71,6 +73,24 @@ pub enum Membership {
     Outside,
     /// A call of a run's session, a runner or a worker, or of what they started.
     Inside,
+}
+
+/// What a command is, to the caller check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind<'a> {
+    /// `version` and `guard`, which go on anywhere: nothing is checked.
+    Anywhere,
+    /// `check` and `route`, which read and change no run: not checked.
+    NoRun,
+    /// `acknowledge`, the operator's alone (D27): refused inside any run.
+    Operator,
+    /// `run`, `start` and `launch-line`, by name: refused inside a guarded run.
+    Never(&'static str),
+    /// `dispatch-runner`, with its worker folder when it names one (`dispatch::caller::
+    /// worker_run`): in a guarded run, it goes on once the folder's `spawn.json` names it.
+    Runner(Option<&'a Path>),
+    /// Every other command: in a guarded run, it needs its token.
+    Stamped,
 }
 
 /// What the caller check lets a command do.
@@ -190,49 +210,52 @@ fn proc_of(
     Some(Some((pid, start)))
 }
 
-/// The caller check of `command`, run as `argv`, with `token` its `--guard-token`, from the
-/// caller `caller` (`super::resolve_caller`): what it may do, or its refusal.
+/// The caller check of a command of the kind `kind`, acting on the run in `run` (`None` when
+/// it acts on none that can be found), run as `argv`, with `token` its `--guard-token`, from
+/// the caller `caller` (`super::resolve_caller`): what it may do, or its refusal.
 pub fn check(
-    command: &Command,
+    kind: Kind,
+    run: Option<&Path>,
     argv: &[OsString],
     token: Option<&OsStr>,
     caller: &Result<Caller>,
 ) -> Result<Pass> {
-    if matches!(command, Command::Version | Command::Guard) {
+    if matches!(kind, Kind::Anywhere | Kind::NoRun) {
         return Ok(Pass::AsBefore);
     }
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let named = named_run(command, &cwd);
     let env = |name: &str| std::env::var_os(name);
     let me = getpid().as_raw_pid();
-    if membership(&env, me, named.as_deref().map(run_paths).as_ref()) == Membership::Outside {
+    if membership(&env, me, run.map(run_paths).as_ref()) == Membership::Outside {
         return Ok(Pass::AsBefore);
     }
-    if matches!(command, Command::Acknowledge { .. }) {
+    if kind == Kind::Operator {
         return Err(inside_a_run("acknowledge"));
     }
     // A cleared run anchor is refused as 0.3.0 refused it, but by a runner, whose own check
     // refuses it in its own words.
     let session = match caller {
         Ok(caller) => caller.run_dir.clone(),
-        Err(_) if matches!(command, Command::DispatchRunner { .. }) => None,
+        Err(_) if matches!(kind, Kind::Runner(_)) => None,
         Err(e) => return Err(e.clone()),
     };
-    if guarded(session.as_deref(), named.as_deref())? == GuardMode::Off {
+    if guarded(session.as_deref(), run)? == GuardMode::Off {
         return Ok(Pass::AsBefore);
     }
-    match command {
-        Command::Run { .. } => Err(inside_a_run("run")),
-        Command::Start { .. } => Err(inside_a_run("start")),
-        Command::LaunchLine { .. } => Err(inside_a_run("launch-line")),
-        Command::DispatchRunner { worker_dir } => {
-            spawn_proof(Path::new(worker_dir))?;
+    match kind {
+        Kind::Never(name) => Err(inside_a_run(name)),
+        Kind::Runner(worker) => {
+            // A runner given no worker folder refuses itself.
+            if let Some(worker) = worker {
+                spawn_proof(worker)?;
+            }
             Ok(Pass::AsBefore)
         }
         _ => {
             // The stamps are the hook's of the session's run, which is the run when the call
             // names none other.
-            let run = session.or(named).expect("a guarded mode is some run's");
+            let run = session
+                .or(run.map(Path::to_path_buf))
+                .expect("a guarded mode is some run's");
             approved(argv, token, &run_paths(&run))?;
             Ok(Pass::Approved)
         }
@@ -242,46 +265,6 @@ pub fn check(
 /// The refusal of `name`, a command no run's call may make.
 fn inside_a_run(name: &str) -> Error {
     Error::msg(format!("refused: {name} cannot run inside a run"))
-}
-
-/// The run folder `command` names by a path, from `cwd`: a run argument that is a folder or a
-/// run's `deck.md` (`runsel::RunArg`), `dispatch`'s `--run`, or the run whose worker folder
-/// (`<run>/workers/<id>`) a runner is given. `None` for a command that names none, or names
-/// its run by ID or name, which only a listing of the runs could find.
-fn named_run(command: &Command, cwd: &Path) -> Option<PathBuf> {
-    let path = |arg: &OsStr| Some(cwd.join(arg));
-    let selector = |arg: &Option<OsString>| match RunArg::parse(arg.as_deref()?, cwd) {
-        RunArg::Dir(dir) => Some(cwd.join(dir)),
-        RunArg::Deck(deck) => Some(cwd.join(deck).parent()?.to_path_buf()),
-        RunArg::Id(_) | RunArg::Name(_) => None,
-    };
-    match command {
-        Command::Next { run_dir }
-        | Command::Timer { run_dir, .. }
-        | Command::StopDispatch { run_dir, .. } => path(run_dir),
-        Command::Record(args) => path(&args.run_dir),
-        Command::Dispatch(args) => path(&args.run),
-        Command::DispatchRunner { worker_dir } => {
-            let workers = cwd.join(worker_dir).parent()?.to_path_buf();
-            let run = workers.parent()?;
-            (workers.file_name() == Some(OsStr::new("workers"))).then(|| run.to_path_buf())
-        }
-        Command::Acknowledge { run_dir, .. } => selector(&Some(run_dir.clone())),
-        Command::Status { run_dir, .. }
-        | Command::Report { run_dir, .. }
-        | Command::Pause { run_dir, .. }
-        | Command::Cancel { run_dir, .. }
-        | Command::Unpark { run_dir, .. }
-        | Command::Run { run_dir, .. }
-        | Command::LaunchLine { run_dir, .. } => {
-            selector(&run_dir.clone().filter(|dir| !dir.is_empty()))
-        }
-        Command::Version
-        | Command::Check { .. }
-        | Command::Route { .. }
-        | Command::Start { .. }
-        | Command::Guard => None,
-    }
 }
 
 /// The mode a call inside a run is checked in: `On` when the session's run or the run the
@@ -528,69 +511,6 @@ mod tests {
             membership(&no_env, me.pid, Some(&paths)),
             Membership::Outside
         );
-    }
-
-    /// The command `args` parses as.
-    fn command(args: &[&str]) -> Command {
-        super::super::parse(std::iter::once("leadhand").chain(args.iter().copied()))
-            .unwrap()
-            .0
-    }
-
-    #[test]
-    fn the_run_a_call_names_is_the_folder_its_arguments_give() {
-        let (tmp, paths) = run_dir();
-        let cwd = tmp.path().parent().unwrap();
-        let name = tmp.path().file_name().unwrap().to_str().unwrap();
-        fs::write(&paths.deck, "# Deck\n").unwrap();
-        let run = Some(tmp.path().to_path_buf());
-        let deck = format!("{name}/deck.md");
-        let worker = format!("{name}/workers/c1-a1-implement-1");
-        let elsewhere = format!("{name}/cards/c1-a1-implement-1");
-        let dispatch = [
-            "dispatch",
-            "--run",
-            name,
-            "--dispatch-id",
-            "d1",
-            "--attempt",
-            "1",
-            "--role",
-            "implementer",
-            "--model",
-            "m",
-            "--effort",
-            "e",
-            "--brief",
-            "b",
-            "--report",
-            "r",
-            "--cwd",
-            "c",
-        ];
-        let cases: Vec<(Vec<&str>, Option<PathBuf>)> = vec![
-            (vec!["next", name], run.clone()),
-            (vec!["timer", name, "--dispatch", "d1"], run.clone()),
-            (vec!["stop-dispatch", name, "--dispatch", "d1"], run.clone()),
-            (vec!["record", name, "park", "--card", "1"], run.clone()),
-            (dispatch.to_vec(), run.clone()),
-            (vec!["dispatch-runner", &worker], run.clone()),
-            (vec!["dispatch-runner", &elsewhere], None),
-            (vec!["status", name], run.clone()),
-            (vec!["status", &deck], run.clone()),
-            (vec!["status"], None),
-            (vec!["status", ""], None),
-            (vec!["status", "abc123abc123"], None),
-            (vec!["pause", "a-runs-name"], None),
-            (vec!["acknowledge", name, "--dispatch", "d1"], run.clone()),
-            (vec!["run", &deck], run.clone()),
-            (vec!["launch-line", name], run.clone()),
-            (vec!["start", &deck], None),
-            (vec!["check", &deck], None),
-        ];
-        for (args, want) in cases {
-            assert_eq!(named_run(&command(&args), cwd), want, "{args:?}");
-        }
     }
 
     #[test]

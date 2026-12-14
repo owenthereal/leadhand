@@ -138,11 +138,16 @@ pub fn check_dispatch_id(dispatch_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The run folder `run_dir` names, resolved as `anchored_run` resolves it: `Path(run_dir)`,
+/// as the Python's commands pass it, with every link followed.
+pub fn anchor_dir(run_dir: &Path) -> PathBuf {
+    real_path(&pure_path(run_dir.as_os_str()))
+}
+
 /// `anchored_run`: the run `run_dir` names, if the caller may act on it.
 pub fn anchored_run(caller: &Result<Caller>, run_dir: &Path) -> Result<Anchor> {
-    // `Path(run_dir)`, as the Python's commands pass it.
     let shown_run = pure_path(run_dir.as_os_str());
-    let real = real_path(&shown_run);
+    let real = anchor_dir(run_dir);
     // Set but empty: refused where `resolve_caller` read it.
     let caller = caller.as_ref().map_err(Clone::clone)?;
     if let Some(session) = &caller.run_dir
@@ -426,6 +431,22 @@ pub fn runner_worker(
     caller: &Result<Caller>,
     worker_dir: &Path,
 ) -> Result<(PathBuf, DispatchRequest)> {
+    let (wd, run) = worker_run(worker_dir)?;
+    let name = py_name(&wd);
+    let Some(dispatch_id) = name.to_str() else {
+        return Err(refuse(format!(
+            "bad dispatch id {}",
+            PyStr::from_os(&name).repr()
+        )));
+    };
+    let (wd, req) = anchored_worker(caller, &run, dispatch_id)?;
+    let req = req.ok_or_else(|| Error::msg(format!("no request.json in {}", shown(&wd))))?;
+    Ok((wd, req))
+}
+
+/// The worker folder a runner is given (`os.path.abspath`), and the run it is a worker folder
+/// of: refused unless it is in a `workers` folder.
+pub fn worker_run(worker_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let wd = absolute(worker_dir)?;
     let parent = py_parent(&wd);
     if py_name(&parent) != "workers" {
@@ -434,16 +455,8 @@ pub fn runner_worker(
             shown(&wd)
         )));
     }
-    let name = py_name(&wd);
-    let Some(dispatch_id) = name.to_str() else {
-        return Err(refuse(format!(
-            "bad dispatch id {}",
-            PyStr::from_os(&name).repr()
-        )));
-    };
-    let (wd, req) = anchored_worker(caller, &py_parent(&parent), dispatch_id)?;
-    let req = req.ok_or_else(|| Error::msg(format!("no request.json in {}", shown(&wd))))?;
-    Ok((wd, req))
+    let run = py_parent(&parent);
+    Ok((wd, run))
 }
 
 #[cfg(test)]

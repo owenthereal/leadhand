@@ -670,32 +670,44 @@ pub enum Target<'a> {
     Integration { id: &'a str, tree: &'a str },
 }
 
+impl Target<'_> {
+    /// What follows the run in a candidate's command (`runsel::selection`): the target, and
+    /// the note as it was typed, so it works as printed.
+    pub fn after(&self, note_arg: Option<&OsStr>) -> Vec<OsString> {
+        let mut after: Vec<OsString> = match *self {
+            Target::Dispatch(id) => vec!["--dispatch".into(), id.into()],
+            Target::Integration { id, tree } => {
+                vec![
+                    "--integration".into(),
+                    id.into(),
+                    "--tree".into(),
+                    tree.into(),
+                ]
+            }
+        };
+        if let Some(n) = note_arg {
+            after.extend([OsString::from("--note"), n.to_os_string()]);
+        }
+        after
+    }
+}
+
 /// `leadhand acknowledge RUN --dispatch ID [--note TEXT]`, or
-/// `leadhand acknowledge RUN --integration ID --tree TREE [--note TEXT]`: a note of `-` is read
-/// from stdin. Prints what it did, and the command that goes on; the run's lock taken, the line
-/// naming its holder alone, exit 3, as `run` prints it.
-pub fn command(arg: &OsStr, target: Target, note_arg: Option<&OsStr>) -> Result<ExitCode> {
+/// `leadhand acknowledge RUN --integration ID --tree TREE [--note TEXT]`, of the run
+/// `runsel::selection` found (with `Target::after`): a note of `-` is read from stdin. Prints
+/// what it did, and the command that goes on; the run's lock taken, the line naming its holder
+/// alone, exit 3, as `run` prints it.
+pub fn command(
+    run: runsel::Selection,
+    target: Target,
+    note_arg: Option<&OsStr>,
+) -> Result<ExitCode> {
     let note = match note_arg {
         Some(n) if n == "-" => Some(strip_pystr(&read_stdin()?)),
         Some(n) => Some(strip_pystr(&PyStr::from_os(n))),
         None => None,
     };
-    let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
-    let mut after: Vec<OsString> = match target {
-        Target::Dispatch(id) => vec!["--dispatch".into(), id.into()],
-        Target::Integration { id, tree } => {
-            vec![
-                "--integration".into(),
-                id.into(),
-                "--tree".into(),
-                tree.into(),
-            ]
-        }
-    };
-    if let Some(n) = note_arg {
-        after.extend([OsString::from("--note"), n.to_os_string()]);
-    }
-    let run_dir = runsel::select_run_with("acknowledge", &after, Some(arg), &cwd)?;
+    let run_dir = run.take()?;
     // The run's lock taken: printed as `run` prints it, the line alone, exit 3.
     let refused = |e: &Error| -> Result<ExitCode> {
         let mut err = std::io::stderr().lock();

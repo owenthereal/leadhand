@@ -1158,11 +1158,10 @@ fn checked_run_dir(root: &Path) -> Result<()> {
 }
 
 /// `leadhand status [RUN] [--json]`: the run's headline, attention items, cards and usage;
-/// with `--json`, the same as one JSON object (`status.json`'s shape). The run is found as
-/// `runsel::select_run` finds it.
-pub fn command(arg: Option<&OsStr>, json: bool) -> Result<ExitCode> {
-    let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
-    let root = runsel::select_run("status", arg, &cwd)?;
+/// with `--json`, the same as one JSON object (`status.json`'s shape). The run is the one
+/// `runsel::selection` found.
+pub fn command(run: runsel::Selection, json: bool) -> Result<ExitCode> {
+    let root = run.take()?;
     checked_run_dir(&root)?;
     let s = status_or_rebuilt(&load(&root), &usage::default_sessions_dir())?;
     let mut out = std::io::stdout().lock();

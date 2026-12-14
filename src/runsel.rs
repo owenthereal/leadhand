@@ -173,25 +173,53 @@ fn is_run_id(text: &str) -> bool {
     text.len() == 12 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The run directory `command` (`status`, `report`, …) is about, as `selection` finds it,
+/// taken (`Selection::take`).
+#[cfg(test)]
+pub fn select_run(command: &str, arg: Option<&OsStr>, cwd: &Path) -> Result<PathBuf> {
+    selection(command, &[], arg, cwd).take()
+}
+
+/// The run a command is about, found from what it was given before anything is said of it:
+/// the caller check reads the run (`dir`) before the command takes it (`take`).
+pub struct Selection {
+    run: Result<PathBuf>,
+    /// `<docs_dir>/runs`, when the worktree's run record was there but named none of the
+    /// worktree's runs.
+    ignored: Option<PathBuf>,
+}
+
+impl Selection {
+    /// The run found, if one was.
+    pub fn dir(&self) -> Option<&Path> {
+        self.run.as_deref().ok()
+    }
+
+    /// The run, or why none was found; a run record that was ignored is said first, on
+    /// standard error.
+    pub fn take(self) -> Result<PathBuf> {
+        if let Some(runs) = &self.ignored {
+            let mut line =
+                b"leadhand: ignored this worktree's run record: it isn't under ".to_vec();
+            line.extend_from_slice(runs.as_os_str().as_bytes());
+            line.push(b'\n');
+            let mut err = std::io::stderr().lock();
+            err.write_all(&crate::display::shown_bytes(&line))?;
+            err.flush()?;
+        }
+        self.run
+    }
+}
+
 /// The run directory `command` (`status`, `report`, …) is about, from what it was given and
 /// the current directory `cwd`. Path forms are returned as given (relative to `cwd`); runs
-/// found otherwise as the absolute paths under `docs_dir`.
+/// found otherwise as the absolute paths under `docs_dir`. Each candidate's command, when
+/// several runs match, is `<cli> <command> <run dir> <after…>` (`unpark`'s `--card` and
+/// `--note`), so it works as printed.
 ///
 /// The sketch's `select_run(arg, cwd)` takes `command` too, so the candidates it lists are
 /// each that command's own line.
-pub fn select_run(command: &str, arg: Option<&OsStr>, cwd: &Path) -> Result<PathBuf> {
-    select_run_with(command, &[], arg, cwd)
-}
-
-/// `select_run` for a command whose candidates' lines need the rest of what was typed:
-/// each candidate's command is `<cli> <command> <run dir> <after…>` (`unpark`'s `--card` and
-/// `--note`), so it works as printed.
-pub fn select_run_with(
-    command: &str,
-    after: &[OsString],
-    arg: Option<&OsStr>,
-    cwd: &Path,
-) -> Result<PathBuf> {
+pub fn selection(command: &str, after: &[OsString], arg: Option<&OsStr>, cwd: &Path) -> Selection {
     let command = Command {
         name: command,
         after,
@@ -199,6 +227,14 @@ pub fn select_run_with(
     let Some(arg) = arg else {
         return from_cwd(&command, cwd);
     };
+    Selection {
+        run: run_named(&command, arg, cwd),
+        ignored: None,
+    }
+}
+
+/// The run `arg` names, from the current directory `cwd`.
+fn run_named(command: &Command, arg: &OsStr, cwd: &Path) -> Result<PathBuf> {
     match RunArg::parse(arg, cwd) {
         RunArg::Dir(dir) => Ok(dir),
         RunArg::Deck(deck) => Ok(match deck.parent() {
@@ -211,7 +247,7 @@ pub fn select_run_with(
                 .into_iter()
                 .filter(|r| r.meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(&id))
                 .collect();
-            one_named(&command, arg, &runs, found)
+            one_named(command, arg, &runs, found)
         }
         RunArg::Name(name) => {
             let runs = runs_dir_for(cwd, arg)?;
@@ -234,7 +270,7 @@ pub fn select_run_with(
             } else {
                 by_dir
             };
-            one_named(&command, arg, &runs, found)
+            one_named(command, arg, &runs, found)
         }
     }
 }
@@ -303,27 +339,33 @@ fn runs_dir(top: &Path) -> Result<PathBuf> {
     Ok(config::docs_dir_for(&config, top).join("runs"))
 }
 
-/// The run from the current directory `cwd` (spec 1.9's five rules): a record that was there
-/// but named none of the worktree's runs is said to be ignored, on standard error.
-fn from_cwd(command: &Command, cwd: &Path) -> Result<PathBuf> {
-    let top = cwd_top(cwd).map_err(|why| {
-        let why = why.map_or_else(
-            || "it is not in a Git repository (name the run directory)".to_string(),
-            |why| why.to_string(),
-        );
-        Error::msg(format!("no run found from {}: {why}", cwd.display()))
-    })?;
-    let runs = runs_dir(&top)?;
+/// The run from the current directory `cwd` (spec 1.9's five rules), and the runs folder
+/// when a record that was there named none of the worktree's runs (`Selection::take` says it
+/// was ignored).
+fn from_cwd(command: &Command, cwd: &Path) -> Selection {
+    let found = cwd_top(cwd)
+        .map_err(|why| {
+            let why = why.map_or_else(
+                || "it is not in a Git repository (name the run directory)".to_string(),
+                |why| why.to_string(),
+            );
+            Error::msg(format!("no run found from {}: {why}", cwd.display()))
+        })
+        .and_then(|top| Ok((runs_dir(&top)?, top)));
+    let (runs, top) = match found {
+        Ok(found) => found,
+        Err(e) => {
+            return Selection {
+                run: Err(e),
+                ignored: None,
+            };
+        }
+    };
     let selected = select_from(command, &real_path(cwd), &top, &runs, list_runs(&runs));
-    if selected.ignored_record {
-        let mut line = b"leadhand: ignored this worktree's run record: it isn't under ".to_vec();
-        line.extend_from_slice(runs.as_os_str().as_bytes());
-        line.push(b'\n');
-        let mut err = std::io::stderr().lock();
-        err.write_all(&crate::display::shown_bytes(&line))?;
-        err.flush()?;
+    Selection {
+        run: selected.run,
+        ignored: selected.ignored_record.then_some(runs),
     }
-    selected.run
 }
 
 /// What the selection from the current directory found: the run, or why there is none, and

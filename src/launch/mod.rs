@@ -124,14 +124,14 @@ const SPACES_WARNING: [&str; 2] = [
 // The commands
 
 /// `leadhand run [RUN] [--plugin-dir DIR]`: the run found as a command a person types
-/// finds it, then `run`. The exit code is the supervisor's.
+/// finds it (`Target`), then `run`. The exit code is the supervisor's.
 pub fn run_command(
-    arg: Option<&OsStr>,
+    target: Target,
     plugin_dir: Option<&OsStr>,
     mode: GuardMode,
     print_mode: bool,
 ) -> Result<ExitCode> {
-    let (target, _) = run_target("run", arg)?;
+    let (target, _) = target.take()?;
     let plugin = plugin_dir.filter(|p| !p.is_empty()).map(Path::new);
     Ok(ExitCode::from(run(&target, plugin, mode, print_mode)?))
 }
@@ -145,15 +145,15 @@ struct LaunchLineJson {
     run: Option<PyStr>,
 }
 
-/// `leadhand launch-line [RUN] [--plugin-dir DIR] [--json]`: the line alone, or as one JSON
-/// object.
+/// `leadhand launch-line [RUN] [--plugin-dir DIR] [--json]`, of the run `target` found: the
+/// line alone, or as one JSON object.
 pub fn launch_line_command(
-    arg: Option<&OsStr>,
+    target: Target,
     plugin_dir: Option<&OsStr>,
     mode: GuardMode,
     json: bool,
 ) -> Result<ExitCode> {
-    let (target, picked) = run_target("launch-line", arg)?;
+    let (target, picked) = target.take()?;
     let plugin = plugin_dir.filter(|p| !p.is_empty()).map(Path::new);
     let line = launch_line(&target, plugin, mode)?;
     let mut out = std::io::stdout().lock();
@@ -171,25 +171,49 @@ pub fn launch_line_command(
     Ok(ExitCode::SUCCESS)
 }
 
-/// What the run argument names, and whether the run was picked rather than given as a path: a
-/// path form as given (refused later, as the Python refuses it, when it is not a run), else
-/// the run `runsel` finds by ID, name or slug, or from the current directory, which is then
-/// named on standard error (`leadhand: run <run dir>`, spec 1.9).
-fn run_target(command: &str, arg: Option<&OsStr>) -> Result<(PathBuf, bool)> {
-    let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
-    match arg {
-        Some(arg) if matches!(RunArg::parse(arg, &cwd), RunArg::Dir(_) | RunArg::Deck(_)) => {
-            Ok((PathBuf::from(arg), false))
+/// What the run argument of `run` or `launch-line` names: a path form as given (refused
+/// later, as the Python refuses it, when it is not a run), else the run `runsel` finds by ID,
+/// name or slug, or from the current directory.
+pub enum Target {
+    Given(PathBuf),
+    Picked(runsel::Selection),
+}
+
+impl Target {
+    /// What `command`'s run argument `arg` names, from the current directory `cwd`.
+    pub fn of(command: &str, arg: Option<&OsStr>, cwd: &Path) -> Target {
+        match arg {
+            Some(arg) if matches!(RunArg::parse(arg, cwd), RunArg::Dir(_) | RunArg::Deck(_)) => {
+                Target::Given(PathBuf::from(arg))
+            }
+            _ => Target::Picked(runsel::selection(command, &[], arg, cwd)),
         }
-        _ => {
-            let dir = runsel::select_run(command, arg, &cwd)?;
-            let mut line = b"leadhand: run ".to_vec();
-            line.extend_from_slice(dir.as_os_str().as_bytes());
-            line.push(b'\n');
-            let mut err = std::io::stderr().lock();
-            err.write_all(&crate::display::shown_bytes(&line))?;
-            err.flush()?;
-            Ok((dir, true))
+    }
+
+    /// The run folder the command acts on (`resolve_run_dir`), if there is one.
+    pub fn dir(&self) -> Option<PathBuf> {
+        let path = match self {
+            Target::Given(path) => path.as_path(),
+            Target::Picked(found) => found.dir()?,
+        };
+        resolve_run_dir(path).ok()
+    }
+
+    /// The run, and whether it was picked rather than given as a path; a picked run is named
+    /// on standard error (`leadhand: run <run dir>`, spec 1.9).
+    fn take(self) -> Result<(PathBuf, bool)> {
+        match self {
+            Target::Given(path) => Ok((path, false)),
+            Target::Picked(found) => {
+                let dir = found.take()?;
+                let mut line = b"leadhand: run ".to_vec();
+                line.extend_from_slice(dir.as_os_str().as_bytes());
+                line.push(b'\n');
+                let mut err = std::io::stderr().lock();
+                err.write_all(&crate::display::shown_bytes(&line))?;
+                err.flush()?;
+                Ok((dir, true))
+            }
         }
     }
 }

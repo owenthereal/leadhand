@@ -9785,4 +9785,116 @@ mod m6_worker_cli_calls {
         let line = s.cli(&os_args!["launch-line", run]);
         assert_eq!(line.code, 0, "{line}");
     }
+
+    /// The ways a call names a guarded run with no path: by its ID and by its name, from the
+    /// repository, and by none, from the run's worktree. Each with the folder it runs from.
+    fn named_without_a_path(w: &FakeSupervisor, command: &str) -> Vec<(Vec<OsString>, PathBuf)> {
+        let id = text(&w.meta()["run_id"]).to_string();
+        let run = run_dir(w);
+        let name = run.file_name().unwrap();
+        let words = |args: &[&OsStr]| args.iter().map(|&a| a.to_os_string()).collect();
+        vec![
+            (words(&os_args![command, id]), w.repo.clone()),
+            (words(&os_args![command, name]), w.repo.clone()),
+            (words(&os_args![command]), w.workspace()),
+        ]
+    }
+
+    /// A call below a guarded run's session with the run's variables gone (an environment
+    /// scrubbed, say) is inside the run by its ancestry however it names the run it acts on:
+    /// `status`, `pause` and `cancel` by the run's ID, its name or the worktree they run from
+    /// are refused with no token, and ask nothing of the run.
+    #[test]
+    fn test_a_call_below_the_session_is_inside_however_it_names_the_run() {
+        let (w, _s) = guarded();
+        let run = run_dir(&w);
+        let bare = w.clock_env();
+        let before = log_of(&run);
+        for command in ["status", "pause", "cancel"] {
+            for (args, cwd) in named_without_a_path(&w, command) {
+                let r = cli(&os_refs(&args), &bare, &cwd);
+                not_approved(&r, "it carries no token from the guard");
+            }
+        }
+        assert!(!w.paths().pause_flag.exists());
+        assert!(!w.paths().cancel_flag.exists());
+        assert_eq!(log_of(&run), before);
+    }
+
+    /// The same calls from below a process the run records as a dispatch's Codex, with no run
+    /// variable, by the run's ID and by the worktree they run from: refused with no token.
+    #[test]
+    fn test_a_call_below_a_runs_codex_is_inside_however_it_names_the_run() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.guarded();
+        let run = run_dir(&w);
+        let bare = w.clock_env();
+        let before = log_of(&run);
+        for command in ["status", "pause", "cancel"] {
+            for (args, cwd) in named_without_a_path(&w, command) {
+                let r = below_codex(&run, &os_refs(&args), &bare, &cwd);
+                not_approved(&r, "it carries no token from the guard");
+            }
+        }
+        assert!(!w.paths().pause_flag.exists());
+        assert!(!w.paths().cancel_flag.exists());
+        assert_eq!(log_of(&run), before);
+    }
+
+    /// `start` acts on the unfinished run of its deck, which it resumes, or which `--new`
+    /// replaces: from below the session of that run, when it is guarded, with no run variable,
+    /// it is refused, and starts no run.
+    #[test]
+    fn test_a_start_below_the_session_of_its_decks_guarded_run_is_refused() {
+        let (w, _s) = guarded();
+        let run = run_dir(&w);
+        let meta = w.meta();
+        let deck = text(&meta["deck_source"]).to_string();
+        let repo = text(&meta["repo"]).to_string();
+        let bare = w.clock_env();
+        let before = log_of(&run);
+        let runs = || fs::read_dir(w.docs.join("runs")).unwrap().count();
+        assert_eq!(runs(), 1);
+        for new in [false, true] {
+            let mut args = os_args!["start", deck, "--repo", repo].to_vec();
+            if new {
+                args.push(OsStr::new("--new"));
+            }
+            inside_a_run(&cli(&args, &bare, &w.tmp), "start");
+        }
+        assert_eq!(runs(), 1);
+        assert_eq!(log_of(&run), before);
+    }
+
+    /// The operator's own calls, from a shell below no process the run records and with no run
+    /// variable, act on a guarded run with no token however they name it: by its ID, its name
+    /// or the worktree they run from; and `start` of its deck finds it.
+    #[test]
+    fn test_the_operators_calls_name_a_guarded_run_any_way_with_no_token() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.guarded();
+        let run = run_dir(&w);
+        let meta = w.meta();
+        let bare = w.clock_env();
+        for (args, cwd) in named_without_a_path(&w, "status") {
+            let r = cli(&os_refs(&args), &bare, &cwd);
+            assert_eq!(r.code, 0, "{r}");
+        }
+        let (deck, repo) = (text(&meta["deck_source"]), text(&meta["repo"]));
+        let r = cli(&os_args!["start", deck, "--repo", repo], &bare, &w.tmp);
+        assert_eq!(r.code, 0, "{r}");
+        let existing = format!("existing run: {}", run.display());
+        assert!(r.stdout_text().contains(&existing), "{r}");
+        // `pause` by the run's ID, `cancel` by the worktree.
+        let (args, cwd) = &named_without_a_path(&w, "pause")[0];
+        let r = cli(&os_refs(args), &bare, cwd);
+        assert_eq!(r.code, 0, "{r}");
+        assert!(w.paths().pause_flag.exists());
+        let (args, cwd) = &named_without_a_path(&w, "cancel")[2];
+        let r = cli(&os_refs(args), &bare, cwd);
+        assert_eq!(r.code, 0, "{r}");
+        assert!(w.paths().cancel_flag.exists());
+    }
 }

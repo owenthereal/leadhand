@@ -124,6 +124,23 @@ pub fn start(deck: &Path, repo_arg: &Path, new: bool) -> Result<StartResult> {
     new_run(&deck_path, &id, &config, &parsed, &raw, &docs)
 }
 
+/// The unfinished run `start` of the deck at `deck` in the repository `repo_arg` belongs to
+/// acts on: the one it would resume, or that `--new` would replace. Found as `start` finds
+/// it, by the same steps, saying nothing: `None` when there is none, or when a step fails, as
+/// it would fail `start` before it acts on any run. `start`'s checks of the deck itself are
+/// left out: a deck they refuse ends `start` before it reaches a run.
+pub fn unfinished_run(deck: &Path, repo_arg: &Path) -> Option<PathBuf> {
+    let deck_path = real_path(or_dot(deck));
+    let parsed = parse_deck(&deck_path).ok()?;
+    let given = std::path::absolute(or_dot(repo_arg)).ok()?;
+    let id = crate::runsel::typed_repo(&given).ok()?;
+    let config = load_config(&id.top).ok()?;
+    let docs = docs_dir_for(&config, &id.top);
+    let source = PyStr::from_os(deck_path.as_os_str());
+    let (found, _) = unfinished(&docs, &source, &parsed.digest, &id.top);
+    found.map(|(dir, _)| dir)
+}
+
 /// `""` as `.`, as `pathlib` reads an empty path.
 fn or_dot(path: &Path) -> &Path {
     if path.as_os_str().is_empty() {
@@ -206,8 +223,28 @@ fn find_unfinished(
     digest: &str,
     top: &Path,
 ) -> Result<Option<(PathBuf, bool)>> {
+    let (found, unreadable) = unfinished(docs, source, digest, top);
+    let mut err = std::io::stderr().lock();
+    for (dir, e) in unreadable {
+        writeln!(
+            err,
+            "warning: skipping the earlier run {}: its event log is unreadable ({})",
+            crate::display::shown(&dir.display().to_string()),
+            crate::display::shown(&e.to_string())
+        )?;
+    }
+    Ok(found)
+}
+
+/// What `unfinished` found: the run, and whether it is still initializing; then each run
+/// skipped for an event log that can't be read, with why.
+type Unfinished = (Option<(PathBuf, bool)>, Vec<(PathBuf, Error)>);
+
+/// `find_unfinished`, saying nothing.
+fn unfinished(docs: &Path, source: &PyStr, digest: &str, top: &Path) -> Unfinished {
     let real_top = real_path(top);
     let mut found = Vec::new();
+    let mut unreadable = Vec::new();
     for (dir, run) in list_runs(docs) {
         if run.deck_source.0.as_ref() != Some(source) || !run.deck_digest.is(digest) {
             continue;
@@ -225,13 +262,7 @@ fn find_unfinished(
         let events = match read_events(&run_paths(&dir)) {
             Ok(events) => events,
             Err(e) => {
-                let mut err = std::io::stderr().lock();
-                writeln!(
-                    err,
-                    "warning: skipping the earlier run {}: its event log is unreadable ({})",
-                    crate::display::shown(&dir.display().to_string()),
-                    crate::display::shown(&e.to_string())
-                )?;
+                unreadable.push((dir, e));
                 continue;
             }
         };
@@ -247,7 +278,7 @@ fn find_unfinished(
             found.push((sort_key, (dir, false)));
         }
     }
-    Ok(found.into_iter().max().map(|(_, dir)| dir))
+    (found.into_iter().max().map(|(_, dir)| dir), unreadable)
 }
 
 /// The deck's branch, or its first free numeric suffix (`-2`, `-3`, …) when another run of

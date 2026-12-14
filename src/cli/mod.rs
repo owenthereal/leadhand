@@ -415,10 +415,10 @@ pub(crate) fn resolve_caller_in(env: &dyn Fn(&str) -> Option<OsString>) -> Resul
 // --------------------------------------------------------------------------
 // Running a command
 
-/// Parses the command line `argv`, resolves the caller, checks it (`caller::check`, then, as
-/// 0.3.0 did, `recorded_caller`), runs the command and prints its error. Started by its second
-/// name (`leadhand-probe`), the binary only probes (`guard::probe`): no command, no caller
-/// check.
+/// Parses the command line `argv`, resolves the caller, runs the command once the caller is
+/// checked against the run it acts on (`caller::check`, then, as 0.3.0 did, `recorded_caller`)
+/// and prints its error. Started by its second name (`leadhand-probe`), the binary only probes
+/// (`guard::probe`): no command, no caller check.
 pub fn main(argv: Vec<OsString>) -> ExitCode {
     if crate::guard::probe::started_as_probe(&argv) {
         return crate::guard::probe::main(&argv);
@@ -442,12 +442,12 @@ pub fn main(argv: Vec<OsString>) -> ExitCode {
         guard_token,
     } = cli;
     let caller = resolve_caller();
-    let checked = match caller::check(&command, &argv, guard_token.as_deref(), &caller) {
-        Ok(caller::Pass::AsBefore) => recorded_caller(&command, &caller),
-        Ok(caller::Pass::Approved) => Ok(()),
-        Err(e) => Err(e),
-    };
-    match checked.and_then(|()| run(command, &caller)) {
+    let gate: &Gate =
+        &|kind, run| match caller::check(kind, run, &argv, guard_token.as_deref(), &caller)? {
+            caller::Pass::AsBefore => recorded_caller(kind, &caller),
+            caller::Pass::Approved => Ok(()),
+        };
+    match run(command, &caller, gate) {
         Ok(code) => code,
         Err(e) => report(&e, &mut std::io::stdout(), &mut std::io::stderr().lock()),
     }
@@ -460,11 +460,8 @@ pub fn main(argv: Vec<OsString>) -> ExitCode {
 /// refused. `version` is exempt, and so is `dispatch-runner`, which is detached from the
 /// session and proves its start another way, and `guard`, which checks the session itself and
 /// refuses as a hook does, with exit 2.
-fn recorded_caller(command: &Command, caller: &Result<Caller>) -> Result<()> {
-    if matches!(
-        command,
-        Command::Version | Command::DispatchRunner { .. } | Command::Guard
-    ) {
+fn recorded_caller(kind: caller::Kind, caller: &Result<Caller>) -> Result<()> {
+    if matches!(kind, caller::Kind::Anywhere | caller::Kind::Runner(_)) {
         return Ok(());
     }
     let caller = caller.as_ref().map_err(Clone::clone)?;
@@ -493,10 +490,34 @@ fn parse_cli(
     Ok((cli, name))
 }
 
-fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
+/// The caller check of a command of the kind given, acting on the run given (`None` when it
+/// acts on none that can be found): `Ok` when the command may go on.
+type Gate<'a> = dyn Fn(caller::Kind<'_>, Option<&Path>) -> Result<()> + 'a;
+
+/// Runs `command` once `gate` lets it act on the run it acts on, found as the command finds
+/// it (spec 1.6: the run the caller check judges is the run the command acts on). A command
+/// that selects its run (`runsel::selection`, `launch::Target`) is handed the run the check
+/// judged; one that names its run by a path is checked against the folder its own first step
+/// makes of that path, by the same function: `py_absolute` for `next`, `record` and `timer`,
+/// `dispatch::caller::anchor_dir` for `dispatch` and `stop-dispatch`,
+/// `dispatch::caller::worker_run` for `dispatch-runner`; and `start` against the run of its
+/// deck it would resume or replace (`engine::start::unfinished_run`). A working folder that
+/// can't be read, when the run is found from it, ends the call before the check, with the
+/// error the command gives.
+fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCode> {
+    use crate::engine::cards::py_absolute;
+    use crate::runsel::selection;
+    use caller::Kind;
+    let cwd = || std::env::current_dir().map_err(|e| Error::io(Path::new("."), e));
     match command {
-        Command::Version => version(),
-        Command::Check { deck, repo, json } => check(&deck, &repo, json),
+        Command::Version => {
+            gate(Kind::Anywhere, None)?;
+            version()
+        }
+        Command::Check { deck, repo, json } => {
+            gate(Kind::NoRun, None)?;
+            check(&deck, &repo, json)
+        }
         Command::Route {
             deck,
             card,
@@ -505,34 +526,70 @@ fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
             last_vendor,
             repo,
             installed,
-        } => route(RouteArgs {
-            deck: &deck,
-            card,
-            role: &role,
-            attempt,
-            last_vendor,
-            repo: &repo,
-            installed: installed.as_deref(),
-        }),
+        } => {
+            gate(Kind::NoRun, None)?;
+            route(RouteArgs {
+                deck: &deck,
+                card,
+                role: &role,
+                attempt,
+                last_vendor,
+                repo: &repo,
+                installed: installed.as_deref(),
+            })
+        }
         // An empty run argument is none at all, as the Python's `if args.run_dir` reads it.
         Command::Status { run_dir, json } => {
-            crate::status::command(run_dir.as_deref().filter(|d| !d.is_empty()), json)
+            let arg = run_dir.as_deref().filter(|d| !d.is_empty());
+            let run = selection("status", &[], arg, &cwd()?);
+            gate(Kind::Stamped, run.dir())?;
+            crate::status::command(run, json)
         }
-        Command::Report { run_dir, json } => crate::report::command(run_dir.as_deref(), json),
+        Command::Report { run_dir, json } => {
+            let run = selection("report", &[], run_dir.as_deref(), &cwd()?);
+            gate(Kind::Stamped, run.dir())?;
+            crate::report::command(run, json)
+        }
         Command::Start {
             deck,
             repo,
             new,
             json,
-        } => crate::engine::start::command(&deck, &repo, new, json),
-        Command::Next { run_dir } => crate::engine::shell::command(&run_dir),
-        Command::Record(args) => crate::engine::record::command(args),
-        Command::Timer { run_dir, dispatch } => crate::engine::timer::command(&run_dir, &dispatch),
-        Command::Dispatch(args) => crate::dispatch::cmd::dispatch_command(&args, caller),
+        } => {
+            let found = crate::engine::start::unfinished_run(Path::new(&deck), Path::new(&repo));
+            gate(Kind::Never("start"), found.as_deref())?;
+            crate::engine::start::command(&deck, &repo, new, json)
+        }
+        Command::Next { run_dir } => {
+            gate(Kind::Stamped, Some(&py_absolute(Path::new(&run_dir))?))?;
+            crate::engine::shell::command(&run_dir)
+        }
+        Command::Record(args) => {
+            gate(Kind::Stamped, Some(&py_absolute(Path::new(&args.run_dir))?))?;
+            crate::engine::record::command(args)
+        }
+        Command::Timer { run_dir, dispatch } => {
+            gate(Kind::Stamped, Some(&py_absolute(Path::new(&run_dir))?))?;
+            crate::engine::timer::command(&run_dir, &dispatch)
+        }
+        Command::Dispatch(args) => {
+            let run = crate::dispatch::caller::anchor_dir(Path::new(&args.run));
+            gate(Kind::Stamped, Some(&run))?;
+            crate::dispatch::cmd::dispatch_command(&args, caller)
+        }
         Command::StopDispatch { run_dir, dispatch } => {
+            let run = crate::dispatch::caller::anchor_dir(Path::new(&run_dir));
+            gate(Kind::Stamped, Some(&run))?;
             crate::dispatch::cmd::stop_command(&run_dir, &dispatch, caller)
         }
         Command::DispatchRunner { worker_dir } => {
+            // A folder that isn't a worker folder is refused by the runner, in its own words.
+            let found = crate::dispatch::caller::worker_run(Path::new(&worker_dir)).ok();
+            let (worker, run) = found.as_ref().map(|(wd, run)| (wd, run)).unzip();
+            gate(
+                Kind::Runner(worker.map(PathBuf::as_path)),
+                run.map(PathBuf::as_path),
+            )?;
             crate::dispatch::cmd::runner_command(&worker_dir, caller)
         }
         Command::Run {
@@ -540,35 +597,52 @@ fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
             plugin_dir,
             unguarded,
             print_mode,
-        } => crate::launch::run_command(
-            run_dir.as_deref(),
-            plugin_dir.as_deref(),
-            guard_mode(unguarded),
-            print_mode,
-        ),
+        } => {
+            let target = crate::launch::Target::of("run", run_dir.as_deref(), &cwd()?);
+            gate(Kind::Never("run"), target.dir().as_deref())?;
+            crate::launch::run_command(
+                target,
+                plugin_dir.as_deref(),
+                guard_mode(unguarded),
+                print_mode,
+            )
+        }
         Command::LaunchLine {
             run_dir,
             plugin_dir,
             unguarded,
             json,
-        } => crate::launch::launch_line_command(
-            run_dir.as_deref(),
-            plugin_dir.as_deref(),
-            guard_mode(unguarded),
-            json,
-        ),
+        } => {
+            let target = crate::launch::Target::of("launch-line", run_dir.as_deref(), &cwd()?);
+            gate(Kind::Never("launch-line"), target.dir().as_deref())?;
+            crate::launch::launch_line_command(
+                target,
+                plugin_dir.as_deref(),
+                guard_mode(unguarded),
+                json,
+            )
+        }
         Command::Pause { run_dir, json } => {
-            crate::engine::control::pause_command(run_dir.as_deref(), json)
+            let run = selection("pause", &[], run_dir.as_deref(), &cwd()?);
+            gate(Kind::Stamped, run.dir())?;
+            crate::engine::control::pause_command(run, json)
         }
         Command::Cancel { run_dir, json } => {
-            crate::engine::control::cancel_command(run_dir.as_deref(), json)
+            let run = selection("cancel", &[], run_dir.as_deref(), &cwd()?);
+            gate(Kind::Stamped, run.dir())?;
+            crate::engine::control::cancel_command(run, json)
         }
         Command::Unpark {
             run_dir,
             card,
             note,
             json,
-        } => crate::engine::control::unpark_command(run_dir.as_deref(), card, &note, json),
+        } => {
+            let after = crate::engine::control::unpark_after(card, &note);
+            let run = selection("unpark", &after, run_dir.as_deref(), &cwd()?);
+            gate(Kind::Stamped, run.dir())?;
+            crate::engine::control::unpark_command(run, card, &note, json)
+        }
         Command::Acknowledge {
             run_dir,
             dispatch,
@@ -588,9 +662,15 @@ fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
                     ));
                 }
             };
-            command(&run_dir, target, note.as_deref())
+            let after = target.after(note.as_deref());
+            let run = selection("acknowledge", &after, Some(&run_dir), &cwd()?);
+            gate(Kind::Operator, run.dir())?;
+            command(run, target, note.as_deref())
         }
-        Command::Guard => Ok(crate::guard::cmd::command()),
+        Command::Guard => {
+            gate(Kind::Anywhere, None)?;
+            Ok(crate::guard::cmd::command())
+        }
     }
 }
 
@@ -1350,11 +1430,87 @@ mod tests {
             run_dir: None,
             run_id: None,
         });
-        let e = run(command, &caller).unwrap_err();
+        let e = run(command, &caller, &|_, _| Ok(())).unwrap_err();
         assert_eq!(
             (e.message.as_str(), e.exit),
             ("not a run directory (no run.json): /no/such/run dir", 1)
         );
+    }
+
+    /// The run each command's caller check is given (`cli::run`'s `gate`), which the command
+    /// then acts on: the folder its arguments give, found as the command finds it. A command
+    /// that names no run that can be found is given none.
+    #[test]
+    fn the_run_a_call_is_checked_against_is_the_one_its_command_acts_on() {
+        let tmp = tempfile::Builder::new()
+            .prefix("lh cli ")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path().join("run");
+        std::fs::create_dir_all(dir.join("workers/c1-a1-implement-1")).unwrap();
+        std::fs::write(dir.join("run.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("deck.md"), "# Deck\n").unwrap();
+        let name = dir.to_str().unwrap();
+        let at = Some(dir.clone());
+        let real = Some(crate::pytext::real_path(&dir));
+        let deck = format!("{name}/deck.md");
+        let worker = format!("{name}/workers/c1-a1-implement-1");
+        let elsewhere = format!("{name}/cards/c1-a1-implement-1");
+        let dispatch = [
+            "dispatch",
+            "--run",
+            name,
+            "--dispatch-id",
+            "d1",
+            "--attempt",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "m",
+            "--effort",
+            "e",
+            "--brief",
+            "b",
+            "--report",
+            "r",
+            "--cwd",
+            "c",
+        ];
+        let cases: Vec<(Vec<&str>, Option<PathBuf>)> = vec![
+            (vec!["next", name], at.clone()),
+            (vec!["timer", name, "--dispatch", "d1"], at.clone()),
+            (vec!["stop-dispatch", name, "--dispatch", "d1"], real.clone()),
+            (vec!["record", name, "park", "--card", "1"], at.clone()),
+            (dispatch.to_vec(), real.clone()),
+            (vec!["dispatch-runner", &worker], at.clone()),
+            (vec!["dispatch-runner", &elsewhere], None),
+            (vec!["status", name], at.clone()),
+            (vec!["status", &deck], at.clone()),
+            (vec!["report", name], at.clone()),
+            (vec!["pause", name], at.clone()),
+            (vec!["cancel", &deck], at.clone()),
+            (vec!["unpark", name, "--card", "1", "--note", "n"], at.clone()),
+            (vec!["acknowledge", name, "--dispatch", "d1"], at.clone()),
+            (vec!["run", &deck], at.clone()),
+            (vec!["launch-line", name], at.clone()),
+            (vec!["start", &deck], None),
+            (vec!["check", &deck], None),
+        ];
+        let caller = Ok(Caller {
+            run_dir: None,
+            run_id: None,
+        });
+        for (args, want) in cases {
+            let given = std::cell::RefCell::new(None);
+            let gate = |_: caller::Kind, run: Option<&Path>| {
+                given.replace(Some(run.map(Path::to_path_buf)));
+                Err(Error::msg("checked"))
+            };
+            let e = run(parse_ok(&args).0, &caller, &gate).unwrap_err();
+            assert_eq!(e.message, "checked", "{args:?}");
+            assert_eq!(given.into_inner(), Some(want), "{args:?}");
+        }
     }
 
     #[test]

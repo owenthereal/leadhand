@@ -2,7 +2,6 @@
 //! state only, and `leadhand report`, which writes it and prints its path.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -494,10 +493,9 @@ struct Written {
 }
 
 /// `leadhand report [RUN] [--json]`: writes the run's `report.md` and prints its path. The
-/// run is found as `runsel::select_run` finds it.
-pub fn command(arg: Option<&OsStr>, json: bool) -> Result<ExitCode> {
-    let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
-    let root = pure_path(runsel::select_run("report", arg, &cwd)?.as_os_str());
+/// run is the one `runsel::selection` found.
+pub fn command(run: runsel::Selection, json: bool) -> Result<ExitCode> {
+    let root = pure_path(run.take()?.as_os_str());
     if !run_paths(&root).run_json.is_file() {
         return Err(Error::msg(format!(
             "not a run directory (no run.json): {}",
