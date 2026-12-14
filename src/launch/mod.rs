@@ -10,14 +10,20 @@
 //!
 //! A launch is guarded unless `--unguarded` asks for 0.3.0's launch (D1). The refusals 0.3.0
 //! already makes come first, in both modes, each with its own fix (`LaunchRefusal::Both`'s
-//! class); then a guarded launch's own (`LaunchRefusal::GuardOnly`): the launch history
-//! (`history::admit_guarded`, D20); until every layer of the guard exists, the guard itself
-//! (a testing build's `LEADHAND_TEST_GUARD_BUILT` lets a test past that alone); then what the
-//! session's settings can't be relied on for (`plan_guarded`: the trusted list, the operator's
-//! carried settings, the CLI's path, the session's environment). Only once it owns the run,
-//! and past every refusal, does a launch append `launched` (its nonce, its mode and the
-//! refusals it passed), then `resumed` when the supervisor has worked the run, both under one
-//! hold of the state lock; one that can't append them starts nothing.
+//! class); then a guarded launch's own (`LaunchRefusal::GuardOnly`), in this order (ruling 4):
+//! the launch history (`history::admit_guarded`, D20); the platform, the Codex routes, what the
+//! session can't be planned for (`plan_session`: the trusted list, the operator's carried
+//! settings, the session's environment), Claude Code's version, the managed policy and the
+//! login (`checks::before_launch`, spec 1.7); until every layer of the guard exists, the guard
+//! itself (a testing build's `LEADHAND_TEST_GUARD_BUILT` lets a test past that alone); then
+//! what the composed settings can't be relied on for (`settings::compose`: the operator's
+//! carried denials, the CLI's path). Before every refusal has passed, a launch makes nothing
+//! and runs nothing but `claude --version` and `claude auth status`. An unguarded launch makes
+//! the same checks and refuses none of them: it records each a guarded launch would have
+//! refused, one it can't make included (ruling 5). Only once it owns the run, and past every
+//! refusal, does a launch append `launched` (its nonce, its mode and the refusals it passed),
+//! then `resumed` when the supervisor has worked the run, both under one hold of the state
+//! lock; one that can't append them starts nothing.
 //!
 //! The supervisor, `claude` (`argv`: contract item 11), runs in the run's workspace with
 //! `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and `LEADHAND_CLI` set. An unguarded launch gives it
@@ -521,22 +527,10 @@ fn launch_owned(
     };
     let (guarded, passed) = match mode {
         GuardMode::On => {
-            let planned =
-                match admitted {
-                    Err(refused) => Err(refused.refusal()),
-                    // Until every layer of the guard exists; a testing build's hook lets a test
-                    // past this refusal alone (Task 19 removes both).
-                    Ok(()) if !testing::guard_built() => Err(LaunchRefusal::GuardOnly {
-                        text: history::NOT_BUILT.into(),
-                        start_new: false,
-                    }),
-                    Ok(()) => plan_guarded(root, &cli, plugin.as_deref(), lock.launch())?.map_err(
-                        |text| LaunchRefusal::GuardOnly {
-                            text,
-                            start_new: false,
-                        },
-                    ),
-                };
+            let planned = match admitted {
+                Err(refused) => Err(refused.refusal()),
+                Ok(()) => plan_guarded(root, &cli, plugin.as_deref(), lock.launch())?,
+            };
             match planned {
                 // A guarded launch passed no refusal.
                 Ok(g) => (Some(g), Vec::new()),
@@ -551,6 +545,7 @@ fn launch_owned(
             // operator passed; a launch that can't record itself doesn't start.
             let mut passed: Vec<String> =
                 admitted.err().map(|r| r.id().into()).into_iter().collect();
+            passed.extend(would_refuse(root, &cli, plugin.as_deref(), lock.launch()));
             passed.push(history::NOT_BUILT_ID.into());
             (None, passed)
         }
@@ -651,39 +646,107 @@ struct Guarded {
     env: Vec<(OsString, OsString)>,
 }
 
+/// The guarded session as planned before anything is made or composed: what the launch's
+/// refusals check (`checks::before_launch`), and what its settings are composed from.
+pub(crate) struct Session {
+    /// The plugin's folder: `--plugin-dir`'s, else the one the CLI sits in.
+    plugin_dir: PathBuf,
+    carried: settings::Carried,
+    /// The environment the session's `claude` starts with.
+    session_env: SessionEnv,
+    trusted: Trusted,
+    /// Set for `claude`: the operator's carried `env`, then the guard's own variables.
+    env: Vec<(OsString, OsString)>,
+}
+
+/// Plans the guarded session of `run`, whose supervisor runs `cli` and loads the plugin in
+/// `plugin_dir`, as launch `launch`, reading only: the error is the guard's refusal when the
+/// trusted list, the operator's settings or the session's environment can't be relied on
+/// (ruling 6, D10).
+fn plan_session(run: &Run, cli: &Path, plugin_dir: &Path, launch: &str) -> Result<Session> {
+    let carried = settings::carry_over(&settings::user_settings_path())?;
+    let session_env = SessionEnv::new(std::env::vars_os(), &carried.env);
+    // The launch's sandbox folders where the platform tells its calls apart by them.
+    let folders = coverage::for_mode(GuardMode::On) == Mechanism::SandboxProfile;
+    let trusted = Trusted::for_run(
+        run,
+        cli,
+        plugin_dir,
+        &session_env,
+        folders.then_some(launch),
+    )?;
+    let mut env = carried.env.clone();
+    env.extend(guard_env(&session_env)?);
+    Ok(Session {
+        plugin_dir: plugin_dir.to_path_buf(),
+        carried,
+        session_env,
+        trusted,
+        env,
+    })
+}
+
 /// A guarded launch of the run in `run_dir` by the CLI `cli`, as launch `launch`, with the
-/// plugin in `plugin_dir` (else the one the CLI sits in): the guard's refusal (its text) when
-/// the trusted list, the operator's settings, the composed settings or the session's
-/// environment can't be relied on (ruling 6, D10).
+/// plugin in `plugin_dir` (else the one the CLI sits in), once its history admits it: the
+/// launch's refusals in their order (`checks::before_launch`), then the guard itself until
+/// every layer exists, then the session's settings, composed (D10).
 fn plan_guarded(
     run_dir: &Path,
     cli: &Path,
     plugin_dir: Option<&Path>,
     launch: &str,
-) -> Result<std::result::Result<Guarded, String>> {
+) -> Result<std::result::Result<Guarded, LaunchRefusal>> {
     let plugin_dir = match plugin_dir {
         Some(dir) => dir.to_path_buf(),
         None => plugin_root(cli)?,
     };
     let run = Run::load(run_dir)?;
-    let planned = || -> Result<Guarded> {
-        let carried = settings::carry_over(&settings::user_settings_path())?;
-        let session = SessionEnv::new(std::env::vars_os(), &carried.env);
-        // The launch's sandbox folders where the platform tells its calls apart by them.
-        let folders = coverage::for_mode(GuardMode::On) == Mechanism::SandboxProfile;
-        let trusted =
-            Trusted::for_run(&run, cli, &plugin_dir, &session, folders.then_some(launch))?;
-        let composed = settings::compose(&trusted, &carried)?;
-        let mut env = carried.env;
-        env.extend(guard_env(&session)?);
-        Ok(Guarded {
-            plugin_dir: plugin_dir.clone(),
-            trusted,
-            settings: composed,
-            env,
-        })
+    let planned = plan_session(&run, cli, &plugin_dir, launch).map_err(|e| e.message);
+    let first = checks::before_launch(Some(&run), &planned).next();
+    let refused = |text, start_new| Ok(Err(LaunchRefusal::GuardOnly { text, start_new }));
+    let session = match (first, planned) {
+        (Some(r), _) => return refused(r.text, r.start_new),
+        (None, Err(text)) => return refused(text, false),
+        (None, Ok(session)) => session,
     };
-    Ok(planned().map_err(|e| e.message))
+    // Until every layer of the guard exists; a testing build's hook lets a test past this
+    // refusal alone (Task 19 removes both).
+    if !testing::guard_built() {
+        return refused(history::NOT_BUILT.into(), false);
+    }
+    match settings::compose(&session.trusted, &session.carried) {
+        Ok(composed) => Ok(Ok(Guarded {
+            plugin_dir: session.plugin_dir,
+            trusted: session.trusted,
+            settings: composed,
+            env: session.env,
+        })),
+        Err(e) => refused(e.message, false),
+    }
+}
+
+/// The IDs of the refusals `checks::before_launch` would have made of a guarded launch of the
+/// run in `run_dir`, as `plan_guarded` plans one (ruling 5): an unguarded launch makes the same
+/// checks and refuses none, and a check it can't make is one of them.
+fn would_refuse(
+    run_dir: &Path,
+    cli: &Path,
+    plugin_dir: Option<&Path>,
+    launch: &str,
+) -> Vec<String> {
+    let run = Run::load(run_dir).ok();
+    let plugin_dir = match plugin_dir {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => plugin_root(cli).ok(),
+    };
+    let planned = match (&run, &plugin_dir) {
+        (Some(run), Some(dir)) => plan_session(run, cli, dir, launch).map_err(|e| e.message),
+        _ => Err("the run, or the leadhand plugin's folder, can't be read".into()),
+    };
+    checks::before_launch(run.as_ref(), &planned)
+        .filter_map(|r| r.id)
+        .map(String::from)
+        .collect()
 }
 
 impl Guarded {

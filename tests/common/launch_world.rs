@@ -55,6 +55,23 @@ pub const FIRST_MESSAGE_END: &str =
 pub const SPACES_WARNING_TAIL: &str =
     "the sandbox exclusion may not match; install leadhand under a path without spaces";
 
+/// The fake `claude`'s default answers to the launch's checks (`claude --version` and
+/// `claude auth status`), as the head of a shell script.
+macro_rules! check_answers {
+    () => {
+        r#"if [ "$#" = 1 ] && [ "$1" = --version ]; then echo '2.1.346 (Claude Code)'; exit 0; fi
+if [ "$#" = 2 ] && [ "$1" = auth ] && [ "$2" = status ]; then
+  echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}'
+  exit 0
+fi
+"#
+    };
+}
+
+/// The claude-only preset, which routes no role to Codex: a guarded launch refuses a run that
+/// can route one to Codex (D3).
+pub const CLAUDE_ONLY: &str = "preset = \"claude-only\"\n";
+
 /// A keep-awake tool that does nothing: the default on the world's PATH.
 pub const NOOP_TOOL: &str = "#!/bin/sh\nexit 0\n";
 
@@ -165,8 +182,11 @@ pub const LOGGING_TOOL: &str = concat!(
 /// A fake `claude` that logs its descriptors, its LEADHAND_LOCK_FD (null when unset: the
 /// launcher no longer sets it) and its pid, then waits (at most 15 s) for the keep-awake
 /// tool's line, so the tool runs while the supervisor does (`contract_rust_launch.FD_CLAUDE`).
+/// The launch's checks, which start no session, it answers as the fake `claude` does by
+/// default, and logs nothing.
 pub const FD_CLAUDE: &str = concat!(
     "#!/bin/sh\n",
+    check_answers!(),
     sh_json!(),
     sh_open_fds!(),
     r#"open_fds
@@ -400,13 +420,21 @@ impl World {
         World::made(config, None)
     }
 
-    /// A world a guarded launch can take (`LEADHAND_TEST_GUARD_BUILT`): its temp root outside
-    /// Claude Code's own temporary folder (`guarded_temp_dir`), leadhand's configuration in a
-    /// folder of its own (the launch protects that folder, which must not hold the run's
-    /// workspace), and the launch's sandbox folders in the temp root's `state` folder.
+    /// A world a guarded launch can take but for the guard, which isn't built yet: the
+    /// claude-only preset (D3), macOS as its system (`LEADHAND_TEST_PLATFORM`, D14), its temp
+    /// root outside Claude Code's own temporary folder (`guarded_temp_dir`), leadhand's
+    /// configuration in a folder of its own (the launch protects that folder, which must not
+    /// hold the run's workspace), and the launch's sandbox folders in the temp root's `state`
+    /// folder.
     #[track_caller]
-    pub fn guarded() -> World {
-        let mut w = World::made(SUPERVISOR_ROUTE, Some(&super::guarded_temp_dir()));
+    pub fn guardable() -> World {
+        World::guardable_with(&format!("{CLAUDE_ONLY}{SUPERVISOR_ROUTE}"))
+    }
+
+    /// `guardable`, with the user configuration `config` in place of the claude-only preset's.
+    #[track_caller]
+    pub fn guardable_with(config: &str) -> World {
+        let mut w = World::made(config, Some(&super::guarded_temp_dir()));
         let config = w.tmp.join("leadhand config/config.toml");
         fs::create_dir(config.parent().unwrap()).unwrap();
         fs::copy(w.env.get("LEADHAND_CONFIG").unwrap(), &config).unwrap();
@@ -414,7 +442,16 @@ impl World {
         w.env
             .set("LEADHAND_CONFIG", &config)
             .set("XDG_STATE_HOME", &state)
-            .set("LEADHAND_TEST_GUARD_BUILT", "1");
+            .set("LEADHAND_TEST_PLATFORM", "macos");
+        w
+    }
+
+    /// A world a guarded launch can take, past the refusal that the guard is not built yet
+    /// (`LEADHAND_TEST_GUARD_BUILT`): `guardable`'s.
+    #[track_caller]
+    pub fn guarded() -> World {
+        let mut w = World::guardable();
+        w.env.set("LEADHAND_TEST_GUARD_BUILT", "1");
         w
     }
 

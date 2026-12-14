@@ -26,6 +26,11 @@
 //! sorted) for a folder.
 //!
 //! On SIGINT or SIGTERM it appends {"pid": ..., "signal": N} and exits 128 + N.
+//!
+//! The launch's checks start no session, so they log nothing and answer at once:
+//! `claude --version` prints $FAKE_CLAUDE_VERSION (default `2.1.346 (Claude Code)`), and
+//! `claude auth status` prints $FAKE_CLAUDE_AUTH_STATUS (default an individual claude.ai
+//! subscription's JSON) and exits $FAKE_CLAUDE_AUTH_EXIT (default 0).
 
 #[allow(dead_code)]
 #[path = "../common/json.rs"]
@@ -48,6 +53,8 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 const ENV_NAMES: [&str; 3] = ["LEADHAND_RUN_ID", "LEADHAND_RUN_DIR", "LEADHAND_CLI"];
+/// `claude auth status`'s answer for an individual claude.ai subscription.
+const INDIVIDUAL_LOGIN: &str = r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}"#;
 
 /// Held while a log line is written, and by the signal handler until it exits, so no line
 /// is cut short and none follows the signal's line.
@@ -238,7 +245,34 @@ fn look(text: &OsStr) -> Json {
     Json::Arr(looked.collect())
 }
 
+/// The answer to a launch check (`--version`, `auth status`) and its exit code; `None` for any
+/// other call.
+fn check_answer(args: &[OsString]) -> Option<(OsString, i32)> {
+    let words: Vec<&OsStr> = args.iter().skip(1).map(OsString::as_os_str).collect();
+    let set = |name: &str, default: &str| env::var_os(name).unwrap_or_else(|| default.into());
+    match words[..] {
+        [w] if w == "--version" => Some((set("FAKE_CLAUDE_VERSION", "2.1.346 (Claude Code)"), 0)),
+        [a, s] if a == "auth" && s == "status" => {
+            let exit = set("FAKE_CLAUDE_AUTH_EXIT", "0");
+            let code = exit
+                .to_str()
+                .and_then(|e| e.parse().ok())
+                .unwrap_or_else(|| die(format_args!("FAKE_CLAUDE_AUTH_EXIT={exit:?}")));
+            Some((set("FAKE_CLAUDE_AUTH_STATUS", INDIVIDUAL_LOGIN), code))
+        }
+        _ => None,
+    }
+}
+
 fn main() {
+    let args: Vec<OsString> = env::args_os().collect();
+    if let Some((answer, code)) = check_answer(&args) {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(answer.as_bytes());
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
+        process::exit(code);
+    }
     let mut signals = Signals::new([SIGINT, SIGTERM])
         .unwrap_or_else(|e| die(format_args!("signal handler: {e}")));
     thread::spawn(move || {
@@ -249,7 +283,6 @@ fn main() {
         }
     });
 
-    let args: Vec<OsString> = env::args_os().collect();
     let mut argv = vec![os_json(&started_as(
         args.first().map_or(OsStr::new(""), |a| a.as_os_str()),
     ))];

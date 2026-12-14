@@ -32,7 +32,8 @@ use std::time::Duration;
 
 use common::json::Json;
 use common::launch_world::{
-    AGENT, FIRST_MESSAGE_END, LOGGING_TOOL, RunOpts, SPACES_WARNING_TAIL, WAIT, World,
+    AGENT, FIRST_MESSAGE_END, LOGGING_TOOL, RunOpts, SPACES_WARNING_TAIL, SUPERVISOR_ROUTE, WAIT,
+    World,
 };
 use common::{names_bin, names_bin_between, os_vec, path_str, realpath, shlex_join, str_vec};
 
@@ -1555,7 +1556,7 @@ mod launch_history {
 
     #[test]
     fn test_every_launch_appends_launched_with_its_nonce_before_claude_starts() {
-        let w = World::new();
+        let w = World::guardable();
         let seeing = RunOpts {
             env: &[("FAKE_CLAUDE_EVENTS", "1")],
             ..RunOpts::default()
@@ -1623,7 +1624,7 @@ mod launch_history {
 
     #[test]
     fn test_a_guarded_launch_of_a_fresh_run_is_refused_until_the_guard_is_built() {
-        let w = World::new();
+        let w = World::guardable();
         let was = before(&w);
         assert_eq!(was.0, ["run_started", "requires_leadhand_0_4"]);
         let r = guarded(&w);
@@ -1635,7 +1636,7 @@ mod launch_history {
     #[test]
     fn test_a_guarded_launch_refuses_a_run_0_3_0_started() {
         // No mark: nothing shows how it ran. Then `--unguarded` finishes it as 0.3.0 ran it.
-        let w = World::new();
+        let w = World::guardable();
         let log = fs::read_to_string(&w.paths.events).unwrap();
         let first = log.lines().next().unwrap();
         fs::write(&w.paths.events, format!("{first}\n")).unwrap();
@@ -1665,7 +1666,7 @@ mod launch_history {
 
     #[test]
     fn test_a_guarded_launch_refuses_a_holder_naming_a_launch_no_event_records() {
-        let mut w = World::new();
+        let mut w = World::guardable();
         w.sup.guarded();
         let nonce = "f".repeat(32);
         w.write_holder(&Json::object([
@@ -1684,7 +1685,7 @@ mod launch_history {
 
     #[test]
     fn test_a_guarded_run_relaunched_unguarded_is_unguarded_from_then_on() {
-        let mut w = World::new();
+        let mut w = World::guardable();
         w.sup.guarded();
         // Admitted: its whole history is guarded.
         let was = before(&w);
@@ -2098,5 +2099,269 @@ mod launch_history {
             );
         }
         assert!(w.starts().is_empty());
+    }
+
+    // -- The launch's refusals (spec 1.7, C40; D3, D14), in their order (ruling 4): the
+    // platform, the Codex routes, Claude Code's version, the managed policy, the login. The
+    // world's fake `claude` answers `claude --version` and `claude auth status` as
+    // `FAKE_CLAUDE_VERSION`, `FAKE_CLAUDE_AUTH_STATUS` and `FAKE_CLAUDE_AUTH_EXIT` say.
+
+    /// The Codex route's refusal of a run of the default preset (D3), before the ways on.
+    const CODEX_REFUSAL: &str = "\
+error: this run can route workers to Codex, which the run guard doesn't hold yet. These of its roles can resolve to Codex:
+  implementer: its own routes, escalation to implementer_hard
+  reviewer: its own routes, escalation to reviewer_hard
+  final_reviewer: its own routes
+  verifier: its own routes
+To launch guarded, choose the claude-only preset: set preset = \"claude-only\" in leadhand's configuration file ($LEADHAND_CONFIG, else ~/.config/leadhand/config.toml) or in the repository's .leadhand.toml, with no Codex route of your own and no card's Route pinned to Codex. A run keeps the configuration it started with, so then start a new run of its deck.";
+
+    /// `claude auth status`'s answer for a Team subscription.
+    const TEAM_LOGIN: &str = r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "team"}"#;
+
+    /// A refusal's text: its stderr before the line that offers the unguarded launch.
+    #[track_caller]
+    fn refusal_text(r: &Out) -> String {
+        let text = r.stderr_text();
+        match text.split_once("\nTo launch it without the run guard,") {
+            Some((refusal, _)) => refusal.to_string(),
+            None => panic!("no guard refusal: {r}"),
+        }
+    }
+
+    /// Makes the world's system one a guarded launch refuses (D14): Linux, by the testing
+    /// hook on macOS, and the system itself elsewhere.
+    fn not_macos(w: &mut World) {
+        if cfg!(target_os = "macos") {
+            w.env.set("LEADHAND_TEST_PLATFORM", "linux");
+        } else {
+            w.env.remove("LEADHAND_TEST_PLATFORM");
+        }
+    }
+
+    /// A policy a server delivered, cached in the operator's Claude Code folder.
+    fn server_policy(w: &World) -> PathBuf {
+        let path =
+            PathBuf::from(w.env.get("CLAUDE_CONFIG_DIR").unwrap()).join("remote-settings.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_text(&path, "{}\n");
+        path
+    }
+
+    /// Nothing of the guarded session was made: no holder, no settings, no base folder.
+    #[track_caller]
+    fn assert_nothing_made(w: &World) {
+        assert!(!w.paths.holder.exists());
+        assert!(!w.run_dir.join("guard").exists());
+        assert!(!common::engine::base_wt(&w.sup).exists());
+    }
+
+    /// D3: a run of the default preset routes every worker role to Codex, so a guarded launch
+    /// refuses it, naming each role and how, with the claude-only preset and a new run as the
+    /// way on.
+    #[test]
+    fn test_a_guarded_launch_refuses_a_run_whose_roles_can_resolve_to_codex() {
+        let w = World::guardable_with(SUPERVISOR_ROUTE);
+        let was = before(&w);
+        let r = guarded(&w);
+        assert_guard_refusal(&w, &r, &was, true);
+        assert_eq!(refusal_text(&r), CODEX_REFUSAL, "{r}");
+        assert_nothing_made(&w);
+    }
+
+    /// D14: anywhere but macOS, a guarded launch is refused, even one the guard would take.
+    #[test]
+    fn test_a_guarded_launch_is_refused_anywhere_but_macos() {
+        let mut w = World::guarded();
+        not_macos(&mut w);
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0], "error: the run guard has not been observed on Linux yet",
+            "{r}"
+        );
+        assert_nothing_made(&w);
+    }
+
+    /// Ruling 4: each refusal is the first of those left, in the module's order; each names
+    /// only what it found, and with all of them gone the guard itself is what refuses.
+    #[test]
+    fn test_a_guarded_launchs_refusals_come_in_their_order() {
+        let mut w = World::guardable_with(SUPERVISOR_ROUTE);
+        not_macos(&mut w);
+        w.env
+            .set("FAKE_CLAUDE_VERSION", "2.1.321 (Claude Code)")
+            .set("FAKE_CLAUDE_AUTH_STATUS", TEAM_LOGIN);
+        server_policy(&w);
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0], "error: the run guard has not been observed on Linux yet",
+            "{r}"
+        );
+        w.env.set("LEADHAND_TEST_PLATFORM", "macos");
+        let r = guarded(&w);
+        assert_guard_refusal(&w, &r, &was, true);
+        assert_eq!(refusal_text(&r), CODEX_REFUSAL, "{r}");
+        // The rest, in a run of the claude-only preset.
+        let mut w = World::guardable();
+        w.env
+            .set("FAKE_CLAUDE_VERSION", "2.1.321 (Claude Code)")
+            .set("FAKE_CLAUDE_AUTH_STATUS", TEAM_LOGIN);
+        let policy = server_policy(&w);
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: Claude Code 2.1.321 is older than 2.1.322, the oldest a guarded launch \
+             takes; update it with: claude update",
+            "{r}"
+        );
+        w.env.set("FAKE_CLAUDE_VERSION", "2.1.322 (Claude Code)");
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            format!(
+                "error: leadhand can't verify the managed policy: {} holds a policy a server \
+                 delivered, which can change while a session runs",
+                path_str(&policy)
+            ),
+            "{r}"
+        );
+        fs::remove_file(&policy).unwrap();
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: this login can receive managed settings from a server or a gateway: it is \
+             a claude.ai team subscription (subscriptionType \"team\"), whose organization's \
+             server can send managed settings",
+            "{r}"
+        );
+        w.env.remove("FAKE_CLAUDE_AUTH_STATUS");
+        let r = guarded(&w);
+        assert_eq!(
+            assert_guard_refusal(&w, &r, &was, false)[0],
+            NOT_BUILT,
+            "{r}"
+        );
+        assert_nothing_made(&w);
+    }
+
+    /// A version or a login the launch can't tell is refused (ruling 6): `claude auth status`
+    /// failing leaves the login one leadhand can't place.
+    #[test]
+    fn test_a_guarded_launch_refuses_a_version_or_a_login_it_cant_tell() {
+        let mut w = World::guardable();
+        w.env
+            .set("FAKE_CLAUDE_VERSION", "Claude Code, some version");
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: cannot tell Claude Code's version: `claude --version` printed \
+             \"Claude Code, some version\"",
+            "{r}"
+        );
+        w.env
+            .remove("FAKE_CLAUDE_VERSION")
+            .set("FAKE_CLAUDE_AUTH_EXIT", "1");
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: cannot tell whether this login can receive managed settings: \
+             `claude auth status` failed (exit status: 1)",
+            "{r}"
+        );
+        w.env
+            .remove("FAKE_CLAUDE_AUTH_EXIT")
+            .set("FAKE_CLAUDE_AUTH_STATUS", r#"{"loggedIn": true}"#);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: cannot tell whether this login can receive managed settings: \
+             `claude auth status` gives no authMethod",
+            "{r}"
+        );
+        assert_nothing_made(&w);
+    }
+
+    /// Ruling 6: `claude auth status` runs in the environment the session gets, the operator's
+    /// carried `env` included, so the login it reports is the session's.
+    #[test]
+    fn test_a_guarded_launch_asks_for_the_login_the_session_gets() {
+        let w = World::guardable();
+        user_settings(
+            &w,
+            r#"{"env": {"FAKE_CLAUDE_AUTH_STATUS": "{\"loggedIn\": true, \"authMethod\": \"api_key\", \"apiProvider\": \"firstParty\"}"}}"#,
+        );
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: this login can receive managed settings from a server or a gateway: it is \
+             an API key (authMethod \"api_key\")",
+            "{r}"
+        );
+    }
+
+    /// Ruling 5: an unguarded launch refuses none of them, and records in `passed` the ID of
+    /// each a guarded launch would have refused, in their order.
+    #[test]
+    fn test_an_unguarded_launch_records_each_refusal_a_guarded_launch_would_have_made() {
+        let mut w = World::guardable_with(SUPERVISOR_ROUTE);
+        not_macos(&mut w);
+        w.env
+            .set("FAKE_CLAUDE_VERSION", "2.1.321 (Claude Code)")
+            .set("FAKE_CLAUDE_AUTH_STATUS", TEAM_LOGIN);
+        server_policy(&w);
+        let r = w.run(&[]);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), 1);
+        let launched = w.events("launched");
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0]["guard"], "off");
+        assert_eq!(
+            launched[0]["passed"],
+            Json::from(
+                &[
+                    "unobserved_platform",
+                    "codex_routes",
+                    "claude_version",
+                    "managed_policy",
+                    "login",
+                    "guard_not_built"
+                ][..]
+            )
+        );
+    }
+
+    /// Ruling 5: a check an unguarded launch can't make never stops it, and is recorded as
+    /// one a guarded launch would have refused.
+    #[test]
+    fn test_an_unguarded_launch_records_a_check_it_cant_make_and_goes_on() {
+        let w = World::guardable();
+        let cant_tell = RunOpts {
+            env: &[
+                ("FAKE_CLAUDE_VERSION", "Claude Code, some version"),
+                ("FAKE_CLAUDE_AUTH_EXIT", "1"),
+            ],
+            ..RunOpts::default()
+        };
+        let r = w.run_with(&[], cant_tell);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), 1);
+        let launched = w.events("launched");
+        assert_eq!(
+            launched[0]["passed"],
+            Json::from(&["claude_version", "login", "guard_not_built"][..])
+        );
     }
 }

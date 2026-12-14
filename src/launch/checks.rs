@@ -1,9 +1,22 @@
 //! The launch's refusals (spec 1.7, C40; D3, D14): what decides, before the supervisor starts,
 //! whether a guarded launch may go on.
 //!
+//! `before_launch` makes them in this order (ruling 4), each refusal naming only what it found:
+//! the platform, the Codex routes, the guard's planning of the session (`launch::Session`, whose
+//! refusal is the launch's), Claude Code's version, the managed policy, the login. The first two
+//! need nothing of the session; the version and the login ask `claude`, which only they run
+//! before every refusal has passed. An unguarded launch makes the same checks and refuses none:
+//! it records the ID of each a guarded launch would have refused (ruling 5), and a check it
+//! can't make is one of those.
+//!
 //! **The platform** (`platform_problem`, D14): a guarded launch is refused anywhere but macOS
 //! until a live probe has observed the run guard there. A testing build's
 //! `LEADHAND_TEST_PLATFORM` names the system it takes this one for.
+//!
+//! **The Codex routes** (`codex_routes`, D3): until the Codex worker's guard exists (PR 2), a
+//! run any of whose roles can resolve to Codex, by its own routes, by escalation or by a card's
+//! `Route:` pin, is refused, naming them, with the `claude-only` preset as the way on for a new
+//! run.
 //!
 //! **Claude Code's version** (`versions`): `claude --version`, run as the session's `claude`
 //! runs, must name `MIN_CLAUDE` or later; a version it can't tell is refused too. Codex's floor
@@ -48,11 +61,20 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
-use super::settings::denied_grant;
+use super::settings::{denied_grant, user_settings_path};
 use super::trusted::{Trusted, claude_dir_in, home_in, shown};
-use super::{CLAUDE_BIN, SIGNING_SOCKETS};
+use super::{CLAUDE_BIN, SIGNING_SOCKETS, Session};
+use crate::engine::cards::Run;
 use crate::error::{Error, Result};
+use crate::route::{RoleRoute, Via, routes_to};
 use crate::testing;
+
+/// The refusals' IDs, as an unguarded launch records them in `launched`'s `passed`.
+pub const PLATFORM_ID: &str = "unobserved_platform";
+pub const CODEX_ID: &str = "codex_routes";
+pub const VERSION_ID: &str = "claude_version";
+pub const POLICY_ID: &str = "managed_policy";
+pub const LOGIN_ID: &str = "login";
 
 /// The oldest Claude Code a guarded launch takes.
 pub const MIN_CLAUDE: &str = "2.1.322";
@@ -84,6 +106,190 @@ const MDM_PROFILE: &str = "com.anthropic.claudecode.plist";
 
 /// A variable of the session's environment, by name.
 type Var<'e> = &'e dyn Fn(&str) -> Option<OsString>;
+
+/// One refusal of a guarded launch's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The ID an unguarded launch records it by in `passed`; `None` for the guard's planning of
+    /// the session, whose refusal the launch makes in its place here.
+    pub id: Option<&'static str>,
+    pub text: String,
+    /// Whether a new run of the deck could be guarded: the Codex route's, once the preset is
+    /// changed.
+    pub start_new: bool,
+}
+
+/// A check of `before_launch`'s: the refusals it finds, when it is reached.
+type Check<'a> = Box<dyn FnOnce() -> Vec<Refusal> + 'a>;
+
+/// The refusals a guarded launch of `run` meets, in their order (the module's): `run` is `None`
+/// when the run can't be loaded (an unguarded launch goes on all the same), and `planned` is
+/// the guarded session as `launch` plans it, or its planning's refusal. Lazy: each check is
+/// made when the iterator reaches it, so a guarded launch, which stops at the first refusal,
+/// runs nothing after it.
+pub(crate) fn before_launch<'a>(
+    run: Option<&'a Run>,
+    planned: &'a std::result::Result<Session, String>,
+) -> impl Iterator<Item = Refusal> + 'a {
+    let refusal = |id, text| Refusal {
+        id: Some(id),
+        text,
+        start_new: false,
+    };
+    let session = planned.as_ref().ok();
+    let checks: Vec<Check<'a>> = vec![
+        Box::new(move || {
+            platform_problem()
+                .map(|t| refusal(PLATFORM_ID, t))
+                .into_iter()
+                .collect()
+        }),
+        Box::new(move || {
+            let text = match run {
+                Some(run) => codex_problem(&codex_routes(run)),
+                None => Some("cannot tell which routes this run can take".into()),
+            };
+            text.map(|text| Refusal {
+                id: Some(CODEX_ID),
+                text,
+                start_new: true,
+            })
+            .into_iter()
+            .collect()
+        }),
+        Box::new(move || match planned {
+            Ok(_) => Vec::new(),
+            // What needs the session can't be checked.
+            Err(text) => std::iter::once(Refusal {
+                id: None,
+                text: text.clone(),
+                start_new: false,
+            })
+            .chain([VERSION_ID, POLICY_ID, LOGIN_ID].map(|id| {
+                refusal(
+                    id,
+                    format!("the session can't be planned to check it: {text}"),
+                )
+            }))
+            .collect(),
+        }),
+        Box::new(move || {
+            session
+                .and_then(|s| versions(&s.env).err())
+                .map(|e| refusal(VERSION_ID, e.message))
+                .into_iter()
+                .collect()
+        }),
+        Box::new(move || {
+            session
+                .and_then(|s| {
+                    policy_problem(&s.trusted, &|name| {
+                        s.session_env.get(name).map(OsStr::to_os_string)
+                    })
+                })
+                .map(|t| refusal(POLICY_ID, t))
+                .into_iter()
+                .collect()
+        }),
+        Box::new(move || {
+            session
+                .and_then(|s| {
+                    let var = |name: &str| s.session_env.get(name).map(OsStr::to_os_string);
+                    login(&s.env, &var, &ManagedPlaces::here())
+                })
+                .map(|t| refusal(LOGIN_ID, t))
+                .into_iter()
+                .collect()
+        }),
+    ];
+    checks.into_iter().flat_map(|check| check())
+}
+
+/// Every way a role of `run` can resolve to Codex (D3): by its own routes in the run's
+/// configuration, by escalation, or by a card's `Route:` pin.
+pub fn codex_routes(run: &Run) -> Vec<RoleRoute> {
+    routes_to(&run.config, &run.deck.cards, "codex")
+}
+
+/// The Codex route's refusal (D3) of a run whose roles can resolve to Codex by `routes`: the
+/// roles, each with how, and the `claude-only` preset as the way on; `None` for no route.
+fn codex_problem(routes: &[RoleRoute]) -> Option<String> {
+    if routes.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "this run can route workers to Codex, which the run guard doesn't hold yet. These of \
+         its roles can resolve to Codex:",
+    );
+    let mut roles: Vec<&str> = Vec::new();
+    for route in routes {
+        if !roles.contains(&route.role) {
+            roles.push(route.role);
+        }
+    }
+    for role in roles {
+        let ways: Vec<String> = routes
+            .iter()
+            .filter(|route| route.role == role)
+            .map(|route| match route.via {
+                Via::Own => "its own routes".to_string(),
+                Via::Escalation(to) => format!("escalation to {to}"),
+                Via::Pin(card) => format!("card {card}'s Route pin"),
+            })
+            .collect();
+        text.push_str(&format!("\n  {role}: {}", ways.join(", ")));
+    }
+    // The preset as `docs/cli-contract.md` (section 4) documents choosing it.
+    text.push_str(
+        "\nTo launch guarded, choose the claude-only preset: set preset = \"claude-only\" in \
+         leadhand's configuration file ($LEADHAND_CONFIG, else ~/.config/leadhand/config.toml) \
+         or in the repository's .leadhand.toml, with no Codex route of your own and no card's \
+         Route pinned to Codex. A run keeps the configuration it started with, so then start a \
+         new run of its deck.",
+    );
+    Some(text)
+}
+
+/// The login check as the session would make it (`login_problem`): `claude auth status` asked as
+/// `ask` runs it with `env`; the settings sources a gateway can be named in, the managed
+/// settings files in `places` and the user settings of the launcher's and the session's Claude
+/// Code folders; and the session's environment `session`. A source that can't be read, and an
+/// answer that doesn't come, leave the login one leadhand can't place.
+fn login(env: &[(OsString, OsString)], session: Var, places: &ManagedPlaces) -> Option<String> {
+    let cannot = |why: String| Some(format!("{CANNOT_TELL}: {why}"));
+    let mut sources: Vec<Value> = match managed_documents(&places.folder) {
+        Ok(documents) => documents
+            .into_iter()
+            .map(|(_, doc)| Value::Object(doc))
+            .collect(),
+        Err(why) => return cannot(why),
+    };
+    let mut files = vec![user_settings_path()];
+    match home_in(session).and_then(|home| claude_dir_in(session, &home)) {
+        Ok(dir) if files.contains(&dir.join("settings.json")) => {}
+        Ok(dir) => files.push(dir.join("settings.json")),
+        Err(e) => return cannot(e.message),
+    }
+    for file in files {
+        match std::fs::read(&file) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(source) => sources.push(source),
+                Err(e) => return cannot(format!("{} is not JSON: {e}", shown(&file))),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return cannot(format!("{} can't be read: {e}", shown(&file))),
+        }
+    }
+    match ask(
+        OsStr::new(CLAUDE_BIN),
+        &["auth", "status"],
+        env,
+        ASK_DEADLINE,
+    ) {
+        Ok(answer) => login_problem(&answer, &sources, session),
+        Err(why) => cannot(why),
+    }
+}
 
 /// Why a guarded launch can't run on this system: anywhere but macOS (D14). A testing build's
 /// `LEADHAND_TEST_PLATFORM` names the system it takes this one for.
@@ -1140,6 +1346,34 @@ mod tests {
         p.refused(&[text(&first), "model"]);
         fs::write(&first, "{}").unwrap();
         p.refused(&["10-a.json", "disableAllHooks"]);
+    }
+
+    // -- The Codex routes
+
+    #[test]
+    fn the_codex_refusal_names_each_role_with_every_way_it_resolves_to_codex() {
+        let route = |role, via| RoleRoute { role, via };
+        let routes = [
+            route("implementer", Via::Escalation("implementer_hard")),
+            route("implementer", Via::Pin(2)),
+            route("implementer", Via::Pin(5)),
+            route("verifier", Via::Own),
+        ];
+        let text = codex_problem(&routes).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.get(1..3),
+            Some(
+                &[
+                    "  implementer: escalation to implementer_hard, card 2's Route pin, card 5's \
+                     Route pin",
+                    "  verifier: its own routes",
+                ][..]
+            )
+        );
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(lines[3].starts_with("To launch guarded, choose the claude-only preset"));
+        assert_eq!(codex_problem(&[]), None);
     }
 
     // -- The platform, the version, and asking `claude`
