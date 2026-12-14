@@ -241,14 +241,7 @@ fn run_named(command: &Command, arg: &OsStr, cwd: &Path) -> Result<PathBuf> {
             Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
             _ => PathBuf::from("."),
         }),
-        RunArg::Id(id) => {
-            let runs = runs_dir_for(cwd, arg)?;
-            let found: Vec<Run> = list_runs(&runs)
-                .into_iter()
-                .filter(|r| r.meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(&id))
-                .collect();
-            one_named(command, arg, &runs, found)
-        }
+        RunArg::Id(id) => by_id(command, arg, &id, cwd),
         RunArg::Name(name) => {
             let runs = runs_dir_for(cwd, arg)?;
             let all = list_runs(&runs);
@@ -273,6 +266,31 @@ fn run_named(command: &Command, arg: &OsStr, cwd: &Path) -> Result<PathBuf> {
             one_named(command, arg, &runs, found)
         }
     }
+}
+
+/// The run with the ID `id`, typed as `arg`, among the runs of the repository the current
+/// directory `cwd` is in.
+fn by_id(command: &Command, arg: &OsStr, id: &str, cwd: &Path) -> Result<PathBuf> {
+    let runs = runs_dir_for(cwd, arg)?;
+    let found: Vec<Run> = list_runs(&runs)
+        .into_iter()
+        .filter(|r| r.meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(id))
+        .collect();
+    one_named(command, arg, &runs, found)
+}
+
+/// The run with the ID `id` among the runs of the repository the current directory `cwd` is
+/// in, found as a run named by its ID is (`selection`), saying nothing; `None` when there is
+/// none, or `id` is no run ID.
+pub fn run_with_id(id: &str, cwd: &Path) -> Option<PathBuf> {
+    if !is_run_id(id) {
+        return None;
+    }
+    let command = Command {
+        name: "",
+        after: &[],
+    };
+    by_id(&command, OsStr::new(id), id, cwd).ok()
 }
 
 /// The command a candidate's line runs: its name, then the run, then what follows it.

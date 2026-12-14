@@ -9950,4 +9950,65 @@ mod m6_worker_cli_calls {
         assert_eq!(r.code, 0, "{r}");
         assert!(!stamp_file(&run, &token).exists());
     }
+
+    /// A call inside a run by its variables alone, with no `$LEADHAND_RUN_DIR` (as a Codex
+    /// shell carries `LEADHAND_RUN_ID` and its dispatch's tag), that acts on no run of its own
+    /// (a `start` of another deck): its run is the one with its ID among those found from where
+    /// it runs, and that run's mode decides. In an unguarded run it starts a run, as 0.3.0's
+    /// did; in a guarded one it is refused. With no run of its ID to be found, a call is taken
+    /// for one of an unguarded run's, unless it carries a token, which only a guarded run's
+    /// hook gives: that call is refused.
+    #[test]
+    fn test_a_call_with_only_a_run_id_is_judged_by_the_run_with_that_id() {
+        for guarded in [false, true] {
+            let mut w = FakeSupervisor::new(&[card(1)]);
+            w.start();
+            if guarded {
+                w.guarded();
+            }
+            let id = text(&w.meta()["run_id"]).to_string();
+            let codex = w
+                .clock_env()
+                .with("LEADHAND_RUN_ID", &id)
+                .with("LEADHAND_DISPATCH_TAG", format!("{id}:d1:1"));
+            let deck = w.tmp.join("decks dir").join("another deck.md");
+            fs::copy(&w.deck_path, &deck).unwrap();
+            let start = os_args!["start", deck, "--repo", w.repo];
+            let r = cli(&start, &codex, &w.repo);
+            if guarded {
+                inside_a_run(&r, "start");
+            } else {
+                assert_eq!(r.code, 0, "{r}");
+                assert!(
+                    r.stdout_text().lines().any(|l| l.starts_with("run: ")),
+                    "{r}"
+                );
+            }
+        }
+        // No run with its ID can be found from where it runs.
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let codex = w
+            .clock_env()
+            .with("LEADHAND_RUN_ID", "0123456789ab")
+            .with("LEADHAND_DISPATCH_TAG", "0123456789ab:d1:1");
+        let deck = w.tmp.join("decks dir").join("another deck.md");
+        fs::copy(&w.deck_path, &deck).unwrap();
+        let mut start = os_args!["start", deck, "--repo", w.repo].to_vec();
+        let token = "ab".repeat(32);
+        start.extend([OsStr::new("--guard-token"), OsStr::new(&token)]);
+        let r = cli(&start, &codex, &w.tmp);
+        assert_eq!(r.code, 1, "{r}");
+        let refusal = "error: refused: this call carries a token from the run guard, but no run \
+                       it could be for can be found: neither its arguments nor \
+                       $LEADHAND_RUN_DIR name one, and no run found from where it runs has its \
+                       $LEADHAND_RUN_ID\n";
+        assert_eq!(r.stderr_text(), refusal, "{r}");
+        let r = cli(&start[..4], &codex, &w.tmp);
+        assert_eq!(r.code, 0, "{r}");
+        assert!(
+            r.stdout_text().lines().any(|l| l.starts_with("run: ")),
+            "{r}"
+        );
+    }
 }

@@ -12,11 +12,13 @@
 //! as 0.3.0's did. `check` and `route`, which read and change no run, are not checked.
 //!
 //! Inside a run, the mode of the run the call acts on decides (`launch::history::run_mode` of
-//! its event log; of the session's run, `$LEADHAND_RUN_DIR`'s, when it acts on none that can be
-//! found): in a run launched unguarded the CLI acts as 0.3.0's did too, but for `acknowledge`,
-//! the operator's alone (D27), which is refused inside any run. A call whose
-//! `$LEADHAND_RUN_DIR` is another folder than the run it acts on is refused, naming both, when
-//! either is guarded. In a guarded run:
+//! its event log); when it acts on none that can be found, the mode of its session's run,
+//! `$LEADHAND_RUN_DIR`'s, else of the run `$LEADHAND_RUN_ID` gives the ID of. In a run launched
+//! unguarded the CLI acts as 0.3.0's did too, but for `acknowledge`, the operator's alone
+//! (D27), which is refused inside any run. A call whose `$LEADHAND_RUN_DIR` is another folder
+//! than the run it acts on is refused, naming both, when either is guarded. A call with no run
+//! to judge is taken for one of an unguarded run's, unless it carries a token, which only a
+//! guarded run's hook gives. In a guarded run:
 //!
 //! - `guard` and `version` go on, as they do anywhere;
 //! - `run`, `start` and `launch-line` are refused;
@@ -241,11 +243,19 @@ pub fn check(
         Err(_) if matches!(kind, Kind::Runner(_)) => None,
         Err(e) => return Err(e.clone()),
     };
-    let Some((judged, mode)) = guarded(session.as_deref(), run)? else {
-        return Err(cannot_tell(
-            "it is from inside a run, and neither $LEADHAND_RUN_DIR nor its arguments name a \
-             run that can be found",
-        ));
+    // A call that acts on no run that can be found, and has no session's run, is of the run
+    // with its `$LEADHAND_RUN_ID` (a Codex shell's carries no `$LEADHAND_RUN_DIR`).
+    let own = match (run, &session) {
+        (None, None) => run_of_id(),
+        _ => None,
+    };
+    let Some((judged, mode)) = guarded(session.as_deref(), run.or(own.as_deref()))? else {
+        // Only the run guard's hook gives a token, and only in a guarded run: a call that
+        // carries one is refused, and any other is taken for one of an unguarded run's.
+        if token.is_some() {
+            return Err(Error::msg(NO_RUN_FOUND));
+        }
+        return Ok(Pass::AsBefore);
     };
     if mode == GuardMode::Off {
         return Ok(Pass::AsBefore);
@@ -269,6 +279,21 @@ pub fn check(
 /// The refusal of `name`, a command no run's call may make.
 fn inside_a_run(name: &str) -> Error {
     Error::msg(format!("refused: {name} cannot run inside a run"))
+}
+
+/// The refusal of a call that carries a token from the run guard, but acts on no run, has no
+/// session's run, and whose `$LEADHAND_RUN_ID` names no run that can be found.
+const NO_RUN_FOUND: &str = "refused: this call carries a token from the run guard, but no run \
+                            it could be for can be found: neither its arguments nor \
+                            $LEADHAND_RUN_DIR name one, and no run found from where it runs \
+                            has its $LEADHAND_RUN_ID";
+
+/// The run with the ID `$LEADHAND_RUN_ID` gives among the runs found from the working folder
+/// (`runsel::run_with_id`), if there is one.
+fn run_of_id() -> Option<PathBuf> {
+    let id = std::env::var("LEADHAND_RUN_ID").ok()?;
+    let cwd = std::env::current_dir().ok()?;
+    crate::runsel::run_with_id(&id, &cwd)
 }
 
 /// The refusal of a call whose run's mode can't be told, for `why`.
