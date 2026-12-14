@@ -10015,10 +10015,12 @@ mod m6_worker_cli_calls {
     /// A call judged by the run with its `$LEADHAND_RUN_ID` (as above) whose run can't be
     /// told: more than one run found from where it runs has that ID and not one alone is
     /// unfinished, or the runs can't be looked for there, the configuration of the repository
-    /// it runs in failing to load. Either refuses the call, naming why; neither is taken for
-    /// finding no run, as one of an unguarded run's, and no run is started.
+    /// it runs in failing to load or its runs folder failing to read. Each refuses the call,
+    /// naming why; none is taken for finding no run, as one of an unguarded run's, and no run
+    /// is started.
     #[test]
     fn test_a_call_whose_run_id_cant_be_told_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
         let mut w = FakeSupervisor::new(&[card(1)]);
         w.start();
         w.guarded();
@@ -10064,6 +10066,21 @@ mod m6_worker_cli_calls {
         assert_eq!(r.code, 1, "{r}");
         let why = "run.card_review: 'nonsense' is not one of always, by-risk";
         assert_eq!(r.stderr_text(), refusal(why), "{r}");
+        assert_eq!(runs(), before);
+
+        // From a repository whose runs folder can't be read.
+        let blind = w.tmp.join("other docs").join("runs");
+        fs::create_dir_all(&blind).unwrap();
+        let docs_dir = format!("docs_dir = \"{}\"\n", blind.parent().unwrap().display());
+        write_text(&other.join(".leadhand.toml"), docs_dir);
+        let mode = fs::metadata(&blind).unwrap().permissions();
+        fs::set_permissions(&blind, fs::Permissions::from_mode(0o000)).unwrap();
+        let before = runs();
+        let r = cli(&start, &codex, &other);
+        fs::set_permissions(&blind, mode).unwrap();
+        assert_eq!(r.code, 1, "{r}");
+        let why = format!("[Errno 13] Permission denied: '{}'", blind.display());
+        assert_eq!(r.stderr_text(), refusal(&why), "{r}");
         assert_eq!(runs(), before);
     }
 

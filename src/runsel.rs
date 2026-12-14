@@ -283,8 +283,11 @@ fn by_id(command: &Command, arg: &OsStr, id: &str, cwd: &Path) -> Result<PathBuf
 /// in, found as a run named by its ID is (`selection`), saying nothing: `None` when `id` is no
 /// run ID, `cwd` is in no repository or no run there has it. An error when the runs can't be
 /// looked for (a `.worktrees` folder whose parent is not a main working tree, a configuration
-/// that can't be loaded), or more than one has it and not one alone is unfinished.
+/// that can't be loaded, a runs folder or a `run.json` there that can't be read), or more than
+/// one has it and not one alone is unfinished. A `run.json` that reads but is no run's is
+/// none, as `selection` takes it.
 pub fn run_with_id(id: &str, cwd: &Path) -> Result<Option<PathBuf>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     if !is_run_id(id) {
         return Ok(None);
     }
@@ -294,10 +297,28 @@ pub fn run_with_id(id: &str, cwd: &Path) -> Result<Option<PathBuf>> {
         Err(Some(why)) => return Err(why.into()),
     };
     let runs = runs_dir(&top)?;
-    let found: Vec<Run> = list_runs(&runs)
-        .into_iter()
-        .filter(|r| r.meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(id))
-        .collect();
+    let entries = match std::fs::read_dir(&runs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == NotFound => return Ok(None),
+        Err(e) => return Err(Error::io(&runs, e)),
+    };
+    let mut found: Vec<Run> = Vec::new();
+    for entry in entries {
+        let dir = entry.map_err(|e| Error::io(&runs, e))?.path();
+        let run_json = run_paths(&dir).run_json;
+        match std::fs::metadata(&run_json) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+            Err(e) => return Err(Error::io(&run_json, e)),
+        }
+        let bytes = std::fs::read(&run_json).map_err(|e| Error::io(&run_json, e))?;
+        let meta = serde_json::from_slice::<RunMeta>(&bytes).ok();
+        if meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(id) {
+            found.push(Run { dir, meta });
+        }
+    }
+    found.sort_by(|a, b| a.dir.cmp(&b.dir));
     if found.is_empty() {
         return Ok(None);
     }
