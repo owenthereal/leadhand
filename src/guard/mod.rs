@@ -19,6 +19,7 @@
 pub mod input;
 pub mod probe;
 pub mod rules;
+pub mod stamp;
 pub mod words;
 
 pub use input::{Agent, HookEvent, HookInput, Who, parse, who};
