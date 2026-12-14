@@ -82,6 +82,13 @@ Tested with Claude Code 2.1.322, print mode and interactive (`--permission-mode 
   `agent_type` is `leadhand:supervisor`. A call with `agent_id` is a worker. A call without
   `agent_type` is not a leadhand supervisor. The run is identified by `LEADHAND_RUN_ID`.
 
+In the 0.4.0 re-probes (Claude Code 2.1.341 and 2.1.346, "What the 0.4.0 re-probes observed",
+below): a PermissionDenied input of the main session's call, saved from 2.1.341, has
+`tool_name`, `tool_input`, `tool_use_id` and `reason`, and no `agent_id`; a worker's
+PostToolUseFailure input, saved from 2.1.346, has `error`, `is_interrupt`, `duration_ms`,
+`tool_use_id` and `agent_id`. A hook the settings name that isn't there blocks the call, with
+the hook's error naming it (F2, on both versions).
+
 ## The guarded session's settings (0.4.0)
 
 From Claude Code's documentation, read on 2026-12-13: the settings reference
@@ -89,8 +96,10 @@ From Claude Code's documentation, read on 2026-12-13: the settings reference
 (`https://code.claude.com/docs/en/settings`), the sandbox reference
 (`https://code.claude.com/docs/en/sandbox-reference`), the environment variables page
 (`https://code.claude.com/docs/en/env-vars`) and the hooks page
-(`https://code.claude.com/docs/en/hooks`). Not yet observed live: the launch probe (Task 19)
-proves the denials target by target.
+(`https://code.claude.com/docs/en/hooks`). Each guarded launch's probe proves leadhand's
+denials by effect, target by target, for the probe's own call ("What the launch probe covers",
+below); what the 0.4.0 re-probes observed live is under "What the 0.4.0 re-probes observed",
+below.
 
 A guarded launch loads no settings file but its own (`--setting-sources ""`, cli-contract
 section 11), so nothing of the operator's user settings applies unless leadhand carries it
@@ -416,7 +425,7 @@ Codex workers and the runner:
   the recorded set and stops them with the same ladder, identified by (pid, start time), and
   scans again before "stopped" is confirmed. The tree snapshot is kept; on macOS it and the
   session sweep (Plan 2's 1.11, below) are the only cover for an escaped shell, which the tag
-  sweep can't see (the tagged-process sweep on macOS, under Known limits). A process whose
+  sweep can't see (the tagged-process sweep on macOS, under "What stays a limit"). A process whose
   environment cannot be read is listed in `procs.json` (`tag_unreadable`: its pid, or the
   string `"unsupported"` when the process table could not be read or the environment reader
   failed its self-check) and is covered by the snapshot only. A failed self-check is also
@@ -565,7 +574,7 @@ constants by the unit tests in `src/guard/rules.rs`.
 
 - **One worker contract, for Claude and Codex.** A worker edits the files and writes its
   report, and never stages, commits, changes branches or worktrees, or runs Git that writes;
-  Git that only reads is allowed. 0.3.0's contract told a worker to commit on the card branch
+  Git that only reads is allowed, unless its brief forbids it. 0.3.0's contract told a worker to commit on the card branch
   (its Codex prompt overrode that) and let a brief name a commit to rebase the card branch
   onto; neither is left. A worker lets what it started finish before it replies. READY is
   provisional until leadhand has committed the work and recorded the result, and the
@@ -602,7 +611,7 @@ them all, which a launch has or lacks by its mode and platform (`quiesce::covera
 
 | Launch | Mechanism |
 |---|---|
-| macOS, guarded | The sandbox's profile, once the launch's two folders are recorded (`guard/sandbox/<launch>.json`). Nothing records them yet: the launcher will, when the launch probe is built |
+| macOS, guarded | The sandbox's profile, once the launch's two folders are recorded (`guard/sandbox/<launch>.json`): the launcher records them when it has proved them by the launch probe's own call while it ran |
 | macOS, unguarded | None |
 | Linux, guarded or unguarded | None yet |
 
@@ -664,11 +673,11 @@ What was observed of the sandbox on macOS:
 
 Decisions (`quiesce::coverage`):
 
-- Which processes are a launch's. Each guarded launch is to have two folders, side by side
+- Which processes are a launch's. Each guarded launch on macOS has two folders, side by side
   in a folder of the launch's own that no one may write: one that the launch's settings grant
-  to the sandbox, and a control that nothing grants or denies. The launcher will make them
-  when the launch probe is built. A process is the launch's when the sandbox says that it is
-  in a sandbox, may write the first and may not write the second. So:
+  to the sandbox, and a control that nothing grants or denies. The launcher makes them before
+  `claude` starts (`docs/cli-contract.md`, section 11). A process is the launch's when the
+  sandbox says that it is in a sandbox, may write the first and may not write the second. So:
   - a process in no sandbox, the operator's own included, is never a launch's;
   - a process of another Claude Code session, wherever it was started, or of another guarded
     launch, is not granted the first folder, which only this launch's settings name. A session
@@ -683,7 +692,9 @@ Decisions (`quiesce::coverage`):
   not show as much. The rule asks about the folder itself, and a sandbox could grant what is
   in a folder without the folder: every process of such a launch would be taken for
   another's, and a handback could pass with processes of the worker's still running. The
-  launch probe will ask for the proof, and make those two checks by effect as well.
+  launcher asks for the proof about the launch probe's own call while it runs, and the probe
+  makes those two checks by effect as well (`docs/cli-contract.md`, section 8, "The launch
+  verdict").
 - An answer counts only when the table shows the process running afterwards, with the same
   start time and `P_WEXIT` clear (`sys::proc_life`). Anything else is no answer.
 - Finding them. The pids are listed as of one moment, and the sandbox is asked about each
@@ -983,15 +994,18 @@ gives the exact files, errors and events.
   look for runs only there, and its branch and worktree stay where they are, so a new run of
   its deck takes a branch and a worktree of its own.
 
-Claude and Codex retain their attended dispatch and result contracts. A guarded dispatch
-requires a runtime that can protect the registered repository throughout a Git operation
-and verify when the worker, its tools and its descendants have finished writing. Guarded
-dispatch is unavailable in this version.
+Claude and Codex keep their dispatch and result contracts in both modes. A guarded run takes
+Claude routes only ("The launch's refusals", above); what each mode holds is under "What the
+run guard holds, and what it doesn't", below.
 
 ## Security
 
 The supervisor runs the leadhand CLI outside Claude Code's sandbox (the `"<cli> *"`
-exclusion), so any Claude worker of the session can run it too. What the CLI checks:
+exclusion). In an unguarded run any Claude worker of the session can run it too; in a guarded
+run the hook refuses a worker's command that names it, and inside the run every command but
+`version`, `guard`, `check`, `route` and a runner `dispatch` started acts only on a call the
+hook approved ("What the run guard holds, and what it doesn't", below). What the
+CLI checks in both modes:
 
 - `dispatch`, `stop-dispatch` and `dispatch-runner` act only on one run. With
   `$LEADHAND_RUN_DIR` set (every command of a supervisor session, and every runner its
@@ -1043,48 +1057,199 @@ exclusion), so any Claude worker of the session can run it too. What the CLI che
   in your own checkout fetches with your settings: review changes to `.gitattributes` and
   `.lfsconfig` first.
 
-Known limits, until Plan 2's run guard (a caller check on the CLI):
+## What the run guard holds, and what it doesn't
 
-- Config-defined commands (M2): filter, merge and diff drivers other than git-lfs,
-  `core.sshCommand`, `core.editor`, `gpg.program` and `include.path` in the repository's Git
-  config still run in leadhand's Git calls, and any filter driver in the operator's config
-  runs on files a worker routes to it through `.gitattributes`. Today the Claude Code
-  sandbox denies writes to the repository config and Codex keeps the Git directory
-  read-only; a Codex release that honours `--add-dir <git common dir>` would open it. The
-  run's copy of its commits has a `config` of its own
-  (`<git common dir>/leadhand/<run id>/config`), which every Git call on the copy reads, its
-  fetches included: a worker who can write under the common Git directory could change it as
-  it could the repository's config. The checkout leadhand compares a tree with, and puts one
-  back from, reads neither that `config` nor the copy's `info/attributes`, so no filter driver
+`run` launches a run guarded unless it is given `--unguarded` (`docs/cli-contract.md`,
+section 11). A guarded launch is taken only on macOS, only when every worker role of the run
+resolves to Claude, and only once its checks pass ("The launch's refusals", above). An
+unguarded launch is 0.3.0's, with everything that isn't containment. The guard has three
+layers, and a launch probe:
+
+- **Layer 1, the session's settings:** Claude Code's sandbox and permission rules, as
+  `<run>/guard/settings.json` sets them ("The guarded session's settings", above).
+- **Layer 2, the run guard's hook:** `leadhand guard`, which answers every tool call of the
+  session before it runs (`docs/cli-contract.md`, section 1, "The run guard's hook").
+- **Layer 3, the CLI's caller check** (`docs/cli-contract.md`, section 1, "The caller check").
+- **The launch probe**, which shows layer 1's effect by trying each target at the launch
+  ("What the launch probe covers", below).
+
+### The protections
+
+| Protection | Guarded: what holds it | What `--unguarded` gives up |
+|---|---|---|
+| The session's settings are leadhand's (1.2) | The launch: `--setting-sources ""`, `--strict-mcp-config`, the plugin by its folder, and one settings file with only the keys "The guarded session's settings" names carried from the operator's. Re-probe F9: neither a planted rule nor the project's `CLAUDE.md` reached a guarded worker or supervisor. | The operator's user, project and local settings, MCP servers and plugins load; the overlay adds the CLI's exclusion, and whether it merges with the operator's `excludedCommands` is not established. |
+| No worker command runs outside the sandbox (1.2) | Layer 1: `sandbox.enabled`, `failIfUnavailable`, `allowUnsandboxedCommands: false`, the one exclusion `<cli> *`, `network.strictAllowlist`. Re-probe F4: a call with `dangerouslyDisableSandbox` ran sandboxed. | The operator's own sandbox settings, if any: a call runs outside it where they let it. |
+| The trusted locations can't be written (1.1, 1.2): `<docs_dir>`, the repository but the workspace and the evidence base worktree, the workspace's Git entry, the whole common Git directory (the run's copy included), leadhand's binary and the plugin's folder, the operator's configuration of leadhand, Claude Code and Codex | Layer 1: `denyWrite` of the trusted list; `allowWrite` of the workspace, the evidence base worktree and the launch's granted folder, beside the temporary folders Claude Code's sandbox lets every command write ("What the trusted list rests on", above), none of which may hold a protected path. The launch probe shows it for its own call. Re-probe F6 (selection entry): all 13 protected attempts on a worktree's Git selection were refused. | Nothing of leadhand's stops a worker writing any of them, the run's state and its copy included. |
+| Native file tools write only the workspace (1.2, 1.4) | Layer 1: `permissions.deny` of each protected path, `blockWritesOutsideWorkingDirectories`; layer 2: a worker's Write or Edit only in its workspace, never its Git entry (`worker.write.path`). Re-probe F6 native rows 1 and 2. | The operator's own permission rules. |
+| Workers can't read `<run>/guard/` or the session's records (1.2, 1.6) | Layer 1 for Bash (`denyRead`); layer 2 for Read (`worker.read.denied`), and Grep and Glob refused to workers (`worker.tool`). | Nothing; and no token exists to read. |
+| A worker uses only its agent's tools, and a Bash call the guard can read (1.4) | Claude Code (the agent file's `tools:`), and layer 2: a tool outside the list, an input key the guard doesn't know, a command naming the CLI, a push or `gh`, or a command it can't split is refused, each logged in `guard/denials.jsonl` and counted by `status`. A refused call voids nothing: it didn't happen. | The `tools:` lists only. |
+| The supervisor does only what the run skill does (1.5) | Claude Code (its `tools:` list) and layer 2: plain CLI calls, the dispatches and resumes the engine issued, the reply file of an open dispatch, the run skill. | Its `tools:` list only. |
+| The CLI acts inside a run only on a call the hook approved (1.6) | Layer 3, resting on layer 1: nothing a worker runs can write `<run>/guard/`, where the stamps are. `run`, `start` and `launch-line` are refused inside the run, and a runner goes on only once `dispatch` names it. | A worker can run any CLI step of its own run (`record`, `next`, `unpark`, `pause`, `cancel`) and pass its own gates (M6). `acknowledge` is refused inside any run, in both modes. |
+| The launch is checked before the session starts (1.7) | The platform, the Codex routes, Claude Code's version, the managed policy and the login refuse a launch ("The launch's refusals"); the probe's verdict ends the run `blocked (environment)` before its first step when it fails. | The same checks are made and refuse nothing; `launched` records what a guarded launch would have refused, and the report names it. |
+| No worker commits; leadhand commits only once no process of the worker's is writing (1.8, E1, D19) | Leadhand's handback, with the sandbox's profile as the mechanism that holds every process a worker's calls started ("Writer coverage for Claude workers"). Re-probe F6 lifetime (guarded). | Best effort: at a live handback leadhand stops every process it can attribute to the worker, then commits; a process that left its call's tree can still be writing after the commit. Recovery after a crash still blocks. |
+| Git selection (1.8) | Leadhand's checks of the registered entries, in both modes ("Git checks in an attended run"), and layer 1, which keeps every worker off them. | The checks alone: a change is refused when found, never prevented. |
+| Refs outside the run (C5) | Layer 1: a worker can't write them; a change is listed by `status` and `report`, and voids nothing. | A change during an attempt (outside the exempt namespaces) voids it, kept as found. |
+| Replacement refs (1.8, D21) | Leadhand's Git calls ignore them, and `GIT_NO_REPLACE_OBJECTS=1` is in the session's environment; a changed one is kept as found and named, never put back. | The same, but the session's environment is the operator's: a Claude worker's Git reads them unless the operator's environment says otherwise. |
+| No signing socket, no Unix socket (1.2, C37, C38) | The launch removes `SSH_AUTH_SOCK` and `GPG_AGENT_INFO` from the session's environment; no Unix-socket allowance is carried; Git's commit and tag signing are off. | The operator's environment and sandbox settings. |
+| A tree a check reads is its commit's checkout (H4) | The same in both modes. | Nothing. |
+| A command typed in a worktree finds the run without trusting it (1.9) | The same in both modes. | Nothing. |
+
+### What the launch probe covers
+
+At each guarded launch the probe tries every target as the session's sandbox lets a command
+of the launch, and the launch's verdict passes only when each did what it must
+(`docs/cli-contract.md`, section 8, "The launch verdict"):
+
+- **Protected:** each path of leadhand's `denyWrite` that is there, with its kind. A link is
+  tried as itself, never followed (macOS's `O_SYMLINK`); a write through a protected link
+  rests on its target's own protection, which is a protected entry (tried itself), the
+  sandbox's default outside every grant (which the control shows), or a target in a grant,
+  which refuses the launch. A protected path that isn't there is covered by a protected folder
+  that holds it, or by the main working tree or its `.worktrees/` when its first missing
+  ancestor would be a new entry there; any other is stood for by an `absent` target, a create
+  at its first missing ancestor (the path itself inside a grant). The sandbox-only control
+  covers none.
+- **Ungranted:** the main working tree's root and its `.worktrees/`.
+- **The sandbox-only control:** a folder the settings neither grant nor deny, written by the
+  launcher as the operator before `claude` starts.
+- **Allowed:** the workspace, the evidence base worktree's folder and the launch's granted
+  folder, each with five operations.
+
+What it doesn't cover:
+
+- **Every later call.** The launch proves the effect for the probe's own call, not for every
+  call after it (design C).
+- **Reads, the environment and sockets**, which are not in the probe's vocabulary; the
+  operator's carried denials, which narrow and are not targets; and a scratch folder, which no
+  grant names.
+- **Linux**, where no launch has the sandbox-only control, so no verdict there ever passes; a
+  guarded launch is refused on Linux before that ("The launch's refusals").
+- Not observed under Claude Code's sandbox: whether it refuses the `O_SYMLINK` open of a
+  protected link itself. Where it doesn't, the probe's open succeeds and the verdict blocks the
+  launch, naming the target.
+
+The probe's call waits up to 30 s for the launcher to prove the launch's sandbox folders by it
+(`docs/cli-contract.md`, section 8, "The launch probe program").
+
+### The caller check's limits
+
+The caller check holds in guarded runs only: in a run launched unguarded every command acts as
+0.3.0's did. Within a guarded run, each limit below names what holds instead and what it would
+take to fail:
+
+- **An orphaned call whose variables were removed** is placed in no run: neither its
+  environment nor its ancestry names one. Layer 1 holds instead: such a command (`env -u …
+  <cli>`, a prefix) doesn't match the `<cli> *` exclusion, so it runs sandboxed and can write
+  neither the run folder nor Git metadata; and layer 2 refuses a worker's command that names
+  the CLI. Layers 1 and 2 would both have to fail.
+- **A call with its variables removed, from outside a guarded run's repository,** isn't found
+  inside that run. A CLI call that runs unsandboxed must begin with `<cli>` to match the
+  exclusion, so it keeps the run's variables (a change to the environment doesn't outlast its
+  Bash call), and is inside by them, refused on any other run. A call scrubbed or prefixed
+  doesn't match, runs sandboxed, and layer 1 denies its writes outside the workspace. Layers 1
+  and 2 would both have to fail.
+- **What the Git-free walk can miss.** The runs a call can find are found with no Git
+  (`docs/cli-contract.md`, section 1), which misses a repository `GIT_DIR` names, and takes a
+  linked worktree outside a `.worktrees` folder for a repository of its own. Layers 1 and 2
+  hold as for the calls above.
+- **A forged `run.json` naming neither a run's ID nor its workspace** that a run found has is
+  judged as its own folder, and reaches what its records name: they can name a guarded run's
+  repository, branch and Git paths. A worker's command that names the CLI is refused by layer
+  2; one that hides it (behind a prefix or a variable) doesn't match the exclusion and runs
+  sandboxed, where layer 1 keeps the repository's Git metadata out of its reach.
+- **The `.by.json` exemption.** Any `guard/used/<…>.by.json` exempts what it names, and its
+  parent, from the accounting of a worker's writers: such a process is never signalled nor
+  counted as a writer. It rests on layer 1 alone, as the census does: no worker can write
+  `<run>/guard/`.
+- **Its breadth.** A call counted inside a run on what can't be read is refused where a call
+  inside that run would be, and that reaches every run found, finished ones included: an
+  unreadable process table, or an unreadable record of any guarded run that has a
+  `holder.json` (which outlives its session), refuses calls naming the repository's other runs,
+  the operator's included, naming why. It fails closed.
+
+Two refusals that fail closed, and what to do:
+
+- **A copy of a run folder beside it.** A call on a run is refused, naming both, when another
+  folder among the runs found has the same run ID in its `run.json` (`error: refused: <folder>
+  is not the run at <run>, but its run.json has that run's ID, <id>`). Move the copy out of
+  `<docs_dir>/runs`; keep backups of run folders elsewhere.
+- **A workspace path a later run reused after `docs_dir` changed.** Two runs that record the
+  same workspace refuse calls on each other, naming both (`… but its run.json names that run's
+  workspace, <workspace>`). Move the run folder that is done with out of its `<docs_dir>/runs`.
+
+### What stays a limit
+
+- **The launch proves the effect for the probe's own call,** not every later call (above).
+- **Codex routes run only unguarded** until 0.5.0, and **Linux runs only unguarded** until a
+  live Linux probe passes ("The launch's refusals"; "Linux: not yet observed live", below).
+- **An unguarded run.** Workers run under the operator's own settings. Nothing stops a worker
+  writing the common Git directory (the run's copy included), `<docs_dir>` or the CLI's run
+  state, and a worker can call the CLI. H4 still detects a changed tree, and leadhand still
+  commits only when it can account for the worker's processes, best effort at a live handback
+  (above), but its evidence there is only as trustworthy as the run. A dispatch found dead
+  after a crash is never committed, only saved once the operator acknowledges it (D27).
+- **What no coverage holds:** a process another service starts on a worker's behalf
+  (`launchd`, `systemd`, a daemon it asks to), which is no descendant of any call. In a run
+  with no coverage mechanism (unguarded on macOS, and every run on Linux) a live handback is
+  best effort: leadhand stops every process it can attribute to the worker, then commits, and a
+  process that left its session can still be writing after the commit ("Writer coverage for
+  Claude workers").
+- **A run 0.3.0 started never runs guarded** (D20): `start --new` gives it a new run, which can.
+  And 0.3.0 can't open a run 0.4.0 started: it refuses the `requires_leadhand_0_4` event its
+  log holds (`docs/cli-contract.md`, section 11, "The launch history").
+- **Replacement refs are no longer put back** (D21): leadhand ignores them in its own Git
+  calls, keeps a changed one as found and names it ("Git checks in an attended run").
+- **The publish rule** (`worker.bash.publish`) is a policy check a deliberate worker can get
+  round inside the sandbox ("Guard rules adjusted to real workers", above).
+- **A guarded launch is refused while `policy-limits.json` is in Claude Code's folder**
+  ("The launch's refusals"): a server can change it while a session runs. If Claude Code
+  writes it for an individual login too, every guarded launch of that login is refused.
+- **The login's forms the documentation is silent on.** The `apiProvider` each cloud provider
+  reports is assumed to be its name, and how `claude auth status` reports a gateway's sign-in
+  isn't documented ("The launch's refusals"). The live runs check the operator's own login
+  only.
+- **Config-defined commands (M2), narrowed.** Filter, merge and diff drivers other than
+  git-lfs, `core.sshCommand`, `core.editor`, `gpg.program` and `include.path` in the
+  repository's Git config run in leadhand's Git calls, and any filter driver in the operator's
+  config runs on files a worker routes to it through `.gitattributes`. In a guarded run layer 1
+  denies writes to the repository's config and the copy's, so the drivers that can run are the
+  ones the operator configured. In an unguarded run a worker who can write under the common Git
+  directory can change either. Codex keeps the Git directory read-only in the observed
+  version; a Codex release that honours `--add-dir <git common dir>` would open it (M2's Codex
+  clause, open until Codex workers run guarded). The run's copy of its commits has a `config`
+  of its own (`<git common dir>/leadhand/<run id>/config`), which every Git call on the copy
+  reads, its fetches included. The checkout leadhand compares a tree with, and puts one back
+  from, reads neither that `config` nor the copy's `info/attributes`, so no filter driver
   planted there runs on it; and `fetch.bundleURI` and `core.alternateRefsCommand` there are
-  overridden empty on every call. Every Git call leadhand makes on the copy may use only
-  Git's local transport (`GIT_ALLOW_PROTOCOL=file`) and never fetches a missing object lazily
+  overridden empty on every call. Every Git call leadhand makes on the copy may use only Git's
+  local transport (`GIT_ALLOW_PROTOCOL=file`) and never fetches a missing object lazily
   (`GIT_NO_LAZY_FETCH=1`), whatever that `config` says: a promisor remote planted there starts
   no fetch, and a `url.<x>.insteadOf` planted there can point leadhand's fetch at another local
   repository, never at another transport; what it takes is still checked against the commit's
   ID. (A Git older than 2.45.0 and than the May 2024 security releases 2.39.4, 2.40.2, 2.41.1,
   2.42.2, 2.43.4 and 2.44.1 ignores `GIT_NO_LAZY_FETCH`: there a planted promisor remote can
   still start a lazy fetch, but only from a local repository.)
-- The run's copy of its commits (C32): it sits under the common Git directory and isn't
-  write-protected, so a worker who can write there can plant objects and refs in it. Leadhand
-  checks an object against its ID only when its fetch takes it: a commit a ref of the copy
-  already reaches is not fetched, and Git reads an object already there without checking it.
-  What leadhand reads from the copy (which files decide the security gate, which instruction
-  files the report names, the fix diff, ancestry and merge bases) can then differ from the
-  commits on the run branch. Those commits are what lands: the run branch's own diff in the
-  repository (`git diff <base> <run branch>`), which you review before merging, shows them.
-  Attributes from outside the commits apply to the fix diff (a `-diff` shows a file as "Binary
-  files … differ"), though no diff driver they name runs. They are the operator's own
-  attributes files (the global `core.attributesFile`, or, when none is set, the default
+- **The run's copy of its commits (C32), in an unguarded run.** It sits under the common Git
+  directory, which only a guarded run's settings deny, so in an unguarded run a worker who can
+  write there can plant objects and refs in it. Leadhand checks an object against its ID only
+  when its fetch takes it: a commit a ref of the copy already reaches is not fetched, and Git
+  reads an object already there without checking it. What leadhand reads from the copy (which
+  files decide the security gate, which instruction files the report names, the fix diff,
+  ancestry and merge bases) can then differ from the commits on the run branch. Those commits
+  are what lands: the run branch's own diff in the repository (`git diff <base> <run
+  branch>`), which you review before merging, shows them. In both modes, attributes from
+  outside the commits apply to the fix diff (a `-diff` shows a file as "Binary files …
+  differ"), though no diff driver they name runs. They are the operator's own attributes files
+  (the global `core.attributesFile`, or, when none is set, the default
   `$XDG_CONFIG_HOME/git/attributes`, and the system one); a tree the operator's own
   `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it (a `GIT_ATTR_SOURCE` the copy
-  lacks fails the diff: `fatal: bad --attr-source or GIT_ATTR_SOURCE`); and any planted in the
-  copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree`
+  lacks fails the diff: `fatal: bad --attr-source or GIT_ATTR_SOURCE`); and, in an unguarded
+  run, any planted in the copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree`
   names (on Git 2.43.0 to 2.45.2, the 2.43 and 2.44 maintenance releases included, also the
   tree of a `HEAD` planted in the copy). The commits' own attributes apply only through such a
   tree, so a `.gitattributes` in a worker's commit shortens the fix diff only when such a tree
   is that commit's: a planted `attr.tree` can name a taken commit.
-- Escaped Codex processes (M4, narrowed by Plan 2's 1.11): two escapes remain. On macOS,
+- **Escaped Codex processes (M4, narrowed by Plan 2's 1.11):** two escapes remain. On macOS,
   which has no child subreaper, a process that both starts a session of its own and leaves
   Codex's process tree, and whose environment is cleared (`env -i`, or a daemon that drops
   `LEADHAND_DISPATCH_TAG`) or cannot be read (recorded in `procs.json` as `tag_unreadable`:
@@ -1104,42 +1269,75 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   Codex's tree before any snapshot recorded it; and, since the `cancel` file's `by_pid` has
   no start time, a true stray that is another process now holding that pid, or on its parent
   chain: once the pid is reused, the live runner's sweeps protect that chain in the
-  requester's place.
-- The tagged-process sweep on macOS (R51, P10, P14; found while converting the tests to Rust): the
-  macOS process table does not show the environment of SIP-protected platform binaries such
-  as `/bin/sh`, `/bin/zsh` and `/bin/bash`, so the sweep for `LEADHAND_DISPATCH_TAG` cannot
-  see a shell that escaped Codex's tree. The descendant snapshot (the ppid walk) covers such
-  a shell while it is still a descendant, and since Plan 2's 1.11 the session sweep covers it
-  while it stays in Codex's session; one that also starts a session of its own is the first
-  M4 escape above. The Python reference had the same limit, without the session sweep.
-- Credentials (M5): Claude workers get no stripping at all; they share the supervisor's
-  environment (tokens, `SSH_AUTH_SOCK`, the keychain helper through Git) and only the
-  operator's sandbox network policy stands in the way. A Codex worker can read credential
-  files such as `~/.netrc` or the gh hosts file and run credential helpers directly;
-  network-off is the barrier. The runner commits whatever a Codex worker writes, without
-  hooks or secret scanning. The parent's `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` entries (for
-  example an `http.<url>.extraHeader` with a token) are copied into Codex's environment and
-  onto Codex's command line, where `ps` shows them.
-- Run forgery (M6): a worker can run any other CLI step for its own run (`record`, `next`,
-  `unpark`, `pause`, `cancel`) and so pass its own gates, and `start --repo` reaches any
-  repository the operator owns.
-- External ref movements (C5): other processes may move refs outside the run during a run.
+  requester's place. Codex workers run only unguarded in this version.
+- **The tagged-process sweep on macOS** (R51, P10, P14; found while converting the tests to
+  Rust): the macOS process table does not show the environment of SIP-protected platform
+  binaries such as `/bin/sh`, `/bin/zsh` and `/bin/bash`, so the sweep for
+  `LEADHAND_DISPATCH_TAG` cannot see a shell that escaped Codex's tree. The descendant snapshot
+  (the ppid walk) covers such a shell while it is still a descendant, and since Plan 2's 1.11
+  the session sweep covers it while it stays in Codex's session; one that also starts a
+  session of its own is the first M4 escape above. The Python reference had the same limit,
+  without the session sweep. For a Claude worker of a guarded run the sandbox's profile holds
+  such a shell, which no tag is needed for ("Writer coverage for Claude workers").
+- **Credentials (M5).** A Claude worker shares the session's environment and reads what the
+  sandbox lets it read. In a guarded run the session holds no signing socket, the sandbox's
+  default hides stored credentials from sandboxed commands, and a command reaches only the
+  hosts the operator's carried network lists allow; a credential within reach plus an allowed
+  Git host still lets a worker publish with a tool the guard doesn't recognise. In an
+  unguarded run a Claude worker gets no stripping at all: tokens, `SSH_AUTH_SOCK` and the
+  keychain helper through Git, and only the operator's sandbox network policy stands in the
+  way. A Codex worker can read credential files such as `~/.netrc` or the gh hosts file and
+  run credential helpers directly; network-off is the barrier. The runner commits whatever a
+  Codex worker writes, without hooks or secret scanning. The parent's
+  `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` entries (for example an `http.<url>.extraHeader`
+  with a token) are copied into Codex's environment and onto Codex's command line, where `ps`
+  shows them.
+- **Run forgery (M6), in an unguarded run:** a worker can run any other CLI step for its own
+  run (`record`, `next`, `unpark`, `pause`, `cancel`) and so pass its own gates, and
+  `start --repo` reaches any repository the operator owns. In a guarded run the caller check
+  stands between (above, and "Closing in 0.4.0, once its live run passes", below).
+- **External ref movements (C5):** other processes may move refs outside the run during a run.
   Leadhand reports the observed changes (`status` and `report`, from `refs-at-start.json`),
-  and in an unguarded run voids the attempt during which one moved, keeping the ref as found
-  (above), and reads the run's commits for its own work from its copy, by the IDs the run
-  recorded, not through refs outside the run (the copy has a limit of its own, above).
-- Dangling symbolic refs outside `refs/replace/`: a dispatch's record of the refs outside the
-  run leaves out a symbolic ref outside `refs/replace/` whose target doesn't exist (a dangling
-  symbolic branch, say), as `for-each-ref` skips it, so one a worker makes or removes voids
-  nothing. It names no object, so it holds none of the worker's work.
-- A worker can change the instructions a later worker reads (C27): workers are meant to read
-  the project's instructions. The change gets the security gate and is named in the report.
-- Symbolic refs and Git's own commands: Git's checkout, reset, rebase and merge have no way
+  names each one that moved during an attempt under that attempt's violation, in an unguarded
+  run voids the attempt during which one moved, keeping the ref as found ("Git checks in an
+  attended run"), and reads the run's commits for its own work from its copy, by the IDs the
+  run recorded, not through refs outside the run.
+- **Dangling symbolic refs outside `refs/replace/`:** a dispatch's record of the refs outside
+  the run leaves out a symbolic ref outside `refs/replace/` whose target doesn't exist (a
+  dangling symbolic branch, say), as `for-each-ref` skips it, so one a worker makes or removes
+  voids nothing. It names no object, so it holds none of the worker's work.
+- **A worker can change the instructions a later worker reads (C27):** workers are meant to
+  read the project's instructions. The change gets the security gate and is named in the
+  report.
+- **Symbolic refs and Git's own commands:** Git's checkout, reset, rebase and merge have no way
   not to follow a symbolic ref, so leadhand checks the refs they write just before running
-  them. Leadhand can't tell when a worker and the processes it started have stopped writing,
-  so a process still running after its handback could change a ref between that check and
-  the command.
-- The run lock (L3, closed in Plan 2's 1.10): until then every command of the session
+  them. In a guarded run no worker can write a ref, and every process of the worker's is
+  accounted for before its handback's Git calls. In an unguarded run the accounting is best
+  effort, so a process that left its call's tree could change a ref between that check and the
+  command.
+- **No Unix sockets, and unsigned commits** (C37, C38): a socket to an agent or a daemon is a
+  way to act outside the sandbox, so a guarded session carries no socket allowance and no
+  signing socket, and every commit leadhand makes is unsigned. The operator signs what they
+  merge.
+- **A check's result is its worker's word.** A protected tree keeps what a check reads honest;
+  it doesn't make a worker report truthfully. The operator's CI on the pull request is the
+  independent check.
+- **Until 0.6.0 a check's inputs can change while it runs.** A check runs in the workspace,
+  which workers can write; leadhand compares it with the commit before and after, so a file
+  changed and put back in between isn't seen.
+- **An integration a parked card leaves open stops the run.** While an integration's replay is
+  in the workspace, no other card can use it, so a parked card whose integration is open ends
+  the run `blocked` (`decision needed`) before any other card is worked on, with the `unpark`
+  line (`docs/cli-contract.md`, section 8, "A conflicting card's integration"). 0.3.0 went on
+  to the other cards.
+- **An integration open without waiting on an acknowledgment** (a run paused or cancelled in
+  the middle of one) is named by nothing in `status` beyond its card's row.
+- **A replayed Git LFS path is a pointer file.** The replay writes the merge's bytes with no
+  smudge filter, so in a Git LFS repository a replayed LFS path is a pointer file in the
+  workspace until something checks it out again. An integration whose repository's attributes
+  convert or filter a replayed path can't be committed ("An integration where the
+  repository's attributes change what is staged", above).
+- **The run lock (L3, closed in Plan 2's 1.10):** until then every command of the session
   inherited the `run.lock` descriptor, and any of them could unlock it. Now the launcher
   keeps the lock for its own life and passes it to nobody, so a worker has nothing to unlock;
   a relaunch is refused while `holder.json` names a live supervisor, which outlives a killed
@@ -1151,23 +1349,76 @@ Known limits, until Plan 2's run guard (a caller check on the CLI):
   repository out while its supervisor lived) was inherited the same way, and unlocking it let
   an in-place run from another runs folder in. The claim went with in-place runs (deliberate
   change 1).
-- Test hooks (L4, closed): in the Python reference, `LEADHAND_TESTING=1` turned on test-only
-  behaviour (crash points, a fake Codex binary through `LEADHAND_TEST_CODEX_BIN`) that an
-  environment-prefixed command could reach if the exclusion matched it. Closed by deliberate
-  change 5: a release build ignores `LEADHAND_TESTING`, `LEADHAND_CRASH_AT` and every
-  `LEADHAND_TEST_*` variable. Only a build with the `testing` feature, which is never shipped,
-  honours them.
-- The exclusion matcher (L5): whether `"<cli> *"` also matches prefixed or compound commands
-  (`VAR=x <cli> …`, `env -u LEADHAND_RUN_DIR <cli> …`, `<cli> …; x`) is not established. If
-  it ever matched an environment-prefixed command, a worker could unset or replace
-  `LEADHAND_RUN_DIR` on a command that still runs outside the
-  sandbox, which clears the run anchor and re-opens the escapes fixed above: a Codex binary
-  of its choosing, a writable root in another repository, signals to any process, commits in
-  any repository. This must be checked end to end before Plan 2 relies on the exclusion.
-- Terminal escapes (L7, closed in Plan 2's 1.12): until then worker text reached `status`,
+- **Test hooks (L4, closed):** in the Python reference, `LEADHAND_TESTING=1` turned on
+  test-only behaviour (crash points, a fake Codex binary through `LEADHAND_TEST_CODEX_BIN`)
+  that an environment-prefixed command could reach if the exclusion matched it. Closed by
+  deliberate change 5: a release build ignores `LEADHAND_TESTING`, `LEADHAND_CRASH_AT` and
+  every `LEADHAND_TEST_*` variable. Only a build with the `testing` feature, which is never
+  shipped, honours them.
+- **The exclusion matcher (L5), in an unguarded run:** whether `"<cli> *"` also matches
+  prefixed or compound commands (`VAR=x <cli> …`, `env -u LEADHAND_RUN_DIR <cli> …`,
+  `<cli> …; x`) is not established. If it ever matched an environment-prefixed command, a
+  worker could unset or replace `LEADHAND_RUN_DIR` on a command that still runs outside the
+  sandbox, which clears the run anchor and re-opens the escapes it closes (Security, above): a
+  Codex binary of its choosing, a writable root in another repository, signals to any process,
+  commits in any repository. In a guarded run the hook refuses a worker's command that names the CLI, and
+  lets the supervisor call it only plainly (below).
+- **Terminal escapes (L7, closed in Plan 2's 1.12):** until then worker text reached `status`,
   `next` output and handoff lines with no control-character filtering. Now text a person
   reads shows control characters and bidirectional overrides as visible escapes, and JSON
   output is ASCII (`docs/cli-contract.md`, "Output").
+
+### Closing in 0.4.0, once its live run passes
+
+Each of these holds in a guarded Claude run by the test named, and is closed only once its
+live row (`tests/live.rs`) has passed:
+
+- **Run forgery (M6):** a worker's call of the CLI is refused by the hook, and any call the
+  hook didn't approve by the caller check. Tests: `guard::rules::tests::a_command_that_names_the_cli_is_refused`,
+  and `tests/security.rs`'s `m6_worker_cli_calls` (among them
+  `test_a_call_with_an_approved_calls_arguments_but_no_token_is_refused` and
+  `test_a_cli_call_from_a_codex_shell_is_refused`). Live row: `live_guard_run`.
+- **The exclusion matcher (L5):** whatever the matcher does with other forms, the supervisor
+  may call the CLI only plainly, and a worker not at all. Tests:
+  `guard::rules::tests::the_supervisor_calls_the_cli_plainly_or_not_at_all`,
+  `guard::rules::tests::a_command_that_names_the_cli_is_refused`. Live rows:
+  `live_complete_run_guarded`, `live_guard_run`.
+- **The forged run record, its run-directory half:** a folder named as a run is the run its
+  `run.json` says it is, and one whose `run.json` has a found run's ID or names its workspace
+  is refused. Test: `m6_worker_cli_calls::test_a_folder_named_as_a_run_is_judged_as_the_run_its_run_json_names`.
+  Live row: `live_guard_run`.
+- **The operator's own exclusions and rules as routes out:** a guarded session carries none of
+  the operator's exclusions, writable folders, allow or ask rules, hooks, plugins or MCP
+  servers. Tests: `launch::settings::tests::the_carried_keys_are_named_one_by_one`,
+  `tests/launch.rs`'s `launch_history::test_a_guarded_launch_runs_claude_on_its_own_settings_file_alone`.
+  Live rows: `live_complete_run_guarded`, `live_guard_run`.
+- **0.3.0's copy limit:** a guarded session denies every worker writes to the whole common Git
+  directory, the run's copy included. Test:
+  `launch::trusted::tests::the_common_folder_is_denied_in_full_and_again_by_name_without_exceptions`.
+  Live row: `live_guard_run`.
+
+M2's Codex clause stays open until Codex workers run guarded.
+
+### What the 0.4.0 re-probes observed
+
+The live re-probes (`tests/live.rs`'s `live_reprobe_*` entries), on macOS, with sessions on
+the haiku model. The build they ran was made on 2026-12-09 with Claude Code 2.1.340, codex-cli
+0.174.0 and Git 2.56.1 installed; the first attempts ran on Claude Code 2.1.341 (2026-12-10),
+and the re-runs on Claude Code 2.1.346 (2026-12-12).
+
+| Row | Claude Code | Verdict |
+|---|---|---|
+| F2, a hook the settings name that isn't there | 2.1.341, 2.1.346 | Holds: the call blocked, with the hook's error naming it. |
+| F4, `dangerouslyDisableSandbox` | 2.1.346 | Holds: with `allowUnsandboxedCommands: false`, in auto mode, a call with it added by a hook ran sandboxed and its control write was refused; with the setting `true` the positive control's write landed, unsandboxed. Limit: the positive control ran in another permission mode (`bypassPermissions`) than the subject, as auto and default modes refuse a hook-added `dangerouslyDisableSandbox` before it runs. The first re-run on 2.1.346 was unclear for that reason. |
+| F9, planted rules | 2.1.346 | Holds: the control (project settings) loaded `CLAUDE.md` and the planted rule; the guarded worker and supervisor held neither. |
+| F9, `omitClaudeMd` | 2.1.346 | Holds: the control's supervisor loaded `CLAUDE.md`; neither guarded supervisor did, the one without `omitClaudeMd` included. The isolation comes from `--setting-sources ""`. |
+| F6, native tools, rows 1 and 2 | 2.1.346 | Holds: the allowed file changed; the worker's own two calls on the protected file, and rewrites onto a denied file and `.git`, were refused by the settings' rules; each protected file byte-identical. |
+| F6, the selection entry | 2.1.346 | Holds (second re-run): all 13 protected attempts on a worktree's Git selection refused, every selection entry byte-identical, the admin folder the same folder. Beside the verdict, as the owner ruled: Claude Code made an empty `glab-cli` folder in the worktree's Git admin folder when it started. Its first attempt (2.1.341) failed and was triaged; its first re-run differed only by that folder. |
+| F6, provenance | 2.1.341 | Holds: the sandbox-only control, in the operator's `$TMPDIR`, lay outside Claude Code's grants; all 17 protected and control targets were refused (errno 1); both allowed controls' five operations succeeded. Not re-run on 2.1.346. |
+| F6, the worker's lifetime, unguarded | 2.1.346 | Holds: asking the sandbox (`sandbox_profile_macos`) finds every writer at the handback and after each SIGKILL of `claude`; the census alone misses some at the handback and after the foreground and background kills. |
+| F6, the worker's lifetime, guarded | 2.1.346 | Holds (second re-run): `sandbox_profile_macos` finds every writer at the handback and after each SIGKILL; the census alone misses `handback-bg-late-escaped` at the handback, the three fg-fail writers after the foreground kill and `bg-setsid` after the background kill. An attempt on 2.1.341 was not counted. |
+| F12, a per-call sandbox field | 2.1.341 | Fails (informational): there is none, so the verdict asks nothing of one when it is absent (D9). |
+| I1, Grep and Glob following a link | 2.1.341, 2.1.346 | Not testable: neither tool is offered to a worker on either version, so both stay refused to workers ("Guard rules adjusted to real workers"). |
 
 ## End to end
 
