@@ -1096,6 +1096,11 @@ claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor
   unguarded, the refusals it passed (the launch history's first, then the launch's checks',
   in their order, then `guard_not_built`). A launch that can't append it fails and starts
   nothing.
+- **The launch's checks.** Before `launched`, an unguarded launch makes the guarded launch's
+  checks too, refusing none, to record what a guarded launch would have refused ("The
+  launch's checks", below). It asks `claude --version` and `claude auth status` there, each
+  given 30 s, so a `claude` slow to answer delays the launch by up to a minute before the
+  supervisor starts.
 - **`resumed`.** `run` appends it right after `launched`, under the same hold of the state lock
   so no other event lands between them, and only when the run has events beyond `run_started`,
   `requires_leadhand_0_4` and `launched`.
@@ -1225,10 +1230,12 @@ check reads and the documentation they come from.
 Then comes the refusal that the guard is not built yet, then the rest "A guarded launch" lists
 (a carried denial of a folder the workers must write, a CLI path a shell command must quote).
 
-An unguarded launch makes the same checks and refuses none of them. `launched`'s `passed`
-holds the ID of each a guarded launch would have refused, in this order; a check it can't make
-(a `claude auth status` that fails, say) is among them, and when the session can't be planned,
-so are the three checks that need it.
+An unguarded launch makes the same checks and refuses none of them; it too asks
+`claude --version` and `claude auth status`, each within its 30 s, before `claude` starts as
+the supervisor. `launched`'s `passed` holds the ID of each a guarded launch would have
+refused, in this order; a check it can't make (a `claude auth status` that fails or doesn't
+answer in time, say) is among them, and when the session can't be planned, so are the three
+checks that need it.
 
 ## 12. Locks
 
