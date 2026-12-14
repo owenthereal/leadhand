@@ -94,7 +94,14 @@ proves the denials target by target.
 
 A guarded launch loads no settings file but its own (`--setting-sources ""`, cli-contract
 section 11), so nothing of the operator's user settings applies unless leadhand carries it
-into `<run>/guard/settings.json`. It carries these keys by name (`launch::settings::CARRIED`),
+into `<run>/guard/settings.json`. The same flag keeps the project's `CLAUDE.md` out of a guarded
+supervisor's context: in the 0.4.0 re-probe (F9) the unguarded control's supervisor loaded it
+and neither guarded one did, the one without `omitClaudeMd` included. So
+`agents/supervisor.md` has no `omitClaudeMd`: in a guarded launch it would change nothing, and
+it would stop an unguarded supervisor loading the project's `CLAUDE.md`, which 0.3.0's did
+(D1). Its `tools:` list (F5 held) is the tools the run skill uses, `Bash, Agent, SendMessage,
+TaskStop, Write, Read, Grep, Glob, Skill, ToolSearch`, the guard's `SUPERVISOR_TOOLS`; it
+applies to unguarded launches too, where the supervisor loses nothing it used. It carries these keys by name (`launch::settings::CARRIED`),
 each one the settings reference says a settings file of any scope sets, and nothing else. A
 key whose value is not of the type the reference gives refuses the launch, naming it, so a
 value Claude Code would read otherwise is never passed on.
@@ -519,8 +526,12 @@ Codex workers and the runner:
   that directory is passed with `--add-dir`. In an end-to-end run a Codex implementer wrote
   and tested its change, but `git commit` failed with "Operation not permitted" creating the
   worktree's `index.lock`, so it reported `Status: BLOCKED` (environment). Decision:
-  - Codex workers never commit. Their prompt overrides the contract's commit rule: leave the
-    changes in the working tree and list the changed files in the report.
+  - Codex workers never commit. 0.3.0's Codex prompt overrode the worker contract's commit
+    rule: leave the changes in the working tree and list the changed files in the report.
+    From 0.4.0 no worker commits, Claude's or Codex's (E1): the one worker contract the agent
+    files carry, and so the Codex prompt, says to leave the changes in the working tree and
+    never stage, commit, change branches or worktrees, or run Git that writes, so the Codex
+    prompt adds nothing to it. leadhand commits a Claude worker's work at its handback.
   - The runner, which runs outside Codex's sandbox, commits the work once Codex is confirmed
     stopped and before it writes the result. This applies to implementer-side dispatches
     (implement, fix, continue, answer, final fix), whatever the final status, so partial work
@@ -542,6 +553,39 @@ Codex workers and the runner:
     conflicts, leadhand writes the merge into the checkout itself, the integrate worker
     resolves it in the files and runs no Git, and leadhand makes the one commit
     (`docs/cli-contract.md`, section 8, "A conflicting card's integration").
+
+## The prompts' contracts (0.4.0)
+
+From 0.4.0 leadhand commits every worker's work (E1), so the agent files, the briefs and the
+run skill say what 0.3.0's didn't. `tests/plugin_files.rs` and `tests/briefs.rs` pin each.
+
+- **One worker contract, for Claude and Codex.** A worker edits the files and writes its
+  report, and never stages, commits, changes branches or worktrees, or runs Git that writes;
+  Git that only reads is allowed. 0.3.0's contract told a worker to commit on the card branch
+  (its Codex prompt overrode that) and let a brief name a commit to rebase the card branch
+  onto; neither is left. A worker lets what it started finish before it replies. READY is
+  provisional until leadhand has committed the work and recorded the result, and the
+  report's `## Commits` decides nothing: it lists only commits the brief names, or says that
+  leadhand commits the changed files, which a new `## Changed files` section lists. The
+  report's first line and status words are as before.
+- **The briefs.** The implement, fix, answer, continue and final-fix briefs say to leave the
+  changes in the working tree for leadhand to commit; the final-fix brief's `- Commit on:` line
+  reads `- Work on:`. The integrate brief, and an answer or continue brief whose origin is an
+  integration, forbid every Git command, one that only reads included (`git status` can write
+  the index), and give the `## Resolutions` syntax from one source,
+  `templates/resolutions.md`, which is `parse_resolutions`'s doc word for word.
+- **The reviewer** runs nothing at the base itself and adds no worktree: 0.3.0's reviewer could
+  confirm missing failing-before evidence in a throwaway worktree, and now that evidence's
+  absence is a finding. Where a brief gives leadhand's evidence for the base, it reads that;
+  no review brief does yet, as the evidence gate runs after the final review.
+- **The verifier** copies a test the base lacks into the registered base worktree the
+  evidence brief names with Bash (`cp`), and writes nothing else there (D24): the session's
+  `allowWrite` keeps that worktree writable until 0.6.0's evidence tree replaces it.
+- **The supervisor** has the `tools:` list above. `record result` is the handback, where
+  leadhand commits, and the supervisor waits for it; a worker's reply, a finished Agent call
+  or a TaskStop is never the commit nor proof that the worker stopped. A dispatch blocked
+  (environment) ends the run with the operator's `acknowledge` command, which the supervisor
+  prints and never runs.
 
 ## Writer coverage for Claude workers (0.4.0)
 

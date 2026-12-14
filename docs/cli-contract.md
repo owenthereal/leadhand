@@ -238,7 +238,7 @@ names its rule:
 | `worker.bash.split` | A worker's command the guard can't split into words. |
 | `worker.write.path` | A worker's Write or Edit outside its workspace, or to the workspace's Git entry. |
 | `worker.read.denied` | A worker's Read inside a path the session's settings deny reading. |
-| `supervisor.tool` | The supervisor's call of a tool the run skill doesn't use. |
+| `supervisor.tool` | The supervisor's call of a tool the run skill doesn't use: one outside `SUPERVISOR_TOOLS`, which is its agent file's `tools:` list. |
 | `supervisor.bash` | The supervisor's Bash call that isn't one plain call of the CLI it may make, or the launch probe's command while it is due. |
 | `supervisor.agent` | The supervisor's Agent call that isn't a dispatch the engine issued. |
 | `supervisor.send` | The supervisor's SendMessage call that isn't a resume the engine issued. |
@@ -1021,10 +1021,12 @@ no worker rebases. leadhand integrates the card itself, in steps each recorded b
 3. **The dispatch.** An `integrate` dispatch, always on the role's Claude route. Its brief
    names the run tip, each conflicted path with the scratch file that holds each of its sides
    (section 7), and each of Git's informational records with its number, counted from 1,
-   `Auto-merging` records included. It tells the worker to run no Git command that changes
-   anything, and to say what it did in a `## Resolutions` section of its report. A question's
+   `Auto-merging` records included. It tells the worker to run no Git command at all, not
+   even one that only reads, and to say what it did in a `## Resolutions` section of its
+   report, in `parse_resolutions`'s syntax (`templates/resolutions.md`). A question's
    `answer`, an interrupted worker's `continue` and every later `integrate` attempt work on
-   the same integration, in the same checkout, until it is committed.
+   the same integration, in the same checkout, until it is committed; their briefs add a
+   section, `## The integration`, that names the integrate brief and gives the same text.
 4. **The handback**, of any dispatch of the integration, whatever its kind, once its worker
    is accounted for and stopped. leadhand lists every path where the checkout differs from the
    run tip, reads `## Resolutions`, and classifies every path. Then one of:
