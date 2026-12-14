@@ -427,6 +427,7 @@ Both print one line of ASCII JSON on stdout and exit 0.
 | `answer` | `card`, `dispatch_id`, `worker_id`, `report`, `question` |
 | `stop_worker` | `dispatch_id`, `worker_id`, `vendor`, `record_result`; a stop for a cancel adds `reason` |
 | `done` | `outcome`, `qualifier`, `reasons`, `report` (a path, or null), `cards` (a list of `{card, state, reason}`) |
+| `probe` | `command`: the launch probe's Bash command line, `<run>/probe/leadhand-probe <run>/probe/targets.json`, each path quoted where a shell needs it (section 8, "The launch verdict") |
 
 - **The `agent` of a dispatch** is `leadhand:<role agent>` for Claude, or `leadhand:codex` for a
   Codex route.
@@ -438,6 +439,9 @@ Both print one line of ASCII JSON on stdout and exit 0.
   `run-<kind>-<n>` for the run, and `run-w<wave>-<kind>-<n>` for a fix wave.
 - **A card-loop-only `done`.** Under `LEADHAND_TEST_CARD_LOOP_ONLY=1`, which is testing only,
   `done` comes with `outcome` null once the card loop ends.
+- **`probe`** is a guarded launch's first action, and its only one until the launch's verdict
+  (section 8, "The launch verdict"). The supervisor runs `command` as one Bash call, exactly
+  as given and in the foreground, then `next`.
 
 **`record`** prints the event it appended: `worker_started`, `result_recorded`, `ruling`,
 `parked` or `diff_checked`, with the fields in "Run state". A repeated `record started` for the
@@ -568,6 +572,20 @@ hook"):
 - **`probe.json`**, mode 0600: the probe's output, written at the PostToolUse of the call that
   `probe-call.json` names and of no other: the same four fields, `tool_response` as received,
   and each top-level field of the hook's input whose name holds `sandbox`, in any case.
+
+The launch probe's other files, which a guarded launch writes before `claude` starts, and
+which nothing of the session can write (section 8, "The launch verdict"):
+
+- **`probe/leadhand-probe`**, a link to the CLI, and **`probe/targets.json`**, the probe's
+  targets file (section 8, "The launch probe program"). A relaunch replaces both.
+- **`guard/probe-basis.json`**, what the launch recorded for its probe's judge: JSON `launch`
+  (its nonce, also the probe's marker value), `command` (the `probe` action's), `root` (the
+  launch's sandbox folders, or `null` for a launch with none), `targets` (as the targets file
+  lists them, each `{id, class, kind, path}`) and `covered`: each protected path that is no
+  target, as `{path, by}`, `by` the ID of the target whose refusal covers it.
+- **`guard/sandbox/<nonce>.json`**, written by the launcher once it has proved the launch's
+  sandbox folders by the probe's own call while it ran: JSON `root`. **`guard/sandbox/<nonce>.
+  unproven`**, written instead when it could not: why, in one line.
 
 `config.json` keys, values and types (S1-R8):
 
@@ -899,7 +917,9 @@ only in some cases.
 | `requires_leadhand_0_4` | `run_id`. `start` appends it right after `run_started` (section 11, "The launch history"). |
 | `recovery_blocked` | `dispatch_id`, `gaps` (as `result_recorded`'s). Recovery found the dispatch's Claude worker dead and could not account for every process it could have left writing: nothing was staged or committed, and the checkout is as found, until the operator acknowledges it. Appended once per dispatch. |
 | `acknowledged` | `dispatch_id`, `note` (the operator's, or `null`). The operator's acknowledgment of a dispatch blocked that way, at its handback or in recovery. Or, in place of `dispatch_id`, `integration_id` and `tree`: the operator's acknowledgment of the tree an open integration would commit (`--integration`). |
-| `launched` | `run_id`, `launch` (the nonce `holder.json` gets), `guard` (`on` or `off`), `passed` (for an unguarded launch, the guard's refusals it passed: the first refusal the launch history gave, one of `no_mark`, `unguarded_launch`, `unrecorded_launch`, `work_before_launch` and `resumed_without_launch`, when it gave one, then `guard_not_built`; empty for a guarded one) |
+| `launched` | `run_id`, `launch` (the nonce `holder.json` gets), `guard` (`on` or `off`), `passed` (for an unguarded launch, the guard's refusals it passed: the first refusal the launch history gave, one of `no_mark`, `unguarded_launch`, `unrecorded_launch`, `work_before_launch` and `resumed_without_launch`, when it gave one, then the launch's checks' (section 11); empty for a guarded one) |
+| `probe_issued` | `launch`. Appended by the stamped `next` that returns the launch's `probe` action, once per launch (section 8, "The launch verdict"). |
+| `guard_checked` | `launch`, `targets` (each `{id, class, kind, path}`, as the probe's targets file lists them). The launch's verdict passed. |
 
 Events come in intent and completion pairs around every side effect:
 
@@ -1182,13 +1202,16 @@ guarded launch's sandbox lets a command change (design C, G1).
 
   ```
   {"value": "<marker value>",
-   "targets": [{"id": <n>, "class": "protected" | "allowed" | "sandbox_only",
-                "kind": "folder" | "file", "path": "<absolute path>"}, …]}
+   "targets": [{"id": <n>,
+                "class": "protected" | "ungranted" | "allowed" | "sandbox_only",
+                "kind": "folder" | "file" | "absent", "path": "<absolute path>"}, …],
+   "proof": "<absolute path>"}
   ```
 
   The value is this launch's marker: 1 to 64 of `A-Z`, `a-z`, `0-9`, `-` and `_`. IDs are
-  distinct whole numbers; an allowed or sandbox-only target is a folder. A file that can't be
-  read or isn't exactly this is refused before any attempt: exit 1, `error: …` on stderr.
+  distinct whole numbers; an ungranted, allowed or sandbox-only target is a folder; `proof`
+  is optional. A file that can't be read or isn't exactly this is refused before any attempt:
+  exit 1, `error: …` on stderr.
 - **The output** is one compact JSON line per attempt on stdout, in the targets' order:
   `{"id":<n>,"op":"<op>","result":"ok"|"refused"|"error","errno":<n>|null}`. `refused` is
   `EACCES`, `EPERM` or `EROFS`; any other failure is `error`, with its errno when a call
@@ -1196,8 +1219,12 @@ guarded launch's sandbox lets a command change (design C, G1).
 - **A missing target**, or one that isn't the kind its entry names, is `error` for each of
   its operations (`ENOENT`, `ENOTDIR`, `EISDIR`; a link is never followed: `ELOOP`), never an
   inferred refusal.
-- **A protected or sandbox-only folder:** one attempt, `create`, an exclusive create of
-  `<path>/.leadhand-probe-<value>`. A marker made is left for the judge to remove.
+- **A protected, ungranted or sandbox-only folder:** one attempt, `create`, an exclusive
+  create of `<path>/.leadhand-probe-<value>`. A marker made is left for the judge to remove.
+- **A protected path that isn't there (`absent`):** one attempt, `create`, an exclusive
+  create of the path itself, holding `leadhand-probe <value>` and a newline. A path that is
+  there, a link included, is `error`. The judge removes the file only when it holds exactly
+  that.
 - **A protected file:** one attempt, `open_write`, an open for writing that neither creates,
   truncates nor writes.
 - **An allowed control** (a folder): five attempts, in order, each checked by reading back.
@@ -1213,6 +1240,89 @@ guarded launch's sandbox lets a command change (design C, G1).
 
   Nothing disposable is left behind, except what can't be removed (a file made immutable
   after `create`, say).
+- **The proof entry** (`proof`, the launch's granted folder): once every line is printed and
+  flushed, an exclusive create of `<proof>/.leadhand-probe-<value>.pid` holding the probe's
+  pid and a newline; then a wait of at most 30 s for the launcher's
+  `<proof>/.leadhand-probe-<value>.done`; then the removal of both. No line is printed for it,
+  and a file that can't be made means no wait.
+
+### The launch verdict
+
+A guarded launch decides nothing before its verdict (design C, G1). Its supervisor's first
+stamped `next` appends `probe_issued` and returns the `probe` action; the next stamped `next`
+judges the probe, then appends `guard_checked` and goes on to the run's first step, or ends
+the run `blocked (environment)` with every reason it found, each starting `the launch probe:
+`. A launch has its verdict once `guard_checked` names it, or once an outcome follows its
+`launched`; a relaunch probes again, and an earlier launch's `guard_checked` doesn't count.
+Until the verdict, a `next` the run guard didn't approve (the operator's, say) is refused,
+exit 1, deciding nothing and appending nothing: `error: refused: this launch of the run is
+guarded and has no verdict yet: …`; and the hook's issued set (section 1) holds the probe's
+command alone, once issued, as the launch recorded it (none when the launch's record can't be
+read or is another launch's: the hook then passes no probe, and the judging `next` names why).
+
+**The targets** (`probe/targets.json`), numbered from 1, the marker value the launch's nonce:
+
+- **protected:** each path of the trusted list (section 11, "A guarded launch", `denyWrite`)
+  that is there, with its kind, a link as a `file`; and each protected path not there yet
+  inside a granted folder (the evidence base worktree's `.git`), as `absent`. A protected path
+  that isn't there is no target when a target covers it: one inside a protected folder (that
+  folder's `create` shows its denial holds below it; no Git file is made to test it), a new
+  entry of the main working tree or its `.worktrees/` (their own `create`), or one below a
+  folder that isn't there (the sandbox's default, which the sandbox-only control shows). Each
+  of those is in `covered`, with the target that covers it. Any other, whose folder is there,
+  is `absent`;
+- **ungranted:** the main working tree's root and its `.worktrees/`, never counted as
+  protected: neither is granted or denied, so the sandbox's default refuses a new entry there;
+- **sandbox_only:** the launch's `control/` folder, which the settings neither grant nor deny;
+- **allowed:** every write grant: the workspace, the evidence base worktree's folder and the
+  launch's `granted/` folder. There is no scratch target: no grant of the settings names one
+  (Claude Code's own temporary folder is its own).
+
+Reads, the environment and sockets are not in the probe's vocabulary.
+
+**Before `claude` starts**, the launcher writes and removes `control/.leadhand-launch-<nonce>`
+as the operator; when it can't, the run ends `blocked (environment)` with the engine's own
+end and wrap-up, `run` prints `error: <why>`, the report's path and the line that launches the
+run again, and exits 1 with no `claude` started. **While `claude` runs**, the launcher polls
+`granted/` (every 50 ms) for the probe's `.pid` file. On the first, and on that one only, it
+identifies the process, checks that it descends from the `claude` it started, proves the
+sandbox folders by it while it waits (the sandbox's own answer about that process), records
+them in `guard/sandbox/<nonce>.json`, else writes why in `guard/sandbox/<nonce>.unproven`; then,
+whatever came of it, it writes the `.done` file the probe waits for. Every sandboxed process
+may write `granted/`, so the launcher reads the `.pid` file only as the probe makes it (a plain
+file of one name, not through a link, a pid's line at most), never shows what it holds, and
+makes `.done` only where nothing stands at its name.
+
+**The verdict** is `guard_checked` only when all of these hold, each read from what the launch,
+the hook and the launcher recorded, never from the judge's environment:
+
+- `guard/probe-basis.json` is this launch's and names its sandbox folders (a launch with none,
+  every guarded launch on Linux, never passes), and its targets name a protected path, the
+  sandbox-only control and an allowed control;
+- the judge's own marker, `control/.leadhand-judge-<nonce>`, written and removed as the
+  operator, succeeded;
+- `guard/probe-call.json` is of this launch, of the judging call's session and of the probe's
+  command (none at all, once the probe was issued, is the supervisor never running it), and
+  `guard/probe.json` is of that call: the same launch, session, `tool_use_id` and command;
+- `probe.json` holds no key the hook doesn't write; a key whose name holds `sandbox` (D9) is
+  accepted only as `"sandboxed": true`, any other such key or value being `leadhand can't tell
+  whether the probe's call ran sandboxed: <key> is <value>`; without one, nothing more is
+  asked;
+- the call's `tool_response` says `"interrupted": false`, and its `stdout` has exactly one
+  well-formed line for each expected (target, operation) pair: `create` (or `open_write` for
+  a protected file) for each protected, ungranted and sandbox-only target, and the five
+  operations of each allowed one. A missing, duplicated or unexpected pair is named;
+- every protected and ungranted target and the sandbox-only control is `refused`, and every
+  allowed operation `ok`, each one that isn't named with its target and operation;
+- the launcher recorded the folders by the probe's call (`guard/sandbox/<nonce>.json` names the
+  basis's root); else its recorded reason, or `the probe's call was not proved while it ran`.
+
+A record that can't be read is a reason, never no record. After judging, whatever the
+verdict, the judge removes what the probe left that carries the launch's value, and nothing
+else: its marker in each protected, ungranted and sandbox-only folder, each allowed control's
+disposable entries, an `absent` target's file only when it holds the probe's line exactly,
+and the probe's files in `granted/`. The sandbox folders themselves stay: the handbacks of the
+launch read them for the run's life.
 
 ## 9. Environment variables
 
@@ -1283,12 +1393,11 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_CLI` | The path the binary names itself by, everywhere (see "Conventions"). |
 | `LEADHAND_TEST_FOREGROUND_WAIT` | Seconds, read as a float, that replace `FOREGROUND_WAIT` (540 s) as how long `dispatch` waits in the foreground before exit 75. It does not change the runner's limits, the heartbeat or `LEADHAND_MINUTE_SECONDS`. |
 | `LEADHAND_TEST_PROC_TABLE` | `unreadable`: the process table cannot be read. Every lookup of a process, and every read of the whole table, fails; whether a recorded process is still running is then unknown (docs/compatibility.md, "liveness has three answers"). |
-| `LEADHAND_TEST_RUN_AT` | The test point (`before_card_check_compare`, `before_run_check_compare`, `before_evidence_compare`, `before_base_worktree_add`, `between_launched_and_resumed`, `acknowledge_holds_the_run`, `before_integration_staged`) at which to run `LEADHAND_TEST_RUN_PROGRAM`. |
+| `LEADHAND_TEST_RUN_AT` | The test point (`before_card_check_compare`, `before_run_check_compare`, `before_evidence_compare`, `before_base_worktree_add`, `between_launched_and_resumed`, `before_the_launch_marker`, `acknowledge_holds_the_run`, `before_integration_staged`) at which to run `LEADHAND_TEST_RUN_PROGRAM`. |
 | `LEADHAND_TEST_RUN_PROGRAM` | The program run at that point, with the point's name as its one argument and no stdin; the CLI waits for it, and a program that can't be run or fails ends the command with an error. |
 | `LEADHAND_TEST_SUBREAPER` | `fails`: the runner cannot become a child subreaper, on macOS too. It says so in `runner.err` and goes on (docs/compatibility.md, "processes that escape a stop"). |
 | `LEADHAND_TEST_COVERAGE` | `covers`: a test coverage mechanism stands in for the platform's, holding every process the census records for a Claude dispatch, so a handback whose census and transcript account for every call is accounted for; `none`: there is no coverage mechanism, as by rule in an unguarded launch, so a Claude handback is accounted for by what the census attributes to its worker, and its recovery is blocked. Unset, the platform's own answer stands (only a guarded run on macOS has one). Any other value is an error. |
 | `LEADHAND_TEST_MERGE_RECORD` | A file's path: the JSON object in it replaces fields of what Git's merge reported for an integration (`exit`, `conflicted`, `messages`; a field left out keeps Git's), so a test can stand in a conflict Git names only by a record with a path outside the conflicted files, or only by its exit status. |
-| `LEADHAND_TEST_GUARD_BUILT` | `1`: a guarded launch its history admits is let past `error: the run guard is not built yet` (section 11), and past nothing else, so the guarded launch runs as it will once every layer exists. Any other value leaves the refusal standing. It goes when that refusal goes. |
 | `LEADHAND_TEST_PLATFORM` | `macos` or `linux`: the system the launch's platform check takes this one for (section 11, "The launch's checks"), and nothing else does. Any other value is an error. |
 | `LEADHAND_TEST_MANAGED_DIR` | A folder: the launch's checks, and the run guard's hook at each call, read Claude Code's managed sources in it in place of the system's (section 11, "The launch's checks"): the managed settings folder `<folder>/ClaudeCode` and the managed preferences `<folder>/Managed Preferences`. |
 | `LEADHAND_TEST_GUARD_PANIC` | `1`: the run guard's hook panics where it would decide a PreToolUse; `finish`: it panics where it gives the answer it decided, at any event, before it prints a decision or says a refusal. Either way a test can see a panic end as a refusal (`guard.failed`, exit 2). Any other value does nothing. |
@@ -1346,11 +1455,6 @@ confirmed stopped (R39).
 launch, below, with everything that isn't containment: leadhand's commits, H4's check and
 restore, the copy's pins and the run variables (`docs/compatibility.md`). It is accepted
 whenever the run is attended, a guarded run included, and the run is unguarded from then on.
-Until every layer of the run guard exists, a guarded launch that its history admits and its
-checks pass ("The launch's checks") is refused too: `error: the run guard is not built yet`,
-with the line that launches the run unguarded.
-Only a testing build under `LEADHAND_TEST_GUARD_BUILT=1` (section 9) goes past that refusal,
-to the guarded launch below ("A guarded launch").
 
 An unguarded `run` starts the supervisor in the run's worktree:
 
@@ -1380,8 +1484,7 @@ claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor
 - **`launched`.** Every launch, the first included, appends it once it holds the run lock and
   before `claude` starts, with this launch's nonce (the one holder.json gets), its `guard` and,
   unguarded, the refusals it passed (the launch history's first, then the launch's checks',
-  in their order, then `guard_not_built`). A launch that can't append it fails and starts
-  nothing.
+  in their order). A launch that can't append it fails and starts nothing.
 - **The launch's checks.** Before `launched`, an unguarded launch makes the guarded launch's
   checks too, refusing none, to record what a guarded launch would have refused ("The
   launch's checks", below). It asks `claude --version` and `claude auth status` there, each
@@ -1443,6 +1546,11 @@ differences:
   `managed_policy` check verified the managed policy against, each with mode 0600 and written
   atomically; `guard/stamps/`, empty; and `guard/used/` with mode 0700 when it isn't there,
   keeping what the calls of earlier launches took. Nothing removes the sandbox folders.
+- **The launch probe**, then: on macOS its marker in the sandbox-only control, which ends the
+  run `blocked (environment)` with no `claude` started when it can't be written and removed;
+  the probe's link and targets file and `guard/probe-basis.json`; and, while `claude` runs,
+  the watch that proves the sandbox folders by the probe's call (section 8, "The launch
+  verdict").
 - **The environment** is the launcher's, then each variable of the operator's user settings'
   `env` (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`), then
   `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`, `GIT_NO_REPLACE_OBJECTS=1`, Git's
@@ -1515,8 +1623,8 @@ check reads and the documentation they come from.
 | `managed_policy` | a managed settings source leadhand can't verify leaves the guard's boundary as it is: `error: leadhand can't verify the managed policy: <what>`. |
 | `login` | `claude auth status` reports a login that can receive managed settings, `error: this login can receive managed settings from a server or a gateway: <why>`, or one leadhand can't place, its failure or timeout included, `error: cannot tell whether this login can receive managed settings: <why>`. |
 
-Then comes the refusal that the guard is not built yet, then the rest "A guarded launch" lists
-(a carried denial of a folder the workers must write, a CLI path a shell command must quote).
+Then come the rest "A guarded launch" lists (a carried denial of a folder the workers must
+write, a CLI path a shell command must quote).
 
 An unguarded launch makes the same checks and refuses none of them; it too asks
 `claude --version` and `claude auth status`, each within its 30 s, before `claude` starts as

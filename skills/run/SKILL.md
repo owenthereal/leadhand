@@ -48,6 +48,16 @@ How to call the CLI:
 - When a completion notice and a timer notice are both waiting, handle the
   completion notice first.
 
+### `probe`
+
+The first action of a guarded launch: before any worker starts, the engine
+proves by effect that the session's sandbox holds. Run the action's `command`
+with the Bash tool exactly as given: one call, in the foreground (never
+`run_in_background`), the command unchanged and nothing added to it. It runs
+inside the sandbox and can take up to half a minute. Whatever it prints, run
+`next` right after it, and nothing else in between: `next` judges the probe.
+If the probe failed, the run ends blocked and `next` returns `done`.
+
 ### `dispatch` without `resume`
 
 1. Call the Agent tool:
@@ -190,6 +200,10 @@ for that worker's processes and committed nothing of its work: also print
 the action's `reasons` verbatim, among them the operator's `acknowledge`
 command, then stop. Never run `acknowledge` yourself: it is the operator's,
 and the CLI refuses it inside a run.
+
+If a reason names the launch probe (`the launch probe: …`), the session's
+sandbox did not hold as the run needs, and no worker started: also print the
+action's `reasons` verbatim, then stop.
 
 ## Hygiene
 

@@ -14,13 +14,14 @@ use std::collections::BTreeMap;
 
 /// The contract's names: the actions `next` prints, the kinds `record` takes, the end-of-run
 /// gates.
-const ACTIONS: [&str; 6] = [
+const ACTIONS: [&str; 7] = [
     "dispatch",
     "wait",
     "check_diff",
     "answer",
     "stop_worker",
     "done",
+    "probe",
 ];
 const RECORD_KINDS: [&str; 5] = ["started", "result", "ruling", "park", "diff-check"];
 const GATES: [&str; 4] = ["final_review", "evidence", "security", "verify"];
@@ -422,6 +423,35 @@ mod supervisor_files {
         ] {
             assert!(words.contains(phrase), "{phrase:?} not in {words}");
         }
+    }
+
+    #[test]
+    fn test_run_skill_runs_the_probe_as_given_then_next() {
+        // A guarded launch's first action (design C): the probe's command, exactly as given,
+        // in the foreground so its output stays bound to its call (D8), then `next`, which
+        // judges it; a probe that failed ends the run blocked, and the supervisor stops.
+        let (_, body) = split(&skill());
+        let probe = section(&body, "### `probe`");
+        let words = probe.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "Run the action's `command` with the Bash tool exactly as given",
+            "in the foreground (never `run_in_background`)",
+            "the command unchanged and nothing added to it",
+            "run `next` right after it, and nothing else in between",
+            "the run ends blocked and `next` returns `done`",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+        let done = section(&body, "### `done`");
+        let words = done.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "If a reason names the launch probe (`the launch probe: …`)",
+            "also print the action's `reasons` verbatim, then stop",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+        // The probe's command is no `<cli>` call: the skill writes none for it.
+        assert!(!probe.contains("<cli>"), "{probe}");
     }
 
     /// `re.sub(r"<[a-z_ ]+>", "", text)`.
