@@ -570,6 +570,20 @@ pub fn clear_stamps(paths: &RunPaths) -> Result<()> {
     }
 }
 
+/// Makes `guard/used/`, where the CLI moves each stamp it takes (spec 1.6), when it is
+/// missing, with mode 0700; what it holds stays, whatever launch's it is. Refuses one that is
+/// no plain folder.
+pub fn used_folder(paths: &RunPaths) -> Result<()> {
+    guard_folder(&paths.guard_dir)?;
+    let dir = &paths.guard_used;
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(not_a_folder(dir)),
+        Err(e) if e.kind() == ErrorKind::NotFound => private_folder(dir),
+        Err(e) => Err(Error::io(dir, e)),
+    }
+}
+
 /// Makes `guard/` 0700, making it when it is missing; refuses one that is no plain folder.
 fn guard_folder(dir: &Path) -> Result<()> {
     match fs::symlink_metadata(dir) {
@@ -1091,5 +1105,30 @@ mod tests {
         assert_eq!(fs::read_dir(&paths.guard_stamps).unwrap().count(), 0);
         // The stamps taken stay.
         assert!(paths.guard_used.join("taken").is_file());
+    }
+
+    #[test]
+    fn the_used_folder_is_made_at_a_launch_and_keeps_what_it_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tmp.path().join("run");
+        fs::create_dir(&run).unwrap();
+        let paths = run_paths(&run);
+        clear_stamps(&paths).unwrap();
+        used_folder(&paths).unwrap();
+        assert!(paths.guard_used.is_dir());
+        assert_eq!(mode(&paths.guard_used), 0o700);
+        fs::write(paths.guard_used.join("taken"), "{}").unwrap();
+        used_folder(&paths).unwrap();
+        assert!(paths.guard_used.join("taken").is_file());
+        // One that is no plain folder is refused, and left as it is.
+        fs::remove_dir_all(&paths.guard_used).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &paths.guard_used).unwrap();
+        assert!(used_folder(&paths).is_err());
+        fs::remove_file(&paths.guard_used).unwrap();
+        fs::write(&paths.guard_used, "").unwrap();
+        assert!(used_folder(&paths).is_err());
+        assert!(paths.guard_used.is_file());
     }
 }
