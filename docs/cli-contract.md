@@ -67,7 +67,7 @@ safety argument and a test; `procs` is the safe layer over the process table.
 
 ## 1. Commands, flags and positional arguments
 
-There are eighteen subcommands. Every form that works today keeps working, except where
+There are nineteen subcommands. Every form that works today keeps working, except where
 "Deliberate changes" says otherwise. A flag value of `-` reads standard input where noted.
 
 | Command | Arguments and flags |
@@ -90,6 +90,7 @@ There are eighteen subcommands. Every form that works today keeps working, excep
 | `stop-dispatch` | `RUN_DIR`, `--dispatch ID` (required) |
 | `dispatch-runner` (hidden) | `WORKER_DIR` |
 | `acknowledge` (0.4.0) | `RUN_DIR`, then exactly one of `--dispatch ID` and `--integration ID --tree TREE` (`--tree` is required with `--integration` and refused with `--dispatch`; neither, both, or a `--tree` out of place is a usage error, exit 2), `--note TEXT` (`-` reads stdin) |
+| `guard` (hidden; 0.4.0) | none: the call to answer comes on stdin ("The run guard's hook", below) |
 
 What each `record` kind needs:
 
@@ -114,6 +115,11 @@ Hidden forms that work today, and so are contract:
 - **`run --print`** appends `-p --output-format stream-json --verbose` to the `claude` argv,
   before the first message. It is for end-to-end drivers.
 - **`dispatch-runner WORKER_DIR`** is the detached runner that `dispatch` spawns.
+- **`guard`** (0.4.0) is the run guard's hook, which a guarded launch registers in its
+  session's settings ("The run guard's hook", below).
+- **`--guard-token TOKEN`** (0.4.0) is taken by every command, after the command's own
+  arguments: it is how the hook's token reaches a call of the CLI it approved. Nothing checks
+  it yet, so a command acts the same with it or without it.
 
 ### The repository and the run, from where a command is typed
 
@@ -151,6 +157,108 @@ unfinished run. Otherwise the command fails with `no unfinished run of <repo> un
 <docs_dir>/runs`, or with `<n> unfinished runs of <repo>; name the one you mean:` and each
 run's command. A run named by its ID, its directory's name or its slug is looked for in the
 same `<docs_dir>/runs`.
+
+### The run guard's hook
+
+`guard` (0.4.0) is the hook a guarded launch registers in its session's settings (section 11,
+"A guarded launch"). Claude Code runs `<cli> guard` before each tool call of the session
+(PreToolUse), after each Bash call (PostToolUse, PostToolUseFailure) and for each call its own
+permission flow refuses (PermissionDenied). At a PreToolUse, a hook that can't start, exits
+with another status, takes more than its 10 s or prints what Claude Code can't read blocks
+the call (`onFailure: "block"`).
+
+**The input** is the call, one JSON object of at most 4 MiB on stdin, as Claude Code gives it to
+a hook: `hook_event_name`, `tool_name`, `tool_input` (an object), `session_id`, `tool_use_id`
+(which a PreToolUse must have), `cwd`, `agent_id` and `agent_type`; at an end, `tool_response`,
+or for a PostToolUseFailure `error`, `is_interrupt` and `duration_ms`. A key that stands twice,
+or one of these that isn't of its type, makes it input the hook can't read; other keys are left
+unread. The caller is the supervisor when `agent_type` is `leadhand:supervisor` and there is no
+`agent_id`, and a worker when there is an `agent_id` and `agent_type` is a worker's
+(`leadhand:implementer`, `leadhand:reviewer`, `leadhand:verifier`, `leadhand:scout` or
+`leadhand:codex`).
+
+**The answer** is the exit status:
+
+- **0, printing nothing:** the call goes on to Claude Code's own permission flow. Every end
+  event the hook could record is answered so.
+- **0, printing one line:** a call of the CLI that the rules approve, allowed with its command
+  rewritten:
+  `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"leadhand's run guard approved this call of its CLI","updatedInput":{…}}}`.
+  `updatedInput` is the call's `tool_input` with `command` changed, and nothing else: the
+  command, a space, `--guard-token`, a space, and the call's token, 64 hex digits, new for each
+  call and written nowhere else (its stamp, section 4, is named by its SHA-256).
+- **2:** refused, with `refused (<rule>): <reason>` on stderr (escaped as in section 2). At an
+  end event the call has run, so a refusal there says only that the hook failed.
+
+**What it checks first,** in this order, before any rule:
+
+1. The session's `LEADHAND_RUN_DIR` and `LEADHAND_RUN_ID` are set and not empty (R20), or:
+   `refused (session.unknown): the session has no <variable>: start this run with the leadhand
+   launch command`. With no run named, this refusal is logged nowhere.
+2. The input can be read (`session.unknown`, `the hook input can't be read: <why>`), and its
+   caller is the supervisor or a worker (`session.unknown`, `start this run with the leadhand
+   launch command`).
+3. holder.json names a supervisor that is alive with its recorded start time and is one of the
+   hook's ancestors, as every command's first check asks (section 12), or: `guard.failed`, with
+   that check's reason (`this session is not the one the launcher recorded for this run; start
+   the run with the leadhand launch command`, say). run.json gives the run the ID that
+   `LEADHAND_RUN_ID` names.
+4. `guard/settings.json` holds `sandbox.excludedCommands` as a launch writes it, one entry,
+   `<cli> *` with an absolute path, which gives the CLI's path; and the list
+   `sandbox.filesystem.denyRead`, the paths a worker's Read may not reach. An entry with a
+   pattern character (`*`, `?`, `[`, `{`) is the sandbox's to apply, to Bash
+   (`docs/compatibility.md`, "The guarded session's settings"); any other the hook can't place
+   as a path (one that isn't absolute, say) refuses a worker's Read.
+5. The managed policy, read again as the launch's `managed_policy` check reads it (section 11,
+   "The launch's checks"), with the trusted list made again as the launch made it: a source
+   that check would refuse now refuses every call, the supervisor's and the workers', with
+   `policy.changed` and what it found.
+
+**Then the rules** (spec 1.3 to 1.5) decide a PreToolUse, with what the engine has issued and
+not yet seen answered, read under `state.lock`. Each refusal, the rules' and the hook's own,
+names its rule:
+
+| Rule | Refused |
+|---|---|
+| `session.unknown` | A call from no session a guarded launch started: the run's variables missing, input the hook can't read, or a caller that is neither the supervisor nor a worker. |
+| `worker.tool` | A worker's call of a tool its agent file doesn't list or the guard has no rule for, a worker's Grep or Glob, and a hand-back with input the guard doesn't know. |
+| `worker.bash.key` | A worker's Bash call with an input key the guard doesn't know. |
+| `worker.bash.cli` | A worker's command that names leadhand's CLI. |
+| `worker.bash.publish` | A worker's command that pushes, or runs `gh`. |
+| `worker.bash.split` | A worker's command the guard can't split into words. |
+| `worker.write.path` | A worker's Write or Edit outside its workspace, or to the workspace's Git entry. |
+| `worker.read.denied` | A worker's Read inside a path the session's settings deny reading. |
+| `supervisor.tool` | The supervisor's call of a tool the run skill doesn't use. |
+| `supervisor.bash` | The supervisor's Bash call that isn't one plain call of the CLI it may make, or the launch probe's command while it is due. |
+| `supervisor.agent` | The supervisor's Agent call that isn't a dispatch the engine issued. |
+| `supervisor.send` | The supervisor's SendMessage call that isn't a resume the engine issued. |
+| `supervisor.write` | The supervisor's Write to anything but an open dispatch's reply file. |
+| `supervisor.skill` | The supervisor's Skill call for anything but the run skill. |
+| `policy.changed` | Every call, once a managed policy source has appeared or changed since the launch. |
+| `guard.failed` | Every call the hook itself fails on: a file, the run's state, the census or the process table it can't read, a file it can't write, `state.lock` held past its wait, a decision it can't print, or a panic (`the guard panicked: <message>`). |
+
+**What it writes before it answers,** so that no call goes on whose record failed (a record it
+can't write refuses the call, `guard.failed`):
+
+- For a worker's call, a line of `guard/census.jsonl` (section 4; design E2): its start before
+  the call goes on, its end at the end of a Bash call, the hook's refusal of it, or Claude
+  Code's. The line of a Bash call's end, and the start of the worker's hand-back
+  (`SubagentHandback`), list the worker's live processes then: those below the session's
+  `claude` (holder.json's supervisor) that run in a sandbox, but the hook and its ancestors.
+  One worker runs at a time, so they are its. A running process the hook can't ask the sandbox
+  about, as on Linux, which has no such question, makes the line one it can't write.
+- For a CLI call it approves, the call's stamp.
+- For the launch probe's call (D8), the supervisor's Bash call of the probe's command while it
+  is due: at its PreToolUse, `guard/probe-call.json`, after removing any `guard/probe.json`; at
+  the PostToolUse of that same call (its launch, session, call ID and command), and of no
+  other, `guard/probe.json`.
+- For a refusal, a line of `guard/denials.jsonl`, where it can be written; the refusal stands
+  either way.
+
+**It waits for `state.lock`** (section 12) at most 7 s from its start, which leaves three of
+Claude Code's ten seconds to answer. Past that, the call is refused, `guard.failed`, `the run's
+state lock <path> is held by another process past the guard's wait of 7 s`. In a run as
+designed no worker runs while `next` does.
 
 ## 2. Output
 
@@ -248,7 +356,7 @@ Other lines:
 |---|---|
 | 0 | Success. |
 | 1 | An error, with `error: …` on stderr (`check` prints it on stdout). Also `check` finding an error in the deck, and `route` with an exhausted ladder. |
-| 2 | A usage error, with a message on stderr. The wording may differ: Rust's comes from clap (deliberate change 4). Tests assert the code only. |
+| 2 | A usage error, with a message on stderr. The wording may differ: Rust's comes from clap (deliberate change 4). Tests assert the code only. Also the run guard's hook refusing a call, with `refused (<rule>): <reason>` on stderr (section 1, "The run guard's hook"). |
 | 3 | `run` or `acknowledge` refused because the run is owned (the ownership message on stderr). Also a second `dispatch-runner` for a worker folder that already has a live runner (`leadhand: another runner owns <dir>`). |
 | 75 | `dispatch` still running: run the same command again. Printed after the foreground wait: 540 s by default, `LEADHAND_TEST_FOREGROUND_WAIT` in tests. |
 | 97 | A test crash point. Testing builds only (`LEADHAND_TESTING=1`). |
@@ -280,13 +388,39 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `handoff.md` | a blocked end (pause and others) | Markdown. |
 | `run.lock` | `run` | A lock file, held by the launcher for its own life (see "Locks"). |
 | `holder.json` | `run` | JSON: `run_id`, `launcher_pid`, `launcher_start`, `supervisor_pid`, `supervisor_start`, `started_at`, `launch` (the launch's nonce: 32 hex digits, new at each launch), and `plugin_dir` when given. The two `*_start` fields use the process start-time format; `supervisor_start` is never null. |
-| `guard/` | a guarded `run` | A folder of mode 0700: `settings.json` (mode 0600), the session's settings, and `stamps/`, emptied at each guarded launch (section 11, "A guarded launch"). |
+| `guard/` | a guarded `run`; the run guard's hook (`guard`) | A folder of mode 0700: `settings.json` (mode 0600), the session's settings, and `stamps/`, emptied at each guarded launch (section 11, "A guarded launch"). The hook writes the rest: see "The guard's files", below. |
 | `pause`, `cancel` | `pause`, `cancel` | Flag files, JSON `{requested_at, by_pid}`. Their existence is the request. |
 | `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. `fix.diff` is Git's diff of the fix's two commits read from leadhand's copy of the run's commits, with no external diff or textconv driver run (`--no-ext-diff --no-textconv`). Attributes from outside the commits still apply, though no diff driver they name runs: the operator's own attributes files (the global `core.attributesFile`, or, when none is set, the default `$XDG_CONFIG_HOME/git/attributes`, and the system one); a tree the operator's own `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it (a `GIT_ATTR_SOURCE` the copy lacks fails the diff: `fatal: bad --attr-source or GIT_ATTR_SOURCE`); and any planted in the copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree` names (on Git 2.43.0 to 2.45.2, the 2.43 and 2.44 maintenance releases included, also the tree of a `HEAD` planted in the copy). The commits' own attributes apply only through such a tree, so a `.gitattributes` in a worker's commit (`-diff`, `binary`, a diff driver) shortens it only when such a tree is that commit's: a planted `attr.tree` can name a taken commit (`docs/compatibility.md`, the copy under the known limits). Run-level dispatches use `cards/run/<dispatch id>/`. |
 | `workers/<dispatch id>/` | `dispatch` and the runner | The Codex worker folder. See item 5. |
 | `integrations/<integration id>.json` | `next`, when a card's rebase conflicts, before `integration_recorded` and before anything changes (0.4.0) | JSON, written once: `base`, `run_tip` and `card_tip` (the merge's three commits), `merge` (what `git merge-tree` reported: `exit`, `tree`, `conflicted` as `{mode, object, stage, path}` for each stage of each conflicted path, and `messages`, Git's informational records as `{paths, kind, message}`), `replay` (every path where the merge's tree differs from the run tip, with what the replay writes there) and `sides` (`{path, stage, scratch}`: the scratch file name of each side of each conflicted path). Section 8, "A conflicting card's integration". |
 | `dispatches/<dispatch id>/refs.json` | `next`, when it issues the dispatch, before its `dispatch_requested` (0.4.0) | JSON: `{refs}`, every ref outside the run's own when the dispatch was issued, mapped to what it held: its object, or `ref:<target>` for a symbolic one (never followed; a dangling one under `refs/replace/` included). The run's own are as for `refs-at-start.json`. The dispatch's handback compares it with the refs then: see `violation` in section 8. In a run 0.4.0 started (with `requires_leadhand_0_4`), a handback whose file is missing or isn't such a snapshot stops `next` with an error naming it, and the command that starts a new run of the deck (`start <deck> --repo <repo> --new`) alone on the last line. In a run a leadhand before 0.4.0 started, a dispatch that leadhand issued has no file: its handback voids the attempt, with a `violation` whose `why` names the missing snapshot, and the attempt issued in its place has one. |
 | `leadhand-run-dir`, outside the run directory: in the admin folder of each worktree the run makes (`<git common dir>/worktrees/<name>`, as `git_dirs` records it) | `start` for the run's worktree; the step that adds the evidence base worktree for that one | The run record: the run directory's path, its bytes, then a newline. A worker can write it, so it is untrusted: it only chooses among the runs whose worktree holds the current directory (section 1, rule 5). It is a file of its own, beside the evidence base worktree's marker `leadhand-run`, which selection never reads. |
+
+The guard's files, which the run guard's hook writes in `guard/` (section 1, "The run guard's
+hook"):
+
+- **`stamps/<SHA-256 of the token>.json`** (64 hex digits), one for each CLI call the hook
+  approves, written atomically with mode 0600: JSON `tool_use_id`, `run_id`, `launch`
+  (holder.json's), `session_id`, `argv` (the command's words, as the hook split them) and `at`
+  (when it approved the call, in seconds since the epoch). The token is in no file.
+- **`denials.jsonl`**, mode 0600: one JSON line for each refusal, `at`, `who` (`supervisor`,
+  `worker`, or `unknown` when the hook couldn't tell), `agent_type`, `agent_id` and `tool`
+  (each `null` where the hook doesn't have it), `rule`, `reason`, and `input`: the first 200
+  characters of the call's `tool_input` as compact JSON (of the input as read, when the hook
+  couldn't read it as a call), escaped as in section 2.
+- **`census.jsonl`**: one JSON line for each event of a worker's tool call the hook records
+  (design E2): `seq` (from 1), `at`, `launch`, `agent_id`, `tool_use_id`, `tool`, `event` and
+  `procs`. `event` is `{"kind":"start"}`; `{"kind":"ended","outcome":{"kind":"succeeded"}}`,
+  or an `outcome` of `{"kind":"failed","exit":<n or null>,"interrupt":<true or false>}`;
+  `{"kind":"refused"}`, the hook's refusal; or `{"kind":"permission_denied"}`, Claude Code's.
+  `procs` lists the worker's live processes when the hook ran, each `{pid, start, ppid, pgid,
+  sid}`, on the line of a Bash call's end and of the start of its hand-back; it is empty on
+  every other.
+- **`probe-call.json`**, mode 0600: the launch probe's call (D8), `launch`, `session_id`,
+  `tool_use_id` and `command`, written at its PreToolUse once any `probe.json` is removed.
+- **`probe.json`**, mode 0600: the probe's output, written at the PostToolUse of the call that
+  `probe-call.json` names and of no other: the same four fields, `tool_response` as received,
+  and each top-level field of the hook's input whose name holds `sandbox`, in any case.
 
 `config.json` keys, values and types (S1-R8):
 
@@ -959,7 +1093,9 @@ Read by leadhand:
 | `CLAUDE_CONFIG_DIR` | usage; a guarded `run` | Claude transcripts: `$CLAUDE_CONFIG_DIR/projects`. A relative value makes `record result` fail with `error: transcript path must be absolute: …` (S1-R13). A guarded `run` reads the operator's user settings from `settings.json` there (else `~/.claude/settings.json`). |
 | `XDG_STATE_HOME` | a guarded `run` on macOS | Where the launch's sandbox folders go, when absolute; else `~/.local/state` (section 11, "A guarded launch"). |
 | `CLAUDE_CODE_SESSION_ID` | `next`, `record` | The supervisor's session, recorded in run.json and charged. |
-| `LEADHAND_RUN_DIR` | every command but `version` and `dispatch-runner`, first | Whether the caller is a command of the session the launcher recorded. See "Locks". |
+| `LEADHAND_RUN_DIR` | every command but `version`, `dispatch-runner` and `guard`, first | Whether the caller is a command of the session the launcher recorded. See "Locks". |
+| `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` | `guard` | The run and its ID, which the hook needs both of: without either, every call is refused (section 1, "The run guard's hook"). |
+| What a guarded `run` reads to make its trusted list and check the managed policy | `guard` | The same, from the session's environment, to check the managed policy again at each call (section 1, "The run guard's hook"). |
 | `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` | `dispatch`, `stop-dispatch`, `dispatch-runner` | The run anchor (H2, M1). See below. |
 | `PATH` | `run`, `dispatch`, `route` | `claude`, `codex` (always found on `PATH`, never named by request.json, R49), the keep-awake tool, and installed-vendor detection. |
 
@@ -1005,7 +1141,8 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_MERGE_RECORD` | A file's path: the JSON object in it replaces fields of what Git's merge reported for an integration (`exit`, `conflicted`, `messages`; a field left out keeps Git's), so a test can stand in a conflict Git names only by a record with a path outside the conflicted files, or only by its exit status. |
 | `LEADHAND_TEST_GUARD_BUILT` | `1`: a guarded launch its history admits is let past `error: the run guard is not built yet` (section 11), and past nothing else, so the guarded launch runs as it will once every layer exists. Any other value leaves the refusal standing. It goes when that refusal goes. |
 | `LEADHAND_TEST_PLATFORM` | `macos` or `linux`: the system the launch's platform check takes this one for (section 11, "The launch's checks"), and nothing else does. Any other value is an error. |
-| `LEADHAND_TEST_MANAGED_DIR` | A folder: the launch's checks read Claude Code's managed sources in it in place of the system's (section 11, "The launch's checks"): the managed settings folder `<folder>/ClaudeCode` and the managed preferences `<folder>/Managed Preferences`. |
+| `LEADHAND_TEST_MANAGED_DIR` | A folder: the launch's checks, and the run guard's hook at each call, read Claude Code's managed sources in it in place of the system's (section 11, "The launch's checks"): the managed settings folder `<folder>/ClaudeCode` and the managed preferences `<folder>/Managed Preferences`. |
+| `LEADHAND_TEST_GUARD_PANIC` | `1`: the run guard's hook panics where it would decide a PreToolUse, so a test can see a panic end as a refusal (`guard.failed`, exit 2). Any other value does nothing. |
 
 **The crash protocol.** A testing build must honour it in every process: the CLI and the
 detached runners alike. The contract suite's crash matrix depends on that. At each crash point
@@ -1244,7 +1381,7 @@ existed a Rust process and a Python process excluded each other.
 
 | File | Mode | Held |
 |---|---|---|
-| `<run>/state.lock` | exclusive, blocking | Around every JSONL append and tail repair, every read, and every read-compute-append sequence. One of those is `next` keeping an implementer's leftovers: its look at the workspace, the number it takes, the keep and both records are one hold, so of two `next`s at once the second waits, and nothing is numbered or kept twice. It is re-entrant within a process. |
+| `<run>/state.lock` | exclusive, blocking | Around every JSONL append and tail repair, every read, and every read-compute-append sequence. One of those is `next` keeping an implementer's leftovers: its look at the workspace, the number it takes, the keep and both records are one hold, so of two `next`s at once the second waits, and nothing is numbered or kept twice. It is re-entrant within a process. The run guard's hook waits for it at most 7 s from its start, and refuses the call past that (section 1, "The run guard's hook"). |
 | `<run>/run.lock` | exclusive, non-blocking | By `run`, the launcher, for its own life, and by `acknowledge` while it acts. See below. |
 | `<docs_dir>/runs.md.lock` | exclusive, blocking | Around the read-modify-replace of `runs.md`. |
 | `workers/<id>/owner.lock` | exclusive, non-blocking with retries | Around each ownership decision (inspect, cancel, supersede, spawn), each cancel, and each look's record of what its tag sweep left out (`procs.json`'s `tag_refused`). Never while waiting for a runner. Recovery (its look at a runner, and its stop of strays) takes it for that record alone and waits for it at most 2 s; if it is still busy then, the look records nothing. |
@@ -1274,7 +1411,9 @@ existed a Rust process and a Python process excluded each other.
 **What every command checks first** (`launch::lock::recorded_session`): a command whose
 `LEADHAND_RUN_DIR` is set, a command of a supervisor's session, acts only for the session
 the launcher recorded for that run. `version` is exempt, and so is `dispatch-runner`, which
-is detached from the session. Before it does anything else:
+is detached from the session, and `guard`, the run guard's hook, which checks the session
+itself and refuses as a hook does, exit 2 (section 1, "The run guard's hook"). Before it
+does anything else:
 
 - holder.json in `$LEADHAND_RUN_DIR` must name a supervisor that is alive with its recorded
   start time and is one of the command's ancestors, and must hold a launch nonce. A `claude`

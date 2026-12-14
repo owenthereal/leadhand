@@ -11,7 +11,9 @@
 //! tool or a key it has never heard of and command text it can't split are refusals, each
 //! under a rule's name.
 //!
-//! Nothing calls the rules yet: the hook that will is a later task.
+//! [`cmd`] is the `guard` command, the hook a guarded launch registers, which answers each tool
+//! call of the session by these rules, and [`stamp`] writes the stamp of each CLI call it
+//! approves.
 //!
 //! [`probe`] is the launch probe program (design C): the binary started by its second name,
 //! `leadhand-probe`, which only probes.
