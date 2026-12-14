@@ -14,13 +14,14 @@
 //!
 //! Before it decides, it checks the session: both of the run's variables (R20), `holder.json`
 //! naming a live supervisor among the hook's own ancestors (`launch::lock::recorded_holder`),
-//! and `run.json` naming the run the session's `LEADHAND_RUN_ID` names. The CLI's path and the
-//! paths a worker's Read may not reach come from `guard/settings.json`, so the session's policy
-//! has one statement (spec 1.2); a carried `denyRead` pattern, which can't be applied to a path,
-//! is left to the sandbox, which applies it to Bash. The managed policy is read again at every
-//! call and checked against what the launch verified it against, as the launch recorded that
-//! in `guard/policy-basis.json` (`launch::checks::PolicyBasis`), never against the hook's own
-//! environment: one that changed since refuses every call (`policy.changed`).
+//! and `run.json` naming the run the session's `LEADHAND_RUN_ID` names. An end event decides
+//! nothing, so a worker's goes on the census next, before the checks that follow. The CLI's path
+//! and the paths a worker's Read may not reach come from `guard/settings.json`, so the session's
+//! policy has one statement (spec 1.2); a carried `denyRead` pattern, which can't be applied to
+//! a path, is left to the sandbox, which applies it to Bash. The managed policy is read again at
+//! every call and checked against what the launch verified it against, as the launch recorded
+//! that in `guard/policy-basis.json` (`launch::checks::PolicyBasis`), never against the hook's
+//! own environment: one that changed since refuses every call (`policy.changed`).
 //!
 //! What it writes, each before it answers, so that no call is let go whose record failed:
 //! - a worker's census line (design E2, `quiesce::census`): the start of each call it lets go,
@@ -176,29 +177,40 @@ fn answer(seen: &mut Seen, began: Instant) -> Result<Answer> {
             run.run_id.as_deref().unwrap_or("none")
         )));
     }
-    let settings = read_settings(&paths)?;
-    // Against what the launch verified it against, never the hook's own environment, which
-    // can differ from the launcher's.
-    if let Some(why) = checks::basis_problem(&PolicyBasis::read(&paths)?) {
-        let refusal = Refusal {
-            rule: rule::POLICY_CHANGED,
-            reason: why,
-        };
-        return Ok(Answer::Refuse(refusal));
-    }
     let s = Session {
         paths,
         run_id,
         launch,
         began,
     };
-    let procs = if takes_procs(&input, who) {
-        live_procs(&holder, me)?
-    } else {
-        Vec::new()
+    let procs = || {
+        if takes_procs(&input, who) {
+            live_procs(&holder, me)
+        } else {
+            Ok(Vec::new())
+        }
     };
+    // An end event decides nothing, so a worker's goes on the census first: the call's end is
+    // recorded even when the checks below refuse it.
+    if !matches!(input.event, HookEvent::Pre)
+        && matches!(who, Who::Worker(_))
+        && let Some(line) = census::line_of(&input, &s.launch, protocol::now(), procs()?)
+    {
+        append_census(&s.paths, s.began, &line)?;
+    }
+    let settings = read_settings(&s.paths)?;
+    // Against what the launch verified it against, never the hook's own environment, which
+    // can differ from the launcher's.
+    if let Some(why) = checks::basis_problem(&PolicyBasis::read(&s.paths)?) {
+        let refusal = Refusal {
+            rule: rule::POLICY_CHANGED,
+            reason: why,
+        };
+        return Ok(Answer::Refuse(refusal));
+    }
     match input.event {
         HookEvent::Pre => {
+            let procs = procs()?;
             // What the engine has issued is read, and the census line written after it, under
             // the one hold of the state lock.
             let _lock = state_lock(&s.paths, s.began)?;
@@ -211,7 +223,7 @@ fn answer(seen: &mut Seen, began: Instant) -> Result<Answer> {
             pre(&s, &input, who, &facts, procs)
         }
         HookEvent::Post | HookEvent::PostFailure { .. } | HookEvent::PermissionDenied => {
-            end(&s, &input, &seen.raw, who, procs)
+            end(&s, &input, &seen.raw, who)
         }
     }
 }
@@ -524,27 +536,15 @@ fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
     store::write_file_atomic_mode(path, &data, 0o600)
 }
 
-/// An end event of `input`'s call, made by `who`: a worker's goes on the census, with its live
-/// processes `procs`; at the supervisor's Bash PostToolUse, the probe's output is bound to its
-/// call. The call has run, or never will: nothing is decided.
-fn end(
-    s: &Session,
-    input: &HookInput,
-    raw: &[u8],
-    who: Who,
-    procs: Vec<ProcRecord>,
-) -> Result<Answer> {
-    match who {
-        Who::Worker(_) => {
-            if let Some(line) = census::line_of(input, &s.launch, protocol::now(), procs) {
-                append_census(&s.paths, s.began, &line)?;
-            }
-        }
-        Who::Supervisor => {
-            if matches!(input.event, HookEvent::Post) && input.tool == "Bash" {
-                bind_probe_output(s, input, raw)?;
-            }
-        }
+/// An end event of `input`'s call, made by `who`, past the checks: at the supervisor's Bash
+/// PostToolUse, the probe's output is bound to its call. A worker's went on the census before
+/// them. The call has run, or never will: nothing is decided.
+fn end(s: &Session, input: &HookInput, raw: &[u8], who: Who) -> Result<Answer> {
+    if matches!(who, Who::Supervisor)
+        && matches!(input.event, HookEvent::Post)
+        && input.tool == "Bash"
+    {
+        bind_probe_output(s, input, raw)?;
     }
     Ok(Answer::Pass)
 }
@@ -799,7 +799,7 @@ mod tests {
         let extra = json!({"tool_response": response, "sandboxed": true, "duration_ms": 12});
         let raw = bash("PostToolUse", PROBE_ID, PROBE, extra);
         let post = parse(&raw).unwrap();
-        let answer = end(&s, &post, &raw, Who::Supervisor, Vec::new());
+        let answer = end(&s, &post, &raw, Who::Supervisor);
         assert_eq!(answer.unwrap(), Answer::Pass);
         assert_eq!(
             read(&s.paths.guard_probe),
@@ -844,17 +844,14 @@ mod tests {
         ];
         for raw in cases {
             let post = parse(&raw).unwrap();
-            assert_eq!(
-                end(&s, &post, &raw, Who::Supervisor, Vec::new()).unwrap(),
-                Answer::Pass
-            );
+            assert_eq!(end(&s, &post, &raw, Who::Supervisor).unwrap(), Answer::Pass);
             assert!(!s.paths.guard_probe.exists());
         }
         // Without the probe call's record, the probe's own PostToolUse writes none either.
         fs::remove_file(&s.paths.guard_probe_call).unwrap();
         let raw = bash("PostToolUse", PROBE_ID, PROBE, response);
         let post = parse(&raw).unwrap();
-        end(&s, &post, &raw, Who::Supervisor, Vec::new()).unwrap();
+        end(&s, &post, &raw, Who::Supervisor).unwrap();
         assert!(!s.paths.guard_probe.exists());
     }
 

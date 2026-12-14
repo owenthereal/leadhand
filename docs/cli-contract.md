@@ -216,6 +216,10 @@ unread. The caller is the supervisor when `agent_type` is `leadhand:supervisor` 
    with `policy.changed` and what it found. A record that is missing, can't be read or isn't
    one a launch writes refuses the call, `guard.failed`.
 
+An end event decides nothing, so a worker's census line for it (below, "What it writes before
+it answers") is written once checks 1 to 3 pass and before checks 4 and 5: the call's end is on
+the census even when they then refuse it.
+
 **Then the rules** (spec 1.3 to 1.5) decide a PreToolUse, with what the engine has issued and
 not yet seen answered, read under `state.lock`. Each refusal, the rules' and the hook's own,
 names its rule:

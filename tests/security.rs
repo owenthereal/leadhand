@@ -8654,8 +8654,71 @@ mod guard_hook {
         assert!(h.stamps().is_empty());
         assert_eq!(h.denials().len(), 3);
         let census = h.census();
-        assert_eq!(census.len(), 1, "{census:?}");
+        assert_eq!(census.len(), 2, "{census:?}");
         assert_eq!(census[0]["event"], json!({"kind": "refused"}));
+        assert_eq!(
+            census[1]["event"],
+            json!({"kind": "ended", "outcome": {"kind": "succeeded"}})
+        );
+    }
+
+    /// An end event decides nothing, so a worker's call's end goes on the census before the
+    /// session's settings and the managed policy are checked: a policy that changed while the
+    /// call ran still refuses (`policy.changed`, exit 2), and so do settings that can't be read
+    /// (`guard.failed`), yet the call's end, its failure and Claude Code's denial are each on
+    /// the census.
+    #[test]
+    fn test_a_workers_end_is_on_the_census_though_the_checks_refuse_it() {
+        let h = Hooked::new();
+        passed(&h.call(&worker("PreToolUse", "toolu_01A", "Bash", bash("ls"))));
+        let test = bash("cargo test");
+        passed(&h.call(&worker("PreToolUse", "toolu_01B", "Bash", test.clone())));
+        passed(&h.call(&worker("PreToolUse", "toolu_01D", "Bash", bash("pwd"))));
+        let mcp = h.w.tmp.join("managed/ClaudeCode/managed-mcp.json");
+        fs::create_dir_all(mcp.parent().unwrap()).unwrap();
+        write_text(&mcp, "{}\n");
+        let failure = worker("PostToolUseFailure", "toolu_01B", "Bash", test);
+        let failure = with(failure, "error", json!("Exit code 1\n\nfailed"));
+        let denied = worker(
+            "PermissionDenied",
+            "toolu_01C",
+            "Bash",
+            bash("curl example.com"),
+        );
+        let ends = [
+            worker_post("toolu_01A", "ls"),
+            with(failure, "is_interrupt", json!(false)),
+            with(denied, "reason", json!("Denied by auto mode")),
+        ];
+        for end in &ends {
+            let reason = refused(&h.call(end), "policy.changed");
+            assert!(reason.contains("managed MCP configuration"), "{reason}");
+        }
+        fs::remove_file(&mcp).unwrap();
+        write_text(&h.guard("settings.json"), "not json\n");
+        let reason = refused(&h.call(&worker_post("toolu_01D", "pwd")), "guard.failed");
+        assert!(reason.contains("settings.json"), "{reason}");
+        let census = h.census();
+        let seen: Vec<(&str, &Value)> = census
+            .iter()
+            .map(|l| (l["tool_use_id"].as_str().unwrap(), &l["event"]))
+            .collect();
+        let succeeded = json!({"kind": "ended", "outcome": {"kind": "succeeded"}});
+        let failed =
+            json!({"kind": "ended", "outcome": {"kind": "failed", "exit": 1, "interrupt": false}});
+        assert_eq!(
+            seen,
+            [
+                ("toolu_01A", &json!({"kind": "start"})),
+                ("toolu_01B", &json!({"kind": "start"})),
+                ("toolu_01D", &json!({"kind": "start"})),
+                ("toolu_01A", &succeeded),
+                ("toolu_01B", &failed),
+                ("toolu_01C", &json!({"kind": "permission_denied"})),
+                ("toolu_01D", &succeeded),
+            ]
+        );
+        assert_eq!(h.denials().len(), 4);
     }
 
     /// The policy is checked against what the launch verified it against, as the launch
