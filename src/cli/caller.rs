@@ -11,18 +11,21 @@
 //! or a runner's Codex. Any other call is the operator's, outside every run, and the CLI acts
 //! as 0.3.0's did. `check` and `route`, which read and change no run, are not checked.
 //!
-//! Inside a run, the run's mode decides (`launch::history::run_mode` of its event log, and of
-//! the session's run's when the call acts on another): in a run launched unguarded the CLI
-//! acts as 0.3.0's did too, but for `acknowledge`, the operator's alone (D27), which is refused
-//! inside any run. In a guarded run:
+//! Inside a run, the mode of the run the call acts on decides (`launch::history::run_mode` of
+//! its event log; of the session's run, `$LEADHAND_RUN_DIR`'s, when it acts on none that can be
+//! found): in a run launched unguarded the CLI acts as 0.3.0's did too, but for `acknowledge`,
+//! the operator's alone (D27), which is refused inside any run. A call whose
+//! `$LEADHAND_RUN_DIR` is another folder than the run it acts on is refused, naming both, when
+//! either is guarded. In a guarded run:
 //!
 //! - `guard` and `version` go on, as they do anywhere;
 //! - `run`, `start` and `launch-line` are refused;
 //! - `dispatch-runner` goes on once its worker folder's `spawn.json` names it (`spawn_proof`),
 //!   which only the `dispatch` that started it writes;
 //! - every other command needs the token the run guard's hook gave it, as the last of its
-//!   arguments, for exactly the rest of them: the session must be the one the launcher
-//!   recorded, and the stamp the token names is taken, once (`guard::stamp::take`).
+//!   arguments, for exactly the rest of them: the session must be the one the launcher of the
+//!   run it acts on recorded, and the stamp the token names, in that run's `guard/`, is taken,
+//!   once (`guard::stamp::take`).
 //!
 //! A run whose mode can't be told, an event log that can't be read say, refuses the call: a
 //! guard never fails open. The token goes no further than the take: no command, log line or
@@ -30,7 +33,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustix::process::getpid;
@@ -238,7 +241,13 @@ pub fn check(
         Err(_) if matches!(kind, Kind::Runner(_)) => None,
         Err(e) => return Err(e.clone()),
     };
-    if guarded(session.as_deref(), run)? == GuardMode::Off {
+    let Some((judged, mode)) = guarded(session.as_deref(), run)? else {
+        return Err(cannot_tell(
+            "it is from inside a run, and neither $LEADHAND_RUN_DIR nor its arguments name a \
+             run that can be found",
+        ));
+    };
+    if mode == GuardMode::Off {
         return Ok(Pass::AsBefore);
     }
     match kind {
@@ -251,12 +260,7 @@ pub fn check(
             Ok(Pass::AsBefore)
         }
         _ => {
-            // The stamps are the hook's of the session's run, which is the run when the call
-            // names none other.
-            let run = session
-                .or(run.map(Path::to_path_buf))
-                .expect("a guarded mode is some run's");
-            approved(argv, token, &run_paths(&run))?;
+            approved(argv, token, &run_paths(&judged))?;
             Ok(Pass::Approved)
         }
     }
@@ -267,26 +271,45 @@ fn inside_a_run(name: &str) -> Error {
     Error::msg(format!("refused: {name} cannot run inside a run"))
 }
 
-/// The mode a call inside a run is checked in: `On` when the session's run or the run the
-/// call names is guarded. A refusal when neither is known or a mode can't be told.
-fn guarded(session: Option<&Path>, named: Option<&Path>) -> Result<GuardMode> {
-    let cannot_tell = |why: &str| {
-        Error::msg(format!(
-            "refused: whether this call's run is guarded can't be told: {why}"
-        ))
-    };
-    if session.is_none() && named.is_none() {
-        return Err(cannot_tell(
-            "it is from inside a run, and neither $LEADHAND_RUN_DIR nor its arguments name the \
-             run's folder",
-        ));
-    }
-    for dir in [session, named].into_iter().flatten() {
-        if mode_of(dir).map_err(|e| cannot_tell(&e.message))? == GuardMode::On {
-            return Ok(GuardMode::On);
+/// The refusal of a call whose run's mode can't be told, for `why`.
+fn cannot_tell(why: &str) -> Error {
+    Error::msg(format!(
+        "refused: whether this call's run is guarded can't be told: {why}"
+    ))
+}
+
+/// The run a call inside a run is judged by, and its mode: the run in `run`, the one the call
+/// acts on; else the session's, in `session` (`$LEADHAND_RUN_DIR`); `None` when there is
+/// neither. A call whose session's run is another folder than the one it acts on is refused,
+/// naming both, when either is guarded: the session it must be, its launch and the stamp it
+/// takes are the run's it acts on. A refusal when a mode can't be told.
+fn guarded(session: Option<&Path>, run: Option<&Path>) -> Result<Option<(PathBuf, GuardMode)>> {
+    let mode = |dir: &Path| mode_of(dir).map_err(|e| cannot_tell(&e.message));
+    let judged = match (run, session) {
+        (Some(run), Some(session)) if !same_folder(run, session) => {
+            if mode(run)? == GuardMode::On || mode(session)? == GuardMode::On {
+                return Err(Error::msg(format!(
+                    "refused: {} is not this session's run ($LEADHAND_RUN_DIR is {})",
+                    run.display(),
+                    session.display()
+                )));
+            }
+            return Ok(Some((run.to_path_buf(), GuardMode::Off)));
         }
+        (Some(run), _) | (None, Some(run)) => run,
+        (None, None) => return Ok(None),
+    };
+    Ok(Some((judged.to_path_buf(), mode(judged)?)))
+}
+
+/// Whether `a` and `b` are the same folder, by device and inode, links followed: not when
+/// either can't be read.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
     }
-    Ok(GuardMode::Off)
 }
 
 /// The mode of the run in `dir` (`history::run_mode`), from its event log read whole without
@@ -534,18 +557,76 @@ mod tests {
         fs::remove_file(&paths.events).unwrap();
         fs::create_dir(&paths.events).unwrap();
         assert!(mode_of(&dir).is_err());
-        // Inside a run, either run guarded is a guarded call; one that can't be told refuses.
+        // Inside a run, the run a call acts on is judged, else its session's: a session's run
+        // that is another folder is refused when either is guarded, and one that can't be
+        // told refuses.
         let (_other_tmp, other) = run_dir();
         fs::write(&other.events, format!("{on}\n")).unwrap();
-        assert_eq!(guarded(Some(&other.root), None).unwrap(), GuardMode::On);
+        let session_on = Some((other.root.clone(), GuardMode::On));
+        assert_eq!(guarded(Some(&other.root), None).unwrap(), session_on);
         let (_off_tmp, unguarded) = run_dir();
         fs::write(&unguarded.events, format!("{off}\n")).unwrap();
         let both = guarded(Some(&unguarded.root), Some(&other.root));
-        assert_eq!(both.unwrap(), GuardMode::On);
+        assert_eq!(
+            both.unwrap_err().message,
+            not_the_sessions(&other, &unguarded)
+        );
         let both = guarded(Some(&unguarded.root), Some(&unguarded.root));
-        assert_eq!(both.unwrap(), GuardMode::Off);
+        let off = Some((unguarded.root.clone(), GuardMode::Off));
+        assert_eq!(both.unwrap(), off);
         assert!(guarded(Some(&unguarded.root), Some(&dir)).is_err());
-        assert!(guarded(None, None).is_err());
+        assert_eq!(guarded(None, None).unwrap(), None);
+    }
+
+    /// The refusal of a call acting on the run `run` from the session of the run `session`.
+    fn not_the_sessions(run: &RunPaths, session: &RunPaths) -> String {
+        format!(
+            "refused: {} is not this session's run ($LEADHAND_RUN_DIR is {})",
+            run.root.display(),
+            session.root.display()
+        )
+    }
+
+    #[test]
+    fn a_call_is_judged_by_the_run_it_acts_on_and_its_session_must_be_that_runs() {
+        let on = r#"{"seq":1,"ts":"t","kind":"launched","run_id":"r","launch":"n1","guard":"on"}"#;
+        let off =
+            r#"{"seq":1,"ts":"t","kind":"launched","run_id":"r","launch":"n1","guard":"off"}"#;
+        let (_g, guarded_run) = run_dir();
+        fs::write(&guarded_run.events, format!("{on}\n")).unwrap();
+        let (_u, unguarded) = run_dir();
+        fs::write(&unguarded.events, format!("{off}\n")).unwrap();
+        let (spare, other_unguarded) = run_dir();
+        // The run it acts on is judged, with no session or the run's own.
+        let judged = Some((guarded_run.root.clone(), GuardMode::On));
+        assert_eq!(guarded(None, Some(&guarded_run.root)).unwrap(), judged);
+        let link = spare.path().join("link");
+        std::os::unix::fs::symlink(&guarded_run.root, &link).unwrap();
+        assert_eq!(
+            guarded(Some(&link), Some(&guarded_run.root)).unwrap(),
+            judged
+        );
+        // A guarded session's run acting on another, unguarded, run is refused too; two
+        // unguarded runs are 0.3.0's.
+        let both = guarded(Some(&guarded_run.root), Some(&unguarded.root));
+        assert_eq!(
+            both.unwrap_err().message,
+            not_the_sessions(&unguarded, &guarded_run)
+        );
+        let both = guarded(Some(&other_unguarded.root), Some(&unguarded.root));
+        assert_eq!(
+            both.unwrap(),
+            Some((unguarded.root.clone(), GuardMode::Off))
+        );
+        // A session's folder that isn't there is another folder.
+        let gone = spare.path().join("gone");
+        let both = guarded(Some(&gone), Some(&guarded_run.root));
+        let want = format!(
+            "refused: {} is not this session's run ($LEADHAND_RUN_DIR is {})",
+            guarded_run.root.display(),
+            gone.display()
+        );
+        assert_eq!(both.unwrap_err().message, want);
     }
 
     #[test]

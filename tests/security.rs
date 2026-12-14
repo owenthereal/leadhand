@@ -9897,4 +9897,57 @@ mod m6_worker_cli_calls {
         assert_eq!(r.code, 0, "{r}");
         assert!(w.paths().cancel_flag.exists());
     }
+
+    /// The stamps a call may take are the run's it acts on (spec 1.6), and so are the session
+    /// and the launch it must be: a call whose `$LEADHAND_RUN_DIR` is a folder it wrote, with a
+    /// copy of the run's `holder.json` and a stamp for the call, is refused, naming both, and
+    /// the run's events and stamps are as they were; one whose `$LEADHAND_RUN_DIR` is the run's
+    /// folder by another path is the run's own, and goes on.
+    #[test]
+    fn test_a_stamp_in_a_folder_other_than_the_runs_is_refused() {
+        let (w, s) = guarded();
+        let run = run_dir(&w);
+        let decoy = w.tmp.join("decoy run");
+        for folder in ["guard/stamps", "guard/used"] {
+            fs::create_dir_all(decoy.join(folder)).unwrap();
+        }
+        for file in ["holder.json", "run.json", "events.jsonl"] {
+            fs::copy(run.join(file), decoy.join(file)).unwrap();
+        }
+        let args = os_args!["next", run];
+        let token = s.stamp(&args);
+        fs::rename(stamp_file(&run, &token), stamp_file(&decoy, &token)).unwrap();
+        let before = (
+            log_of(&run),
+            names_in(&run, "stamps"),
+            names_in(&run, "used"),
+        );
+        let mut call = args.to_vec();
+        call.extend([OsStr::new("--guard-token"), OsStr::new(&token)]);
+        let env = s.call_env().with("LEADHAND_RUN_DIR", &decoy);
+        let r = cli(&call, &env, &w.tmp);
+        assert_eq!(r.code, 1, "{r}");
+        let refusal = format!(
+            "error: refused: {} is not this session's run ($LEADHAND_RUN_DIR is {})\n",
+            run.display(),
+            decoy.display()
+        );
+        assert_eq!(r.stderr_text(), refusal, "{r}");
+        let after = (
+            log_of(&run),
+            names_in(&run, "stamps"),
+            names_in(&run, "used"),
+        );
+        assert_eq!(after, before);
+        assert!(stamp_file(&decoy, &token).is_file());
+        // The run's own folder, by a link to it.
+        let link = w.tmp.join("run link");
+        std::os::unix::fs::symlink(&run, &link).unwrap();
+        let token = s.stamp(&args);
+        let mut call = args.to_vec();
+        call.extend([OsStr::new("--guard-token"), OsStr::new(&token)]);
+        let r = cli(&call, &s.call_env().with("LEADHAND_RUN_DIR", &link), &w.tmp);
+        assert_eq!(r.code, 0, "{r}");
+        assert!(!stamp_file(&run, &token).exists());
+    }
 }

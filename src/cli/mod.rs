@@ -1480,7 +1480,10 @@ mod tests {
         let cases: Vec<(Vec<&str>, Option<PathBuf>)> = vec![
             (vec!["next", name], at.clone()),
             (vec!["timer", name, "--dispatch", "d1"], at.clone()),
-            (vec!["stop-dispatch", name, "--dispatch", "d1"], real.clone()),
+            (
+                vec!["stop-dispatch", name, "--dispatch", "d1"],
+                real.clone(),
+            ),
             (vec!["record", name, "park", "--card", "1"], at.clone()),
             (dispatch.to_vec(), real.clone()),
             (vec!["dispatch-runner", &worker], at.clone()),
@@ -1490,7 +1493,10 @@ mod tests {
             (vec!["report", name], at.clone()),
             (vec!["pause", name], at.clone()),
             (vec!["cancel", &deck], at.clone()),
-            (vec!["unpark", name, "--card", "1", "--note", "n"], at.clone()),
+            (
+                vec!["unpark", name, "--card", "1", "--note", "n"],
+                at.clone(),
+            ),
             (vec!["acknowledge", name, "--dispatch", "d1"], at.clone()),
             (vec!["run", &deck], at.clone()),
             (vec!["launch-line", name], at.clone()),
