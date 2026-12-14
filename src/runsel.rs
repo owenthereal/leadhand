@@ -280,17 +280,41 @@ fn by_id(command: &Command, arg: &OsStr, id: &str, cwd: &Path) -> Result<PathBuf
 }
 
 /// The run with the ID `id` among the runs of the repository the current directory `cwd` is
-/// in, found as a run named by its ID is (`selection`), saying nothing; `None` when there is
-/// none, or `id` is no run ID.
-pub fn run_with_id(id: &str, cwd: &Path) -> Option<PathBuf> {
+/// in, found as a run named by its ID is (`selection`), saying nothing: `None` when `id` is no
+/// run ID, `cwd` is in no repository or no run there has it. An error when the runs can't be
+/// looked for (a `.worktrees` folder whose parent is not a main working tree, a configuration
+/// that can't be loaded), or more than one has it and not one alone is unfinished.
+pub fn run_with_id(id: &str, cwd: &Path) -> Result<Option<PathBuf>> {
     if !is_run_id(id) {
-        return None;
+        return Ok(None);
     }
+    let top = match cwd_top(cwd) {
+        Ok(top) => top,
+        Err(None) => return Ok(None),
+        Err(Some(why)) => return Err(why.into()),
+    };
+    let runs = runs_dir(&top)?;
+    let found: Vec<Run> = list_runs(&runs)
+        .into_iter()
+        .filter(|r| r.meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(id))
+        .collect();
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let dirs: Vec<String> = found.iter().map(|r| r.dir.display().to_string()).collect();
     let command = Command {
         name: "",
         after: &[],
     };
-    by_id(&command, OsStr::new(id), id, cwd).ok()
+    one_named(&command, OsStr::new(id), &runs, found)
+        .map(Some)
+        .map_err(|_| {
+            Error::msg(format!(
+                "{} runs have the ID {id}, and not one alone is unfinished: {}",
+                dirs.len(),
+                dirs.join(", ")
+            ))
+        })
 }
 
 /// The command a candidate's line runs: its name, then the run, then what follows it.

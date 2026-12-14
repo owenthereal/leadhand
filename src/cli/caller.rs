@@ -357,14 +357,20 @@ const NO_RUN_FOUND: &str = "refused: this call carries a token from the run guar
                             has its $LEADHAND_RUN_ID";
 
 /// The run with the ID `$LEADHAND_RUN_ID` gives among the runs found from the working folder
-/// (`runsel::run_with_id`), if there is one; the error reading that folder when it can't be
-/// read, which refuses the call.
+/// (`runsel::run_with_id`), if there is one. The error reading that folder when it can't be
+/// read, and a refusal naming why when the runs can't be looked for there or more than one
+/// has the ID: either refuses the call, never taken for finding none.
 fn run_of_id() -> Result<Option<PathBuf>> {
     let Ok(id) = std::env::var("LEADHAND_RUN_ID") else {
         return Ok(None);
     };
     let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
-    Ok(crate::runsel::run_with_id(&id, &cwd))
+    crate::runsel::run_with_id(&id, &cwd).map_err(|e| {
+        Error::msg(format!(
+            "refused: the run with this call's $LEADHAND_RUN_ID can't be told: {}",
+            e.message
+        ))
+    })
 }
 
 /// The refusal of a call whose run's mode can't be told, for `why`.

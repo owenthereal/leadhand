@@ -10012,6 +10012,61 @@ mod m6_worker_cli_calls {
         );
     }
 
+    /// A call judged by the run with its `$LEADHAND_RUN_ID` (as above) whose run can't be
+    /// told: more than one run found from where it runs has that ID and not one alone is
+    /// unfinished, or the runs can't be looked for there, the configuration of the repository
+    /// it runs in failing to load. Either refuses the call, naming why; neither is taken for
+    /// finding no run, as one of an unguarded run's, and no run is started.
+    #[test]
+    fn test_a_call_whose_run_id_cant_be_told_is_refused() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.guarded();
+        let id = text(&w.meta()["run_id"]).to_string();
+        let codex = w
+            .clock_env()
+            .with("LEADHAND_RUN_ID", &id)
+            .with("LEADHAND_DISPATCH_TAG", format!("{id}:d1:1"));
+        let deck = w.tmp.join("decks dir").join("another deck.md");
+        fs::copy(&w.deck_path, &deck).unwrap();
+        let start = os_args!["start", deck, "--repo", w.repo];
+        let runs = || fs::read_dir(w.docs.join("runs")).unwrap().count();
+        let refusal = |why: &str| {
+            format!(
+                "error: refused: the run with this call's $LEADHAND_RUN_ID can't be told: {why}\n"
+            )
+        };
+
+        // A copy of the run beside it: two runs have its ID, both unfinished.
+        let run = run_dir(&w);
+        let copy = run.with_file_name("a copy of the run");
+        common::rundir::copy_tree(&run, &copy);
+        let before = runs();
+        let r = cli(&start, &codex, &w.repo);
+        assert_eq!(r.code, 1, "{r}");
+        let why = format!(
+            "2 runs have the ID {id}, and not one alone is unfinished: {}, {}",
+            run.display(),
+            copy.display()
+        );
+        assert_eq!(r.stderr_text(), refusal(&why), "{r}");
+        assert_eq!(runs(), before);
+        fs::remove_dir_all(&copy).unwrap();
+
+        // From a repository whose configuration can't be loaded.
+        let other = make_repo_named(&w.tmp, "other repo", "main");
+        write_text(
+            &other.join(".leadhand.toml"),
+            "[run]\ncard_review = \"nonsense\"\n",
+        );
+        let before = runs();
+        let r = cli(&start, &codex, &other);
+        assert_eq!(r.code, 1, "{r}");
+        let why = "run.card_review: 'nonsense' is not one of always, by-risk";
+        assert_eq!(r.stderr_text(), refusal(why), "{r}");
+        assert_eq!(runs(), before);
+    }
+
     /// A call counted inside a run because what would tell it can't be read, a record of the
     /// run's or the process table, may be the operator's: its refusal says so, naming what
     /// couldn't be read, and not as a call the guard did not approve.
