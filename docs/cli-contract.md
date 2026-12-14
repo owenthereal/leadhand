@@ -312,9 +312,10 @@ runner's Codex (`runner.json`'s `codex`). The runs a call can find are the run i
 
 - the runs of that run's repository (its `run.json`'s `repo`), and of its session's run's
   (`LEADHAND_RUN_DIR`'s), under the `<docs_dir>` of that run's configuration: its snapshot
-  (`config.json`, section 4), else the repository's files. A configuration that can't be
-  loaded, or a runs folder or a `run.json` there that can't be read, refuses the call with the
-  error the command itself would give.
+  (`config.json`, section 4), else the repository's files. When that configuration can't be
+  loaded, the repository's files give the `<docs_dir>`, and when they can't be loaded either,
+  no run is found there, and the command gives what it gives; a runs folder or a `run.json`
+  there that can't be read refuses the call with the error reading it gives.
 - the runs of the repository the current directory is in, of the one `start` makes its run in,
   and of the one that holds the workspace the `run.json` of the run it acts on names, under the
   `<docs_dir>` of that repository's files, with the user file. From where those can't be
