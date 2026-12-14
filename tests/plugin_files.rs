@@ -149,11 +149,49 @@ mod agent_files {
             "Report: <path of the report file>",
             "implementer's report",
             "`## Tests`",
-            "throwaway worktree",
-            "never in the workspace",
+            "Never run anything at `<base>` yourself",
+            "never add a worktree",
         ] {
             assert!(body.contains(phrase), "{phrase:?} not in the reviewer");
         }
+    }
+
+    #[test]
+    fn test_reviewer_reads_leadhands_evidence_and_adds_no_worktree() {
+        // Ruling 6: the reviewer runs nothing at the base itself; it reads leadhand's evidence
+        // where its brief gives it, and no Git worktree is added or removed for it.
+        let body = body("reviewer");
+        let words = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("where the brief gives leadhand's evidence for the base"),
+            "{words}"
+        );
+        assert!(words.contains("add or remove a worktree"), "{words}");
+        for old in [
+            "throwaway worktree",
+            "git worktree add",
+            "git worktree remove",
+        ] {
+            assert!(!words.contains(old), "{old:?} in the reviewer");
+        }
+    }
+
+    #[test]
+    fn test_verifier_copies_a_new_test_into_the_registered_base_worktree_with_bash() {
+        // D24: the verifier has no Write tool; a test the base lacks is copied with Bash into
+        // the base worktree the brief names, and nothing else is written there.
+        let body = body("verifier");
+        let words = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "copied with Bash (`cp`) into the registered base worktree the brief names",
+            "Write nothing else in the base worktree, and never its Git entry (`.git`)",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+        assert!(
+            !words.contains("may be copied into the base worktree"),
+            "{words}"
+        );
     }
 
     #[test]

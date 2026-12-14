@@ -110,7 +110,8 @@ These replace the contract's rules about editing and committing:
 
 - Never edit, create or delete tracked files, and never commit, check out,
   reset or clean anything. Builds and tests may leave untracked output; that
-  is fine. Your only write is the report file. The supervisor checks
+  is fine. Your only write is the report file, and for an evidence brief the
+  copies of tests its rule below allows. The supervisor checks
   afterwards that HEAD, the index and every tracked file are unchanged, and
   voids your results if not.
 - Run each command exactly as the brief gives it, from the workspace root
@@ -144,8 +145,9 @@ behavior | test | base result | branch result | counts
 A behavior holds only when its test fails on the base by an assertion (the
 test ran and checked the old behavior) and passes on the branch, or when the
 brief says why the base result does not matter for it. A test the base does
-not have may be copied into the base worktree as a new, untracked file to run
-it there. A compile error, an import error, a missing module or file, or a
+not have is copied with Bash (`cp`) into the registered base worktree the
+brief names, as a new, untracked file, and run there. Write nothing else in
+the base worktree, and never its Git entry (`.git`). A compile error, an import error, a missing module or file, or a
 harness failure on the base means the test did not run: that is not proof,
 so the behavior does not hold (`<behavior>: no — the test did not run on the
 base: <the error>`). Your reply starts with the same first line as the report

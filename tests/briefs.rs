@@ -481,6 +481,25 @@ mod briefs {
     }
 
     #[test]
+    fn test_evidence_brief_copies_a_new_test_into_the_base_worktree_with_bash() {
+        // D24: a test the base lacks is copied with Bash into the registered base worktree the
+        // brief names and run there; nothing else is written there, never its Git entry.
+        let w = gates_world();
+        let (_, evidence) = w.brief("run-evidence-1");
+        let words = evidence.join(" ");
+        for phrase in [
+            "copy it with Bash (`cp`) into the base worktree named above",
+            "Write nothing else in the base worktree, and never its Git entry (`.git`);",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {evidence:?}");
+        }
+        assert!(
+            !words.contains("may be copied into the base"),
+            "{evidence:?}"
+        );
+    }
+
+    #[test]
     fn test_continue_brief_carries_on_from_the_branch() {
         // A worker that committed and died with its supervisor session: the relaunch
         // continues it.
