@@ -348,7 +348,7 @@ row names exists.
 | test_briefs::BriefTests::test_claude_dispatch_message_names_paths | briefs::briefs::test_claude_dispatch_message_names_paths |
 | test_briefs::BriefTests::test_codex_dispatch_message_is_one_quoted_command | briefs::briefs::test_codex_dispatch_message_is_one_quoted_command; briefs::briefs::test_codex_dispatch_message_quotes_shell_metacharacters |
 | test_briefs::BriefTests::test_worker_prompt_for_codex_workers | briefs::briefs::test_worker_prompt_for_codex_workers |
-| test_briefs::BriefTests::test_codex_implementer_prompt_forbids_commits_and_claude_agents_do_not | briefs::briefs::test_codex_implementer_prompt_forbids_commits_and_claude_agents_do_not |
+| test_briefs::BriefTests::test_codex_implementer_prompt_forbids_commits_and_claude_agents_do_not | briefs::briefs::test_every_write_role_prompt_leaves_the_commit_to_leadhand |
 | test_briefs::BriefTests::test_parse_report_head_variants | briefs::briefs::test_parse_report_head_variants |
 | test_engine_integration::Integration::test_resumed_parked_card_is_rebased_rereviewed_verified_and_fast_forwarded | integration::integration::test_resumed_parked_card_is_rebased_rereviewed_verified_and_fast_forwarded |
 | test_engine_integration::Integration::test_integration_conflict_requests_integrate_attempt | integration::integration::test_integration_conflict_requests_integrate_attempt |

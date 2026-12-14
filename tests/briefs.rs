@@ -704,12 +704,18 @@ mod briefs {
             "{lines:?}"
         );
         assert_filled!(a, lines);
-        // The worker contract the agents carry still words the rebase exception, for a brief
-        // that tells its worker to rebase; none does now (Task 18 rewrites the contracts).
+        // The worker contract the agents carry has lost the rebase exception too: no brief
+        // tells a worker to rebase, and no worker runs Git that writes (E1, E4).
         let contract = read_text(&common::plugin::root().join("agents/implementer.md"));
         let contract = contract.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            contract.contains("rebase the card branch onto a named commit"),
+            !contract.contains("rebase the card branch onto a named commit"),
+            "{contract}"
+        );
+        assert!(
+            contract.contains(
+                "**Never** push, merge, rebase, use `git stash`, rewrite history, or start subagents"
+            ),
             "{contract}"
         );
     }
@@ -1018,36 +1024,43 @@ mod briefs {
     }
 
     #[test]
-    fn test_codex_implementer_prompt_forbids_commits_and_claude_agents_do_not() {
-        let no_commit = "Do not run git commit, git add, or any command that writes under .git; \
-                         leave your changes in the working tree and list the changed files in \
-                         your report. leadhand commits them on your branch after you finish.";
+    fn test_every_write_role_prompt_leaves_the_commit_to_leadhand() {
+        // E1: leadhand commits every worker's work, Claude's and Codex's alike, so the one
+        // worker contract says so, and no prompt carries a Codex-only override of it.
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let leave = "Never stage, commit, change branches or worktrees, or run a Git command \
+                     that writes";
+        let commits = "leadhand commits your changes after you reply";
         let prompts = prompts();
         for role in ["implementer", "implementer_hard"] {
-            let words = prompts[role]
-                .0
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            assert!(words.contains(no_commit), "{role}");
+            let prompt = words(&prompts[role].0);
+            assert!(prompt.contains(leave), "{role}: {prompt}");
+            assert!(prompt.contains(commits), "{role}: {prompt}");
+            assert!(!prompt.contains("overrides the contract"), "{role}");
         }
-        assert!(
-            !prompts["reviewer"].0.contains("leadhand commits them"),
-            "{}",
-            prompts["reviewer"].0
-        );
+        let review = words(&prompts["reviewer"].0);
+        assert!(!review.contains(commits), "{review}");
         let mut agents: Vec<PathBuf> = fs::read_dir(common::plugin::agents())
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|x| x == "md"))
             .collect();
         agents.sort();
+        assert_eq!(agents.len(), 6);
         for agent in agents {
-            assert!(
-                !read_text(&agent).contains("leadhand commits them"),
-                "{}",
-                agent.display()
-            );
+            let name = agent.file_stem().unwrap().to_str().unwrap().to_string();
+            let text = words(&read_text(&agent));
+            let carrier = ["implementer", "verifier", "scout"].contains(&name.as_str());
+            assert_eq!(text.contains(commits), carrier, "{name}");
+            assert_eq!(text.contains(leave), carrier, "{name}");
+            for old in [
+                "Commit on the card branch",
+                "Commit everything you want kept",
+                "rebase the card branch onto a named commit",
+                "<one full commit SHA per line, oldest first>",
+            ] {
+                assert!(!text.contains(old), "{name}: {old:?}");
+            }
         }
     }
 

@@ -22,15 +22,6 @@ pub const STATUS_VALUES: [&str; 4] = ["READY", "QUESTION", "BLOCKED", "SPENT"];
 /// What `Blocked by:` may name (`briefs.BLOCKED_REASONS`).
 pub const BLOCKED_REASONS: [&str; 2] = ["environment", "usage limit"];
 
-/// Codex's workspace-write sandbox keeps the Git directory read-only (ruling R39), so a
-/// Codex implementer never commits; the runner commits its work afterwards
-/// (`briefs.CODEX_NO_COMMIT`).
-pub const CODEX_NO_COMMIT: &str = "## Commits (Codex workers)\n\n\
-    This overrides the contract's rule to commit on the card branch. Do not run git commit,\n\
-    git add, or any command that writes under .git; leave your changes in the working tree\n\
-    and list the changed files in your report. leadhand commits them on your branch after\n\
-    you finish.";
-
 /// The agent a role's worker runs as on `vendor` (`briefs.agent_for`).
 pub fn agent_for(role: &str, vendor: &str) -> Result<&'static str> {
     if !VENDORS.contains(&vendor) {
@@ -73,9 +64,11 @@ pub fn scratch_dir(ws: &Path, card: Option<i64>, dispatch_id: &str) -> Result<Pa
 }
 
 /// The instructions a Codex worker gets (`briefs.worker_prompt`): the role's Claude agent
-/// body (the contract and the role's rules), for implementers the no-commit rule, then the
-/// brief and report paths, spelled as `pathlib` spells them. The paths are kept as their
-/// bytes, so the prompt is OS text: it goes to Codex as an argument or on its stdin.
+/// body (the contract and the role's rules), then the brief and report paths, spelled as
+/// `pathlib` spells them. The contract leaves every commit to leadhand, a Codex worker's as a
+/// Claude worker's (E1), so nothing is added for Codex: the reference's override of a commit
+/// rule (ruling R39) has no rule left to override. The paths are kept as their bytes, so the
+/// prompt is OS text: it goes to Codex as an argument or on its stdin.
 pub fn worker_prompt(role: &str, brief: &Path, report: &Path) -> Result<OsString> {
     let agent = agent_for(role, "claude")?;
     let name = agent.trim_start_matches("leadhand:");
@@ -83,12 +76,11 @@ pub fn worker_prompt(role: &str, brief: &Path, report: &Path) -> Result<OsString
         .iter()
         .find(|(n, _)| *n == name)
         .map_or("", |(_, text)| *text);
-    Ok(worker_prompt_from(file, agent, brief, report))
+    Ok(worker_prompt_from(file, brief, report))
 }
 
-/// `worker_prompt` for the worker agent `agent` (`leadhand:<name>`), whose agent file's text is
-/// `file`.
-fn worker_prompt_from(file: &str, agent: &str, brief: &Path, report: &Path) -> OsString {
+/// `worker_prompt` for the worker agent whose agent file's text is `file`.
+fn worker_prompt_from(file: &str, brief: &Path, report: &Path) -> OsString {
     let body = match file
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n"))
@@ -96,11 +88,7 @@ fn worker_prompt_from(file: &str, agent: &str, brief: &Path, report: &Path) -> O
         Some((_, body)) => body,
         None => file,
     };
-    let mut body = py_strip(body).to_string();
-    if agent == "leadhand:implementer" {
-        body.push_str("\n\n");
-        body.push_str(CODEX_NO_COMMIT);
-    }
+    let body = py_strip(body);
     let mut prompt = OsString::from(format!("{body}\n\n## Your files\n\n- Brief: "));
     prompt.push(pure_path(brief.as_os_str()));
     prompt.push("\n- Report file: ");
@@ -341,18 +329,40 @@ pub(crate) mod tests {
                     Path::new(OsStr::from_bytes(r)),
                 );
                 let prompt = worker_prompt(role, b, r).unwrap();
-                assert_eq!(prompt, worker_prompt_from(live, agent, b, r), "{role}");
-                mine.push(worker_prompt_from(&frozen, agent, b, r).into_vec());
+                assert_eq!(prompt, worker_prompt_from(live, b, r), "{role}");
+                mine.push(worker_prompt_from(&frozen, b, r).into_vec());
             }
-            let theirs = read_reference(&format!("worker-prompts/{role}.txt"));
+            let mut theirs = read_reference(&format!("worker-prompts/{role}.txt"));
+            if agent == "leadhand:implementer" {
+                // The reference added its Codex-only no-commit override to an implementer's
+                // prompt, once per prompt. From 0.4.0 the worker contract itself leaves every
+                // commit to leadhand (E1), so the prompt is the reference's without it.
+                let block = [b"\n\n", REFERENCE_NO_COMMIT.as_bytes()].concat();
+                let parts: Vec<&[u8]> = split_bytes(&theirs, &block);
+                assert_eq!(
+                    parts.len(),
+                    4 + 1,
+                    "{role}: the reference's override, once each"
+                );
+                theirs = parts.concat();
+            }
             assert_eq!(mine.join(&b"\0"[..]), theirs, "{role}");
             ours.extend(mine);
         }
         assert_eq!(ours.len(), 7 * 4);
-        // The implementer's prompt carries the no-commit rule; the reviewer's does not.
+        // No prompt carries the reference's override. The live implementer's prompt carries
+        // the contract's rule that leadhand commits; the reviewer's does not.
         let has = |p: &[u8], s: &[u8]| p.windows(s.len()).any(|w| w == s);
-        assert!(has(&ours[0], CODEX_NO_COMMIT.as_bytes()));
-        assert!(!has(&ours[2 * 4], CODEX_NO_COMMIT.as_bytes()));
+        assert!(!ours.iter().any(|p| has(p, REFERENCE_NO_COMMIT.as_bytes())));
+        let live = |role| {
+            worker_prompt(role, Path::new("/b"), Path::new("/r"))
+                .unwrap()
+                .into_vec()
+        };
+        let rule = b"3. **Leave the commit to leadhand.**";
+        assert!(has(&live("implementer"), rule));
+        assert!(!has(&live("implementer"), REFERENCE_NO_COMMIT.as_bytes()));
+        assert!(!has(&live("reviewer"), rule));
         // The non-UTF-8 byte is in the prompt as itself.
         assert!(has(
             &ours[1],
@@ -360,6 +370,26 @@ pub(crate) mod tests {
         ));
         let err = worker_prompt("supervisor", Path::new("/b"), Path::new("/r")).unwrap_err();
         assert_eq!(err.message, "no worker agent for role 'supervisor'");
+    }
+
+    /// The override the reference's `worker_prompt` added to a Codex implementer's prompt
+    /// (`briefs.CODEX_NO_COMMIT`, ruling R39), as `worker-prompts/implementer.txt` holds it.
+    const REFERENCE_NO_COMMIT: &str = "## Commits (Codex workers)\n\n\
+        This overrides the contract's rule to commit on the card branch. Do not run git commit,\n\
+        git add, or any command that writes under .git; leave your changes in the working tree\n\
+        and list the changed files in your report. leadhand commits them on your branch after\n\
+        you finish.";
+
+    /// `text` split at each `sep`.
+    fn split_bytes<'a>(text: &'a [u8], sep: &[u8]) -> Vec<&'a [u8]> {
+        let mut parts = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.windows(sep.len()).position(|w| w == sep) {
+            parts.push(&rest[..at]);
+            rest = &rest[at + sep.len()..];
+        }
+        parts.push(rest);
+        parts
     }
 
     #[test]
