@@ -317,11 +317,16 @@ Inside a run:
   judged by its session's run, `LEADHAND_RUN_DIR`'s, else by the run with the ID that
   `LEADHAND_RUN_ID` gives, looked for as a run named by its ID is, from the current directory (a
   Codex tool shell carries `LEADHAND_RUN_ID` and no `LEADHAND_RUN_DIR`); a current directory
-  that can't be read refuses the call, with the error reading it gives. A call with no run to
-  judge is taken for one of an unguarded run's, unless it carries a token, which only the hook
-  of a guarded run gives: that call is refused, `error: refused: this call carries a token from
-  the run guard, but no run it could be for can be found: neither its arguments nor
-  $LEADHAND_RUN_DIR name one, and no run found from where it runs has its $LEADHAND_RUN_ID`.
+  that can't be read refuses the call, with the error reading it gives. Finding no run with that
+  ID is finding none; a lookup that fails otherwise refuses the call, `error: refused: the run
+  with this call's $LEADHAND_RUN_ID can't be told: <why>`: the runs can't be looked for (a
+  `.worktrees` folder whose parent is not a main working tree, a configuration that can't be
+  loaded, a runs folder or a `run.json` there that can't be read), or more than one run has the
+  ID and not one alone is unfinished. A call with no run to judge is taken for one of an
+  unguarded run's, unless it carries a token, which only the hook of a guarded run gives: that
+  call is refused, `error: refused: this call carries a token from the run guard, but no run it
+  could be for can be found: neither its arguments nor $LEADHAND_RUN_DIR name one, and no run
+  found from where it runs has its $LEADHAND_RUN_ID`.
 - A call whose `LEADHAND_RUN_DIR` is another folder than the run it acts on, compared by
   device and inode with symlinks followed, is refused when either run is guarded: `error:
   refused: <run> is not this session's run ($LEADHAND_RUN_DIR is <folder>)`.
