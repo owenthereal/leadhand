@@ -2,7 +2,8 @@
 //! the same `flock(2)` on `<run>/state.lock` that the Python `state` module takes, so a Rust and a
 //! Python process acting on one run exclude each other (spec, contract item 12; Review Focus 1).
 //!
-//! - `lock`: `state_lock`, re-entrant within the process (`state.state_lock`);
+//! - `lock`: `state_lock`, re-entrant within the process (`state.state_lock`), and
+//!   `state_lock_until`, which waits for another holder no later than a deadline;
 //! - `jsonl`: append one line and read whole lines (`state._append`, `state._read_jsonl`);
 //! - `atomic`: replace a JSON file (`state.write_json_atomic`), or any file, atomically;
 //! - `random_hex`: random bytes as hex, for a value nobody can guess (a launch's nonce).
@@ -26,7 +27,7 @@ mod lock;
 
 pub use atomic::{write_file_atomic, write_file_atomic_mode, write_json_atomic};
 pub use jsonl::{append_jsonl, append_jsonl_with, read_jsonl};
-pub use lock::{StateLock, state_lock, try_state_lock};
+pub use lock::{StateLock, state_lock, state_lock_until, try_state_lock};
 
 /// `fsync(2)` (not macOS's `F_FULLFSYNC`), as Python's `os.fsync`; `path` names the file in
 /// an error.
