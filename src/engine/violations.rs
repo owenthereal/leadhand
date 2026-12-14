@@ -343,7 +343,7 @@ pub(super) fn staged_paths(git: &Git, tip: &str) -> Result<Vec<PyStr>> {
 /// honest worker puts its work there, and fetches and other runs move them while a worker
 /// runs. It is kept as found and reported as any is (`status`, the report); a `found` record
 /// for a change that voids names it too. Every other ref outside the run voids the attempt.
-fn voids_nothing(name: &PyStr) -> bool {
+pub(crate) fn voids_nothing(name: &PyStr) -> bool {
     let name = name.as_wtf8();
     [
         b"refs/remotes/".as_slice(),

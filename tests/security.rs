@@ -7141,6 +7141,31 @@ mod d27_recovery_and_acknowledgment {
         assert_eq!(result_of(&w, &did)["source"], "unaccounted");
     }
 
+    /// Status and the report name a dispatch recovery blocked (`recovery_blocked`) and the
+    /// operator's command that acknowledges it.
+    #[test]
+    fn test_status_and_the_report_name_a_recovery_blocked_dispatch_and_its_acknowledge_line() {
+        let Dead { mut w, did, .. } = dead(false);
+        resume(&mut w);
+        ends_blocked(&w);
+        assert_eq!(
+            one(w.events("recovery_blocked"))["dispatch_id"],
+            did.as_str()
+        );
+        names_the_block(&status_lines(&w), &w, &did);
+        w.cli(&os_args!["report", run_dir(&w)]).ok();
+        let report = read_text(&w.paths().report);
+        let attention = report
+            .split("## Needs your attention")
+            .nth(1)
+            .expect("a Needs your attention section");
+        let attention: Vec<String> = lines(attention.split("## Result").next().unwrap())
+            .into_iter()
+            .filter_map(|l| l.strip_prefix("- ").map(str::to_string))
+            .collect();
+        names_the_block(&attention, &w, &did);
+    }
+
     /// A transcript that ends at a Bash call: the call may still be running, and a mechanism
     /// that holds only the census's records doesn't account for it (one that holds the whole
     /// session does: `quiesce`'s own test).

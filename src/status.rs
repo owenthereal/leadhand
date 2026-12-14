@@ -531,10 +531,9 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
             .r#ref
             .iter()
             .chain(given(&v.preserved).into_iter().flat_map(PyMap::values));
-        let place = refs
-            .find(|r| !r.is_empty())
-            .cloned()
-            .unwrap_or_else(|| "no ref recorded".into());
+        let found = refs.find(|r| !r.is_empty()).cloned();
+        let moved = shared_ref_moves(v);
+        let place = found.clone().unwrap_or_else(|| "no ref recorded".into());
         let dispatch = [given(&v.dispatch_id), given(&v.after_dispatch)]
             .into_iter()
             .flatten()
@@ -558,6 +557,15 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
         // A Claude worker's own Git changes, kept at its handback (G5), void nothing.
         let kept = v.by.as_deref() == Some(crate::engine::violations::KEPT);
         line.push_str(&format!(" (dispatch {dispatch}): "));
+        if found.is_none() && !moved.is_empty() {
+            // Only refs outside the run moved (D21): nothing of the workspace was kept.
+            line.push_str(
+                "refs outside the run moved during its attempt, each kept as found — next: \
+                 check whether you intended them",
+            );
+            out.push(listed_under(line, moved));
+            continue;
+        }
         line.push_str(if kept {
             "its own commits and staged changes were kept at "
         } else {
@@ -569,9 +577,53 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
         }
         line.push_str(" — next: inspect ");
         line.push(&place);
-        out.push(line);
+        if !moved.is_empty() {
+            line.push_str(
+                "; refs outside the run moved during its attempt too, each kept as found: check \
+                 whether you intended them",
+            );
+        }
+        out.push(listed_under(line, moved));
     }
     out
+}
+
+/// Each ref outside the run that a `found` record names in `shared_refs` (D21), as
+/// `<name>: <its move>`, one that voids nothing so marked (`violations::voids_nothing`).
+fn shared_ref_moves(v: &events::Violation) -> Vec<PyStr> {
+    let side = |sha: &str| match sha.strip_prefix("ref:") {
+        Some(target) => format!("a symbolic ref to {target}"),
+        None => short_sha(sha),
+    };
+    let Some(moves) = given(&v.shared_refs) else {
+        return Vec::new();
+    };
+    moves
+        .0
+        .iter()
+        .map(|(name, m)| {
+            let mut line = name.clone();
+            line.push_str(&match (m.old.as_deref(), m.new.as_deref()) {
+                (None, Some(new)) => format!(": appeared at {}", side(new)),
+                (Some(old), None) => format!(": gone (was at {})", side(old)),
+                (Some(old), Some(new)) => format!(": moved from {} to {}", side(old), side(new)),
+                (None, None) => ": changed".to_string(),
+            });
+            if crate::engine::violations::voids_nothing(name) {
+                line.push_str(" (voids nothing)");
+            }
+            line
+        })
+        .collect()
+}
+
+/// `line`, then each of `items` on a line of its own under it.
+fn listed_under(mut line: PyStr, items: Vec<PyStr>) -> PyStr {
+    for item in items {
+        line.push_str("\n  - ");
+        line.push(&item);
+    }
+    line
 }
 
 /// A line for each dispatch blocked because its worker's processes could not be accounted for,
@@ -667,12 +719,7 @@ fn outside_changes(snap: &Snapshot) -> Vec<PyStr> {
 
 /// `sentence`, then each item on a line of its own under it.
 fn listed(sentence: &str, items: Vec<PyStr>) -> PyStr {
-    let mut out = PyStr::from(sentence);
-    for item in items {
-        out.push_str("\n  - ");
-        out.push(&item);
-    }
-    out
+    listed_under(PyStr::from(sentence), items)
 }
 
 /// `<what> could not be read: <why>`, as the run directory's unreadable files are reported;

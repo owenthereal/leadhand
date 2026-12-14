@@ -3166,6 +3166,47 @@ mod shared_refs {
             .collect()
     }
 
+    /// Status and the report name each ref outside the run that moved during an attempt, with
+    /// the attempt it voided: a review whose worker only tagged its card's tip (D21). The tag
+    /// is kept as found; the review runs again and the card is accepted.
+    #[test]
+    fn test_status_and_the_report_name_each_shared_ref_move_with_its_attempt() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let tagging = common::engine::tampering(|_w, ws, _a| {
+            run_git(ws, &["tag", "reviewed"]);
+        });
+        w.script(1, "review", [tagging, Step::default()]);
+        w.run();
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+        let v = one(found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        let tagged = run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]);
+        let want = format!(
+            "Violation by a review worker on card 1 (dispatch c1-a1-review-1): refs outside \
+             the run moved during its attempt, each kept as found — next: check whether you \
+             intended them\n  - refs/tags/reviewed: appeared at {}",
+            &tagged[..12]
+        );
+        let status = w
+            .cli(&os_args!["status", run_dir(&w), "--json"])
+            .ok()
+            .json();
+        let attention: Vec<&str> = status["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(text)
+            .collect();
+        assert!(
+            attention.contains(&want.as_str()),
+            "{want:?} in {attention:?}"
+        );
+        w.cli(&os_args!["report", run_dir(&w)]).ok();
+        let report = read_text(&run_dir(&w).join("report.md"));
+        assert!(report.contains(&format!("- {want}\n")), "{report}");
+    }
+
     /// A review's handback whose snapshot of the refs outside the run, taken when the review
     /// was issued, is gone stops `next`, naming the file: nothing then shows which of those refs
     /// its worker moved. Nothing is recorded, and the tag is left as the reviewer left it.
