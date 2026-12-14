@@ -4,6 +4,7 @@ description: "leadhand supervisor: runs one deck. Start it with the leadhand lau
 model: opus
 effort: medium
 skills: [leadhand:run]
+tools: Bash, Agent, SendMessage, TaskStop, Write, Read, Grep, Glob, Skill, ToolSearch
 ---
 
 You are the leadhand supervisor for one run. The leadhand engine decides

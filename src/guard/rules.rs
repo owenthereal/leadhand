@@ -1031,6 +1031,21 @@ fn readable(input: &Map<String, Value>, facts: &Facts) -> Result<(), String> {
 
 // ---- The supervisor (spec 1.5) ----
 
+/// The tools the run skill uses, which are the supervisor's: its agent file lists exactly
+/// these (`tools:`), in guarded and unguarded launches alike, and each has its rule below.
+pub const SUPERVISOR_TOOLS: [&str; 10] = [
+    "Bash",
+    "Agent",
+    "SendMessage",
+    "TaskStop",
+    "Write",
+    "Read",
+    "Grep",
+    "Glob",
+    "Skill",
+    "ToolSearch",
+];
+
 /// The supervisor has the tools the run skill uses, each for what the run skill does with
 /// it.
 fn supervisor(input: &HookInput, facts: &Facts) -> Result<Decision, Refusal> {
@@ -1040,6 +1055,12 @@ fn supervisor(input: &HookInput, facts: &Facts) -> Result<Decision, Refusal> {
         Ok(()) => Ok(Decision::Pass),
         Err(why) => Err(deny(rule, why)),
     };
+    if !SUPERVISOR_TOOLS.contains(&tool) {
+        return Err(deny(
+            rule::SUPERVISOR_TOOL,
+            format!("the run skill has no use for the tool {tool:?}"),
+        ));
+    }
     match tool {
         "Bash" => supervisor_bash(input, facts),
         "Agent" => checked(
@@ -1055,9 +1076,10 @@ fn supervisor(input: &HookInput, facts: &Facts) -> Result<Decision, Refusal> {
         // Any (spec 1.5): the supervisor's reads are not restricted, and the other two
         // stop a worker and load a tool's description.
         "TaskStop" | "Read" | "Grep" | "Glob" | "ToolSearch" => Ok(Decision::Pass),
+        // A tool of `SUPERVISOR_TOOLS` with no rule here.
         _ => Err(deny(
             rule::SUPERVISOR_TOOL,
-            format!("the run skill has no use for the tool {tool:?}"),
+            format!("the guard has no rule for the supervisor's {tool:?}"),
         )),
     }
 }
@@ -4129,6 +4151,39 @@ mod tests {
         ] {
             let input = json!({"command": "printenv LEADHAND_RUN_ID", "skill": "leadhand:run"});
             refused(supervisor(tool, input), "supervisor.tool", tool);
+        }
+    }
+
+    #[test]
+    fn every_supervisor_tool_has_its_own_rule_and_no_other_tool_passes() {
+        // The agent file's `tools:` is SUPERVISOR_TOOLS (tests/plugin_files.rs): each of them
+        // is decided by its own arm, never by the fall-through, whatever its input; a tool
+        // outside the list is refused before any arm sees it.
+        let w = World::new();
+        let decide_for =
+            |tool: &str, input: Value| decide(&call(tool, input), &Who::Supervisor, &w.facts);
+        let no_rule = |tool: &str| format!("the guard has no rule for the supervisor's {tool:?}");
+        for tool in SUPERVISOR_TOOLS {
+            for input in [json!({}), json!({"command": "ls", "x": 1})] {
+                let what = format!("{tool} {input}");
+                match decide_for(tool, input) {
+                    Decision::Deny(r) => {
+                        assert_ne!(r.rule, rule::SUPERVISOR_TOOL, "{what}: {r:?}");
+                        assert_ne!(r.reason, no_rule(tool), "{what}");
+                    }
+                    other => assert_eq!(other, Decision::Pass, "{what}"),
+                }
+            }
+        }
+        let names: HashSet<&str> = SUPERVISOR_TOOLS.into_iter().collect();
+        assert_eq!(names.len(), SUPERVISOR_TOOLS.len(), "{SUPERVISOR_TOOLS:?}");
+        for tool in ["Edit", "Monitor", "SubagentHandback", "bash"] {
+            let got = decide_for(tool, json!({}));
+            let want = Decision::Deny(Refusal {
+                rule: "supervisor.tool",
+                reason: format!("the run skill has no use for the tool {tool:?}"),
+            });
+            assert_eq!(got, want, "{tool}");
         }
     }
 
