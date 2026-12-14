@@ -33,7 +33,7 @@ use crate::pytext::real_path;
 use crate::state::RunPaths;
 
 /// How long the hook may take, in seconds (spec 1.3).
-const HOOK_TIMEOUT_S: u64 = 10;
+pub(crate) const HOOK_TIMEOUT_S: u64 = 10;
 
 /// The file-editing tools whose `deny` rules also hold the sandboxed commands' writes.
 const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];

@@ -1,7 +1,7 @@
 //! The command line: all seventeen subcommands of the Python's, with its flags, positional
-//! arguments and defaults (contract item 1), then `acknowledge` (D27), parsed by clap (usage
-//! errors exit 2, deliberate change 4); the one caller-check entry point; and how a command's
-//! result becomes output and an exit code.
+//! arguments and defaults (contract item 1), then `acknowledge` (D27) and the run guard's hidden
+//! hook, `guard` (spec 1.3), parsed by clap (usage errors exit 2, deliberate change 4); the one
+//! caller-check entry point; and how a command's result becomes output and an exit code.
 //!
 //! The commands a person types (`run`, `start`, `status`, `pause`, `cancel`, `unpark`,
 //! `report`, `check`, `launch-line`, `version`, `acknowledge`) carry a one-line purpose and an
@@ -34,9 +34,16 @@ use crate::{config, deck};
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+    /// The token the run guard's hook adds to a CLI call it approves (spec 1.6), as
+    /// `--guard-token TOKEN` after the call's own arguments. Every command accepts it so that
+    /// a call the hook rewrote parses; none checks it yet: the caller check that takes the
+    /// call's stamp is a later task's.
+    #[arg(long, global = true, hide = true, value_name = "TOKEN")]
+    pub guard_token: Option<OsString>,
 }
 
-/// The subcommands, in the Python's order, then `acknowledge`.
+/// The subcommands, in the Python's order, then `acknowledge`, then the run guard's hook,
+/// `guard`.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(
@@ -246,6 +253,11 @@ pub enum Command {
         )]
         note: Option<OsString>,
     },
+
+    /// The run guard's hook (spec 1.3): Claude Code runs it for the tool calls of a guarded
+    /// session, with the call on standard input.
+    #[command(hide = true)]
+    Guard,
 }
 
 /// How the commands that find a run take it (spec, "Commands you type").
@@ -434,9 +446,13 @@ pub fn main(argv: Vec<OsString>) -> ExitCode {
 /// session, and acts only when it is a command of the session the launcher recorded
 /// (`launch::lock::recorded_session`); a run directory set but empty is a cleared anchor, and
 /// refused. `version` is exempt, and so is `dispatch-runner`, which is detached from the
-/// session and proves its start another way.
+/// session and proves its start another way, and `guard`, which checks the session itself and
+/// refuses as a hook does, with exit 2.
 fn recorded_caller(command: &Command, caller: &Result<Caller>) -> Result<()> {
-    if matches!(command, Command::Version | Command::DispatchRunner { .. }) {
+    if matches!(
+        command,
+        Command::Version | Command::DispatchRunner { .. } | Command::Guard
+    ) {
         return Ok(());
     }
     let caller = caller.as_ref().map_err(Clone::clone)?;
@@ -554,6 +570,7 @@ fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
             };
             command(&run_dir, target, note.as_deref())
         }
+        Command::Guard => Ok(crate::guard::cmd::command()),
     }
 }
 
@@ -839,7 +856,7 @@ mod tests {
         let cli = Cli::command();
         let names: Vec<&str> = cli.get_subcommands().map(|c| c.get_name()).collect();
         assert_eq!(names[..17], PYTHON_COMMANDS);
-        assert_eq!(names[17..], ["acknowledge"]);
+        assert_eq!(names[17..], ["acknowledge", "guard"]);
     }
 
     #[test]
@@ -1197,6 +1214,24 @@ mod tests {
         assert!(top.contains("stop-dispatch"), "{top}");
         assert!(!help("route").contains("--installed"));
         assert!(!help("run").contains("--print"));
+    }
+
+    #[test]
+    fn the_guard_hook_and_its_token_flag_parse_and_stay_out_of_help() {
+        assert!(matches!(parse_ok(&["guard"]).0, Command::Guard));
+        // The token goes after a command's own arguments, as the hook rewrites a call.
+        let next = parse_ok(&["next", "/r", "--guard-token", "ab12"]).0;
+        assert!(matches!(next, Command::Next { .. }), "{next:?}");
+        let version = parse_ok(&["version", "--guard-token", "ab12"]).0;
+        assert!(matches!(version, Command::Version), "{version:?}");
+        let mut cli = Cli::command();
+        let top = cli.render_help().to_string();
+        assert!(
+            !top.lines().any(|l| l.trim_start().starts_with("guard")),
+            "{top}"
+        );
+        assert!(!top.contains("--guard-token"), "{top}");
+        assert!(!help("next").contains("--guard-token"));
     }
 
     #[test]

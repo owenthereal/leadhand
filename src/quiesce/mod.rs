@@ -409,7 +409,7 @@ fn malformed(p: &ProcRecord) -> bool {
 }
 
 /// The record of a process the table lists.
-fn record_of(info: ProcInfo) -> ProcRecord {
+pub(crate) fn record_of(info: ProcInfo) -> ProcRecord {
     ProcRecord {
         sid: Pid::from_raw(info.pid)
             .and_then(|pid| getsid(Some(pid)).ok())

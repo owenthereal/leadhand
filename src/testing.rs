@@ -126,6 +126,12 @@ pub fn managed_dir() -> Option<PathBuf> {
     managed_dir_in(&process_env)
 }
 
+/// `LEADHAND_TEST_GUARD_PANIC=1`: the `guard` command panics where it would decide a call, so
+/// a test can see that a panic ends as a refusal (exit 2, rule `guard.failed`).
+pub fn guard_panics() -> bool {
+    guard_panics_in(&process_env)
+}
+
 /// Fault injection, with `state.crash_point`'s protocol: exits at once with code 97 when
 /// `LEADHAND_CRASH_AT` names this point.
 /// - `LEADHAND_CRASH_LOG=<file>`: every point passed appends its name there, crash or not.
@@ -319,6 +325,10 @@ fn managed_dir_in(env: Env) -> Option<PathBuf> {
 
 fn guard_built_in(env: Env) -> bool {
     hook(env, "LEADHAND_TEST_GUARD_BUILT").as_deref() == Some(OsStr::new("1"))
+}
+
+fn guard_panics_in(env: Env) -> bool {
+    hook(env, "LEADHAND_TEST_GUARD_PANIC").as_deref() == Some(OsStr::new("1"))
 }
 
 fn platform_in(env: Env) -> Result<Option<&'static str>> {
@@ -818,6 +828,31 @@ mod tests {
                 ("LEADHAND_TEST_GUARD_BUILT", other),
             ];
             assert!(!built(&pairs), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_guard_panic_hook_is_one_value_honoured_only_in_a_testing_build_under_leadhand_testing() {
+        let panics = |pairs: &[(&str, &str)]| {
+            let env: HashMap<String, OsString> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), OsString::from(v)))
+                .collect();
+            guard_panics_in(&lookup(&env))
+        };
+        assert!(!panics(&[]));
+        assert!(!panics(&[("LEADHAND_TEST_GUARD_PANIC", "1")]));
+        let on = [
+            ("LEADHAND_TESTING", "1"),
+            ("LEADHAND_TEST_GUARD_PANIC", "1"),
+        ];
+        assert_eq!(panics(&on), cfg!(feature = "testing"));
+        for other in ["", "0", "true", " 1"] {
+            let pairs = [
+                ("LEADHAND_TESTING", "1"),
+                ("LEADHAND_TEST_GUARD_PANIC", other),
+            ];
+            assert!(!panics(&pairs), "{other:?}");
         }
     }
 

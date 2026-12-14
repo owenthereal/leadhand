@@ -121,7 +121,7 @@ fn text_at<'a>(input: &'a Map<String, Value>, key: &str) -> Result<&'a str, Stri
 // ---- A worker (spec 1.4) ----
 
 /// The call every worker makes to hand its reply back, which no agent file lists.
-const HANDBACK: &str = "SubagentHandback";
+pub(crate) const HANDBACK: &str = "SubagentHandback";
 
 /// The search tools, which a worker may not call.
 const SEARCHES: [&str; 2] = ["Grep", "Glob"];
@@ -213,7 +213,7 @@ fn cli_of(facts: &Facts) -> Option<&str> {
 }
 
 /// The flag that carries a CLI call's token, which the guard alone adds.
-const TOKEN_FLAG: &str = "--guard-token";
+pub(crate) const TOKEN_FLAG: &str = "--guard-token";
 
 /// `word` is the token's flag, or a start of it that the CLI would take for it.
 fn names_token(word: &str) -> bool {
@@ -984,6 +984,16 @@ fn worker_read(input: &Map<String, Value>, facts: &Facts) -> Result<Decision, Re
     }
 }
 
+/// Whether a `denyRead` entry is a pattern (`*`, `?`, `[`, `{`) rather than a path. The hook
+/// can't apply a pattern to a file tool's path; the sandbox applies it to Bash.
+pub(crate) fn is_pattern(entry: &Path) -> bool {
+    entry
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .any(|b| b"*?[{".contains(b))
+}
+
 fn readable(input: &Map<String, Value>, facts: &Facts) -> Result<(), String> {
     known_keys(
         input,
@@ -1004,12 +1014,7 @@ fn readable(input: &Map<String, Value>, facts: &Facts) -> Result<(), String> {
     }
     for entry in &facts.deny_read {
         // A pattern is no path: placed as one, it would deny nothing.
-        let is_pattern = entry
-            .as_os_str()
-            .as_bytes()
-            .iter()
-            .any(|b| b"*?[{".contains(b));
-        let denied = if is_pattern {
+        let denied = if is_pattern(entry) {
             Err("it is a pattern".to_string())
         } else {
             place(entry)

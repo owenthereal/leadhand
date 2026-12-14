@@ -16,6 +16,7 @@
 //! [`probe`] is the launch probe program (design C): the binary started by its second name,
 //! `leadhand-probe`, which only probes.
 
+pub mod cmd;
 pub mod input;
 pub mod probe;
 pub mod rules;
@@ -66,4 +67,10 @@ pub mod rule {
     pub const SUPERVISOR_WRITE: &str = "supervisor.write";
     /// The supervisor's Skill call for anything but the run skill.
     pub const SUPERVISOR_SKILL: &str = "supervisor.skill";
+    /// A managed policy source that has appeared or changed since the launch, so that the
+    /// policy can't be verified (spec 1.7, C40): every call is refused.
+    pub const POLICY_CHANGED: &str = "policy.changed";
+    /// The guard itself failed: a file, the run's state, the census or the process table it
+    /// can't read or write, the run's state lock held past its deadline, or a panic.
+    pub const GUARD_FAILED: &str = "guard.failed";
 }

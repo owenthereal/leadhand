@@ -100,6 +100,35 @@ mod acknowledge {
     }
 }
 
+mod guard {
+    use crate::common::{Env, TempRoot, cli, cli_stdin};
+
+    #[test]
+    fn test_the_guard_hook_is_hidden_and_refuses_a_call_outside_a_launch() {
+        // Spec 1.3: a hidden command that only a guarded launch registers, with the run's
+        // variables; without them a call is refused as a hook refuses one, exit 2 (R20).
+        let tmp = TempRoot::new("lh cli ");
+        let env = Env::new(&tmp);
+        let help = cli(&os_args!["--help"], &env, &tmp).ok();
+        let text = help.stdout_text();
+        assert!(
+            !text.lines().any(|l| l.trim_start().starts_with("guard")),
+            "{help}"
+        );
+        let r = cli_stdin(&os_args!["guard"], &env, &tmp, "{}");
+        assert_eq!(r.code, 2, "{r}");
+        assert_eq!(r.stdout_text(), "", "{r}");
+        assert!(
+            r.stderr_text()
+                .starts_with("refused (session.unknown): the session has no LEADHAND_RUN_DIR: "),
+            "{r}"
+        );
+        // Every command takes the token the hook adds to a call it approves (spec 1.6).
+        let r = cli(&os_args!["version", "--guard-token", "ab12"], &env, &tmp).ok();
+        assert_eq!(r.stdout_text(), "leadhand 0.3.0\n", "{r}");
+    }
+}
+
 mod plugin_commands {
     use std::collections::BTreeMap;
 

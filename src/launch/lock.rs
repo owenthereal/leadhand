@@ -90,7 +90,7 @@ pub fn holder_launch(paths: &RunPaths) -> Result<Option<String>> {
 }
 
 /// `holder`'s `supervisor_pid`, an integer (not a boolean) that is a pid.
-fn supervisor_pid(holder: &Holder) -> Option<i32> {
+pub(crate) fn supervisor_pid(holder: &Holder) -> Option<i32> {
     field::<i64>(holder, "supervisor_pid").and_then(|p| i32::try_from(p).ok())
 }
 
@@ -115,10 +115,17 @@ const NOT_RECORDED: &str = "refused: this session is not the one the launcher re
 /// (`supervisor_presence`) and is one of `me`'s ancestors (`procs::ancestors`). Otherwise
 /// refused, as `recorded_in` says. A `holder.json` that cannot be read is an error.
 pub fn recorded_session(paths: &RunPaths, me: i32) -> Result<String> {
+    recorded_holder(paths, me).map(|(launch, _)| launch)
+}
+
+/// `recorded_session`, with the `holder.json` it read: for a caller that needs more of it
+/// than the launch (the guard's hook: the supervisor's pid, the plugin folder).
+pub fn recorded_holder(paths: &RunPaths, me: i32) -> Result<(String, Holder)> {
     let holder = read_holder(paths)?;
-    recorded_in(&holder, supervisor_presence(&holder), || {
+    let launch = recorded_in(&holder, supervisor_presence(&holder), || {
         procs::ancestors(me)
-    })
+    })?;
+    Ok((launch, holder))
 }
 
 /// `recorded_session` for `holder`, whose supervisor the process table finds `supervisor`, with

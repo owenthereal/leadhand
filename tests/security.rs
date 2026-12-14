@@ -8055,3 +8055,853 @@ mod d27_recovery_and_acknowledgment {
         );
     }
 }
+
+/// The `guard` command (spec 1.3, 1.6; design C, D8, E2): Claude Code's hook for the tool
+/// calls of a guarded session, run as Claude Code runs it, with the call as JSON on standard
+/// input, in the session a guarded launch made: the launch's settings file, its nonce and its
+/// plugin folder. The session's `claude` is a stand-in: a shell this test starts and
+/// `holder.json` names as the run's supervisor before the shell starts the hook as its child.
+/// So the hook's session is the recorded one, and the stand-in's tree holds the hook and what
+/// a test starts there alone. What the hook did is read from its exit code, its outputs and
+/// the files under `guard/`.
+///
+/// These tests run in a sandbox when Claude Code runs them and in none on CI, and mean
+/// something in both: no process but one a test starts shares the hook's stand-in.
+mod guard_hook {
+    use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::common::launch_world::snapshot;
+    use crate::common::{Group, Spawn, TIMEOUT, hold_lock, start_time, try_run_process};
+
+    /// The session's ID, as Claude Code gives it with every call.
+    const SESSION: &str = "11111111-1111-4111-8111-111111111111";
+    /// The worker that makes every worker call here: its agent type and ID.
+    const WORKER: (&str, &str) = ("leadhand:implementer", "a0000000000000001");
+
+    /// A run a guarded launch started, and its session.
+    struct Hooked {
+        w: LaunchWorld,
+        /// The CLI, as the settings file's exclusion names it.
+        cli: String,
+        /// `holder.json` as the launch left it.
+        holder: Value,
+        /// The session's environment: the world's, with the run's variables.
+        env: Env,
+        /// How many hooks have run.
+        calls: Cell<usize>,
+        /// The last hook's stand-in `claude`.
+        stand_in: Cell<i32>,
+    }
+
+    impl Hooked {
+        #[track_caller]
+        fn new() -> Hooked {
+            Hooked::launched(|_| None)
+        }
+
+        /// A guarded launch of a world's run, with the operator's Claude Code user settings
+        /// `user_settings` gives for the world, which the launch carries over.
+        #[track_caller]
+        fn launched(user_settings: impl FnOnce(&LaunchWorld) -> Option<String>) -> Hooked {
+            let w = LaunchWorld::guarded();
+            if let Some(text) = user_settings(&w) {
+                let dir = PathBuf::from(w.env.get("CLAUDE_CONFIG_DIR").unwrap());
+                fs::create_dir_all(&dir).unwrap();
+                write_text(&dir.join("settings.json"), text);
+            }
+            let plugin = w.tmp.join("plugin");
+            fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+            write_text(&plugin.join(".claude-plugin/plugin.json"), "{}\n");
+            let r = w.run_with(
+                &[OsStr::new("--plugin-dir"), plugin.as_os_str()],
+                RunOpts {
+                    guarded: true,
+                    ..RunOpts::default()
+                },
+            );
+            assert_eq!(r.code, 0, "{r}");
+            let settings = value(&w.run_dir.join("guard/settings.json"));
+            let exclusion = settings["sandbox"]["excludedCommands"][0].as_str().unwrap();
+            let cli = exclusion.strip_suffix(" *").unwrap().to_string();
+            let holder = value(&w.paths.holder);
+            let mut env = w.env.clone();
+            env.set("LEADHAND_RUN_DIR", &w.run_dir)
+                .set("LEADHAND_RUN_ID", &w.run_id);
+            Hooked {
+                w,
+                cli,
+                holder,
+                env,
+                calls: Cell::new(0),
+                stand_in: Cell::new(0),
+            }
+        }
+
+        fn guard_dir(&self) -> PathBuf {
+            self.w.run_dir.join("guard")
+        }
+
+        /// A file under the run's `guard/`.
+        fn guard(&self, name: &str) -> PathBuf {
+            self.guard_dir().join(name)
+        }
+
+        fn census(&self) -> Vec<Value> {
+            json_lines(&self.guard("census.jsonl"))
+        }
+
+        fn denials(&self) -> Vec<Value> {
+            json_lines(&self.guard("denials.jsonl"))
+        }
+
+        /// The files in `guard/stamps/`, by name.
+        fn stamps(&self) -> Vec<PathBuf> {
+            let mut found: Vec<PathBuf> = fs::read_dir(self.guard("stamps"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            found.sort();
+            found
+        }
+
+        /// The supervisor's call of the CLI's `status`, which the rules approve.
+        fn cli_call(&self, id: &str) -> Value {
+            let command = format!("{} status", self.cli);
+            supervisor("PreToolUse", id, "Bash", bash(&command))
+        }
+
+        /// The hook, given `input`, in the session.
+        #[track_caller]
+        fn call(&self, input: &Value) -> Out {
+            self.run(&serde_json::to_vec(input).unwrap(), &self.env, "")
+        }
+
+        /// The hook with `stdin` on its standard input and the environment `env`, as the child
+        /// of a stand-in for the session's `claude`: a shell that runs `first`, then waits for
+        /// `holder.json` to name it as the run's supervisor (the launch's record, with this
+        /// test process as its launcher), then starts the hook. 60 s at most.
+        #[track_caller]
+        fn run(&self, stdin: &[u8], env: &Env, first: &str) -> Out {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            let go = self.w.tmp.join(format!("hook {n} may start"));
+            let script = format!(
+                "{first}n=0; while [ ! -e \"$1\" ]; do n=$((n + 1)); \
+                 if [ \"$n\" -gt 1500 ]; then exit 99; fi; sleep 0.02; done; \
+                 \"$0\" guard; status=$?; exit \"$status\""
+            );
+            let me = i32::try_from(std::process::id()).unwrap();
+            let on_spawn = |pid: u32| {
+                let pid = i32::try_from(pid).unwrap();
+                self.stand_in.set(pid);
+                let mut holder = self.holder.clone();
+                holder["launcher_pid"] = json!(me);
+                holder["launcher_start"] = json!(start_time(me).expect("this process's start"));
+                holder["supervisor_pid"] = json!(pid);
+                holder["supervisor_start"] = json!(start_time(pid).expect("the stand-in's start"));
+                let text = serde_json::to_vec_pretty(&holder).unwrap();
+                fs::write(&self.w.paths.holder, text).unwrap();
+                fs::write(&go, "").unwrap();
+            };
+            let bin = crate::common::bin();
+            let argv = [
+                OsStr::new("/bin/sh"),
+                OsStr::new("-c"),
+                OsStr::new(&script),
+                bin.as_os_str(),
+                go.as_os_str(),
+            ];
+            let spawn = Spawn {
+                group: Group::Own,
+                on_spawn: Some(&on_spawn),
+            };
+            let timeout = Duration::from_secs(60);
+            match try_run_process(
+                &argv,
+                env.vars(),
+                &self.w.workspace,
+                Some(stdin),
+                timeout,
+                spawn,
+            ) {
+                Ok(Ok(out)) => out,
+                Ok(Err(out)) => panic!("the hook ran past 60 s\n{out}"),
+                Err(e) => panic!("the hook's stand-in could not start: {e}"),
+            }
+        }
+
+        /// The hook run as the child of this test process, with `input`: a session whose
+        /// `claude` is whatever `holder.json` names.
+        #[track_caller]
+        fn direct(&self, input: &Value) -> Out {
+            let text = serde_json::to_string(input).unwrap();
+            let argv = [OsStr::new("guard")];
+            cli_with(&argv, &self.env, &self.w.workspace, Some(&text), TIMEOUT)
+        }
+    }
+
+    /// A call's hook input: `event` for the call `id` of `tool` with `tool_input`, the
+    /// supervisor's.
+    fn supervisor(event: &str, id: &str, tool: &str, tool_input: Value) -> Value {
+        json!({
+            "session_id": SESSION,
+            "transcript_path": "/h/.claude/projects/ws/11111111-1111-4111-8111-111111111111.jsonl",
+            "cwd": "/ws",
+            "permission_mode": "auto",
+            "agent_type": "leadhand:supervisor",
+            "hook_event_name": event,
+            "tool_name": tool,
+            "tool_input": tool_input,
+            "tool_use_id": id,
+        })
+    }
+
+    /// `supervisor`'s input, made by the worker `WORKER`.
+    fn worker(event: &str, id: &str, tool: &str, tool_input: Value) -> Value {
+        let mut v = supervisor(event, id, tool, tool_input);
+        v["agent_type"] = json!(WORKER.0);
+        v["agent_id"] = json!(WORKER.1);
+        v
+    }
+
+    /// `v` with `key` set to `value`.
+    fn with(mut v: Value, key: &str, value: Value) -> Value {
+        v[key] = value;
+        v
+    }
+
+    /// A Bash call's `tool_input`.
+    fn bash(command: &str) -> Value {
+        json!({"command": command, "description": "Run it"})
+    }
+
+    /// What a Bash call that ran to its end returned.
+    fn returned() -> Value {
+        json!({
+            "stdout": "done\n",
+            "stderr": "",
+            "interrupted": false,
+            "isImage": false,
+            "noOutputExpected": false,
+        })
+    }
+
+    /// A Bash call's PostToolUse input, the worker's.
+    fn worker_post(id: &str, command: &str) -> Value {
+        let post = worker("PostToolUse", id, "Bash", bash(command));
+        with(post, "tool_response", returned())
+    }
+
+    #[track_caller]
+    fn value(path: &Path) -> Value {
+        let bytes = fs::read(path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// The JSON lines of `path`; none when it isn't there.
+    #[track_caller]
+    fn json_lines(path: &Path) -> Vec<Value> {
+        match fs::read(path) {
+            Ok(bytes) => bytes
+                .split(|&b| b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("reading {}: {e}", path.display()),
+        }
+    }
+
+    /// The hook had no objection: exit 0, nothing printed.
+    #[track_caller]
+    fn passed(r: &Out) {
+        assert_eq!(r.code, 0, "{r}");
+        assert!(r.stdout.is_empty() && r.stderr.is_empty(), "{r}");
+    }
+
+    /// The hook refused the call under `rule`: exit 2, nothing on standard output, and the
+    /// rule with its reason on standard error. Returns the reason.
+    #[track_caller]
+    fn refused(r: &Out, rule: &str) -> String {
+        assert_eq!(r.code, 2, "{r}");
+        assert!(r.stdout.is_empty(), "{r}");
+        let stderr = r.stderr_text();
+        let reason = stderr
+            .strip_prefix(&format!("refused ({rule}): "))
+            .unwrap_or_else(|| panic!("not refused under {rule}\n{r}"));
+        reason.trim_end().to_string()
+    }
+
+    /// A call the rules have no objection to goes on to Claude Code's own permission flow:
+    /// exit 0, nothing printed. The supervisor's leaves nothing behind; a worker's is on the
+    /// census before it is let go (E2).
+    #[test]
+    fn test_a_call_the_rules_pass_goes_on_with_nothing_printed() {
+        let h = Hooked::new();
+        let before = snapshot(&h.guard_dir());
+        let readme = json!({"file_path": path_str(&h.w.workspace.join("README.md"))});
+        passed(&h.call(&supervisor("PreToolUse", "toolu_01SUP", "Read", readme)));
+        assert_eq!(snapshot(&h.guard_dir()), before);
+        passed(&h.call(&worker("PreToolUse", "toolu_01WRK", "Bash", bash("ls"))));
+        let census = h.census();
+        assert_eq!(census.len(), 1, "{census:?}");
+        assert_eq!(census[0]["event"], json!({"kind": "start"}));
+        assert_eq!(census[0]["tool_use_id"], "toolu_01WRK");
+        assert_eq!(census[0]["agent_id"], WORKER.1);
+        assert_eq!(census[0]["launch"], h.holder["launch"]);
+        assert!(h.stamps().is_empty());
+        assert!(h.denials().is_empty());
+    }
+
+    /// A call the rules refuse: exit 2, the rule and its reason on standard error, and one line
+    /// more in `denials.jsonl`, with when, who made the call, the tool, the rule, the reason
+    /// and the first 200 characters of the call's input (C11). A worker's refused call is on
+    /// the census as one that never ran.
+    #[test]
+    fn test_a_call_the_rules_refuse_exits_2_with_its_reason_and_a_denial_line() {
+        let h = Hooked::new();
+        let long = bash(&format!("cat /etc/hosts # {}", "x".repeat(300)));
+        let call = supervisor("PreToolUse", "toolu_01SUP", "Bash", long.clone());
+        let reason = refused(&h.call(&call), "supervisor.bash");
+        let denials = h.denials();
+        assert_eq!(denials.len(), 1, "{denials:?}");
+        let d = &denials[0];
+        let keys: Vec<&str> = d.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "agent_id",
+                "agent_type",
+                "at",
+                "input",
+                "reason",
+                "rule",
+                "tool",
+                "who"
+            ]
+        );
+        assert!(d["at"].as_f64().is_some_and(|at| at > 0.0), "{d}");
+        assert_eq!(d["who"], "supervisor");
+        assert_eq!(d["agent_type"], "leadhand:supervisor");
+        assert_eq!(d["agent_id"], Value::Null);
+        assert_eq!(d["tool"], "Bash");
+        assert_eq!(d["rule"], "supervisor.bash");
+        assert_eq!(d["reason"], reason.as_str());
+        let start: String = serde_json::to_string(&long)
+            .unwrap()
+            .chars()
+            .take(200)
+            .collect();
+        assert_eq!(d["input"], start.as_str());
+
+        let write = json!({"file_path": "/etc/hosts", "content": "x"});
+        let call = worker("PreToolUse", "toolu_01WRK", "Write", write);
+        refused(&h.call(&call), "worker.write.path");
+        let denials = h.denials();
+        assert_eq!(denials.len(), 2, "{denials:?}");
+        assert_eq!(denials[1]["who"], "worker");
+        assert_eq!(denials[1]["agent_type"], WORKER.0);
+        assert_eq!(denials[1]["agent_id"], WORKER.1);
+        assert_eq!(denials[1]["tool"], "Write");
+        assert_eq!(denials[1]["rule"], "worker.write.path");
+        let census = h.census();
+        assert_eq!(census.len(), 1, "{census:?}");
+        assert_eq!(census[0]["event"], json!({"kind": "refused"}));
+        assert_eq!(census[0]["tool_use_id"], "toolu_01WRK");
+        assert_eq!(census[0]["tool"], "Write");
+        assert!(h.stamps().is_empty());
+    }
+
+    /// A call of the CLI the rules approve is allowed outright, rewritten to carry its token
+    /// (spec 1.6): one JSON decision on standard output whose `updatedInput` is the call's
+    /// input with only the command changed, to the command, a space, `--guard-token`, a space
+    /// and the token; and one stamp more, named by the token's SHA-256, holding the call.
+    #[test]
+    fn test_an_approved_cli_call_is_allowed_rewritten_with_its_token_and_leaves_its_stamp() {
+        let h = Hooked::new();
+        let command = format!("{} status", h.cli);
+        let mut call = h.cli_call("toolu_01CLI");
+        call["tool_input"]["timeout"] = json!(120000);
+        let tool_input = call["tool_input"].clone();
+        let before = now();
+        let r = h.call(&call);
+        let after = now();
+        assert_eq!(r.code, 0, "{r}");
+        assert!(r.stderr.is_empty(), "{r}");
+        assert_eq!(r.stdout_text().lines().count(), 1, "{r}");
+        let out: Value = serde_json::from_slice(&r.stdout).unwrap();
+        assert_eq!(out.as_object().unwrap().len(), 1, "{out}");
+        let decision = &out["hookSpecificOutput"];
+        assert_eq!(decision["hookEventName"], "PreToolUse");
+        assert_eq!(decision["permissionDecision"], "allow");
+        let rewritten = decision["updatedInput"]["command"].as_str().unwrap();
+        let token = rewritten
+            .strip_prefix(&format!("{command} --guard-token "))
+            .unwrap_or_else(|| panic!("{rewritten}"));
+        assert!(
+            token.len() == 64
+                && token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{token}"
+        );
+        assert_eq!(
+            decision["updatedInput"],
+            with(tool_input, "command", json!(rewritten))
+        );
+
+        let stamps = h.stamps();
+        assert_eq!(stamps.len(), 1, "{stamps:?}");
+        let digest: String = Sha256::digest(token.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(stamps[0], h.guard("stamps").join(format!("{digest}.json")));
+        let mode = fs::metadata(&stamps[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let stamp = value(&stamps[0]);
+        assert_eq!(
+            with(stamp.clone(), "at", Value::Null),
+            json!({
+                "tool_use_id": "toolu_01CLI",
+                "run_id": h.w.run_id,
+                "launch": h.holder["launch"],
+                "session_id": SESSION,
+                "argv": [h.cli, "status"],
+                "at": null,
+            })
+        );
+        let at = stamp["at"].as_f64().unwrap();
+        assert!(before - 1.0 <= at && at <= after + 1.0, "{at}");
+        assert!(!fs::read_to_string(&stamps[0]).unwrap().contains(token));
+        assert!(h.denials().is_empty());
+    }
+
+    /// Only a launch registers the hook, and it sets both of the run's variables: a call
+    /// without either, or with either empty, is refused (R20), and leaves no stamp.
+    #[test]
+    fn test_without_both_run_variables_every_call_is_refused() {
+        let h = Hooked::new();
+        let call = serde_json::to_vec(&h.cli_call("toolu_01CLI")).unwrap();
+        for (name, env) in [
+            ("LEADHAND_RUN_DIR", h.env.without("LEADHAND_RUN_DIR")),
+            ("LEADHAND_RUN_ID", h.env.without("LEADHAND_RUN_ID")),
+            ("LEADHAND_RUN_DIR", h.env.with("LEADHAND_RUN_DIR", "")),
+            ("LEADHAND_RUN_ID", h.env.with("LEADHAND_RUN_ID", "")),
+        ] {
+            let r = h.run(&call, &env, "");
+            let reason = refused(&r, "session.unknown");
+            assert!(
+                reason.starts_with(&format!("the session has no {name}: ")),
+                "{r}"
+            );
+        }
+        assert!(h.stamps().is_empty());
+    }
+
+    /// The session must be the one the launcher recorded (spec 1.3): with no `holder.json`,
+    /// with one that names a supervisor that is gone, or one that names a live process that
+    /// isn't the hook's ancestor, every call is refused, and no stamp is written.
+    #[test]
+    fn test_a_session_the_launcher_did_not_record_is_refused() {
+        let h = Hooked::new();
+        let call = h.cli_call("toolu_01CLI");
+        let not_recorded = "this session is not the one the launcher recorded for this run";
+        fs::remove_file(&h.w.paths.holder).unwrap();
+        let reason = refused(&h.direct(&call), "guard.failed");
+        assert!(reason.starts_with(not_recorded), "{reason}");
+        let sleeper = || {
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut gone = sleeper();
+        let gone_pid = i32::try_from(gone.id()).unwrap();
+        let gone_start = start_time(gone_pid).unwrap();
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+        let mut other = sleeper();
+        let other_pid = i32::try_from(other.id()).unwrap();
+        let other_start = start_time(other_pid).unwrap();
+        for (pid, start) in [(gone_pid, gone_start), (other_pid, other_start)] {
+            let mut holder = h.holder.clone();
+            holder["supervisor_pid"] = json!(pid);
+            holder["supervisor_start"] = json!(start);
+            fs::write(&h.w.paths.holder, serde_json::to_vec(&holder).unwrap()).unwrap();
+            let reason = refused(&h.direct(&call), "guard.failed");
+            assert!(reason.starts_with(not_recorded), "{reason}");
+        }
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(h.stamps().is_empty());
+    }
+
+    /// The session's settings file missing, unreadable or not JSON, `run.json` unreadable,
+    /// and the stamp folder not writable: each refuses the call (`guard.failed`), and leaves
+    /// no stamp. With each put back, the same call is approved.
+    #[test]
+    fn test_settings_run_json_or_a_stamp_folder_it_cant_use_refuse_and_leave_no_stamp() {
+        let h = Hooked::new();
+        let call = h.cli_call("toolu_01CLI");
+        let check = |what: &str| {
+            let reason = refused(&h.call(&call), "guard.failed");
+            assert!(h.stamps().is_empty(), "{what}: {reason}");
+        };
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions();
+        let set_mode = |path: &Path, bits: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+        };
+        let settings = h.guard("settings.json");
+        let text = fs::read(&settings).unwrap();
+        fs::remove_file(&settings).unwrap();
+        check("no settings file");
+        fs::write(&settings, &text).unwrap();
+        let was = mode(&settings);
+        set_mode(&settings, 0o000);
+        check("an unreadable settings file");
+        fs::set_permissions(&settings, was).unwrap();
+        fs::write(&settings, "{\"sandbox\": ").unwrap();
+        check("a settings file that isn't JSON");
+        fs::write(&settings, &text).unwrap();
+        let run_json = &h.w.paths.run_json;
+        let was = mode(run_json);
+        set_mode(run_json, 0o000);
+        check("an unreadable run.json");
+        fs::set_permissions(run_json, was).unwrap();
+        let stamps = h.guard("stamps");
+        let was = mode(&stamps);
+        set_mode(&stamps, 0o500);
+        check("a stamp folder that can't be written");
+        fs::set_permissions(&stamps, was).unwrap();
+        let r = h.call(&call);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(h.stamps().len(), 1);
+    }
+
+    /// Input the hook can't read is refused with a reason, exit 2 and never another code
+    /// (Review Focus 1): nothing, `[]`, `{}`, a `tool_input` that is text, 5 MB of JSON, and
+    /// bytes that aren't UTF-8. Each refusal is logged.
+    #[test]
+    fn test_input_it_cant_read_is_refused_with_a_reason() {
+        let h = Hooked::new();
+        let mut big = h.cli_call("toolu_01BIG");
+        big["tool_input"]["description"] = json!("a".repeat(5_000_000));
+        let text_input = with(h.cli_call("toolu_01TXT"), "tool_input", json!("ls"));
+        let inputs: [(&str, Vec<u8>); 6] = [
+            ("nothing", Vec::new()),
+            ("[]", b"[]".to_vec()),
+            ("{}", b"{}".to_vec()),
+            ("text", serde_json::to_vec(&text_input).unwrap()),
+            ("5 MB", serde_json::to_vec(&big).unwrap()),
+            ("not UTF-8", b"{\"session_id\": \"\xff\xfe\"}".to_vec()),
+        ];
+        for (n, (what, stdin)) in inputs.iter().enumerate() {
+            let r = h.run(stdin, &h.env, "");
+            let reason = refused(&r, "session.unknown");
+            assert!(
+                reason.starts_with("the hook input can't be read: "),
+                "{what}: {r}"
+            );
+            assert_eq!(h.denials().len(), n + 1, "{what}");
+        }
+        assert!(h.stamps().is_empty());
+    }
+
+    /// A panic in the hook is a refusal (`guard.failed`) like any other failure, logged, with
+    /// no stamp: the testing build's `LEADHAND_TEST_GUARD_PANIC` makes it panic where it would
+    /// decide the call.
+    #[test]
+    fn test_a_panic_in_the_guard_is_a_refusal() {
+        let h = Hooked::new();
+        let env = h.env.with("LEADHAND_TEST_GUARD_PANIC", "1");
+        let call = serde_json::to_vec(&h.cli_call("toolu_01CLI")).unwrap();
+        let reason = refused(&h.run(&call, &env, ""), "guard.failed");
+        assert!(reason.starts_with("the guard panicked: "), "{reason}");
+        assert!(h.stamps().is_empty());
+        let denials = h.denials();
+        assert_eq!(denials.len(), 1, "{denials:?}");
+        assert_eq!(denials[0]["rule"], "guard.failed");
+    }
+
+    /// A managed policy source that appeared after the launch (here a managed MCP
+    /// configuration) can't be verified: every call is refused (`policy.changed`, spec 1.7),
+    /// the supervisor's approved CLI call, a worker's call and an end event alike.
+    #[test]
+    fn test_a_managed_source_that_appeared_since_the_launch_refuses_every_call() {
+        let h = Hooked::new();
+        let folder = h.w.tmp.join("managed/ClaudeCode");
+        fs::create_dir_all(&folder).unwrap();
+        write_text(&folder.join("managed-mcp.json"), "{}\n");
+        let calls = [
+            h.cli_call("toolu_01CLI"),
+            worker("PreToolUse", "toolu_01WRK", "Bash", bash("ls")),
+            worker_post("toolu_01WRK", "ls"),
+        ];
+        for call in &calls {
+            let reason = refused(&h.call(call), "policy.changed");
+            assert!(reason.contains("managed MCP configuration"), "{reason}");
+        }
+        assert!(h.stamps().is_empty());
+        assert_eq!(h.denials().len(), 3);
+        let census = h.census();
+        assert_eq!(census.len(), 1, "{census:?}");
+        assert_eq!(census[0]["event"], json!({"kind": "refused"}));
+    }
+
+    /// The supervisor's end events write nothing for a call that isn't the pending launch
+    /// probe's (D8), and there is none pending here.
+    #[test]
+    fn test_a_posttooluse_for_any_command_but_the_pending_probe_writes_nothing() {
+        let h = Hooked::new();
+        let before = snapshot(&h.guard_dir());
+        let next = bash(&format!("{} next", h.cli));
+        let post = supervisor("PostToolUse", "toolu_01NXT", "Bash", next.clone());
+        passed(&h.call(&with(post, "tool_response", returned())));
+        let failure = supervisor("PostToolUseFailure", "toolu_01NXT", "Bash", next);
+        let failure = with(failure, "error", json!("Exit code 1\n\nno"));
+        passed(&h.call(&with(failure, "is_interrupt", json!(false))));
+        assert_eq!(snapshot(&h.guard_dir()), before);
+    }
+
+    /// Each event of a worker's calls is on the census, in order, each line numbered after the
+    /// last (E2): a start before the call is let go, its end with the call's outcome, the
+    /// guard's refusal and Claude Code's denial of calls that never ran, and the start of the
+    /// worker's hand-back.
+    #[test]
+    fn test_the_census_records_each_event_of_a_workers_calls_in_order() {
+        let h = Hooked::new();
+        passed(&h.call(&worker("PreToolUse", "toolu_01A", "Bash", bash("ls"))));
+        passed(&h.call(&worker_post("toolu_01A", "ls")));
+        let test = bash("cargo test");
+        passed(&h.call(&worker("PreToolUse", "toolu_01B", "Bash", test.clone())));
+        let failure = worker("PostToolUseFailure", "toolu_01B", "Bash", test);
+        let failure = with(failure, "error", json!("Exit code 1\n\nfailed"));
+        passed(&h.call(&with(failure, "is_interrupt", json!(false))));
+        let write = json!({"file_path": "/etc/hosts", "content": "x"});
+        let call = worker("PreToolUse", "toolu_01C", "Write", write);
+        refused(&h.call(&call), "worker.write.path");
+        let denied = worker(
+            "PermissionDenied",
+            "toolu_01D",
+            "Bash",
+            bash("curl example.com"),
+        );
+        passed(&h.call(&with(denied, "reason", json!("Denied by auto mode"))));
+        let handback = json!({"message": "done"});
+        let call = worker("PreToolUse", "toolu_01E", "SubagentHandback", handback);
+        passed(&h.call(&call));
+        let census = h.census();
+        let seen: Vec<(u64, &str, &str, &Value)> = census
+            .iter()
+            .map(|l| {
+                let id = l["tool_use_id"].as_str().unwrap();
+                (
+                    l["seq"].as_u64().unwrap(),
+                    id,
+                    l["tool"].as_str().unwrap(),
+                    &l["event"],
+                )
+            })
+            .collect();
+        let failed =
+            json!({"kind": "ended", "outcome": {"kind": "failed", "exit": 1, "interrupt": false}});
+        assert_eq!(
+            seen,
+            [
+                (1, "toolu_01A", "Bash", &json!({"kind": "start"})),
+                (
+                    2,
+                    "toolu_01A",
+                    "Bash",
+                    &json!({"kind": "ended", "outcome": {"kind": "succeeded"}})
+                ),
+                (3, "toolu_01B", "Bash", &json!({"kind": "start"})),
+                (4, "toolu_01B", "Bash", &failed),
+                (5, "toolu_01C", "Write", &json!({"kind": "refused"})),
+                (
+                    6,
+                    "toolu_01D",
+                    "Bash",
+                    &json!({"kind": "permission_denied"})
+                ),
+                (
+                    7,
+                    "toolu_01E",
+                    "SubagentHandback",
+                    &json!({"kind": "start"})
+                ),
+            ]
+        );
+        for line in &census {
+            assert_eq!(line["launch"], h.holder["launch"], "{line}");
+            assert_eq!(line["agent_id"], WORKER.1, "{line}");
+            assert_eq!(line["procs"], json!([]), "{line}");
+            assert!(line["at"].as_f64().is_some(), "{line}");
+        }
+    }
+
+    /// A census line the hook can't write refuses the call it would have recorded
+    /// (`guard.failed`); at an end event, which can't stop a call that already ran, the hook
+    /// still fails and logs it (ruling 5).
+    #[test]
+    fn test_a_census_line_it_cant_write_refuses_the_call() {
+        let h = Hooked::new();
+        fs::create_dir(h.guard("census.jsonl")).unwrap();
+        let call = worker("PreToolUse", "toolu_01A", "Bash", bash("ls"));
+        let reason = refused(&h.call(&call), "guard.failed");
+        assert!(reason.contains("census.jsonl"), "{reason}");
+        refused(&h.call(&worker_post("toolu_01A", "ls")), "guard.failed");
+        let rules: Vec<Value> = h.denials().iter().map(|d| d["rule"].clone()).collect();
+        assert_eq!(rules, [json!("guard.failed"), json!("guard.failed")]);
+    }
+
+    /// The census line waits for the run's state lock with a deadline of its own, before
+    /// Claude Code's 10 s timeout (ruling 4): a hold of about a second is waited out and the
+    /// line written; a hold past the deadline refuses the call, naming the lock, in time.
+    #[test]
+    fn test_the_census_waits_out_a_short_hold_of_the_state_lock_and_refuses_a_long_one() {
+        let h = Hooked::new();
+        let held = hold_lock(&h.w.paths.state_lock);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            drop(held);
+        });
+        let began = Instant::now();
+        passed(&h.call(&worker("PreToolUse", "toolu_01A", "Bash", bash("ls"))));
+        let took = began.elapsed();
+        release.join().unwrap();
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert_eq!(h.census().len(), 1);
+
+        let held = hold_lock(&h.w.paths.state_lock);
+        let began = Instant::now();
+        let r = h.call(&worker("PreToolUse", "toolu_01B", "Bash", bash("ls")));
+        let took = began.elapsed();
+        drop(held);
+        let reason = refused(&r, "guard.failed");
+        assert!(reason.contains("state.lock"), "{reason}");
+        assert!(
+            took >= Duration::from_secs(7) && took < Duration::from_secs(10),
+            "{took:?}"
+        );
+        assert_eq!(h.census().len(), 1);
+        assert_eq!(h.denials().len(), 1);
+    }
+
+    /// A worker's Bash call of the CLI runs outside the sandbox for any caller (the
+    /// exclusion's), so the rules refuse it (`worker.bash.cli`): on the census it is a call
+    /// that never ran, with no start, and no stamp is written (ruling 6).
+    #[test]
+    fn test_a_workers_call_of_the_cli_is_refused_and_on_the_census_as_never_run() {
+        let h = Hooked::new();
+        let command = format!("{} status", h.cli);
+        let call = worker("PreToolUse", "toolu_01CLI", "Bash", bash(&command));
+        refused(&h.call(&call), "worker.bash.cli");
+        let census = h.census();
+        assert_eq!(census.len(), 1, "{census:?}");
+        assert_eq!(census[0]["event"], json!({"kind": "refused"}));
+        assert_eq!(census[0]["tool_use_id"], "toolu_01CLI");
+        assert!(h.stamps().is_empty());
+    }
+
+    /// The paths a worker's Read may not reach come from the settings file's `denyRead`
+    /// (ruling 8): leadhand's own entries and the operator's carried plain paths deny, and a
+    /// carried pattern, which the hook can't apply to a path, is left to the sandbox, so it
+    /// denies no Read where it would otherwise deny them all.
+    #[test]
+    fn test_a_carried_deny_read_pattern_is_left_to_the_sandbox_and_a_carried_path_denies() {
+        let h = Hooked::launched(|w| {
+            let secret = w.tmp.join("secret dir");
+            fs::create_dir(&secret).unwrap();
+            write_text(&secret.join("key.txt"), "SECRET\n");
+            let pattern = format!("{}/*.pem", path_str(&w.tmp));
+            let deny = json!([path_str(&secret), pattern]);
+            Some(json!({"sandbox": {"filesystem": {"denyRead": deny}}}).to_string())
+        });
+        let settings = value(&h.guard("settings.json"));
+        let pattern = json!(format!("{}/*.pem", path_str(&h.w.tmp)));
+        let deny = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap();
+        assert!(deny.contains(&pattern), "{deny:?}");
+        let read = |id: &str, path: &Path| {
+            worker(
+                "PreToolUse",
+                id,
+                "Read",
+                json!({"file_path": path_str(path)}),
+            )
+        };
+        let secret = h.w.tmp.join("secret dir/key.txt");
+        refused(&h.call(&read("toolu_01A", &secret)), "worker.read.denied");
+        let readme = h.w.workspace.join("README.md");
+        passed(&h.call(&read("toolu_01B", &readme)));
+        let settings = h.guard("settings.json");
+        refused(&h.call(&read("toolu_01C", &settings)), "worker.read.denied");
+    }
+
+    /// The live processes a worker's call has when it ends, and when the worker hands back,
+    /// are on its census lines (E2): each live sandboxed process below the session's `claude`
+    /// but the hook and its ancestors. Here a `sleep` the stand-in started in a sandbox: one
+    /// that allows everything where this test runs in none (`sandbox-exec` can start one only
+    /// there), and the test's own where it runs in one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_a_workers_live_sandboxed_process_is_on_the_lines_of_its_ends() {
+        let h = Hooked::new();
+        let calls = [
+            worker_post("toolu_01A", "sleep 30 &"),
+            worker(
+                "PreToolUse",
+                "toolu_01B",
+                "SubagentHandback",
+                json!({"message": "done"}),
+            ),
+        ];
+        for (n, call) in calls.iter().enumerate() {
+            let ready = h.w.tmp.join(format!("sleep {n} is sandboxed"));
+            let pid_file = h.w.tmp.join(format!("sleep {n}.pid"));
+            let first = format!(
+                r#"ready={ready}; inner='echo ready > "$1"; exec /bin/sleep 30'
+profile='(version 1)(allow default)'
+if /usr/bin/sandbox-exec -p "$profile" /usr/bin/true 2>/dev/null; then
+  /usr/bin/sandbox-exec -p "$profile" /bin/sh -c "$inner" sh "$ready" </dev/null >/dev/null 2>&1 &
+else
+  /bin/sh -c "$inner" sh "$ready" </dev/null >/dev/null 2>&1 &
+fi
+bg=$!; trap 'kill "$bg"' EXIT; echo "$bg" > {pid_file}
+m=0; while [ ! -e "$ready" ]; do m=$((m + 1)); if [ "$m" -gt 1500 ]; then exit 98; fi; sleep 0.02; done
+"#,
+                ready = crate::common::shlex_quote(path_str(&ready)),
+                pid_file = crate::common::shlex_quote(path_str(&pid_file)),
+            );
+            let r = h.run(&serde_json::to_vec(call).unwrap(), &h.env, &first);
+            passed(&r);
+            let pid: i64 = fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let line = &h.census()[n];
+            let procs = line["procs"].as_array().unwrap();
+            assert_eq!(procs.len(), 1, "{line}");
+            assert_eq!(procs[0]["pid"], pid, "{line}");
+            assert_eq!(procs[0]["ppid"], h.stand_in.get(), "{line}");
+            assert_eq!(procs[0]["pgid"], h.stand_in.get(), "{line}");
+            assert!(
+                procs[0]["start"].as_str().is_some_and(|s| !s.is_empty()),
+                "{line}"
+            );
+        }
+    }
+}
