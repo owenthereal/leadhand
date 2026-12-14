@@ -3,13 +3,22 @@
 //! sandbox and the run guard's hook, are wrong.
 //!
 //! The run the check judges is the run the command acts on: `cli::run` finds it once, as the
-//! command finds it, and hands it to both (`check`'s `run`).
+//! command finds it, and hands it to both (`check`'s `run`). A folder named as a run is the
+//! run its `run.json` says it is: a call is refused, naming both folders, when a run found at
+//! another folder has the run ID that `run.json` holds, or records the workspace it names
+//! while the folder is none of the runs of that workspace's repository (`decoy`).
 //!
 //! A call is inside a run (`membership`) when its environment carries `LEADHAND_RUN_DIR`,
 //! `LEADHAND_RUN_ID` or `LEADHAND_DISPATCH_TAG`, set to anything, or when one of its ancestors
-//! is, by pid and start time, a process the run it acts on recorded: its supervisor, a runner
-//! or a runner's Codex. Any other call is the operator's, outside every run, and the CLI acts
-//! as 0.3.0's did. `check` and `route`, which read and change no run, are not checked.
+//! is, by pid and start time, a process a run it can find recorded: its supervisor, a runner
+//! or a runner's Codex. The runs it can find (`found_runs`) are the run it acts on and those
+//! of its repository, of its session's run's repository, of the repository its working folder
+//! is in, of the one `start` creates its run in, and of the one holding the workspace the run
+//! it acts on names. Inside a guarded run by its ancestry, a call may act on that run alone:
+//! one that acts on another run, or on none, is refused naming it, and so are `run`, `start`,
+//! `launch-line` and `acknowledge`. Any other call outside every run is the operator's, and
+//! the CLI acts as 0.3.0's did. `check` and `route`, which read and change no run, are not
+//! checked.
 //!
 //! Inside a run, the mode of the run the call acts on decides (`launch::history::run_mode` of
 //! its event log); when it acts on none that can be found, the mode of its session's run,
@@ -41,6 +50,7 @@ use std::time::{Duration, Instant};
 use rustix::process::getpid;
 use serde::de::IgnoredAny;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::Caller;
 use crate::error::{Error, Result};
@@ -48,6 +58,7 @@ use crate::guard::stamp::{self, Stamp};
 use crate::launch::history::{self, GuardMode};
 use crate::procs::{self, Presence, ProcId};
 use crate::state::{RunPaths, run_paths};
+use crate::wire::{PyMap, PyStr};
 
 /// The refusal of a call the run guard's hook did not approve.
 pub const NOT_APPROVED: &str = "refused: the run guard did not approve this call";
@@ -92,8 +103,9 @@ pub enum Kind<'a> {
     NoRun,
     /// `acknowledge`, the operator's alone (D27): refused inside any run.
     Operator,
-    /// `run`, `start` and `launch-line`, by name: refused inside a guarded run.
-    Never(&'static str),
+    /// `run`, `start` and `launch-line`, by name, with the repository `start` creates its run
+    /// in (`engine::start::start_target`): refused inside a guarded run.
+    Never(&'static str, Option<&'a Path>),
     /// `dispatch-runner`, with its worker folder when it names one (`dispatch::caller::
     /// worker_run`): in a guarded run, it goes on once the folder's `spawn.json` names it.
     Runner(Option<&'a Path>),
@@ -126,21 +138,41 @@ pub fn membership(
     if MEMBERSHIP_VARS.iter().any(|name| env(name).is_some()) {
         return Membership::Inside;
     }
-    match run.map(|run| below_recorded(me, run)) {
+    match run.map(|run| below(&mut Chain::of(me), run)) {
         None | Some(Ok(false)) => Membership::Outside,
         Some(Ok(true)) => Membership::Inside,
         Some(Err(why)) => Membership::Untold(why),
     }
 }
 
-/// Whether one of `me`'s ancestors is a live process `run` recorded; why not, when that can't
-/// be told.
-fn below_recorded(me: i32, run: &RunPaths) -> std::result::Result<bool, String> {
+/// The ancestors of a process, read from the process table once, when first asked for.
+struct Chain {
+    me: i32,
+    read: Option<Option<Vec<i32>>>,
+}
+
+impl Chain {
+    fn of(me: i32) -> Chain {
+        Chain { me, read: None }
+    }
+
+    /// `procs::ancestors`: `None` when the table can't be read.
+    fn read(&mut self) -> Option<&[i32]> {
+        let me = self.me;
+        self.read
+            .get_or_insert_with(|| procs::ancestors(me))
+            .as_deref()
+    }
+}
+
+/// Whether one of the ancestors in `chain` is a live process `run` recorded; why not, when
+/// that can't be told.
+fn below(chain: &mut Chain, run: &RunPaths) -> std::result::Result<bool, String> {
     let records = recorded(run)?;
     if records.is_empty() {
         return Ok(false);
     }
-    let chain = procs::ancestors(me).ok_or("the process table can't be read")?;
+    let chain = chain.read().ok_or("the process table can't be read")?;
     for (file, pid, start) in records {
         if !chain.contains(&pid) {
             continue;
@@ -277,20 +309,278 @@ pub fn check(
     if matches!(kind, Kind::Anywhere | Kind::NoRun) {
         return Ok(Pass::AsBefore);
     }
-    let env = |name: &str| std::env::var_os(name);
-    let me = getpid().as_raw_pid();
-    match membership(&env, me, run.map(run_paths).as_ref()) {
-        Membership::Outside => Ok(Pass::AsBefore),
-        Membership::Inside => judge(kind, run, argv, token, caller),
-        // Counted inside on what can't be read, the call may be the operator's: its refusal
-        // says why it was counted inside, and nothing of the guard's.
-        Membership::Untold(why) => judge(kind, run, argv, token, caller).map_err(|_| {
-            let run = run.map_or_else(String::new, |run| run.display().to_string());
-            Error::msg(format!(
-                "refused: this call was counted inside the run {run} because {why}"
-            ))
-        }),
+    let session = caller.as_ref().ok().and_then(|c| c.run_dir.as_deref());
+    let meta = match run {
+        Some(run) => meta_of(run)?,
+        None => None,
+    };
+    let runs = found_runs(kind, run, meta.as_ref(), session)?;
+    if let (Some(run), Some(meta)) = (run, &meta) {
+        decoy(run, meta, &runs)?;
     }
+    let by_vars = MEMBERSHIP_VARS
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    let mut chain = Chain::of(getpid().as_raw_pid());
+    let mut inside: Vec<(&Path, Option<String>)> = Vec::new();
+    for found in &runs.all {
+        match below(&mut chain, &run_paths(&found.dir)) {
+            Ok(false) => {}
+            Ok(true) => inside.push((&found.dir, None)),
+            Err(why) => inside.push((&found.dir, Some(why))),
+        }
+    }
+    // Inside a guarded run by its ancestry, a call may act on that run alone: on no other,
+    // nor create one. One counted inside on what can't be read is told why.
+    for (dir, why) in &inside {
+        let told = |e: Error| why.as_ref().map_or(e, |why| counted(dir, why));
+        if mode_of(dir).map_err(|e| told(cannot_tell(&e.message)))? == GuardMode::Off {
+            continue;
+        }
+        match kind {
+            Kind::Never(name, _) => return Err(told(inside_a_run(name))),
+            Kind::Operator => return Err(told(inside_a_run("acknowledge"))),
+            _ if !run.is_some_and(|run| same_folder(run, dir)) => {
+                return Err(told(another_run(dir, run)));
+            }
+            _ => {}
+        }
+    }
+    if !by_vars && inside.is_empty() {
+        return Ok(Pass::AsBefore);
+    }
+    let judged = judge(kind, run, argv, token, caller);
+    // Counted inside only on what can't be read, the call may be the operator's: its refusal
+    // says why it was counted inside, and nothing of the guard's.
+    let untold = inside
+        .iter()
+        .find_map(|(dir, why)| Some((dir, why.as_ref()?)));
+    match untold {
+        Some((dir, why)) if !by_vars && inside.iter().all(|(_, why)| why.is_some()) => {
+            judged.map_err(|_| counted(dir, why))
+        }
+        _ => judged,
+    }
+}
+
+/// The refusal of a call counted inside the run in `dir` because of `why`.
+fn counted(dir: &Path, why: &str) -> Error {
+    Error::msg(format!(
+        "refused: this call was counted inside the run {} because {why}",
+        dir.display()
+    ))
+}
+
+/// The refusal of a call inside the guarded run in `dir` that acts on `run`, another run, or
+/// on none that can be found.
+fn another_run(dir: &Path, run: Option<&Path>) -> Error {
+    Error::msg(match run {
+        Some(run) => format!(
+            "refused: this call is inside the guarded run {} and acts on another run, {}",
+            dir.display(),
+            run.display()
+        ),
+        None => format!(
+            "refused: this call is inside the guarded run {} and acts on no run that can be \
+             found",
+            dir.display()
+        ),
+    })
+}
+
+/// What a folder's `run.json` says of its run, read as `engine::cards::Run::load` reads it:
+/// its ID, its repository and its workspace, each where it is there and of its kind.
+#[derive(Default)]
+struct Meta {
+    run_id: Option<String>,
+    repo: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+}
+
+/// The `run.json` of the folder `dir`, as `Meta`: `None` when there is none, or it isn't a
+/// JSON object, which the command refuses itself; the error reading it gives when it can't be
+/// read.
+fn meta_of(dir: &Path) -> Result<Option<Meta>> {
+    let path = run_paths(dir).run_json;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(Error::io(&path, e)),
+    };
+    let read = String::from_utf8(bytes).ok();
+    let Some(meta) = read.and_then(|text| serde_json::from_str::<PyMap<Box<RawValue>>>(&text).ok())
+    else {
+        return Ok(None);
+    };
+    let path_of = |key: &str| {
+        let text = crate::dispatch::field::<PyStr>(&meta, key)?;
+        Some(PathBuf::from(text.to_os().ok()?))
+    };
+    Ok(Some(Meta {
+        run_id: crate::dispatch::field(&meta, "run_id"),
+        repo: path_of("repo"),
+        workspace: path_of("workspace"),
+    }))
+}
+
+/// A run a call can find: its folder, as found, its device and inode, and the ID and the
+/// workspace its `run.json` records.
+struct Found {
+    dir: PathBuf,
+    key: Option<(u64, u64)>,
+    run_id: Option<String>,
+    workspace: Option<PathBuf>,
+}
+
+/// The runs a call can find, each once by device and inode; `home`, those of the repository
+/// holding the workspace that the `run.json` of the run it acts on names.
+#[derive(Default)]
+struct Runs {
+    all: Vec<Found>,
+    home: Vec<(u64, u64)>,
+}
+
+impl Runs {
+    fn add(&mut self, found: Vec<Found>) {
+        for found in found {
+            if found.key.is_none() || self.all.iter().all(|f| f.key != found.key) {
+                self.all.push(found);
+            }
+        }
+    }
+}
+
+/// The runs a call of the kind `kind` that acts on the run in `run` (whose `run.json` says
+/// `meta`), with its session's run in `session`, can find: that run itself, then
+/// - the runs of its repository and of its session's run's repository, found with the run's
+///   own configuration (`config::load_run_config`: its snapshot, else the live files), as its
+///   own commands find it: the error they give when it can't be loaded, or the runs can't be
+///   read;
+/// - the runs of the repository its working folder is in, of the one `start` creates its run
+///   in, and of the one holding the workspace the run's `run.json` names, each found with no
+///   Git (`runsel::repo_by_walk`) and by its live files: none from where those can't be loaded
+///   or the runs can't be read, as a repository with no snapshot gives the operator's calls.
+fn found_runs(
+    kind: Kind,
+    run: Option<&Path>,
+    meta: Option<&Meta>,
+    session: Option<&Path>,
+) -> Result<Runs> {
+    let mut runs = Runs::default();
+    if let Some(run) = run {
+        runs.add(vec![Found {
+            dir: run.to_path_buf(),
+            key: key_of(run),
+            run_id: meta.and_then(|m| m.run_id.clone()),
+            workspace: meta.and_then(|m| m.workspace.clone()),
+        }]);
+        if let Some(meta) = meta {
+            runs.add(runs_of_run(run, meta)?);
+        }
+    }
+    if let Some(session) = session
+        && let Some(meta) = meta_of(session)?
+    {
+        runs.add(runs_of_run(session, &meta)?);
+    }
+    let cwd = std::env::current_dir().ok();
+    if let Some(top) = cwd.as_deref().and_then(crate::runsel::repo_by_walk) {
+        runs.add(runs_of_repo(&top));
+    }
+    if let Kind::Never(_, Some(top)) = kind {
+        runs.add(runs_of_repo(top));
+    }
+    let workspace = meta.and_then(|m| m.workspace.as_deref());
+    if let Some(top) = workspace
+        .filter(|ws| ws.is_absolute())
+        .and_then(crate::runsel::repo_by_walk)
+    {
+        let home = runs_of_repo(&top);
+        runs.home = home.iter().filter_map(|f| f.key).collect();
+        runs.add(home);
+    }
+    Ok(runs)
+}
+
+/// The runs of the repository of the run in `dir`, whose `run.json` says `meta`, found with
+/// that run's configuration (`config::load_run_config`): the error its commands give when it
+/// can't be loaded, or the runs can't be read. None when `run.json` names no repository.
+fn runs_of_run(dir: &Path, meta: &Meta) -> Result<Vec<Found>> {
+    let Some(repo) = &meta.repo else {
+        return Ok(Vec::new());
+    };
+    let config = crate::config::load_run_config(dir, repo).map_err(Error::from)?;
+    listed(&crate::config::docs_dir_for(&config, repo).join("runs"))
+}
+
+/// The runs of the repository whose main working tree is `top`, found with its live files:
+/// none when they can't be loaded, or the runs can't be read.
+fn runs_of_repo(top: &Path) -> Vec<Found> {
+    crate::runsel::runs_dir(top)
+        .and_then(|runs| listed(&runs))
+        .unwrap_or_default()
+}
+
+/// The runs under the runs folder `runs` (`runsel::runs_in`), as `Found`.
+fn listed(runs: &Path) -> Result<Vec<Found>> {
+    let runs = crate::runsel::runs_in(runs)?;
+    Ok(runs
+        .into_iter()
+        .map(|(dir, meta)| {
+            let meta = meta.unwrap_or_default();
+            let workspace = meta.workspace.flatten();
+            Found {
+                key: key_of(&dir),
+                run_id: meta.run_id,
+                workspace: workspace.and_then(|ws| Some(PathBuf::from(ws.to_os().ok()?))),
+                dir,
+            }
+        })
+        .collect())
+}
+
+/// A folder named as a run is judged as the run its `run.json` says it is (spec 1.6): the
+/// call is refused, naming both folders, when a run found at another folder has the run ID it
+/// holds, or records the workspace it names, compared by device and inode, while the folder
+/// is none of the runs of the repository holding that workspace. Of two runs of one worktree
+/// under `docs_dir` (`runsel`'s rule 5), neither is refused.
+fn decoy(run: &Path, meta: &Meta, runs: &Runs) -> Result<()> {
+    let me = key_of(run);
+    let others: Vec<&Found> = runs
+        .all
+        .iter()
+        .filter(|f| f.key.is_some() && f.key != me)
+        .collect();
+    if let Some(id) = meta
+        .run_id
+        .as_deref()
+        .filter(|id| crate::runsel::is_run_id(id))
+        && let Some(found) = others.iter().find(|f| f.run_id.as_deref() == Some(id))
+    {
+        return Err(Error::msg(format!(
+            "refused: {} is not the run at {}, but its run.json has that run's ID, {id}",
+            run.display(),
+            found.dir.display()
+        )));
+    }
+    let at_home = me.is_some_and(|me| runs.home.contains(&me));
+    if let Some(ws) = meta.workspace.as_deref().filter(|ws| ws.is_absolute())
+        && !at_home
+        && let Some(ws_key) = key_of(ws)
+        && let Some(found) = others
+            .iter()
+            .find(|f| f.workspace.as_deref().and_then(key_of) == Some(ws_key))
+    {
+        return Err(Error::msg(format!(
+            "refused: {} is not the run at {}, but its run.json names that run's workspace, {}",
+            run.display(),
+            found.dir.display(),
+            ws.display()
+        )));
+    }
+    Ok(())
 }
 
 /// `check` of a call inside a run.
@@ -329,7 +619,7 @@ fn judge(
         return Ok(Pass::AsBefore);
     }
     match kind {
-        Kind::Never(name) => Err(inside_a_run(name)),
+        Kind::Never(name, _) => Err(inside_a_run(name)),
         Kind::Runner(worker) => {
             // A runner given no worker folder refuses itself.
             if let Some(worker) = worker {
@@ -407,11 +697,13 @@ fn guarded(session: Option<&Path>, run: Option<&Path>) -> Result<Option<(PathBuf
 /// Whether `a` and `b` are the same folder, by device and inode, links followed: not when
 /// either can't be read.
 fn same_folder(a: &Path, b: &Path) -> bool {
+    matches!((key_of(a), key_of(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// The device and inode of `path`, links followed; `None` when it can't be read.
+fn key_of(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// The mode of the run in `dir` (`history::run_mode`), from its event log read whole without

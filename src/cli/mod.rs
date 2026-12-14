@@ -501,9 +501,9 @@ type Gate<'a> = dyn Fn(caller::Kind<'_>, Option<&Path>) -> Result<()> + 'a;
 /// makes of that path, by the same function: `py_absolute` for `next`, `record` and `timer`,
 /// `dispatch::caller::anchor_dir` for `dispatch` and `stop-dispatch`,
 /// `dispatch::caller::worker_run` for `dispatch-runner`; and `start` against the run of its
-/// deck it would resume or replace (`engine::start::unfinished_run`). A working folder that
-/// can't be read, when the run is found from it, ends the call before the check, with the
-/// error the command gives.
+/// deck it would resume or replace, with the repository it starts its run in
+/// (`engine::start::start_target`). A working folder that can't be read, when the run is
+/// found from it, ends the call before the check, with the error the command gives.
 fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCode> {
     use crate::engine::cards::py_absolute;
     use crate::runsel::selection;
@@ -556,8 +556,9 @@ fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCod
             new,
             json,
         } => {
-            let found = crate::engine::start::unfinished_run(Path::new(&deck), Path::new(&repo));
-            gate(Kind::Never("start"), found.as_deref())?;
+            let (top, found) =
+                crate::engine::start::start_target(Path::new(&deck), Path::new(&repo));
+            gate(Kind::Never("start", top.as_deref()), found.as_deref())?;
             crate::engine::start::command(&deck, &repo, new, json)
         }
         Command::Next { run_dir } => {
@@ -599,7 +600,7 @@ fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCod
             print_mode,
         } => {
             let target = crate::launch::Target::of("run", run_dir.as_deref(), &cwd()?);
-            gate(Kind::Never("run"), target.dir().as_deref())?;
+            gate(Kind::Never("run", None), target.dir().as_deref())?;
             crate::launch::run_command(
                 target,
                 plugin_dir.as_deref(),
@@ -614,7 +615,7 @@ fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCod
             json,
         } => {
             let target = crate::launch::Target::of("launch-line", run_dir.as_deref(), &cwd()?);
-            gate(Kind::Never("launch-line"), target.dir().as_deref())?;
+            gate(Kind::Never("launch-line", None), target.dir().as_deref())?;
             crate::launch::launch_line_command(
                 target,
                 plugin_dir.as_deref(),

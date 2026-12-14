@@ -124,21 +124,29 @@ pub fn start(deck: &Path, repo_arg: &Path, new: bool) -> Result<StartResult> {
     new_run(&deck_path, &id, &config, &parsed, &raw, &docs)
 }
 
-/// The unfinished run `start` of the deck at `deck` in the repository `repo_arg` belongs to
-/// acts on: the one it would resume, or that `--new` would replace. Found as `start` finds
-/// it, by the same steps, saying nothing: `None` when there is none, or when a step fails, as
-/// it would fail `start` before it acts on any run. `start`'s checks of the deck itself are
-/// left out: a deck they refuse ends `start` before it reaches a run.
-pub fn unfinished_run(deck: &Path, repo_arg: &Path) -> Option<PathBuf> {
+/// What `start` of the deck at `deck` in the repository `repo_arg` acts on, found as `start`
+/// finds it, by the same steps, saying nothing: the main working tree of the repository it
+/// starts its run in, and the unfinished run there its deck belongs to, which it would
+/// resume, or `--new` replace. Each `None` when there is none, or when a step fails, as it
+/// would fail `start` before it acts on any run. `start`'s checks of the deck itself are left
+/// out: a deck they refuse ends `start` before it reaches a run.
+pub fn start_target(deck: &Path, repo_arg: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     let deck_path = real_path(or_dot(deck));
-    let parsed = parse_deck(&deck_path).ok()?;
-    let given = std::path::absolute(or_dot(repo_arg)).ok()?;
-    let id = crate::runsel::typed_repo(&given).ok()?;
-    let config = load_config(&id.top).ok()?;
-    let docs = docs_dir_for(&config, &id.top);
-    let source = PyStr::from_os(deck_path.as_os_str());
-    let (found, _) = unfinished(&docs, &source, &parsed.digest, &id.top);
-    found.map(|(dir, _)| dir)
+    let Ok(parsed) = parse_deck(&deck_path) else {
+        return (None, None);
+    };
+    let given = std::path::absolute(or_dot(repo_arg)).ok();
+    let Some(top) = given.and_then(|given| Some(crate::runsel::typed_repo(&given).ok()?.top))
+    else {
+        return (None, None);
+    };
+    let found = load_config(&top).ok().and_then(|config| {
+        let docs = docs_dir_for(&config, &top);
+        let source = PyStr::from_os(deck_path.as_os_str());
+        let (found, _) = unfinished(&docs, &source, &parsed.digest, &top);
+        found.map(|(dir, _)| dir)
+    });
+    (Some(top), found)
 }
 
 /// `""` as `.`, as `pathlib` reads an empty path.

@@ -10156,4 +10156,220 @@ mod m6_worker_cli_calls {
         assert_eq!(r.stderr_text(), refusal, "{r}");
         assert_eq!(runs(), before);
     }
+
+    /// A folder named as a run is judged as the run its `run.json` says it is (spec 1.6). A
+    /// folder a call wrote with a copy of a guarded run's files and a log of its own, with no
+    /// guarded launch; one with a copy of the run's `run.json` alone; one of links to each of
+    /// the run's files; one whose `run.json` has the run's ID and repository and a workspace of
+    /// its own; and one whose `run.json` has an ID of its own and names the run's workspace and
+    /// another repository, whose runs are elsewhere: from the operator's shell and from a Codex
+    /// shell's, `next` and `record` of each are refused, naming the folder and the run's, and
+    /// the run's events, stamps and branch tips are as they were. The run's own folder, by a
+    /// link to it, is the run's, and goes on.
+    #[test]
+    fn test_a_folder_named_as_a_run_is_judged_as_the_run_its_run_json_names() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.guarded();
+        let run = run_dir(&w);
+        let meta = w.meta();
+        let id = text(&meta["run_id"]).to_string();
+        let ws = text(&meta["workspace"]).to_string();
+        // The run's `run.json` with `changes` made.
+        let changed = |changes: &[(&str, &str)]| {
+            let Json::Obj(mut members) = meta.clone() else {
+                panic!("run.json is not a JSON object")
+            };
+            for (key, value) in &mut members {
+                if let Some((_, new)) = changes.iter().find(|(k, _)| k.as_bytes() == key) {
+                    *value = Json::from(*new);
+                }
+            }
+            json::dumps(&Json::Obj(members))
+        };
+        // A copy of the run's files, its log with no guarded launch.
+        let decoy = w.tmp.join("decoy run");
+        common::rundir::copy_tree(&run, &decoy);
+        let log = fs::read_to_string(decoy.join("events.jsonl")).unwrap();
+        let unguarded: String = log
+            .lines()
+            .filter(|line| !line.contains("\"launched\""))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        write_text(&decoy.join("events.jsonl"), unguarded);
+        // A copy of its `run.json` alone.
+        let copied = w.tmp.join("a copied run.json");
+        fs::create_dir(&copied).unwrap();
+        fs::copy(run.join("run.json"), copied.join("run.json")).unwrap();
+        // Links to each of its files.
+        let links = w.tmp.join("links to the run");
+        fs::create_dir(&links).unwrap();
+        for entry in fs::read_dir(&run).unwrap() {
+            let entry = entry.unwrap();
+            std::os::unix::fs::symlink(entry.path(), links.join(entry.file_name())).unwrap();
+        }
+        // The run's ID and repository, and a workspace of its own, in no repository.
+        let own = w.tmp.join("a workspace of its own");
+        fs::create_dir(&own).unwrap();
+        let moved = w.tmp.join("a run.json with its own workspace");
+        fs::create_dir(&moved).unwrap();
+        let own_ws = [("workspace", own.to_str().unwrap())];
+        write_text(&moved.join("run.json"), changed(&own_ws));
+        // The decoy's files with no configuration snapshot, and a `run.json` of its own that
+        // names the run's workspace and another repository, whose runs are elsewhere.
+        let other = make_repo_named(&w.tmp, "other repo", "main");
+        let elsewhere = w.tmp.join("other docs");
+        write_text(
+            &other.join(".leadhand.toml"),
+            format!("docs_dir = \"{}\"\n", elsewhere.display()),
+        );
+        let forged = w.tmp.join("forged run");
+        common::rundir::copy_tree(&decoy, &forged);
+        fs::remove_file(forged.join("config.json")).unwrap();
+        let its_own = [
+            ("run_id", "0123456789ab"),
+            ("repo", other.to_str().unwrap()),
+        ];
+        write_text(&forged.join("run.json"), changed(&its_own));
+
+        let refusal = |folder: &Path, what: &str| {
+            format!(
+                "error: refused: {} is not the run at {}, but its run.json {what}\n",
+                folder.display(),
+                run.display()
+            )
+        };
+        let by_id = format!("has that run's ID, {id}");
+        let by_workspace = format!("names that run's workspace, {ws}");
+        let tips = || {
+            run_git(
+                &w.repo,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            )
+        };
+        let before = (
+            log_of(&run),
+            names_in(&run, "stamps"),
+            names_in(&run, "used"),
+            tips(),
+        );
+        let operator = w.clock_env();
+        let codex = w
+            .clock_env()
+            .with("LEADHAND_RUN_ID", &id)
+            .with("LEADHAND_DISPATCH_TAG", format!("{id}:d1:1"));
+        for (folder, what) in [
+            (&decoy, &by_id),
+            (&copied, &by_id),
+            (&links, &by_id),
+            (&moved, &by_id),
+            (&forged, &by_workspace),
+        ] {
+            let next = os_args!["next", folder];
+            let park = os_args!["record", folder, "park", "--card", "1", "--reason", "mine"];
+            for args in [&next[..], &park[..]] {
+                for env in [&operator, &codex] {
+                    let r = cli(args, env, &w.tmp);
+                    assert_eq!(r.code, 1, "{r}");
+                    assert_eq!(r.stderr_text(), refusal(folder, what), "{r}");
+                }
+            }
+        }
+        let after = (
+            log_of(&run),
+            names_in(&run, "stamps"),
+            names_in(&run, "used"),
+            tips(),
+        );
+        assert_eq!(after, before);
+        // The run's own folder, by a link to it.
+        let link = w.tmp.join("run link");
+        std::os::unix::fs::symlink(&run, &link).unwrap();
+        let r = cli(&os_args!["status", link], &operator, &w.tmp);
+        assert_eq!(r.code, 0, "{r}");
+    }
+
+    /// A call below a guarded run's recorded supervisor, with the run's variables gone, is
+    /// inside that run, and may act on no other (spec 1.6): it finds the run among the runs of
+    /// the repository it runs in, found with no Git, and of the one `start` makes its run in.
+    /// From the run's repository and from its worktree, `status` and `pause` of a guarded run
+    /// of another repository, whose runs are its own, are refused, naming both, and ask nothing
+    /// of it; `start` of a new deck there, and `run` and `launch-line` of that run, are refused,
+    /// as inside any guarded run; and so is `start` of a new deck in the run's own repository
+    /// from a folder in none. From the operator's shell, with both runs there, the same calls
+    /// go on.
+    #[test]
+    fn test_a_call_inside_a_guarded_run_acts_on_no_other_run() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.guarded();
+        let mut w2 = FakeSupervisor::new(&[card(1)]);
+        w2.start();
+        w2.guarded();
+        let (run, run2) = (run_dir(&w), run_dir(&w2));
+        // The second repository's runs are its own, whichever user configuration a call reads.
+        write_text(
+            &w2.repo.join(".leadhand.toml"),
+            format!("docs_dir = \"{}\"\n", w2.docs.display()),
+        );
+        let new_deck = |w: &FakeSupervisor| {
+            let deck = w.tmp.join("decks dir").join("another deck.md");
+            fs::copy(&w.deck_path, &deck).unwrap();
+            deck
+        };
+        let (deck, deck2) = (new_deck(&w), new_deck(&w2));
+        let runs = |w: &FakeSupervisor| fs::read_dir(w.docs.join("runs")).unwrap().count();
+        let bare = w.clock_env();
+        let wheres = [w.repo.clone(), w.workspace()];
+        // The operator's, from a plain shell.
+        for cwd in &wheres {
+            for args in [
+                &os_args!["status", run][..],
+                &os_args!["status", run2],
+                &os_args!["launch-line", run2],
+            ] {
+                let r = cli(args, &bare, cwd);
+                assert_eq!(r.code, 0, "{r}");
+            }
+        }
+
+        // Below the run's recorded supervisor, with no run variable.
+        let _session = w.as_session();
+        let before = log_of(&run2);
+        let another = format!(
+            "error: refused: this call is inside the guarded run {} and acts on another run, {}\n",
+            run.display(),
+            run2.display()
+        );
+        for cwd in &wheres {
+            for command in ["status", "pause"] {
+                let r = cli(&os_args![command, run2], &bare, cwd);
+                assert_eq!(r.code, 1, "{r}");
+                assert_eq!(r.stderr_text(), another, "{r}");
+            }
+            let start = os_args!["start", deck2, "--repo", w2.repo];
+            inside_a_run(&cli(&start, &bare, cwd), "start");
+            inside_a_run(&cli(&os_args!["run", run2], &bare, cwd), "run");
+            inside_a_run(
+                &cli(&os_args!["launch-line", run2], &bare, cwd),
+                "launch-line",
+            );
+        }
+        let start = os_args!["start", deck, "--repo", w.repo];
+        inside_a_run(&cli(&start, &bare, &w.tmp), "start");
+        assert_eq!(log_of(&run2), before);
+        assert!(!w2.paths().pause_flag.exists());
+        assert_eq!((runs(&w), runs(&w2)), (1, 1));
+
+        // The session over, its holder.json gone: the operator's calls go on.
+        fs::remove_file(w.paths().holder).unwrap();
+        let r = cli(&os_args!["pause", run2], &bare, &w.repo);
+        assert_eq!(r.code, 0, "{r}");
+        assert!(w2.paths().pause_flag.exists());
+        for (deck, repo) in [(&deck, &w.repo), (&deck2, &w2.repo)] {
+            let r = cli(&os_args!["start", deck, "--repo", repo], &bare, &w.repo);
+            assert_eq!(r.code, 0, "{r}");
+        }
+        assert_eq!((runs(&w), runs(&w2)), (2, 2));
+    }
 }
