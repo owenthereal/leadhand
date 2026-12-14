@@ -194,9 +194,9 @@ fn read_plain(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 /// The processes the used stamps name (design E2): each CLI call that took one, and its
-/// parent. None when no stamp was taken (no `guard/used/`); `None` when `guard/used/` isn't a
-/// plain folder or a record of who took a stamp can't be read, so that no process is the
-/// supervisor's CLI call on what can't be read.
+/// parent. An empty list when no stamp was taken (no `guard/used/`); `None` when `guard/used/`
+/// isn't a plain folder or a record of who took a stamp can't be read, so that no process is
+/// the supervisor's CLI call on what can't be read.
 pub fn used_calls(paths: &RunPaths) -> Option<Vec<ProcId>> {
     let dir = &paths.guard_used;
     match std::fs::symlink_metadata(dir) {

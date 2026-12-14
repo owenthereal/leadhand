@@ -28,15 +28,17 @@
 //!
 //! It never signals (D4) this process or an ancestor of it (the command making the handback,
 //! the supervisor's shell, `claude`); the session's `claude`, as `holder.json` names it; a
-//! process running leadhand's own binary, or an ancestor of one (another command of the
-//! supervisor's, with its shell); nor a process group one of them is in.
+//! process running leadhand's own binary, or in a guarded run one a used stamp names, or an
+//! ancestor of one (another command of the supervisor's, with its shell); nor a process group
+//! one of them is in.
 //!
 //! Being kept from a signal accounts for nothing: a writer can get itself there, as the parent
 //! of a process that runs leadhand's binary, say. So a process that is the dispatch's by one
 //! of the three proofs above, and is not signalled, is a gap that names it. The one exception
 //! is the supervisor's own CLI call. In an unguarded run that is a process that itself runs
-//! leadhand's binary. In a guarded run a worker can run that binary too, so there such a
-//! process can't be classified, until a used stamp says which calls are the supervisor's.
+//! leadhand's binary. In a guarded run a worker can run that binary too, so there it is a
+//! process a used stamp names (spec 1.6): the call that took the stamp, or the shell it ran
+//! in. One there that runs leadhand's binary and no used stamp names can't be classified.
 //!
 //! Every input that can't be read is a gap or an error, never a pass: the transcript, a census
 //! line, `holder.json`, the process table, the file a process runs. Nothing is signalled once
@@ -57,6 +59,7 @@ use crate::dispatch::tracker::{self, Tracker};
 use crate::dispatch::{StoppedProc, field};
 use crate::engine::cards::{Dispatch, Log, Run};
 use crate::error::Result;
+use crate::guard::stamp;
 use crate::launch::GuardMode;
 use crate::launch::history::launches;
 use crate::launch::lock::read_holder;
@@ -118,11 +121,11 @@ pub enum Gap {
     /// A process that can't be told to be the dispatch's or not, and so is never signalled:
     /// one the mechanism holds or the tag sweep finds when the dispatch has no time floor, or
     /// whose start can't be ordered against it; one of theirs that runs leadhand's own binary
-    /// in a guarded run, where that shows nothing; a live one whose executable can't be read;
-    /// one below a recorded process that must not be signalled; a malformed record (no start
-    /// time, or a pid no process can have); or, of a launch's sandbox (`coverage::Sandbox`),
-    /// a running process it gives no answer about, or a recorded one it puts outside the
-    /// launch.
+    /// in a guarded run, where that shows nothing, and no used stamp names; a live one whose
+    /// executable can't be read; one below a recorded process that must not be signalled; a
+    /// malformed record (no start time, or a pid no process can have); or, of a launch's
+    /// sandbox (`coverage::Sandbox`), a running process it gives no answer about, or a
+    /// recorded one it puts outside the launch.
     Unclassified(ProcRecord),
     /// The mechanism lived in the launcher, which is gone.
     LauncherGone,
@@ -360,6 +363,10 @@ fn account_on(
         floor: worker.floor.as_deref().filter(|floor| orders(floor)),
         table,
         recorded: &recorded,
+        calls: match mode {
+            GuardMode::On => stamp::used_calls(paths),
+            GuardMode::Off => None,
+        },
         never: None,
         targets: Vec::new(),
         gaps: Vec::new(),
@@ -435,9 +442,9 @@ fn whole(mine: &[&Line], tool_use_id: &str) -> bool {
 
 /// What is never signalled (D4): this process and its ancestors (the command making the
 /// handback, the supervisor's shell, `claude`), the session's `claude`, each process running
-/// leadhand's own binary with its ancestors, and each process group one of them is in. It
-/// keeps a process from a signal and decides nothing else: whether one that is on it is a gap
-/// is `Stop::collect`'s to say.
+/// leadhand's own binary or, in a guarded run, a used stamp names, with its ancestors, and
+/// each process group one of them is in. It keeps a process from a signal and decides nothing
+/// else: whether one that is on it is a gap is `Stop::collect`'s to say.
 struct Never {
     pids: Vec<i32>,
     groups: Vec<i32>,
@@ -508,7 +515,8 @@ fn session_claude(paths: &RunPaths) -> Option<Option<ProcId>> {
 /// What a live process is to leadhand itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Leadhands {
-    /// A CLI call of the supervisor's (D4), such as its `timer`: never signalled, and no gap.
+    /// A CLI call of the supervisor's (D4), such as its `timer`, or in a guarded run the shell
+    /// it runs in: never signalled, and no gap.
     Cli,
     /// It runs leadhand's binary, and nothing shows the call to be the supervisor's: never
     /// signalled, and not to be classified.
@@ -517,20 +525,29 @@ enum Leadhands {
     No,
 }
 
-/// What the live process `pid` is to leadhand itself; `None` when the file it runs can't be
-/// read. No stop signals one that runs leadhand's binary, nor an ancestor of one.
+/// What the live process `p` records is to leadhand itself; `None` when the file it runs
+/// can't be read and nothing else says. No stop signals one that runs leadhand's binary or is
+/// `Cli`, nor an ancestor of one.
 ///
 /// - In an unguarded run the binary a process runs, by the file's identity, makes it the
 ///   supervisor's CLI call (D4).
-/// - In a guarded run it shows nothing: a worker can run leadhand's binary itself, and keep
-///   it running, to put a writer above it out of a signal's reach. So there no process is
-///   the supervisor's CLI call yet.
-///
-/// For Task 16: this is the one place a guarded run's used-stamp check decides which
-/// processes are the supervisor's CLI calls. Those, and only those, are then `Cli` in a
-/// guarded run; until then a guarded run has none.
-fn is_leadhands(pid: i32, mode: GuardMode, table: &Table) -> Option<Leadhands> {
-    Some(match ((table.runs_leadhand)(pid)?, mode) {
+/// - In a guarded run that shows nothing: a worker can run leadhand's binary itself, and keep
+///   it running, to put a writer above it out of a signal's reach. There the supervisor's CLI
+///   calls are what the used stamps name, by pid and start (`calls`, spec 1.6): each call that
+///   took a stamp, and the shell it ran in. A process they don't name, or any when they
+///   can't be read (`calls` is `None`), is no CLI call of the supervisor's.
+fn is_leadhands(
+    p: &ProcRecord,
+    mode: GuardMode,
+    calls: Option<&[ProcId]>,
+    table: &Table,
+) -> Option<Leadhands> {
+    if mode == GuardMode::On
+        && calls.is_some_and(|calls| calls.iter().any(|c| c.pid == p.pid && c.start == p.start))
+    {
+        return Some(Leadhands::Cli);
+    }
+    Some(match ((table.runs_leadhand)(p.pid)?, mode) {
         (false, _) => Leadhands::No,
         (true, GuardMode::Off) => Leadhands::Cli,
         (true, GuardMode::On) => Leadhands::Unproven,
@@ -582,6 +599,10 @@ struct Stop<'a> {
     table: &'a Table<'a>,
     /// The processes the census attributes to the dispatch.
     recorded: &'a [ProcRecord],
+    /// In a guarded run, what the used stamps name (`stamp::used_calls`): each CLI call of the
+    /// supervisor's that took one, and the shell it ran in. `None` when they can't be read, and
+    /// in an unguarded run, which has none to ask.
+    calls: Option<Vec<ProcId>>,
     /// The never-list, once every read before the signals has answered.
     never: Option<Never>,
     /// What was signalled.
@@ -730,7 +751,7 @@ impl Stop<'_> {
         // What runs leadhand's own binary is never signalled, nor is anything above it.
         let mut live = Vec::new();
         for (p, proof) in candidates {
-            match is_leadhands(p.pid, self.mode, self.table) {
+            match is_leadhands(&p, self.mode, self.calls.as_deref(), self.table) {
                 Some(what) => {
                     if what != Leadhands::No {
                         self.read(never.add_chain(p.pid))?;
@@ -859,14 +880,16 @@ impl Stop<'_> {
                     }
                     // The dispatch's, and alive: one the never-list kept from a signal, or
                     // one that turned up since the signals. Unless it is leadhand's own.
-                    Held::Mine => match is_leadhands(h.pid, self.mode, self.table) {
-                        Some(Leadhands::Cli) => continue,
-                        Some(Leadhands::No) => {}
-                        Some(Leadhands::Unproven) | None => {
-                            self.unclassified(h);
-                            continue;
+                    Held::Mine => {
+                        match is_leadhands(&h, self.mode, self.calls.as_deref(), self.table) {
+                            Some(Leadhands::Cli) => continue,
+                            Some(Leadhands::No) => {}
+                            Some(Leadhands::Unproven) | None => {
+                                self.unclassified(h);
+                                continue;
+                            }
                         }
-                    },
+                    }
                 }
             }
             if !self.gaps.iter().any(|gap| names(gap, &h)) {
@@ -2706,6 +2729,72 @@ mod tests {
             let got = w.handback_in(mode, &holds_nothing(), &table);
             assert_eq!(sorted(got), sorted(want), "{mode:?}");
             assert!(alive(&writer) && alive(&cli), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_swept_command_a_used_stamp_names_and_its_shell_are_the_supervisors_in_a_guarded_run() {
+        for when in [When::Handback, When::Recovery] {
+            let w = world();
+            w.record_whole(&ALL);
+            // The session's `claude` is a process whose tree holds none of these.
+            let (_claude_kid, claude) = running();
+            w.names(&claude);
+            // Carrying the run's variable outside the session's tree: a shell, and below it a
+            // command the table says runs leadhand's binary, as the supervisor's `timer` and
+            // its shell are once their session is gone.
+            let (_kid, shell, cli, _stray) = parent_and_child(&[w.tag()]);
+            let cli_pid = cli.pid;
+            let runs = move |pid: i32| Some(pid == cli_pid);
+            let table = table_where(&runs);
+            let account = |mode| {
+                let got = account_on(
+                    &w.paths,
+                    Ok(&w.worker),
+                    &holds_nothing(),
+                    mode,
+                    when,
+                    WAIT,
+                    &table,
+                );
+                sorted(got.unwrap())
+            };
+            // The command took its stamp: the used stamp names it and its shell, by pid and
+            // start. Both are the supervisor's: never signalled, and no gap.
+            std::fs::create_dir_all(&w.paths.guard_used).unwrap();
+            let by = w
+                .paths
+                .guard_used
+                .join(format!("{}.by.json", "ab".repeat(32)));
+            let taken = serde_json::json!({
+                "pid": cli.pid, "start": cli.start,
+                "parent_pid": shell.pid, "parent_start": shell.start,
+            });
+            std::fs::write(&by, taken.to_string()).unwrap();
+            assert_eq!(account(GuardMode::On), accounted(&[]), "{when:?}");
+            assert!(alive(&shell) && alive(&cli), "{when:?}");
+            // With no used stamp naming them they are what a worker's writer and a command it
+            // started to pass for the supervisor's would be: never signalled, and named. So
+            // they are when the used stamps can't be read.
+            let named = sorted(unaccounted(&[
+                Gap::Alive(shell.clone()),
+                Gap::Unclassified(cli.clone()),
+            ]));
+            std::fs::remove_file(&by).unwrap();
+            assert_eq!(account(GuardMode::On), named, "{when:?}");
+            std::fs::remove_dir(&w.paths.guard_used).unwrap();
+            std::fs::write(&w.paths.guard_used, taken.to_string()).unwrap();
+            assert_eq!(account(GuardMode::On), named, "{when:?}");
+            assert!(alive(&shell) && alive(&cli), "{when:?}");
+            // An unguarded run asks no used stamp: its rule is the binary a process runs.
+            if when == When::Handback {
+                std::fs::remove_file(&w.paths.guard_used).unwrap();
+                std::fs::create_dir_all(&w.paths.guard_used).unwrap();
+                std::fs::write(&by, taken.to_string()).unwrap();
+                let unguarded = unaccounted(&[Gap::Alive(shell.clone())]);
+                assert_eq!(account(GuardMode::Off), unguarded);
+                assert!(alive(&shell) && alive(&cli));
+            }
         }
     }
 
