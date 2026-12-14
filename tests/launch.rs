@@ -2102,9 +2102,10 @@ mod launch_history {
     }
 
     // -- The launch's refusals (spec 1.7, C40; D3, D14), in their order (ruling 4): the
-    // platform, the Codex routes, Claude Code's version, the managed policy, the login. The
-    // world's fake `claude` answers `claude --version` and `claude auth status` as
-    // `FAKE_CLAUDE_VERSION`, `FAKE_CLAUDE_AUTH_STATUS` and `FAKE_CLAUDE_AUTH_EXIT` say.
+    // platform, the Codex routes, the session's planning (Task 14's refusals), Claude Code's
+    // version, the managed policy, the login. The world's fake `claude` answers
+    // `claude --version` and `claude auth status` as `FAKE_CLAUDE_VERSION`,
+    // `FAKE_CLAUDE_AUTH_STATUS` and `FAKE_CLAUDE_AUTH_EXIT` say.
 
     /// The Codex route's refusal of a run of the default preset (D3), before the ways on.
     const CODEX_REFUSAL: &str = "\
@@ -2197,9 +2198,18 @@ To launch guarded, choose the claude-only preset: set preset = \"claude-only\" i
     /// only what it found, and with all of them gone the guard itself is what refuses.
     #[test]
     fn test_a_guarded_launchs_refusals_come_in_their_order() {
+        // The session can't be planned: Claude Code's records would be kept where the guard
+        // can't tell (Task 14).
+        let unplanned = (
+            "CLAUDE_CODE_PROJECT_DIR_NAME",
+            "error: CLAUDE_CODE_PROJECT_DIR_NAME is set (work): where Claude Code then keeps this \
+             session's records is not established, so the session's commands could not be kept \
+             from reading them",
+        );
         let mut w = World::guardable_with(SUPERVISOR_ROUTE);
         not_macos(&mut w);
         w.env
+            .set(unplanned.0, "work")
             .set("FAKE_CLAUDE_VERSION", "2.1.321 (Claude Code)")
             .set("FAKE_CLAUDE_AUTH_STATUS", TEAM_LOGIN);
         server_policy(&w);
@@ -2217,10 +2227,15 @@ To launch guarded, choose the claude-only preset: set preset = \"claude-only\" i
         // The rest, in a run of the claude-only preset.
         let mut w = World::guardable();
         w.env
+            .set(unplanned.0, "work")
             .set("FAKE_CLAUDE_VERSION", "2.1.321 (Claude Code)")
             .set("FAKE_CLAUDE_AUTH_STATUS", TEAM_LOGIN);
         let policy = server_policy(&w);
         let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(stderr[0], unplanned.1, "{r}");
+        w.env.remove(unplanned.0);
         let r = guarded(&w);
         let stderr = assert_guard_refusal(&w, &r, &was, false);
         assert_eq!(
