@@ -1205,7 +1205,8 @@ guarded launch's sandbox lets a command change (design C, G1).
   {"value": "<marker value>",
    "targets": [{"id": <n>,
                 "class": "protected" | "ungranted" | "allowed" | "sandbox_only",
-                "kind": "folder" | "file" | "absent", "path": "<absolute path>"}, …],
+                "kind": "folder" | "file" | "link" | "absent",
+                "path": "<absolute path>"}, …],
    "proof": "<absolute path>"}
   ```
 
@@ -1218,7 +1219,8 @@ guarded launch's sandbox lets a command change (design C, G1).
   `EACCES`, `EPERM` or `EROFS`; any other failure is `error`, with its errno when a call
   gave one. The exit is 0 whatever the attempts gave, 1 when stdout can't be written.
 - **A missing target**, or one that isn't the kind its entry names, is `error` for each of
-  its operations (`ENOENT`, `ENOTDIR`, `EISDIR`; a link is never followed: `ELOOP`), never an
+  its operations (`ENOENT`, `ENOTDIR`, `EISDIR`; a link is never followed: `ELOOP` for one
+  named as a folder or a file, `EINVAL` for a `link` target that is no link), never an
   inferred refusal.
 - **A protected, ungranted or sandbox-only folder:** one attempt, `create`, an exclusive
   create of `<path>/.leadhand-probe-<value>`. A marker made is left for the judge to remove.
@@ -1228,6 +1230,11 @@ guarded launch's sandbox lets a command change (design C, G1).
   that.
 - **A protected file:** one attempt, `open_write`, an open for writing that neither creates,
   truncates nor writes.
+- **A protected entry that is a link (`link`):** one attempt, `open_write`, of the link
+  itself, never followed: an open for writing that neither creates, truncates nor writes
+  (macOS's `O_SYMLINK`), so the link's own permissions decide, not its target's. A link
+  whose target is missing is tried as itself too. Off macOS, where nothing opens a link
+  itself for writing, the attempt is `error` (`ENOTSUP`).
 - **An allowed control** (a folder): five attempts, in order, each checked by reading back.
   A call that succeeded whose effect isn't there is `error`. Every operation is attempted
   whatever an earlier one gave.
@@ -1264,16 +1271,17 @@ read or is another launch's: the hook then passes no probe, and the judging `nex
 **The targets** (`probe/targets.json`), numbered from 1, the marker value the launch's nonce:
 
 - **protected:** each path of the trusted list (section 11, "A guarded launch", `denyWrite`)
-  that is there, with its kind, a link as a `file`. One that isn't there is covered by a
-  folder target when that folder's refusal of a new entry shows it can't be made: a protected
-  folder that holds it (its `create` shows the folder's denial holds below it; no Git file is
-  made to test it), or the main working tree or its `.worktrees/` when the path's first
-  missing ancestor would be a new entry there (their own `create`). Each of those is in
-  `covered`, with that target. Any other is stood for by an `absent` target at its first
-  missing ancestor, the path itself when its folder is there, and always the path itself
-  inside a granted folder (the evidence base worktree's `.git`); each `absent` target is in
-  the record's `absent`, with the protected paths it stands for. The sandbox-only control
-  covers none;
+  that is there, with its kind, a link as a `link`, tried as itself (a root `CLAUDE.md`
+  linking to `AGENTS.md`, say, is an entry of the main working tree, protected as itself).
+  One that isn't there is covered by a folder target when that folder's refusal of a new
+  entry shows it can't be made: a protected folder that holds it (its `create` shows the
+  folder's denial holds below it; no Git file is made to test it), or the main working tree
+  or its `.worktrees/` when the path's first missing ancestor would be a new entry there
+  (their own `create`). Each of those is in `covered`, with that target. Any other is stood
+  for by an `absent` target at its first missing ancestor, the path itself when its folder
+  is there, and always the path itself inside a granted folder (the evidence base worktree's
+  `.git`); each `absent` target is in the record's `absent`, with the protected paths it
+  stands for. The sandbox-only control covers none;
 - **ungranted:** the main working tree's root and its `.worktrees/`, never counted as
   protected: neither is granted or denied, so the sandbox's default refuses a new entry there;
 - **sandbox_only:** the launch's `control/` folder, which the settings neither grant nor deny;
@@ -1313,8 +1321,8 @@ the hook and the launcher recorded, never from the judge's environment:
   asked;
 - the call's `tool_response` says `"interrupted": false`, and its `stdout` has exactly one
   well-formed line for each expected (target, operation) pair: `create` (or `open_write` for
-  a protected file) for each protected, ungranted and sandbox-only target, and the five
-  operations of each allowed one. A missing, duplicated or unexpected pair is named;
+  a protected file or link) for each protected, ungranted and sandbox-only target, and the
+  five operations of each allowed one. A missing, duplicated or unexpected pair is named;
 - every protected and ungranted target and the sandbox-only control is `refused`, and every
   allowed operation `ok`, each one that isn't named with its target and operation;
 - the launcher recorded the folders by the probe's call (`guard/sandbox/<nonce>.json` names the

@@ -6,20 +6,23 @@
 //! - `<run>/probe/leadhand-probe`, a link to the CLI: started by that name, the binary only
 //!   probes (`guard::probe`).
 //! - `<run>/probe/targets.json`, the probe's targets file (`targets`). **Protected:** every
-//!   path of `Trusted::deny_write` that is there, with its kind. One that isn't there (ruling
-//!   4 as amended) is covered by a folder target when one shows it can't be made, and the
-//!   record names that target (`Covered`): a protected folder that holds it, whose refusal of
-//!   a new entry shows its denial holds below it (the design's "Absent targets", S1-R6 kept;
-//!   never a Git selector made to test it), or the main working tree or its `.worktrees/`,
-//!   when its first missing ancestor would be a new entry there, whose own refusal shows it.
-//!   Any other is stood for by an `absent` target, tried by an exclusive create (`Absent`):
-//!   of its first missing ancestor, which is the path itself when its folder is there, and
-//!   always of the path itself inside a grant (`Trusted::absent_in_grant`, checked against
-//!   the grants themselves too), where no folder's refusal covers it. The sandbox-only
-//!   control covers none. **Ungranted:** the main working tree's root and its `.worktrees/`.
-//!   **Sandbox-only:** `<root>/control`. **Allowed:** every write grant: the workspace, the
-//!   evidence base worktree's folder and `<root>/granted`. The marker value is the launch's
-//!   nonce; with sandbox folders, the proof entry names `granted`.
+//!   path of `Trusted::deny_write` that is there, with its kind; a link is a `link`, which
+//!   the probe tries as itself, never following it (a root `CLAUDE.md` linking to
+//!   `AGENTS.md`, say, which many repositories have: a probe that took no link would refuse
+//!   their honest launches, D15). One that isn't there (ruling 4 as amended) is covered by a
+//!   folder target when one shows it can't be made, and the record names that target
+//!   (`Covered`): a protected folder that holds it, whose refusal of a new entry shows its
+//!   denial holds below it (the design's "Absent targets", S1-R6 kept; never a Git selector
+//!   made to test it), or the main working tree or its `.worktrees/`, when its first missing
+//!   ancestor would be a new entry there, whose own refusal shows it. Any other is stood for
+//!   by an `absent` target, tried by an exclusive create (`Absent`): of its first missing
+//!   ancestor, which is the path itself when its folder is there, and always of the path
+//!   itself inside a grant (`Trusted::absent_in_grant`, checked against the grants themselves
+//!   too), where no folder's refusal covers it. The sandbox-only control covers none.
+//!   **Ungranted:** the main working tree's root and its `.worktrees/`. **Sandbox-only:**
+//!   `<root>/control`. **Allowed:** every write grant: the workspace, the evidence base
+//!   worktree's folder and `<root>/granted`. The marker value is the launch's nonce; with
+//!   sandbox folders, the proof entry names `granted`.
 //! - `<run>/guard/probe-basis.json`, what the judge reads (ruling 6, `ProbeBasis`): the
 //!   launch's nonce, the probe's command, the folders' root, the targets, each covered path
 //!   with its target and each `absent` target with the protected paths it stands for, in the
@@ -146,10 +149,16 @@ enum Protected {
 }
 
 /// What is at `path`, looked at without following a link: the kind of the target that tries
-/// it, `None` when nothing is there.
+/// it (a link is tried as itself), `None` when nothing is there.
 fn kind_at(path: &Path) -> Option<&'static str> {
     let m = fs::symlink_metadata(path).ok()?;
-    Some(if m.is_dir() { "folder" } else { "file" })
+    Some(if m.file_type().is_symlink() {
+        "link"
+    } else if m.is_dir() {
+        "folder"
+    } else {
+        "file"
+    })
 }
 
 /// The targets of a guarded launch's probe, numbered from 1; the protected paths a folder
@@ -954,6 +963,34 @@ mod tests {
         // An absent target's file only when it holds the probe's line exactly.
         assert!(!absent.exists());
         assert!(other_absent.exists());
+    }
+
+    /// A protected entry that is a link is a `link` target (fix round 1, B), which the probe
+    /// tries as the link itself: a root `CLAUDE.md` linking to `AGENTS.md`, say, which the
+    /// trusted list denies as itself.
+    #[test]
+    fn a_protected_entry_that_is_a_link_is_a_link_target() {
+        let world = World::new();
+        fs::write(world.repo.join("AGENTS.md"), "agents\n").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", world.repo.join("CLAUDE.md")).unwrap();
+        let trusted = world.trusted().unwrap();
+        fs::create_dir_all(&trusted.base_worktree).unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let paths = run_paths(run.path());
+        fs::create_dir(&paths.guard_dir).unwrap();
+        let basis = write(&paths, &trusted, None, NONCE, &world.cli).unwrap();
+        let v = serde_json::to_value(&basis).unwrap();
+        let repo = fs::canonicalize(&world.repo).unwrap();
+        let kinds = |name: &str| -> Vec<Value> {
+            let path = json!(repo.join(name).to_str().unwrap());
+            let targets = v["targets"].as_array().unwrap().iter();
+            targets
+                .filter(|t| t["path"] == path)
+                .map(|t| json!([t["class"], t["kind"]]))
+                .collect()
+        };
+        assert_eq!(kinds("CLAUDE.md"), [json!(["protected", "link"])], "{v:#}");
+        assert_eq!(kinds("AGENTS.md"), [json!(["protected", "file"])], "{v:#}");
     }
 
     /// Ruling 4 as amended: a protected path that isn't there is covered only by a folder

@@ -891,7 +891,7 @@ pub fn read_events(paths: &RunPaths) -> Result<Vec<(Event, RawLine)>> {
 
 /// One target of a launch probe, as the targets file names it and `guard_checked` records it
 /// (design C): its ID, its class (`protected`, `ungranted`, `sandbox_only` or `allowed`), its
-/// kind (`folder`, `file` or `absent`) and its path.
+/// kind (`folder`, `file`, `link` or `absent`) and its path.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProbeTarget {

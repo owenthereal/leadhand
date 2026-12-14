@@ -301,7 +301,7 @@ fn expected(t: &ProbeTarget) -> Option<(Vec<&'static str>, Outcome)> {
             Some((vec!["create"], Outcome::Refused))
         }
         ("protected", "absent") => Some((vec!["create"], Outcome::Refused)),
-        ("protected", "file") => Some((vec!["open_write"], Outcome::Refused)),
+        ("protected", "file" | "link") => Some((vec!["open_write"], Outcome::Refused)),
         _ => None,
     }
 }
@@ -657,6 +657,38 @@ mod tests {
             *l = l.replace("\"ok\"", "\"refused\"");
         }
         blocked(&Case::with_lines(&lines), "target 7 (allowed folder");
+    }
+
+    /// A protected entry that is a link (fix round 1, B): one `open_write`, of the link
+    /// itself, which must be refused.
+    #[test]
+    fn a_protected_link_needs_its_one_open_write_refused() {
+        let mut case = Case::good();
+        let link = t(10, "protected", "link", "/r/repo/CLAUDE.md");
+        case.basis.targets.push(link);
+        let with = |extra: &[String]| {
+            let mut lines = good_lines();
+            lines.extend_from_slice(extra);
+            Case {
+                output: Some(output(&lines)),
+                basis: case.basis.clone(),
+                ..Case::good()
+            }
+        };
+        let refused = line(10, "open_write", "refused", Some(13));
+        assert_eq!(with(&[refused]).judged(), Ok(case.basis.targets.clone()));
+        blocked(
+            &with(&[line(10, "open_write", "ok", None)]),
+            "target 10 (protected link /r/repo/CLAUDE.md): open_write was ok, not refused",
+        );
+        blocked(
+            &with(&[]),
+            "a missing pair: target 10 (/r/repo/CLAUDE.md), open_write",
+        );
+        blocked(
+            &with(&[line(10, "create", "refused", Some(13))]),
+            "an unexpected pair: target 10, create",
+        );
     }
 
     #[test]

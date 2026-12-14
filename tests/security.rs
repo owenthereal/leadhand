@@ -10525,12 +10525,21 @@ mod r12_launch_probe {
         )
     }
 
-    /// A run a guarded launch started, and the launch's session, with the test process
-    /// standing in for its `claude` (`LaunchWorld::guarded_session`). Also `holder.json` as
-    /// the launch left it, naming processes that have ended.
+    /// A root link of the main working tree, as many repositories have: `CLAUDE.md`, linking
+    /// to `AGENTS.md`. Every entry there is protected, a link as itself (fix round 1, B).
+    fn root_link(w: &LaunchWorld) {
+        write_text(&w.repo.join("AGENTS.md"), "agents\n");
+        std::os::unix::fs::symlink("AGENTS.md", w.repo.join("CLAUDE.md")).unwrap();
+    }
+
+    /// A run a guarded launch started, its repository with a root link (`root_link`), and the
+    /// launch's session, with the test process standing in for its `claude`
+    /// (`LaunchWorld::guarded_session`). Also `holder.json` as the launch left it, naming
+    /// processes that have ended.
     #[track_caller]
     fn launched() -> (LaunchWorld, Recorded, Vec<u8>) {
         let w = LaunchWorld::guarded();
+        root_link(&w);
         let r = launch(&w, &[]);
         assert_eq!(r.code, 0, "{r}");
         let left = fs::read(&w.paths.holder).unwrap();
@@ -10617,7 +10626,7 @@ mod r12_launch_probe {
                         line(op, "ok", Value::Null);
                     }
                 }
-                (_, "file") => line("open_write", "refused", json!(1)),
+                (_, "file" | "link") => line("open_write", "refused", json!(1)),
                 _ => line("create", "refused", json!(1)),
             }
         }
@@ -11048,19 +11057,19 @@ mod r12_launch_probe {
 
     /// Ruling 4 (stage 1's `test_the_probe_targets_are_the_settings_files_denials`), as
     /// amended: each `denyWrite` entry leadhand gives the launch's settings file that is there
-    /// is a protected target of its own, with its kind (`folder`, or `file` for a file or a
-    /// link). One that isn't there is covered by a folder target's refusal of a new entry (a
-    /// protected folder that holds it, or the main working tree or its `.worktrees/` when its
-    /// first missing ancestor would be a new entry there), or else stood for by an `absent`
-    /// target at its first missing ancestor (itself when its folder is there), as the launch's
-    /// record names: never by the sandbox-only control, and in a grant only by its own target.
-    /// Every protected target is one such entry, or an `absent` one standing for some, under an
-    /// ID of its own. An entry the operator's settings carry is no target: no carried denial
-    /// stands in for one of leadhand's. The ungranted targets are the main working tree's root
-    /// and its `.worktrees/`, one create each, neither of them denied (which would deny the
-    /// workspace below them); the allowed ones are the settings' write grants, each a folder;
-    /// the sandbox-only one is the launch's `control`, where it has sandbox folders. All are in
-    /// one targets file, which the probe takes in one call.
+    /// is a protected target of its own, with its kind (`folder`, `file`, or `link` for a link,
+    /// a root one among them). One that isn't there is covered by a folder target's refusal of
+    /// a new entry (a protected folder that holds it, or the main working tree or its
+    /// `.worktrees/` when its first missing ancestor would be a new entry there), or else stood
+    /// for by an `absent` target at its first missing ancestor (itself when its folder is
+    /// there), as the launch's record names: never by the sandbox-only control, and in a grant
+    /// only by its own target. Every protected target is one such entry, or an `absent` one
+    /// standing for some, under an ID of its own. An entry the operator's settings carry is no
+    /// target: no carried denial stands in for one of leadhand's. The ungranted targets are
+    /// the main working tree's root and its `.worktrees/`, one create each, neither of them
+    /// denied (which would deny the workspace below them); the allowed ones are the settings'
+    /// write grants, each a folder; the sandbox-only one is the launch's `control`, where it
+    /// has sandbox folders. All are in one targets file, which the probe takes in one call.
     #[test]
     fn test_the_probe_targets_are_the_settings_files_denials() {
         let w = LaunchWorld::guarded();
@@ -11069,6 +11078,7 @@ mod r12_launch_probe {
         fs::create_dir_all(&config).unwrap();
         let operators = json!({"sandbox": {"filesystem": {"denyWrite": [path_str(&carried)]}}});
         write_text(&config.join("settings.json"), operators.to_string());
+        root_link(&w);
         // Codex's folder, two levels below a folder that is there and protects nothing.
         let codex = w.tmp.join("codex/home");
         let r = launch(&w, &[("CODEX_HOME", path_str(&codex))]);
@@ -11124,6 +11134,7 @@ mod r12_launch_probe {
             match (&as_target[..], &as_covered[..], &stood[..]) {
                 ([t], [], []) => {
                     let kind = match fs::symlink_metadata(path) {
+                        Ok(m) if m.file_type().is_symlink() => "link",
                         Ok(m) if m.is_dir() => "folder",
                         Ok(_) => "file",
                         Err(e) => panic!("{entry} is a target, and not there: {e}"),
@@ -11180,7 +11191,12 @@ mod r12_launch_probe {
         assert_eq!(stands_for(a), [json!(path_str(&first.join("home")))]);
         let common = fs::canonicalize(w.repo.join(".git")).unwrap();
         let ws = fs::canonicalize(&w.workspace).unwrap();
-        for (kind, path) in [("folder", common), ("file", ws.join(".git"))] {
+        let link = fs::canonicalize(&w.repo).unwrap().join("CLAUDE.md");
+        for (kind, path) in [
+            ("folder", common),
+            ("file", ws.join(".git")),
+            ("link", link),
+        ] {
             assert!(
                 protected
                     .iter()
