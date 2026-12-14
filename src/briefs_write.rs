@@ -83,6 +83,11 @@ pub const REPORT_KINDS: [&str; 2] = ["review", "rereview"];
 pub const CONTRACT_POINTER: &str =
     "Your worker contract and report format are in your instructions.";
 
+/// What every brief whose work is an integration's says of Git and of the report's
+/// `## Resolutions` section: the integrate brief, and an answer or continue brief whose origin
+/// is an integration (`templates/resolutions.md`; E4).
+pub const RESOLUTIONS: &str = include_str!("../templates/resolutions.md");
+
 /// The `test_first` settings (`briefs.TEST_FIRST`).
 pub const TEST_FIRST: [&str; 3] = ["when-cheap", "always", "off"];
 
@@ -693,6 +698,10 @@ fn write_brief_from(spec: &BriefSpec, template: &str) -> Result<(PathBuf, PathBu
             non_empty_or(&spec.deck.test, "(none given; skip it)").into(),
         ),
         ("ruling_quoted".to_string(), ruling_quoted),
+        (
+            "resolutions".to_string(),
+            rstrip_newlines(&RESOLUTIONS.into()),
+        ),
         (
             "records".to_string(),
             value_or(extra, "records", "(none recorded)".into()),

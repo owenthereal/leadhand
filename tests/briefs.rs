@@ -713,7 +713,7 @@ mod briefs {
         );
         let said = lines.join(" ");
         assert!(
-            said.contains("Run no Git command that changes anything: no rebase, merge, commit"),
+            said.contains("Run no Git command at all, not even one that only reads"),
             "{lines:?}"
         );
         assert!(!said.contains("rebase the card branch"), "{lines:?}");
@@ -737,6 +737,136 @@ mod briefs {
             ),
             "{contract}"
         );
+    }
+
+    /// The syntax `parse_resolutions` reads, as its doc in `src/git/replay.rs` quotes it for
+    /// the brief: the `/// > ` lines right above the function, without that mark.
+    fn parse_resolutions_doc() -> String {
+        let src = read_text(&common::plugin::root().join("src/git/replay.rs"));
+        let lines: Vec<&str> = src.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("pub fn parse_resolutions("))
+            .expect("parse_resolutions in src/git/replay.rs");
+        let mut doc: Vec<&str> = lines[..at]
+            .iter()
+            .rev()
+            .take_while(|l| l.starts_with("/// >"))
+            .map(|l| l.strip_prefix("/// > ").unwrap_or(&l["/// >".len()..]))
+            .collect();
+        doc.reverse();
+        assert!(doc.len() > 10, "{doc:?}");
+        doc.join("\n")
+    }
+
+    /// Card 1 asks and is parked, card 2 lands a conflicting change, and card 1 is unparked:
+    /// its next attempt is an integrate, whose worker takes `integrate`.
+    #[track_caller]
+    fn integrating(integrate: Step, guarded: bool) -> FakeSupervisor {
+        let mut w = FakeSupervisor::new(&[card(1), card(2)]);
+        w.session("supervisor-1");
+        w.start();
+        if guarded {
+            w.guarded();
+        }
+        let shared = |text: &str| Some(vec![("src/shared.txt".to_string(), text.to_string())]);
+        w.script(
+            1,
+            "implement",
+            [Step {
+                files: shared("card one\n"),
+                ..with_status("QUESTION")
+            }],
+        );
+        w.script(
+            2,
+            "implement",
+            [Step {
+                files: shared("card two\n"),
+                ..Step::default()
+            }],
+        );
+        w.script(1, "integrate", [integrate]);
+        w.parks
+            .insert(1, "product decision: storage format".to_string());
+        w.run();
+        w.parks.remove(&1).expect("card 1's park");
+        w.cli(&os_args![
+            "unpark",
+            run_dir(&w),
+            "--card",
+            "1",
+            "--note",
+            "Use JSON; it is simpler."
+        ])
+        .ok();
+        w
+    }
+
+    /// Acts on every action until a dispatch of `kind` for card 1, which it returns unacted.
+    #[track_caller]
+    fn card_one(w: &mut FakeSupervisor, kind: &str) -> Json {
+        for _ in 0..80 {
+            let a = w.next();
+            if a["action"] == "dispatch" && a["kind"] == kind && a["card"] == 1 {
+                return a;
+            }
+            w.act(&a);
+        }
+        panic!("no {kind} dispatch for card 1");
+    }
+
+    #[test]
+    fn test_integration_briefs_carry_the_resolutions_syntax_of_parse_resolutions() {
+        // E4, ruling 4: the integrate brief, and an answer or continue brief whose origin is
+        // an integration, give `parse_resolutions`'s syntax word for word, from one source,
+        // and forbid every Git command.
+        let doc = parse_resolutions_doc();
+        let shared = leadhand::briefs_write::RESOLUTIONS;
+        let syntax = shared
+            .find("Write a `## Resolutions` section")
+            .map(|at| shared[at..].trim_end());
+        assert_eq!(syntax, Some(doc.as_str()));
+        let forbid = "Run no Git command at all";
+        assert!(shared.contains(forbid), "{shared}");
+        let mut briefs = Vec::new();
+        // An integrate worker asks; the answer resumes it.
+        let mut w = integrating(with_status("QUESTION"), false);
+        w.script(1, "answer", [Step::default(), Step::default()]);
+        w.rulings
+            .insert(1, vec!["Keep card one's version.".to_string()]);
+        let integrate = card_one(&mut w, "integrate");
+        briefs.push(("integrate", read_text(&os_path(&integrate["brief"]))));
+        w.act(&integrate);
+        let answer = card_one(&mut w, "answer");
+        assert_eq!(answer["dispatch_id"], "c1-a2-answer-1", "{answer}");
+        briefs.push(("answer", read_text(&os_path(&answer["brief"]))));
+        // An integrate worker dies with no report; the relaunch continues it.
+        let mut w = integrating(
+            Step {
+                crash: Some("after_commit".into()),
+                files: Some(vec![("src/shared.txt".into(), "both\n".into())]),
+                resolutions: Some(Vec::new()),
+                ..Step::default()
+            },
+            true,
+        );
+        let integrate = card_one(&mut w, "integrate");
+        w.act(&integrate);
+        common::recovery::resume_guarded(&mut w);
+        let cont = card_one(&mut w, "continue");
+        assert_eq!(cont["dispatch_id"], "c1-a2-continue-1", "{cont}");
+        briefs.push(("continue", read_text(&os_path(&cont["brief"]))));
+        for (kind, brief) in &briefs {
+            assert!(brief.contains(&doc), "{kind}: {brief}");
+            assert!(brief.contains(shared.trim_end()), "{kind}: {brief}");
+            assert!(brief.contains(forbid), "{kind}: {brief}");
+            assert_eq!(
+                brief.matches("Write a `## Resolutions` section").count(),
+                1,
+                "{kind}"
+            );
+        }
     }
 
     #[test]

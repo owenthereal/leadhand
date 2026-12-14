@@ -47,7 +47,7 @@ use super::protocol::{
 use super::report_text::question;
 use super::violations::outside_ref_names;
 use crate::briefs::{CODEX_AGENT, agent_for, scratch_dir};
-use crate::briefs_write::dispatch_message;
+use crate::briefs_write::{RESOLUTIONS, dispatch_message};
 use crate::cli::human::shell_quote;
 use crate::config::Route;
 use crate::dispatch::DispatchResult;
@@ -849,17 +849,16 @@ fn integration_notes(
          leadhand wrote the merge of the two into the workspace, and nothing of it is committed \
          yet: the card branch is at the run tip, and the workspace holds the card's change with \
          its conflicts. The integrate brief names each conflict, the files that hold its sides \
-         and Git's records of the merge, and says how the `## Resolutions` section of your \
-         report is written: ",
+         and Git's records of the merge: ",
         integ.onto.as_deref().unwrap_or("None"),
     ));
     notes.push(&brief);
     notes.push_str(
-        "\n\nYour report needs that section again, complete: leadhand reads only the report of \
-         the worker that hands back. Run no Git command that changes anything (no add, commit, \
-         stash, checkout, reset, rebase or merge): leadhand makes the one commit itself, from \
-         your resolution lines.",
+        "\n\nYour report needs a `## Resolutions` section again, complete: leadhand reads only \
+         the report of the worker that hands back.\n\n",
     );
+    // The integrate brief's own text, from the same source (E4).
+    notes.push_str(RESOLUTIONS.trim_end_matches('\n'));
     notes
 }
 
