@@ -2695,6 +2695,96 @@ mod replay {
         );
     }
 
+    /// The lines of "Needs your attention" in the run's report, each without its `- `.
+    #[track_caller]
+    fn report_attention(w: &FakeSupervisor) -> Vec<String> {
+        w.cli(&os_args!["report", run_dir(w)]).ok();
+        let report = read_text(&run_dir(w).join("report.md"));
+        let attention = report
+            .split("## Needs your attention")
+            .nth(1)
+            .expect("a Needs your attention section");
+        let attention = attention.split("## Result").next().unwrap();
+        attention
+            .lines()
+            .filter_map(|l| l.strip_prefix("- "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The lines `status` prints for the run.
+    #[track_caller]
+    fn status_text(w: &FakeSupervisor) -> Vec<String> {
+        let out = w.cli(&os_args!["status", run_dir(w)]).ok().stdout_text();
+        out.lines().map(str::to_string).collect()
+    }
+
+    /// Status and the report name an integration left open with a conflict leadhand can't
+    /// verify, with its candidate tree and the command that acknowledges it.
+    #[test]
+    fn test_status_and_the_report_name_an_open_integration_with_its_candidate_tree() {
+        let mut w = directory_rename();
+        w.run();
+        let tree = text(&open(&w)["tree"]).to_string();
+        let candidate = format!("integration {ID}: the tree leadhand would commit: {tree}");
+        let rd = run_dir(&w);
+        let command = format!(
+            "acknowledge '{}' --integration {ID} --tree {tree}",
+            rd.to_str().unwrap()
+        );
+        for lines in [status_text(&w), report_attention(&w)] {
+            assert!(lines.contains(&candidate), "{lines:?}");
+            assert!(
+                lines.iter().any(|l| l.starts_with(&format!(
+                    "integration {ID}: next, once you have checked that tree: "
+                )) && l.ends_with(&command)),
+                "{command:?} in {lines:?}"
+            );
+        }
+    }
+
+    /// N1: once a cancel is requested of a run blocked on an integration whose tree the
+    /// operator acknowledged, status says that nothing is committed, as the acknowledgment
+    /// said: the cancel comes before anything new, the commit included.
+    #[test]
+    fn test_status_says_nothing_is_committed_once_a_cancel_follows_the_acknowledgment() {
+        let mut w = directory_rename();
+        w.run();
+        let tree = text(&open(&w)["tree"]).to_string();
+        acknowledge(&w, &tree).ok();
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        let want = format!(
+            "integration {ID} was acknowledged by the operator at the tree {tree}: the run is \
+             cancelled, so nothing is committed"
+        );
+        for lines in [status_text(&w), report_attention(&w)] {
+            assert!(lines.contains(&want), "{want:?} in {lines:?}");
+            assert!(
+                !lines.iter().any(|l| l.contains("the next step commits")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    /// N2: a pause requested before the acknowledgment ends the run at its next step, so the
+    /// acknowledgment says the commit comes at the step after the relaunch that follows.
+    #[test]
+    fn test_an_acknowledgment_after_a_pause_says_the_pause_ends_the_run_first() {
+        let mut w = directory_rename();
+        let integrate = drive_to(&mut w, "integrate", 1);
+        w.act(&integrate);
+        let tree = text(&open(&w)["tree"]).to_string();
+        assert_empty!(w.events("outcome"));
+        w.cli(&os_args!["pause", run_dir(&w)]).ok();
+        let out = acknowledge(&w, &tree).ok().stdout_text();
+        let want = format!(
+            "integration {ID} acknowledged: a pause is requested, so the run's next step ends \
+             it paused; once it is launched again after that, its next step commits exactly \
+             the tree {tree}, or nothing if the checkout has changed by then. Go on with: "
+        );
+        assert!(out.starts_with(&want), "{out}");
+    }
+
     /// Task 8's mixed record: Git's record names the conflicted path and one that isn't.
     const MIXED: &str = r#"{"messages": [{"paths": ["src/shared.txt", "src/gone.txt"],
         "kind": "CONFLICT (rename/delete)",

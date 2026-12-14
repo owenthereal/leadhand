@@ -238,6 +238,9 @@ pub struct TreeAcknowledgment {
     /// resume (any ending but `blocked`), or its cancel is requested or recorded, which ends it
     /// before any other step.
     pub ending: Option<String>,
+    /// With no `ending`: a pause is requested and not yet recorded, so the run's next step
+    /// ends it paused, and the commit comes at the next step of the launch after that.
+    pub pause_first: bool,
 }
 
 /// Acknowledges the candidate tree `tree` of integration `id` of the run at `run_dir`, with
@@ -352,10 +355,14 @@ pub fn integration(
     if ending.is_none() && (log.cancelled() || run.paths.cancel_flag.exists()) {
         ending = Some("the run is cancelled".into());
     }
+    // A pause the next step records ends the run first (`leadhand pause` writes its flag); a
+    // relaunch ends the pause, and the commit comes then.
+    let pause_first = ending.is_none() && run.paths.pause_flag.exists();
     drop(lock);
     Ok(TreeAcknowledgment {
         uncovered: described(&uncovered, mode),
         ending,
+        pause_first,
     })
 }
 
@@ -518,6 +525,12 @@ fn acknowledged_integration(
             "committed as {}",
             done.commit.as_deref().unwrap_or("None")
         ));
+    } else if events.iter().any(|e| matches!(e, Event::Cancelled(_)))
+        || crate::state::run_paths(root).cancel_flag.exists()
+    {
+        // A cancel the next step records, or has recorded, comes before anything new, the
+        // commit included (N1).
+        line.push_str("the run is cancelled, so nothing is committed");
     } else if ended.outcome.as_deref() == Some("blocked") {
         line.push_str(
             "the next step commits exactly that tree, or nothing if the checkout has changed",
@@ -727,9 +740,17 @@ pub fn command(
             match &done.ending {
                 Some(ending) => message.push(format!("{ending}, so nothing is committed.")),
                 None => {
+                    if done.pause_first {
+                        message.push(
+                            "a pause is requested, so the run's next step ends it paused; once \
+                             it is launched again after that, its next step commits exactly ",
+                        );
+                    } else {
+                        message.push("the next step commits exactly ");
+                    }
                     message.push(format!(
-                        "the next step commits exactly the tree {tree}, or nothing if the \
-                         checkout has changed by then. Go on with: "
+                        "the tree {tree}, or nothing if the checkout has changed by then. Go on \
+                         with: "
                     ));
                     message.push(shell_quote(crate::testing::self_path().as_os_str()));
                     message.push(" run ");
