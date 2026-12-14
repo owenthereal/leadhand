@@ -3372,10 +3372,14 @@ mod tests {
         assert_eq!(answer(), none);
         // Nor do those of another launch of the run make one.
         let made = a_launch();
-        let proof = proven(&made.folders);
-        record_folders(&paths, "fedcba9876543210fedcba9876543210", &proof).unwrap();
+        record_folders(
+            &paths,
+            "fedcba9876543210fedcba9876543210",
+            proven(&made.folders),
+        )
+        .unwrap();
         assert_eq!(answer(), none);
-        record_folders(&paths, NONCE, &proof).unwrap();
+        record_folders(&paths, NONCE, proven(&made.folders)).unwrap();
         let want = if !cfg!(target_os = "macos") {
             none
         } else if matches!(sys::sandboxed(getpid().as_raw_pid()), Ok(false)) {
@@ -3626,7 +3630,7 @@ mod tests {
         let launched = text.replace(r#""launch":"n2""#, &format!(r#""launch":"{NONCE}""#));
         std::fs::write(&paths.events, launched).unwrap();
         let made = a_launch();
-        record_folders(&paths, NONCE, &proven(&made.folders)).unwrap();
+        record_folders(&paths, NONCE, proven(&made.folders)).unwrap();
         std::fs::set_permissions(
             made.folders.granted().parent().unwrap(),
             std::fs::Permissions::from_mode(0o700),
@@ -3635,7 +3639,20 @@ mod tests {
         let run = Run::load(tmp.path()).unwrap();
         let log = Log::read(&paths).unwrap();
         let d = log.dispatch(Some(ID)).unwrap();
-        let look = look_again(&run, &d).unwrap();
+        let look = look_again(&run, &d);
+        // In a sandbox (this test run inside one), that is told before the folders are
+        // looked at: the look can't be made at all (Task 12's carry).
+        let me = rustix::process::getpid().as_raw_pid();
+        if matches!(crate::sys::sandboxed(me), Ok(true)) {
+            let e = look.unwrap_err();
+            assert!(
+                e.message.starts_with("leadhand runs in a sandbox itself"),
+                "{}",
+                e.message
+            );
+            return;
+        }
+        let look = look.unwrap();
         let root = made.folders.granted().parent().unwrap().to_path_buf();
         assert_eq!(
             look,

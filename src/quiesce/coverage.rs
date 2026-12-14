@@ -229,7 +229,7 @@ struct FoldersRecord {
 /// the launch. The launch probe is to make two checks by effect as well, which nothing here
 /// can see: a sandboxed call of the launch writes into `granted`, and one is refused
 /// `control`.
-pub fn record_folders(paths: &RunPaths, launch: &str, proven: &Proven) -> crate::error::Result<()> {
+pub fn record_folders(paths: &RunPaths, launch: &str, proven: Proven) -> crate::error::Result<()> {
     let Proven(folders) = proven;
     if !is_launch_nonce(launch) {
         return Err(Error::msg(format!(
@@ -494,6 +494,12 @@ impl<'a> Sandbox<'a> {
             Life::Running(me) => me,
             _ => return Err(Gap::TableUnreadable),
         };
+        // Asked first: a leadhand in a sandbox can't judge the folders, whatever they are.
+        match (self.asks.sandboxed)(me.pid) {
+            Ok(false) => {}
+            Ok(true) => return Err(Gap::Error(IN_A_SANDBOX.into())),
+            Err(_) => return Err(Gap::TableUnreadable),
+        }
         if let Err(why) = self.folders.fixed() {
             return Err(Gap::Unvouched(format!(
                 "its folders are not as they were made: {why}"
@@ -964,7 +970,7 @@ pub(crate) mod tests {
         let made = a_launch();
         // Nothing recorded yet, and no guard folder.
         assert_eq!(folders_of(&paths, NONCE).unwrap(), None);
-        record_folders(&paths, NONCE, &proven(&made.folders)).unwrap();
+        record_folders(&paths, NONCE, proven(&made.folders)).unwrap();
         assert_eq!(
             folders_of(&paths, NONCE).unwrap(),
             Some(made.folders.clone())
@@ -980,7 +986,7 @@ pub(crate) mod tests {
         let later = "fedcba9876543210fedcba9876543210";
         assert_eq!(folders_of(&paths, later).unwrap(), None);
         let more = a_launch();
-        record_folders(&paths, later, &proven(&more.folders)).unwrap();
+        record_folders(&paths, later, proven(&more.folders)).unwrap();
         assert_eq!(
             folders_of(&paths, later).unwrap(),
             Some(more.folders.clone())
@@ -996,17 +1002,17 @@ pub(crate) mod tests {
         let run = run_dir();
         let paths = run_paths(run.path());
         let made = a_launch();
-        let proof = proven(&made.folders);
         // What is no nonce of a launch names no record, and no file.
         let upper = NONCE.to_uppercase();
         for bad in ["", "n2", "../../x", &NONCE[1..], upper.as_str()] {
-            let e = record_folders(&paths, bad, &proof).unwrap_err();
+            let e = record_folders(&paths, bad, proven(&made.folders)).unwrap_err();
             assert!(e.message.contains("is no launch's nonce"), "{bad:?}: {e}");
             assert_eq!(folders_of(&paths, bad).unwrap(), None, "{bad:?}");
         }
         // Folders that could be replaced since they were proven are not recorded.
+        let proof = proven(&made.folders);
         made.chmod(0o700);
-        let e = record_folders(&paths, NONCE, &proof).unwrap_err();
+        let e = record_folders(&paths, NONCE, proof).unwrap_err();
         assert!(e.message.contains("can be written"), "{e}");
         assert_eq!(folders_of(&paths, NONCE).unwrap(), None);
         assert!(!run.path().join("guard").exists());
@@ -1272,7 +1278,7 @@ pub(crate) mod tests {
         assert_eq!(world.listings.get(), 0);
         assert_eq!(world.held(folders, &[]), Ok(vec![call.record()]));
         // The proof is of these folders, and records them.
-        record_folders(&paths, NONCE, &proof).unwrap();
+        record_folders(&paths, NONCE, proof).unwrap();
         assert_eq!(folders_of(&paths, NONCE).unwrap(), Some(folders.clone()));
     }
 
@@ -1743,6 +1749,23 @@ pub(crate) mod tests {
         assert_eq!(vouched(&world), Err(Gap::TableUnreadable));
     }
 
+    /// Whether leadhand runs in a sandbox is asked before the folders are looked at: in one,
+    /// with the folders changed as well, the look can't be made at all, and that is what it
+    /// says, never a gap in the evidence the operator's word could cover (Task 12's carry).
+    #[test]
+    fn leadhand_in_a_sandbox_is_told_before_folders_not_as_they_were_made() {
+        let made = a_launch();
+        let folders = &made.folders;
+        let world = World::of(vec![
+            of_the_launch(1, 2, folders),
+            of_the_launch(10, 2, folders),
+        ]);
+        made.chmod(0o700);
+        let vouched = world.asked_by(|asks| Sandbox::new(folders.clone(), asks).vouched());
+        made.chmod(0o500);
+        assert_eq!(vouched, Err(Gap::Error(IN_A_SANDBOX.into())));
+    }
+
     /// The second look with a launch's sandbox as its mechanism (round 3, I-1): folders not as
     /// they were made are a gap it names and looks past, holding nothing; a leadhand that runs
     /// in a sandbox itself, the launch's own here, can't make the look at all, and that is the
@@ -1815,7 +1838,7 @@ pub(crate) mod tests {
         let nothing = (Err(Gap::NoMechanism), Some(Gap::NoMechanism));
         // No folders recorded for the launch: the mechanism's name alone, which holds nothing.
         assert_eq!(reach(profile, Some(NONCE)), nothing);
-        record_folders(&paths, NONCE, &proven(&made.folders)).unwrap();
+        record_folders(&paths, NONCE, proven(&made.folders)).unwrap();
         assert_eq!(reach(profile, Some(NONCE)).0, Ok(Reach::Session));
         // Another launch of the run recorded none, and neither did a dispatch with no launch
         // or one whose launch is no nonce.
@@ -1877,6 +1900,14 @@ pub(crate) mod tests {
             symlink(granted, root.join("granted")).unwrap();
             symlink(control, root.join("control")).unwrap();
             let live = Sandbox::new(SandboxFolders { root }, Asks::live());
+            // Folders not as `create` makes them: a gap, unless this process runs in a
+            // sandbox, which is told first (Task 12's carry).
+            let looked = live.vouch();
+            if inside {
+                assert_eq!(looked, Err(Gap::Error(IN_A_SANDBOX.into())));
+            } else {
+                assert!(matches!(looked, Err(Gap::Unvouched(_))), "{looked:?}");
+            }
             let alive = live.scan().expect("the table holds still");
             let found = |pid: i32| -> Vec<bool> {
                 let of = alive.iter().filter(|(info, _)| info.pid == pid);
