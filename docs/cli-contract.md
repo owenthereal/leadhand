@@ -286,25 +286,54 @@ on, once, as the command itself finds it, then asks whether its call comes from 
 - `start`: the unfinished run of its deck in its repository, which it would resume, or which
   `--new` would replace, found as `start` finds it. A deck with no unfinished run is no run's.
 
+A folder named as a run is the run its `run.json` says it is. Whoever makes the call, and
+whatever the runs' modes, it is refused when a run the call can find (below) at another folder,
+compared by device and inode with symlinks followed, has the run ID that `run.json` holds:
+`error: refused: <folder> is not the run at <run>, but its run.json has that run's ID, <id>`.
+It is refused too when such a run records the workspace that `run.json` names, compared the
+same way, and the folder is none of the runs of the repository that holds that workspace (two
+runs of one worktree, rule 5, are both that repository's): `error: refused: <folder> is not the
+run at <run>, but its run.json names that run's workspace, <workspace>`. A `run.json` that
+can't be read refuses the call with the error reading it gives. A folder whose `run.json` names
+neither a run ID nor a workspace that a run found has is judged as itself.
+
 `check` and `route` read and change no run, and are not checked: a call from inside a run,
 guarded or not, can make them, a session's call still only from the recorded session (section
 12), as in 0.3.0. When a command needs the current directory to find its run and it can't be
 read, the call ends before the check with the error the command gives (`[Errno 2] No such file
-or directory: '.'`), having done nothing. A run that can't be found leaves no run to check the
-call against, and the command then fails as it does, with its usual message.
+or directory: '.'`), having done nothing. A run that can't be found leaves the call acting on
+none; when the check lets it go on, the command then fails as it does, with its usual message.
 
 A call is inside a run when its environment has `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` or
 `LEADHAND_DISPATCH_TAG` set, to anything, the empty string included; or when one of its
-ancestors is, by pid and start time, a live process of the run it acts on: holder.json's
+ancestors is, by pid and start time, a live process of a run the call can find: holder.json's
 supervisor, a worker folder's runner (its `spawn.json`, or `runner.json`'s `runner`) or that
-runner's Codex (`runner.json`'s `codex`). A record that can't be read, or a process table that
-can't read itself or tell whether a process the run records is running, puts the call inside,
-and so does an ancestor whose record has no start time (or an empty one). The call may then be
-the operator's, so any refusal it gets says only that: `error: refused: this call was counted
-inside the run <run> because <why>`, where `<why>` is `<record> can't be read`, `the process
-table can't be read`, `the process table can't tell whether pid <pid>, which <record> names,
-is still running`, or `<record> names pid <pid>, one of this call's ancestors, with no start
-time`.
+runner's Codex (`runner.json`'s `codex`). The runs a call can find are the run it acts on, and:
+
+- the runs of that run's repository (its `run.json`'s `repo`), and of its session's run's
+  (`LEADHAND_RUN_DIR`'s), under the `<docs_dir>` of that run's configuration: its snapshot
+  (`config.json`, section 4), else the repository's files. A configuration that can't be
+  loaded, or a runs folder or a `run.json` there that can't be read, refuses the call with the
+  error the command itself would give.
+- the runs of the repository the current directory is in, of the one `start` makes its run in,
+  and of the one that holds the workspace the `run.json` of the run it acts on names, under the
+  `<docs_dir>` of that repository's files, with the user file. From where those can't be
+  loaded, or the runs can't be read, none are found: the operator's calls go on while the
+  files don't load. These repositories are found with no Git: under a `.worktrees` folder by
+  rule 1 above (none when its parent is not a main working tree); anywhere else, the nearest
+  folder, the path's own or one above it, with symlinks resolved, that holds a `.git` folder or
+  file, looked at without following a symlink. That can miss what Git would find: a repository
+  named by `GIT_DIR`, or a linked worktree outside a `.worktrees` folder, which is taken for a
+  repository of its own.
+
+A record that can't be read, or a process table that can't read itself or tell whether a
+process a run records is running, puts the call inside that run, and so does an ancestor whose
+record has no start time (or an empty one). The call may then be the operator's, so any
+refusal it gets says only that: `error: refused: this call was counted inside the run <run>
+because <why>`, where `<why>` is `<record> can't be read`, `the process table can't be read`,
+`the process table can't tell whether pid <pid>, which <record> names, is still running`, or
+`<record> names pid <pid>, one of this call's ancestors, with no start time`. Such a call is
+refused only where a call inside that run would be.
 
 Outside every run, as at the operator's terminal, the CLI acts as 0.3.0's did: a call needs no
 token, and one given is not checked.
@@ -313,6 +342,13 @@ Inside a run:
 
 - `acknowledge` is the operator's alone (D27), and is refused in any run: `error: refused:
   acknowledge cannot run inside a run`.
+- A call inside a guarded run by its ancestry may act on that run alone. One that acts on
+  another run is refused, `error: refused: this call is inside the guarded run <run> and acts
+  on another run, <other>`, and so is one that acts on no run that can be found, `error:
+  refused: this call is inside the guarded run <run> and acts on no run that can be found`.
+  `run`, `start` and `launch-line` are refused whichever run they act on, `start` of a deck with
+  no run included, as below. A call inside only unguarded runs by its ancestry is judged as one
+  inside by its variables is.
 - The run judged is the run the call acts on. A call that acts on no run that can be found is
   judged by its session's run, `LEADHAND_RUN_DIR`'s, else by the run with the ID that
   `LEADHAND_RUN_ID` gives, looked for as a run named by its ID is, from the current directory (a
