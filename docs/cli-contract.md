@@ -272,16 +272,39 @@ designed no worker runs while `next` does.
 
 ### The caller check
 
-Every command but `version` and `guard` (0.4.0) first asks whether its call comes from inside a
-run (spec 1.6, C30). It does when its environment has `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` or
+Every command but `version`, `guard`, `check` and `route` (0.4.0) first finds the run it acts
+on, once, as the command itself finds it, then asks whether its call comes from inside a run
+(spec 1.6, C30). The run the check judges is the run the command acts on:
+
+- `status`, `report`, `pause`, `cancel`, `unpark`, `acknowledge`, `run` and `launch-line`: the
+  run their run argument names, a run directory or a run's `deck.md`, its run ID, its name or
+  its slug, or, given none, the run found from the current directory ("The repository and the
+  run, from where a command is typed"). The command is handed the run the check judged.
+- `next`, `record` and `timer`: the folder their run argument names, from the current
+  directory. `dispatch` (`--run`) and `stop-dispatch`: that folder with every symlink resolved.
+  `dispatch-runner`: the run whose `workers` folder holds the worker folder it is given.
+- `start`: the unfinished run of its deck in its repository, which it would resume, or which
+  `--new` would replace, found as `start` finds it. A deck with no unfinished run is no run's.
+
+`check` and `route` read and change no run, and are not checked: a call from inside a run,
+guarded or not, can make them, a session's call still only from the recorded session (section
+12), as in 0.3.0. When a command needs the current directory to find its run and it can't be
+read, the call ends before the check with the error the command gives (`[Errno 2] No such file
+or directory: '.'`), having done nothing. A run that can't be found leaves no run to check the
+call against, and the command then fails as it does, with its usual message.
+
+A call is inside a run when its environment has `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` or
 `LEADHAND_DISPATCH_TAG` set, to anything, the empty string included; or when one of its
-ancestors is, by pid and start time, a live process of the run the call names: holder.json's
+ancestors is, by pid and start time, a live process of the run it acts on: holder.json's
 supervisor, a worker folder's runner (its `spawn.json`, or `runner.json`'s `runner`) or that
 runner's Codex (`runner.json`'s `codex`). A record that can't be read, or a process table that
-can't tell, puts the call inside. The run a call names is the folder its arguments give: a run
-directory or a run's `deck.md` given as its run, `dispatch`'s `--run`, or the run whose worker
-folder `dispatch-runner` is given. A run named by its ID or name, or none, leaves the
-environment alone to tell.
+can't read itself or tell whether a process the run records is running, puts the call inside,
+and so does an ancestor whose record has no start time (or an empty one). The call may then be
+the operator's, so any refusal it gets says only that: `error: refused: this call was counted
+inside the run <run> because <why>`, where `<why>` is `<record> can't be read`, `the process
+table can't be read`, `the process table can't tell whether pid <pid>, which <record> names,
+is still running`, or `<record> names pid <pid>, one of this call's ancestors, with no start
+time`.
 
 Outside every run, as at the operator's terminal, the CLI acts as 0.3.0's did: a call needs no
 token, and one given is not checked.
@@ -290,11 +313,22 @@ Inside a run:
 
 - `acknowledge` is the operator's alone (D27), and is refused in any run: `error: refused:
   acknowledge cannot run inside a run`.
-- In a run launched unguarded (its mode, section 11, "The launch history"), every other command
-  acts as 0.3.0's did.
-- A run is guarded when the session's run (`LEADHAND_RUN_DIR`'s) or the run the call names is;
-  its mode is read from the whole of its event log, without `state.lock`, so a line still being
-  appended is left out, and a run with no event log is unguarded. In a guarded run:
+- The run judged is the run the call acts on. A call that acts on no run that can be found is
+  judged by its session's run, `LEADHAND_RUN_DIR`'s, else by the run with the ID that
+  `LEADHAND_RUN_ID` gives, looked for as a run named by its ID is, from the current directory (a
+  Codex tool shell carries `LEADHAND_RUN_ID` and no `LEADHAND_RUN_DIR`); a current directory
+  that can't be read refuses the call, with the error reading it gives. A call with no run to
+  judge is taken for one of an unguarded run's, unless it carries a token, which only the hook
+  of a guarded run gives: that call is refused, `error: refused: this call carries a token from
+  the run guard, but no run it could be for can be found: neither its arguments nor
+  $LEADHAND_RUN_DIR name one, and no run found from where it runs has its $LEADHAND_RUN_ID`.
+- A call whose `LEADHAND_RUN_DIR` is another folder than the run it acts on, compared by
+  device and inode with symlinks followed, is refused when either run is guarded: `error:
+  refused: <run> is not this session's run ($LEADHAND_RUN_DIR is <folder>)`.
+- A run's mode (section 11, "The launch history") is read from the whole of its event log,
+  without `state.lock`, as the CLI reads every log, so a line still being appended is left
+  out; a run with no event log is unguarded. In a run launched unguarded, every other command
+  acts as 0.3.0's did. In a guarded run:
   - `run`, `start` and `launch-line` are refused: `error: refused: <command> cannot run inside
     a run`.
   - `dispatch-runner` waits up to 10 s for its worker folder's `spawn.json`, which only the
@@ -302,21 +336,20 @@ Inside a run:
     `error: refused: no dispatch started this runner: <spawn.json> doesn't name it (pid <pid>,
     started <start>) after 10 s`.
   - Every other command needs the token the run guard's hook gave its call: `--guard-token`
-    and the token, the last two of its arguments. Its session must be the one the launcher
-    recorded (section 12), and the stamp named by the token's SHA-256 (section 4) a plain file
-    in the session's run's `guard/stamps/` (the run the call names, when it carries no
-    `LEADHAND_RUN_DIR`), for that run (run.json's `run_id`), the current launch (holder.json's
-    `launch`), the session (`CLAUDE_CODE_SESSION_ID`) and exactly the call's other arguments,
-    the binary's path first, approved no more than 60 s before now and not after it. The
-    command takes the stamp by moving it into `guard/used/`, which one caller alone can do, and
-    records beside it who took it (section 4); then it acts. Anything else refuses the call,
-    changing nothing: `error: refused: the run guard did not approve this call (<why>), likely
-    because the run wasn't started with the leadhand launch command, the command isn't the one
-    the guard approved, or it ran more than a minute after the guard approved it`, exit 1.
-- A run whose mode can't be told, an event log that can't be read, refuses the call, and so
-  does a call inside a run that neither `LEADHAND_RUN_DIR` nor its arguments name the folder
-  of: `error: refused: whether this call's run is guarded can't be told: <why>`. A
-  `LEADHAND_RUN_DIR` set but empty is refused as section 12 says.
+    and the token, the last two of its arguments. Its session must be the one the launcher of
+    the run it acts on recorded (section 12), and the stamp named by the token's SHA-256
+    (section 4) a plain file in that run's `guard/stamps/`, for that run (run.json's
+    `run_id`), its current launch (holder.json's `launch`), the session
+    (`CLAUDE_CODE_SESSION_ID`) and exactly the call's other arguments, the binary's path
+    first, approved no more than 60 s before now and not after it. The command takes the stamp
+    by moving it into `guard/used/`, which one caller alone can do, and records beside it who
+    took it (section 4); then it acts. Anything else refuses the call, changing nothing:
+    `error: refused: the run guard did not approve this call (<why>), likely because the run
+    wasn't started with the leadhand launch command, the command isn't the one the guard
+    approved, or it ran more than a minute after the guard approved it`, exit 1.
+- A run whose mode can't be told, an event log that can't be read, refuses the call: `error:
+  refused: whether this call's run is guarded can't be told: <why>`. A `LEADHAND_RUN_DIR` set
+  but empty is refused as section 12 says.
 
 The token goes no further than the take: no message, log line, event or command is given it.
 
@@ -1165,7 +1198,7 @@ Read by leadhand:
 | `CLAUDE_CONFIG_DIR` | usage; a guarded `run` | Claude transcripts: `$CLAUDE_CONFIG_DIR/projects`. A relative value makes `record result` fail with `error: transcript path must be absolute: …` (S1-R13). A guarded `run` reads the operator's user settings from `settings.json` there (else `~/.claude/settings.json`). |
 | `XDG_STATE_HOME` | a guarded `run` on macOS | Where the launch's sandbox folders go, when absolute; else `~/.local/state` (section 11, "A guarded launch"). |
 | `CLAUDE_CODE_SESSION_ID` | `next`, `record`; every command inside a guarded run | The supervisor's session, recorded in run.json and charged. Inside a guarded run, the session a call's stamp must be for (section 1, "The caller check"). |
-| `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID`, `LEADHAND_DISPATCH_TAG` | every command but `version` and `guard`, first | Set to anything, the call is inside a run (section 1, "The caller check"). |
+| `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID`, `LEADHAND_DISPATCH_TAG` | every command but `version`, `guard`, `check` and `route`, first | Set to anything, the call is inside a run (section 1, "The caller check"). A call that acts on no run that can be found is judged by `LEADHAND_RUN_DIR`'s run, else by the run with `LEADHAND_RUN_ID`'s ID. |
 | `LEADHAND_RUN_DIR` | every command but `version`, `dispatch-runner` and `guard`, first | Whether the caller is a command of the session the launcher recorded. See "Locks". |
 | `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` | `guard` | The run and its ID, which the hook needs both of: without either, every call is refused (section 1, "The run guard's hook"). |
 | `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` | `dispatch`, `stop-dispatch`, `dispatch-runner` | The run anchor (H2, M1). See below. |
