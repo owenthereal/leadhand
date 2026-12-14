@@ -33,8 +33,11 @@ use common::{
     names_bin, one_line, os_vec, path_str, shlex_join, shlex_quote, shlex_split, str_vec,
 };
 
-const ATTENDED: &str = "leadhand: attended use only. Until the Claude-side run guard lands, keep this session \
-     in view and run it only on fixture and trial repositories.\n\
+const ATTENDED: &str = "leadhand: unguarded, attended use only: keep this session in view and run it only on \
+     fixture and trial repositories. Workers run under your own settings with no run guard, so \
+     nothing of leadhand's stops one writing the run's state or Git metadata. At a worker's \
+     handback leadhand stops every process it can attribute to the worker before it commits; \
+     one that left its session can still be writing after the commit.\n\
      leadhand: the supervisor runs with --permission-mode auto. Its --settings overlay holds one \
      sandbox.excludedCommands entry, the leadhand CLI ({cli} *); whether it merges with or \
      replaces your own excludedCommands is not established.\n";

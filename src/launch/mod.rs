@@ -112,13 +112,24 @@ const SIGNING_SOCKETS: [&str; 2] = ["SSH_AUTH_SOCK", "GPG_AGENT_INFO"];
 /// Git's commit and tag signing off, as `GIT_CONFIG_PARAMETERS` entries.
 const SIGNING_OFF_PARAMETERS: &str = "'commit.gpgsign=false' 'tag.gpgsign=false'";
 
+/// An unguarded launch's warning, around the CLI's path. At a handback with no mechanism, what
+/// the census attributes is all that is stopped (`quiesce::coverage::Mechanism::None`).
 const ATTENDED_WARNING: [&str; 2] = [
-    "leadhand: attended use only. Until the Claude-side run guard lands, keep this session in \
-     view and run it only on fixture and trial repositories.\nleadhand: the supervisor runs \
-     with --permission-mode auto. Its --settings overlay holds one sandbox.excludedCommands \
-     entry, the leadhand CLI (",
+    "leadhand: unguarded, attended use only: keep this session in view and run it only on \
+     fixture and trial repositories. Workers run under your own settings with no run guard, so \
+     nothing of leadhand's stops one writing the run's state or Git metadata. At a worker's \
+     handback leadhand stops every process it can attribute to the worker before it commits; \
+     one that left its session can still be writing after the commit.\nleadhand: the \
+     supervisor runs with --permission-mode auto. Its --settings overlay holds one \
+     sandbox.excludedCommands entry, the leadhand CLI (",
     " *); whether it merges with or replaces your own excludedCommands is not established.\n",
 ];
+/// A guarded launch's warning: what the guard holds, in a line.
+const GUARDED_WARNING: &str = "leadhand: guarded, attended use only: keep this session in \
+     view. The session runs on the run's own settings alone, its Bash commands (all but the \
+     leadhand CLI's) in the sandbox those settings set, and the run guard's hook answers each \
+     tool call before it runs. docs/compatibility.md says what the guard holds and what it \
+     doesn't.\n";
 const SPACES_WARNING: [&str; 2] = [
     "leadhand: warning: the leadhand CLI path contains whitespace (",
     "); the sandbox exclusion may not match; install leadhand under a path without spaces.\n",
@@ -676,9 +687,7 @@ fn launch_owned(
         .env("LEADHAND_CLI", &cli)
         .env_remove(CHECKOUT_FD_ENV);
 
-    if guarded.is_none() {
-        warn(&cli)?;
-    }
+    warn(&cli, guarded.is_some())?;
     std::io::stdout().flush()?;
     supervise(lock, cmd, plugin.as_deref(), watch.as_ref())
 }
@@ -936,15 +945,20 @@ pub(crate) fn new_run_refusal(head: &str, meta: &PyMap<Box<RawValue>>) -> Error 
     Error::printed(workspace::fix_refusal(head.as_bytes(), &start))
 }
 
-/// The attended-use warning, and R28's when the CLI's path holds whitespace.
-fn warn(cli: &Path) -> Result<()> {
+/// The attended-use warning, the guarded launch's or the unguarded one's, and R28's when the
+/// CLI's path holds whitespace.
+fn warn(cli: &Path, guarded: bool) -> Result<()> {
     let cli = cli.as_os_str().as_bytes();
     let mut text = Vec::new();
-    for (i, part) in ATTENDED_WARNING.iter().enumerate() {
-        if i > 0 {
-            text.extend_from_slice(cli);
+    if guarded {
+        text.extend_from_slice(GUARDED_WARNING.as_bytes());
+    } else {
+        for (i, part) in ATTENDED_WARNING.iter().enumerate() {
+            if i > 0 {
+                text.extend_from_slice(cli);
+            }
+            text.extend_from_slice(part.as_bytes());
         }
-        text.extend_from_slice(part.as_bytes());
     }
     if String::from_utf8_lossy(cli).chars().any(py_isspace) {
         text.extend_from_slice(SPACES_WARNING[0].as_bytes());

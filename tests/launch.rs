@@ -1789,15 +1789,23 @@ mod launch_history {
     /// launch's settings file, then 0.3.0's. The settings' exclusion and every hook command
     /// hold the CLI the first message names; they grant the workspace, the evidence base
     /// worktree's folder (made, empty) and, on macOS, the launch's sandbox folder, each by its
-    /// real path. `launched` records the guarded launch, which passed no refusal. Nothing on
-    /// stderr: the attended-use warning is the unguarded launch's.
+    /// real path. `launched` records the guarded launch, which passed no refusal. On stderr,
+    /// the guarded launch's warning alone, of what the guard holds.
     #[test]
     fn test_a_guarded_launch_runs_claude_on_its_own_settings_file_alone() {
         let w = World::guarded();
         let plugin = made_plugin(&w.tmp);
         let r = guarded_with(&w, &plugin, &[]);
         assert_eq!(r.code, 0, "{r}");
-        assert_eq!(r.stderr_text(), "", "{r}");
+        assert_eq!(
+            r.stderr_text(),
+            "leadhand: guarded, attended use only: keep this session in view. The session runs \
+             on the run's own settings alone, its Bash commands (all but the leadhand CLI's) in \
+             the sandbox those settings set, and the run guard's hook answers each tool call \
+             before it runs. docs/compatibility.md says what the guard holds and what it \
+             doesn't.\n",
+            "{r}"
+        );
         let argv = w.argv(1);
         claude_ok(&w, &argv[0]);
         let file = settings_file(&w);
