@@ -10011,4 +10011,35 @@ mod m6_worker_cli_calls {
             "{r}"
         );
     }
+
+    /// A call counted inside a run because what would tell it can't be read, a record of the
+    /// run's or the process table, may be the operator's: its refusal says so, naming what
+    /// couldn't be read, and not as a call the guard did not approve.
+    #[test]
+    fn test_a_call_counted_inside_on_what_cant_be_read_is_told_why() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.guarded();
+        let run = run_dir(&w);
+        let holder = w.paths().holder;
+        fs::write(&holder, "{\"supervisor_pid\": ").unwrap();
+        let r = w.cli(&os_args!["status", run]);
+        assert_eq!(r.code, 1, "{r}");
+        let refusal = format!(
+            "error: refused: this call was counted inside the run {} because {} can't be read\n",
+            run.display(),
+            holder.display()
+        );
+        assert_eq!(r.stderr_text(), refusal, "{r}");
+        let _s = w.as_session();
+        let blind = w.clock_env().with("LEADHAND_TEST_PROC_TABLE", "unreadable");
+        let r = cli(&os_args!["status", run], &blind, &w.tmp);
+        assert_eq!(r.code, 1, "{r}");
+        let refusal = format!(
+            "error: refused: this call was counted inside the run {} because the process \
+             table can't be read\n",
+            run.display()
+        );
+        assert_eq!(r.stderr_text(), refusal, "{r}");
+    }
 }

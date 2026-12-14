@@ -72,12 +72,15 @@ const MEMBERSHIP_VARS: [&str; 3] = [
 ];
 
 /// Whether a call comes from inside a run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Membership {
     /// The operator's: the CLI acts as 0.3.0's did.
     Outside,
     /// A call of a run's session, a runner or a worker, or of what they started.
     Inside,
+    /// Counted inside because what would tell can't be read, for the reason given: the call
+    /// may be the operator's.
+    Untold(String),
 }
 
 /// What a command is, to the caller check.
@@ -113,8 +116,8 @@ pub enum Pass {
 /// ancestor of the process `me` is, by pid and start time, a process `run` recorded: its
 /// supervisor (`holder.json`), a runner (a worker folder's `spawn.json` or `runner.json`) or a
 /// runner's Codex (`runner.json`). A record that can't be read, or a process table that
-/// can't tell, is inside: a call of a run's is never taken for the operator's on what can't
-/// be read. With no run to look at, only the environment counts.
+/// can't tell, counts the call inside (`Untold`): a call of a run's is never taken for the
+/// operator's on what can't be read. With no run to look at, only the environment counts.
 pub fn membership(
     env: &dyn Fn(&str) -> Option<OsString>,
     me: i32,
@@ -124,63 +127,107 @@ pub fn membership(
         return Membership::Inside;
     }
     match run.map(|run| below_recorded(me, run)) {
-        None | Some(Some(false)) => Membership::Outside,
-        Some(Some(true) | None) => Membership::Inside,
+        None | Some(Ok(false)) => Membership::Outside,
+        Some(Ok(true)) => Membership::Inside,
+        Some(Err(why)) => Membership::Untold(why),
     }
 }
 
-/// Whether one of `me`'s ancestors is a live process `run` recorded; `None` when that can't
+/// Whether one of `me`'s ancestors is a live process `run` recorded; why not, when that can't
 /// be told.
-fn below_recorded(me: i32, run: &RunPaths) -> Option<bool> {
+fn below_recorded(me: i32, run: &RunPaths) -> std::result::Result<bool, String> {
     let records = recorded(run)?;
     if records.is_empty() {
-        return Some(false);
+        return Ok(false);
     }
-    let chain = procs::ancestors(me)?;
-    for (pid, start) in records {
+    let chain = procs::ancestors(me).ok_or("the process table can't be read")?;
+    for (file, pid, start) in records {
         if !chain.contains(&pid) {
             continue;
         }
         match (procs::presence(Some(pid), start.as_deref()), start) {
-            (Presence::Alive, _) => return Some(true),
+            (Presence::Alive, _) => return Ok(true),
+            (Presence::Unknown, _) => {
+                return Err(format!(
+                    "the process table can't tell whether pid {pid}, which {} names, is still \
+                     running",
+                    file.display()
+                ));
+            }
             // An ancestor whose record has no start time can't be told from another process
             // that has its pid now.
-            (Presence::Unknown, _) | (Presence::Gone, None) => return None,
+            (Presence::Gone, None) => {
+                return Err(format!(
+                    "{} names pid {pid}, one of this call's ancestors, with no start time",
+                    file.display()
+                ));
+            }
             (Presence::Gone, Some(_)) => {}
         }
     }
-    Some(false)
+    Ok(false)
 }
 
-/// The processes the run recorded as its own, each by pid and start time (`None` where its
-/// record has none): its supervisor, and each worker folder's runner and that runner's Codex.
-/// `None` when a record that is there can't be read.
-fn recorded(run: &RunPaths) -> Option<Vec<(i32, Option<String>)>> {
+/// A process a run recorded: the record that names it, its pid, and its start time (`None`
+/// where the record has none).
+type Recorded = (PathBuf, i32, Option<String>);
+
+/// The processes the run recorded as its own: its supervisor, and each worker folder's runner
+/// and that runner's Codex. Why not, when a record that is there can't be read.
+fn recorded(run: &RunPaths) -> std::result::Result<Vec<Recorded>, String> {
     let mut found = Vec::new();
-    if let Some(holder) = json_record(&run.holder)? {
-        found.extend(proc_of(&holder, "supervisor_pid", "supervisor_start")?);
+    if let Some(holder) = record_in(&run.holder)? {
+        found.extend(proc_in(
+            &run.holder,
+            &holder,
+            "supervisor_pid",
+            "supervisor_start",
+        )?);
     }
     let workers = match std::fs::read_dir(&run.workers_dir) {
         Ok(workers) => workers,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Some(found),
-        Err(_) => return None,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(found),
+        Err(_) => return Err(unreadable(&run.workers_dir)),
     };
     for worker in workers {
-        let wd = worker.ok()?.path();
-        if let Some(spawn) = json_record(&wd.join(crate::dispatch::own::SPAWN))? {
-            found.extend(proc_of(&spawn, "pid", "start")?);
+        let wd = worker.map_err(|_| unreadable(&run.workers_dir))?.path();
+        let spawn = wd.join(crate::dispatch::own::SPAWN);
+        if let Some(record) = record_in(&spawn)? {
+            found.extend(proc_in(&spawn, &record, "pid", "start")?);
         }
-        if let Some(runner) = json_record(&wd.join(crate::dispatch::RUNNER))? {
+        let runner = wd.join(crate::dispatch::RUNNER);
+        if let Some(record) = record_in(&runner)? {
             for key in ["runner", "codex"] {
-                match runner.get(key) {
+                match record.get(key) {
                     None | Some(Value::Null) => {}
-                    Some(Value::Object(p)) => found.extend(proc_of(p, "pid", "start")?),
-                    Some(_) => return None,
+                    Some(Value::Object(p)) => found.extend(proc_in(&runner, p, "pid", "start")?),
+                    Some(_) => return Err(unreadable(&runner)),
                 }
             }
         }
     }
-    Some(found)
+    Ok(found)
+}
+
+/// Why a record can't be told: `path` can't be read.
+fn unreadable(path: &Path) -> String {
+    format!("{} can't be read", path.display())
+}
+
+/// `json_record`, with why when the record can't be read.
+fn record_in(path: &Path) -> std::result::Result<Option<serde_json::Map<String, Value>>, String> {
+    json_record(path).ok_or_else(|| unreadable(path))
+}
+
+/// `proc_of` of `record`, read from `file`, with why when it can't be read.
+fn proc_in(
+    file: &Path,
+    record: &serde_json::Map<String, Value>,
+    pid: &str,
+    start: &str,
+) -> std::result::Result<Option<Recorded>, String> {
+    let named = proc_of(record, pid, start).ok_or_else(|| unreadable(file))?;
+    Ok(named.map(|(pid, start)| (file.to_path_buf(), pid, start)))
 }
 
 /// The JSON object in `path`: `Some(None)` when there is no such file, `None` when it can't be
@@ -230,9 +277,28 @@ pub fn check(
     }
     let env = |name: &str| std::env::var_os(name);
     let me = getpid().as_raw_pid();
-    if membership(&env, me, run.map(run_paths).as_ref()) == Membership::Outside {
-        return Ok(Pass::AsBefore);
+    match membership(&env, me, run.map(run_paths).as_ref()) {
+        Membership::Outside => Ok(Pass::AsBefore),
+        Membership::Inside => judge(kind, run, argv, token, caller),
+        // Counted inside on what can't be read, the call may be the operator's: its refusal
+        // says why it was counted inside, and nothing of the guard's.
+        Membership::Untold(why) => judge(kind, run, argv, token, caller).map_err(|_| {
+            let run = run.map_or_else(String::new, |run| run.display().to_string());
+            Error::msg(format!(
+                "refused: this call was counted inside the run {run} because {why}"
+            ))
+        }),
     }
+}
+
+/// `check` of a call inside a run.
+fn judge(
+    kind: Kind,
+    run: Option<&Path>,
+    argv: &[OsString],
+    token: Option<&OsStr>,
+    caller: &Result<Caller>,
+) -> Result<Pass> {
     if kind == Kind::Operator {
         return Err(inside_a_run("acknowledge"));
     }
@@ -531,10 +597,16 @@ mod tests {
         assert_eq!(inside(&paths), Membership::Outside);
         // Its pid with no start time can't be told from another process.
         write(&paths.holder, &holder(&this["pid"], &Value::Null));
-        assert_eq!(inside(&paths), Membership::Inside);
+        let no_start = format!(
+            "{} names pid {}, one of this call's ancestors, with no start time",
+            paths.holder.display(),
+            me.pid
+        );
+        assert_eq!(inside(&paths), Membership::Untold(no_start));
         // Nor can a record that can't be read.
         fs::write(&paths.holder, "{\"supervisor_pid\": ").unwrap();
-        assert_eq!(inside(&paths), Membership::Inside);
+        let unreadable = format!("{} can't be read", paths.holder.display());
+        assert_eq!(inside(&paths), Membership::Untold(unreadable));
         fs::remove_file(&paths.holder).unwrap();
         // A runner `dispatch` spawned, a runner, and a runner's Codex.
         let wd = paths.workers_dir.join("c1-a1-implement-1");
