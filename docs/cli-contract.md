@@ -307,6 +307,9 @@ Configuration sources, merged in this order: the preset, the user file, then the
 `<repo>/.leadhand.toml`.
 
 - The user file is `$LEADHAND_CONFIG`, else `~/.config/leadhand/config.toml`.
+- The preset is the one the repository file's `preset` key names, else the user file's, else
+  `claude-codex`. `claude-only` routes every role to Claude; a guarded launch refuses a run
+  any of whose roles can resolve to Codex (section 11, "The launch's checks").
 - `{repo}` in `docs_dir` is replaced by the repository folder's name, then `~` is expanded. A
   relative `docs_dir` is resolved against the repository.
 
@@ -1001,6 +1004,7 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_COVERAGE` | `covers`: a test coverage mechanism stands in for the platform's, holding every process the census records for a Claude dispatch, so a handback whose census and transcript account for every call is accounted for; `none`: there is no coverage mechanism, as by rule in an unguarded launch, so a Claude handback is accounted for by what the census attributes to its worker, and its recovery is blocked. Unset, the platform's own answer stands (only a guarded run on macOS has one). Any other value is an error. |
 | `LEADHAND_TEST_MERGE_RECORD` | A file's path: the JSON object in it replaces fields of what Git's merge reported for an integration (`exit`, `conflicted`, `messages`; a field left out keeps Git's), so a test can stand in a conflict Git names only by a record with a path outside the conflicted files, or only by its exit status. |
 | `LEADHAND_TEST_GUARD_BUILT` | `1`: a guarded launch its history admits is let past `error: the run guard is not built yet` (section 11), and past nothing else, so the guarded launch runs as it will once every layer exists. Any other value leaves the refusal standing. It goes when that refusal goes. |
+| `LEADHAND_TEST_PLATFORM` | `macos` or `linux`: the system the launch's platform check takes this one for (section 11, "The launch's checks"), and nothing else does. Any other value is an error. |
 
 **The crash protocol.** A testing build must honour it in every process: the CLI and the
 detached runners alike. The contract suite's crash matrix depends on that. At each crash point
@@ -1055,8 +1059,9 @@ confirmed stopped (R39).
 launch, below, with everything that isn't containment: leadhand's commits, H4's check and
 restore, the copy's pins and the run variables (`docs/compatibility.md`). It is accepted
 whenever the run is attended, a guarded run included, and the run is unguarded from then on.
-Until every layer of the run guard exists, a guarded launch that its history admits is refused
-too: `error: the run guard is not built yet`, with the line that launches the run unguarded.
+Until every layer of the run guard exists, a guarded launch that its history admits and its
+checks pass ("The launch's checks") is refused too: `error: the run guard is not built yet`,
+with the line that launches the run unguarded.
 Only a testing build under `LEADHAND_TEST_GUARD_BUILT=1` (section 9) goes past that refusal,
 to the guarded launch below ("A guarded launch").
 
@@ -1087,8 +1092,9 @@ claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor
   starts one, `<cli> start <deck source> --repo <repo> --new`, last.
 - **`launched`.** Every launch, the first included, appends it once it holds the run lock and
   before `claude` starts, with this launch's nonce (the one holder.json gets), its `guard` and,
-  unguarded, the refusals it passed (the launch history's first, then `guard_not_built`). A
-  launch that can't append it fails and starts nothing.
+  unguarded, the refusals it passed (the launch history's first, then the launch's checks',
+  in their order, then `guard_not_built`). A launch that can't append it fails and starts
+  nothing.
 - **`resumed`.** `run` appends it right after `launched`, under the same hold of the state lock
   so no other event lands between them, and only when the run has events beyond `run_started`,
   `requires_leadhand_0_4` and `launched`.
@@ -1195,6 +1201,33 @@ guard's own refusal, offering `--unguarded` and `start --new`:
 The last three are a second line, for a launcher that doesn't decode the log before it starts
 a supervisor. The record holds against honest mistakes; against a deliberate worker in an
 unguarded run, nothing in its reach, this record included, can be trusted.
+
+### The launch's checks
+
+A guarded launch its history admits then makes these checks, in this order (spec 1.7, C40;
+D3, D14). The first that fails refuses the launch with the guard's own refusal (exit 1,
+before `launched`), naming only what it found. Before every check has passed, the launch
+makes nothing and runs nothing but `claude --version` and `claude auth status`, each in `/`
+with the environment the session gets ("A guarded launch"), nothing on its standard input,
+and 30 s to finish. `docs/compatibility.md`, "The launch's refusals", gives the sources each
+check reads and the documentation they come from.
+
+| ID | Refused when |
+|---|---|
+| `unobserved_platform` | the system isn't macOS: `error: the run guard has not been observed on Linux yet`. |
+| `codex_routes` | any of the run's worker roles (`implementer`, `reviewer`, `final_reviewer`, `verifier`) can resolve to Codex: by its own routes in the run's `config.json`, by escalation (to `implementer_hard` or `reviewer_hard`) or, for the implementer, by a card's `Route:` pin. The refusal names each role and how, and how to choose the `claude-only` preset (section 4); a run keeps the configuration it started with, so it ends with the line that starts a new run too. |
+| (none) | the session can't be planned: the refusals "A guarded launch" lists that need no composed settings (the operator's user settings, the trusted list, the session's environment). |
+| `claude_version` | `claude --version` names a Claude Code older than 2.1.322, `error: Claude Code <version> is older than 2.1.322, the oldest a guarded launch takes; update it with: claude update`, or one leadhand can't read, `error: cannot tell Claude Code's version: <why>`. |
+| `managed_policy` | a managed settings source leadhand can't verify leaves the guard's boundary as it is: `error: leadhand can't verify the managed policy: <what>`. |
+| `login` | `claude auth status` reports a login that can receive managed settings, `error: this login can receive managed settings from a server or a gateway: <why>`, or one leadhand can't place, its failure or timeout included, `error: cannot tell whether this login can receive managed settings: <why>`. |
+
+Then comes the refusal that the guard is not built yet, then the rest "A guarded launch" lists
+(a carried denial of a folder the workers must write, a CLI path a shell command must quote).
+
+An unguarded launch makes the same checks and refuses none of them. `launched`'s `passed`
+holds the ID of each a guarded launch would have refused, in this order; a check it can't make
+(a `claude auth status` that fails, say) is among them, and when the session can't be planned,
+so are the three checks that need it.
 
 ## 12. Locks
 

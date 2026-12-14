@@ -160,10 +160,91 @@ What the trusted list rests on (`launch::trusted`):
   sandbox's denial is a path rule, which holds a path that doesn't exist yet, but that is not
   observed for one inside a granted folder, so the launch probe creates it, expecting a
   refusal, rather than counting it covered by its parent. On Linux, where the denial would
-  have no effect, no guarded session runs yet (D14).
+  have no effect, it needs nothing: a guarded launch is refused anywhere but macOS (D14, "The
+  launch's refusals", below), so no guarded session reaches a Linux sandbox.
 - The exclusion `<cli> *` is not established to match a call whose CLI path the supervisor
   has to quote (Supervisor launch, above), so a guarded launch refuses a CLI path holding a
   character a shell command must quote, naming it.
+
+## The launch's refusals (0.4.0)
+
+From Claude Code's documentation, read on 2026-12-13: the managed settings page
+(`https://code.claude.com/docs/en/managed-settings`), the server-managed settings page
+(`https://code.claude.com/docs/en/server-managed-settings`), the settings reference
+(`https://code.claude.com/docs/en/settings-reference`), the sandbox administrator's page
+(`https://code.claude.com/docs/en/sandbox-admin-config`), the `.claude` folder page
+(`https://code.claude.com/docs/en/claude-directory`), the CLI reference
+(`https://code.claude.com/docs/en/cli-reference`) and the authentication page
+(`https://code.claude.com/docs/en/authentication`). Not observed live: no probe has met a
+managed source, an organization's login or a gateway.
+
+A guarded launch its history admits makes these checks in this order (`launch::checks`), and
+the first that fails refuses it (cli-contract section 11, "The launch's checks"). What the
+documentation doesn't list is refused.
+
+**The platform (D14).** Anywhere but macOS: `the run guard has not been observed on Linux
+yet` (Linux, below).
+
+**The Codex routes (D3).** A run any of whose worker roles can resolve to Codex, until the
+Codex worker's guard exists. This is leadhand's configuration, not Claude Code's.
+
+**Claude Code's version.** Tested with Claude Code 2.1.346: the guard's live probes gave their
+verdicts on it (2026-12-12), the selection entry's (F6) among them. That one held, so no
+version is refused for it. The oldest version a guarded launch takes is 2.1.322
+(`launch::checks::MIN_CLAUDE`), the floor the approved design keeps (Supervisor launch, above,
+was observed on it). `claude --version` must print `<major>.<minor>.<patch>` first; anything
+else is a version leadhand can't tell, and is refused.
+
+**The managed policy.** Every source of managed settings Claude Code reads:
+
+| Source | Where | A guarded launch |
+|---|---|---|
+| Server-managed settings | cached as `remote-settings.json` in Claude Code's folder (`CLAUDE_CONFIG_DIR`, else `~/.claude`), present only when a session fetched them; an organization's feature policy cached beside it as `policy-limits.json` | refuses either when present: a server can change them while a session runs |
+| A configuration profile (MDM) | the `com.anthropic.claudecode` managed preferences domain: `/Library/Managed Preferences/com.anthropic.claudecode.plist`, or the same file in a user's folder there | refuses it when present: leadhand can't read it |
+| The managed settings file | `/Library/Application Support/ClaudeCode/managed-settings.json` on macOS, `/etc/claude-code/managed-settings.json` on Linux | reads it |
+| Drop-ins | `managed-settings.d/*.json` beside it, merged after it in name order (hidden files and others ignored) | reads each, in that order |
+| A managed MCP configuration | `managed-mcp.json` beside it | refuses it when present: its servers run outside the session's sandbox |
+| A policy helper | `policyHelper`, a program a profile or a managed file names, which computes managed settings when a session starts | refuses the key, naming it |
+| An embedding host's settings | the SDK's `managedSettings` option | none: leadhand starts `claude` itself |
+
+Claude Code refuses to start on a managed file, drop-in or profile it can't parse, takes an
+empty file as `{}`, and leaves out a source the system won't let it read. leadhand takes an
+empty file as `{}` too, and refuses one that isn't a JSON object or can't be read.
+
+A managed settings file may hold only these keys (`launch::checks::key_problem`); any other
+refuses the launch, naming it: an exclusion (`sandbox.excludedCommands`), a grant
+(`sandbox.filesystem.allowWrite`, `permissions.additionalDirectories`), a helper program, a key
+leadhand doesn't know.
+
+| Key | What it may hold |
+|---|---|
+| `$schema` | anything |
+| `permissions.deny`, `sandbox.filesystem.denyWrite`, `sandbox.filesystem.denyRead`, `sandbox.network.deniedDomains` | a list of strings. They narrow, but a `denyWrite` entry or a file-editing tool's rule that would deny a folder the run's workers must write, or one above it, refuses the launch, naming both, as the operator's carried ones do ("The guarded session's settings", above). So does a relative `denyWrite` entry: the documentation doesn't say what a managed file's relative path is relative to. |
+| `sandbox.enabled`, `sandbox.failIfUnavailable` | `true` |
+| `sandbox.allowUnsandboxedCommands`, `sandbox.filesystem.disabled`, `disableAllHooks`, `allowManagedHooksOnly` | `false` |
+
+**The login.** `claude auth status` prints JSON and exits 0 when logged in, 1 when not; its
+`authMethod` is one of `none`, `claude.ai`, `oauth_token`, `api_key`, `api_key_helper` and
+`third_party`. The CLI reference gives no other field's values: `apiProvider` and
+`subscriptionType` were read from Claude Code 2.1.340's answer for an individual subscription
+(`firstParty`, `max`, 2026-12-08), and the subscription names from the authentication page. Server-managed
+settings reach a Team or Enterprise subscription's login, an OAuth token and an API key; a
+Claude apps gateway's sign-in is the gateway's to configure.
+
+| `claude auth status` (in the session's environment) | A guarded launch |
+|---|---|
+| `authMethod` `claude.ai`, `apiProvider` `firstParty`, `subscriptionType` `pro`, `max` or `ultra` | goes on |
+| `subscriptionType` `team` or `enterprise` | refused |
+| `authMethod` `api_key`, `api_key_helper` or `oauth_token` | refused |
+| `authMethod` `third_party`, with exactly one provider's own switch on in the session's environment (`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, each `1` or `true`) and `apiProvider` that provider's (`bedrock`, `vertex`, `foundry`) | goes on |
+| a gateway anywhere: a managed or user settings file setting `forceLoginMethod` to `gateway`, `forceLoginGatewayUrl` or `gatewayInternalNetworks`, or an answer whose keys or values mention one | refused |
+| an answer that isn't a JSON object, lacks `authMethod` or `apiProvider`, or holds a value not above; a switch neither on nor off (`0`, `false`, empty); a command that fails or doesn't finish within 30 s | refused: `cannot tell whether this login can receive managed settings` |
+
+Two of these rows rest on what the documentation doesn't say. The `apiProvider` each cloud
+provider reports is assumed to be its name; a provider that reports another is refused as one
+leadhand can't tell. How `claude auth status` reports a gateway's sign-in isn't documented;
+an answer that mentions none is taken as no gateway, so the check rests on the settings files
+too.
 
 ## Guard rules adjusted to real workers (0.4.0)
 
@@ -1156,4 +1237,5 @@ These behaviours have not been observed in a live run on Linux:
   what leadhand can attribute to the worker, and a process that left its call's tree can
   still be writing after the commit.
 
-A live Linux run is a prerequisite for Plan 2's unattended mode.
+A live Linux run is a prerequisite for Plan 2's unattended mode. Until a live probe passes
+there, a guarded launch is refused on Linux (D14, "The launch's refusals", above).
