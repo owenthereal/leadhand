@@ -10781,6 +10781,21 @@ mod r12_launch_probe {
             fs::remove_file(file).unwrap();
         }
 
+        // Q2: the run's readers take a log that holds both of the probe's events.
+        let r = s.through_hook(&os_args!["status", w.run_dir]);
+        assert_eq!(r.code, 0, "{r}");
+        let r = s.through_hook(&os_args!["status", w.run_dir, "--json"]);
+        assert_eq!(r.code, 0, "{r}");
+        let status = r.json();
+        assert_eq!(
+            (&status["state"], &status["guard"]),
+            (&Json::from("running"), &Json::from("on")),
+            "{r}"
+        );
+        let r = s.through_hook(&os_args!["report", w.run_dir]);
+        assert_eq!(r.code, 0, "{r}");
+        assert!(w.run_dir.join("report.md").exists());
+
         // What the engine issued, through `next` and `record` (Task 16's M5).
         let mut agent = vec![("subagent_type", dispatch["agent"].clone())];
         for (key, field) in [("model", "agent_model"), ("effort", "agent_effort")] {
