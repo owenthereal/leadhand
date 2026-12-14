@@ -211,8 +211,8 @@ Claude Code refuses to start on a managed file, drop-in or profile it can't pars
 empty file as `{}`, and leaves out a source the system won't let it read. leadhand takes an
 empty file as `{}` too, and refuses one that isn't a JSON object or can't be read.
 
-A managed settings file may hold only these keys (`launch::checks::key_problem`); any other
-refuses the launch, naming it: an exclusion (`sandbox.excludedCommands`), a grant
+A managed settings file may hold only these keys (`launch::checks::policy::key_problem`); any
+other refuses the launch, naming it: an exclusion (`sandbox.excludedCommands`), a grant
 (`sandbox.filesystem.allowWrite`, `permissions.additionalDirectories`), a helper program, a key
 leadhand doesn't know.
 
