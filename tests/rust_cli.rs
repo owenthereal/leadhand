@@ -370,7 +370,7 @@ mod release_build {
     use crate::common::supervisor::{FakeSupervisor, run_dir};
     use crate::common::{Env, TIMEOUT, TempRoot, cli, jv, patch_env, py_str, run_argv};
 
-    pub(super) const HOOKS: [&str; 20] = [
+    pub(super) const HOOKS: [&str; 22] = [
         "LEADHAND_TESTING",
         "LEADHAND_CRASH_AT",
         "LEADHAND_CRASH_LOG",
@@ -391,6 +391,8 @@ mod release_build {
         "LEADHAND_TEST_PLATFORM",
         "LEADHAND_TEST_MANAGED_DIR",
         "LEADHAND_TEST_GUARD_PANIC",
+        "LEADHAND_TEST_RUN_AT",
+        "LEADHAND_TEST_RUN_PROGRAM",
     ];
 
     /// The crash points `next` itself passes: the rest are a runner's
@@ -513,7 +515,12 @@ mod release_build {
             .set("LEADHAND_TEST_MERGE_RECORD", "/x/merge record.json")
             .set("LEADHAND_TEST_PLATFORM", "linux")
             .set("LEADHAND_TEST_MANAGED_DIR", "/x/managed")
-            .set("LEADHAND_TEST_GUARD_PANIC", "1");
+            .set("LEADHAND_TEST_GUARD_PANIC", "1")
+            // A point the driven run's `next` passes (the base worktree's add, as for
+            // after_base_worktree_add), and a program that isn't there: a build that ran it
+            // would fail there.
+            .set("LEADHAND_TEST_RUN_AT", "before_base_worktree_add")
+            .set("LEADHAND_TEST_RUN_PROGRAM", tmp.join("run point program"));
         let unset: Vec<&str> = HOOKS
             .iter()
             .copied()
@@ -1085,7 +1092,9 @@ mod release_build_commands {
                     .set("LEADHAND_TEST_MERGE_RECORD", "/x/merge record.json")
                     .set("LEADHAND_TEST_PLATFORM", "linux")
                     .set("LEADHAND_TEST_MANAGED_DIR", "/x/managed")
-                    .set("LEADHAND_TEST_GUARD_PANIC", "1");
+                    .set("LEADHAND_TEST_GUARD_PANIC", "1")
+                    .set("LEADHAND_TEST_RUN_AT", "before_base_worktree_add")
+                    .set("LEADHAND_TEST_RUN_PROGRAM", w.tmp.join("run point program"));
                 let unset: Vec<&str> = HOOKS.into_iter().filter(|k| env.get(k).is_none()).collect();
                 assert_eq!(unset, Vec::<&str>::new());
             }
