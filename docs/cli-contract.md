@@ -188,7 +188,7 @@ unread. The caller is the supervisor when `agent_type` is `leadhand:supervisor` 
   command, a space, `--guard-token`, a space, and the call's token, 64 hex digits, new for each
   call and written nowhere else (its stamp, section 4, is named by its SHA-256).
 - **2:** refused, with `refused (<rule>): <reason>` on stderr (escaped as in section 2). At an
-  end event the call has run, so a refusal there says only that the hook failed.
+  end event the call has run, or never will, so a refusal there says only that the hook failed.
 
 **What it checks first,** in this order, before any rule:
 
