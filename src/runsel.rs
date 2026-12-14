@@ -169,7 +169,7 @@ impl RunArg {
 }
 
 /// A run ID: 12 lowercase hex digits (`secrets.token_hex(6)`).
-fn is_run_id(text: &str) -> bool {
+pub(crate) fn is_run_id(text: &str) -> bool {
     text.len() == 12 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -287,7 +287,6 @@ fn by_id(command: &Command, arg: &OsStr, id: &str, cwd: &Path) -> Result<PathBuf
 /// one has it and not one alone is unfinished. A `run.json` that reads but is no run's is
 /// none, as `selection` takes it.
 pub fn run_with_id(id: &str, cwd: &Path) -> Result<Option<PathBuf>> {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
     if !is_run_id(id) {
         return Ok(None);
     }
@@ -297,28 +296,11 @@ pub fn run_with_id(id: &str, cwd: &Path) -> Result<Option<PathBuf>> {
         Err(Some(why)) => return Err(why.into()),
     };
     let runs = runs_dir(&top)?;
-    let entries = match std::fs::read_dir(&runs) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == NotFound => return Ok(None),
-        Err(e) => return Err(Error::io(&runs, e)),
-    };
-    let mut found: Vec<Run> = Vec::new();
-    for entry in entries {
-        let dir = entry.map_err(|e| Error::io(&runs, e))?.path();
-        let run_json = run_paths(&dir).run_json;
-        match std::fs::metadata(&run_json) {
-            Ok(m) if m.is_file() => {}
-            Ok(_) => continue,
-            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
-            Err(e) => return Err(Error::io(&run_json, e)),
-        }
-        let bytes = std::fs::read(&run_json).map_err(|e| Error::io(&run_json, e))?;
-        let meta = serde_json::from_slice::<RunMeta>(&bytes).ok();
-        if meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(id) {
-            found.push(Run { dir, meta });
-        }
-    }
-    found.sort_by(|a, b| a.dir.cmp(&b.dir));
+    let found: Vec<Run> = runs_in(&runs)?
+        .into_iter()
+        .filter(|(_, meta)| meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(id))
+        .map(|(dir, meta)| Run { dir, meta })
+        .collect();
     if found.is_empty() {
         return Ok(None);
     }
@@ -396,8 +378,8 @@ fn runs_dir_for(cwd: &Path, arg: &OsStr) -> Result<PathBuf> {
     runs_dir(&top)
 }
 
-/// `<docs_dir>/runs` for the repository whose main working tree is `top`.
-fn runs_dir(top: &Path) -> Result<PathBuf> {
+/// `<docs_dir>/runs` for the repository whose main working tree is `top`, by its live files.
+pub(crate) fn runs_dir(top: &Path) -> Result<PathBuf> {
     let config = config::load_config(top)?;
     Ok(config::docs_dir_for(&config, top).join("runs"))
 }
@@ -725,6 +707,55 @@ fn list_runs(runs: &Path) -> Vec<Run> {
     out
 }
 
+/// The runs under the runs folder `runs`, as `list_runs` finds them, each with its `run.json`
+/// when that reads as a run's (`None` when it reads but isn't one), read strictly: an error
+/// when the folder, an entry in it or a `run.json` there can't be read, which `list_runs`
+/// takes for no run. None when the folder doesn't exist.
+pub fn runs_in(runs: &Path) -> Result<Vec<(PathBuf, Option<RunMeta>)>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let entries = match std::fs::read_dir(runs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io(runs, e)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let dir = entry.map_err(|e| Error::io(runs, e))?.path();
+        let run_json = run_paths(&dir).run_json;
+        match std::fs::metadata(&run_json) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+            Err(e) => return Err(Error::io(&run_json, e)),
+        }
+        let bytes = std::fs::read(&run_json).map_err(|e| Error::io(&run_json, e))?;
+        found.push((dir, serde_json::from_slice::<RunMeta>(&bytes).ok()));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
+/// The main working tree of the repository `path` is in, found with no Git, for the caller
+/// check: under a `.worktrees` folder, rule 1's (`repo_above_worktrees`); anywhere else, the
+/// nearest folder, `path`'s own or one above it, symlinks resolved, holding a `.git` folder or
+/// file, looked at without following a symlink. `None` when there is none, or under a
+/// `.worktrees` folder whose parent is not a main working tree. It can miss what Git would
+/// find (`GIT_DIR`, a layout it doesn't know): a linked worktree outside `.worktrees` is taken
+/// for a repository of its own.
+pub fn repo_by_walk(path: &Path) -> Option<PathBuf> {
+    let path = real_path(path);
+    match above_worktrees(&path) {
+        Ok(Some(top)) => return Some(top),
+        Ok(None) => {}
+        Err(_) => return None,
+    }
+    path.ancestors()
+        .find(|dir| {
+            std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir() || m.is_file())
+        })
+        .map(Path::to_path_buf)
+}
+
 /// Whether the run at `root` is unfinished: no outcome since its last relaunch, or a blocked
 /// one; a log that does not read counts as unfinished (`status._unfinished`).
 fn unfinished(root: &Path) -> bool {
@@ -1027,6 +1058,42 @@ mod tests {
                 parent.display()
             );
             assert!(e.message.contains(&want), "{path:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn repo_by_walk_is_rule_1s_repository_else_the_nearest_folder_holding_a_git() {
+        let l = Layout::new();
+        let (ws, _) = l.worktree("x");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::create_dir_all(l.repo.join("src/deep")).unwrap();
+        for path in [
+            l.repo.clone(),
+            l.repo.join("src/deep"),
+            ws.clone(),
+            ws.join("sub"),
+        ] {
+            assert_eq!(repo_by_walk(&path), Some(l.repo.clone()), "{path:?}");
+        }
+        // A `.git` file, a submodule's say, is a repository of its own.
+        let module = l.repo.join("src/module");
+        fs::create_dir_all(module.join("lib")).unwrap();
+        fs::write(module.join(".git"), "gitdir: ../../.git/modules/module\n").unwrap();
+        assert_eq!(repo_by_walk(&module.join("lib")), Some(module.clone()));
+        // A `.git` symlink is passed by, as no `.git` at all.
+        let linked = l.repo.join("src/linked");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(&l.common, linked.join(".git")).unwrap();
+        assert_eq!(repo_by_walk(&linked), Some(l.repo.clone()));
+        // A path given through a symlink is resolved first.
+        let link = l.root.join("ws link");
+        std::os::unix::fs::symlink(&ws, &link).unwrap();
+        assert_eq!(repo_by_walk(&link.join("sub")), Some(l.repo.clone()));
+        // In no repository, and under a `.worktrees` folder of a folder that is not one.
+        let plain = l.root.join("plain");
+        fs::create_dir_all(plain.join(".worktrees/x")).unwrap();
+        for path in [l.root.clone(), plain.clone(), plain.join(".worktrees/x")] {
+            assert_eq!(repo_by_walk(&path), None, "{path:?}");
         }
     }
 
