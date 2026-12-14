@@ -5,8 +5,11 @@
 //!
 //! It is the operator's alone: it takes the run's lock as `run` does, so it is refused while any
 //! launch holds the run (which is whenever a supervisor or a worker can exist), and while it acts
-//! the lock names it to a launch or another acknowledgment that comes (`RunLock`). It is refused
-//! for any dispatch but one blocked this way, and for one acknowledged already.
+//! the lock names it to a launch or another acknowledgment that comes (`RunLock`). Before that,
+//! the CLI's caller check refuses it from inside any run, guarded or not, whatever the run
+//! guard approved (`cli::caller`): a call of a session's, a worker's or what they started never
+//! acknowledges. It is refused for any dispatch but one blocked this way, and for one
+//! acknowledged already.
 //!
 //! Under the lock it first looks again for every writer leadhand knows of
 //! (`quiesce::look_again`). If any is alive it changes nothing, leaves the checkout as it is, and

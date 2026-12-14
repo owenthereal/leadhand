@@ -627,4 +627,27 @@ mod tests {
         assert!(guarded(Some(&unguarded.root), Some(&dir)).is_err());
         assert!(guarded(None, None).is_err());
     }
+
+    #[test]
+    fn a_runner_is_proven_by_a_spawn_json_that_names_it_by_pid_and_start() {
+        let wd = tempfile::tempdir().unwrap();
+        let file = wd.path().join(crate::dispatch::own::SPAWN);
+        let me = procs::identify(getpid().as_raw_pid()).unwrap();
+        assert!(!names(&file, &me));
+        let spawned = |pid: i32, start: &str| {
+            let record = serde_json::json!({"pid": pid, "start": start, "at": 1.0});
+            fs::write(&file, record.to_string()).unwrap();
+        };
+        spawned(me.pid, &me.start);
+        assert!(names(&file, &me));
+        let at_once = Instant::now();
+        assert!(spawn_proof(wd.path()).is_ok());
+        assert!(at_once.elapsed() < SPAWN_PROOF_WAIT);
+        spawned(me.pid, "0.000001");
+        assert!(!names(&file, &me));
+        spawned(me.pid + 1, &me.start);
+        assert!(!names(&file, &me));
+        fs::write(&file, "{\"pid\": ").unwrap();
+        assert!(!names(&file, &me));
+    }
 }
