@@ -9257,7 +9257,9 @@ mod m6_worker_cli_calls {
 
     use super::*;
     use crate::common::session::Session as Recorded;
-    use crate::common::{Group, Spawn, TIMEOUT, cli, start_time, try_run_process};
+    use crate::common::{
+        Group, Spawn, TIMEOUT, cli, is_bin_command, shlex_quote, start_time, try_run_process,
+    };
 
     /// The caller check's refusal of a call the run guard did not approve.
     const NOT_APPROVED: &str = "refused: the run guard did not approve this call";
@@ -10371,5 +10373,102 @@ mod m6_worker_cli_calls {
             assert_eq!(r.code, 0, "{r}");
         }
         assert_eq!((runs(&w), runs(&w2)), (2, 2));
+    }
+
+    /// A run whose configuration can't be loaded, its `config.json` snapshot one that doesn't
+    /// parse, guarded or not: the operator's `status`, `pause` and `cancel`, none of which
+    /// needs the configuration (`status` reads it only for the prices of the run's charges,
+    /// and does without them when it doesn't load), go on as on `main`. `status` prints what it
+    /// printed with the snapshot whole, the run having no charge to price, and `pause` and
+    /// `cancel` print their requests and write their flags.
+    #[test]
+    fn test_the_operators_status_pause_and_cancel_go_on_when_a_runs_configuration_cant_load() {
+        const PAUSE: &str = "pause requested: running workers finish, nothing new starts, and \
+                             the run ends blocked (paused) with a handoff. Continue it later \
+                             with: ";
+        const CANCEL: &str = "cancel requested: every running worker is stopped and the run \
+                              ends incomplete (cancelled); partial work stays on the card \
+                              branches. If no supervisor is running, ";
+        for guarded in [false, true] {
+            let mut w = FakeSupervisor::new(&[card(1)]);
+            w.start();
+            if guarded {
+                w.guarded();
+            }
+            let run = run_dir(&w);
+            let whole = w.cli(&os_args!["status", run]);
+            assert_eq!(whole.code, 0, "{whole}");
+            write_text(&run.join("config.json"), "{\"docs_dir\": ");
+            let r = w.cli(&os_args!["status", run]);
+            assert_eq!(r.code, 0, "guarded: {guarded}\n{r}");
+            assert_eq!(r.stderr_text(), "", "guarded: {guarded}\n{r}");
+            assert_eq!(
+                r.stdout_text(),
+                whole.stdout_text(),
+                "guarded: {guarded}\n{r}"
+            );
+            let quoted = shlex_quote(path_str(&run));
+            let paths = w.paths();
+            for (request, head, tail, flag) in [
+                ("pause", PAUSE, String::new(), &paths.pause_flag),
+                (
+                    "cancel",
+                    CANCEL,
+                    " finishes the cancel.".to_string(),
+                    &paths.cancel_flag,
+                ),
+            ] {
+                let r = w.cli(&os_args![request, run]);
+                assert_eq!(r.code, 0, "guarded: {guarded}\n{r}");
+                assert_eq!(r.stderr_text(), "", "guarded: {guarded}\n{r}");
+                let after = format!(" run {quoted}{tail}");
+                let stdout = r.stdout_text();
+                assert!(
+                    is_bin_command(stdout.trim_end_matches('\n'), head, &after),
+                    "guarded: {guarded}\n{r}"
+                );
+                assert!(flag.is_file(), "guarded: {guarded}\n{r}");
+            }
+        }
+    }
+
+    /// A call inside a guarded run G by its ancestry that acts on a second run, of another
+    /// repository, whose configuration can't be loaded, its snapshot one that doesn't parse
+    /// and its repository's files ones that don't load: no run is found through that run's
+    /// repository, and G is found through the working folder, G's repository or its worktree.
+    /// `status`, `pause` and `cancel` of the second run are refused, naming G, and ask nothing
+    /// of it.
+    #[test]
+    fn test_a_call_inside_a_guarded_run_on_a_run_whose_configuration_cant_load_names_it() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.guarded();
+        let mut w2 = FakeSupervisor::new(&[card(1)]);
+        w2.start();
+        let (run, run2) = (run_dir(&w), run_dir(&w2));
+        write_text(&run2.join("config.json"), "{\"docs_dir\": ");
+        write_text(
+            &w2.repo.join(".leadhand.toml"),
+            "[run]\ncard_review = \"nonsense\"\n",
+        );
+        let bare = w.clock_env();
+        let wheres = [w.repo.clone(), w.workspace()];
+        let _session = w.as_session();
+        let before = log_of(&run2);
+        let another = format!(
+            "error: refused: this call is inside the guarded run {} and acts on another run, {}\n",
+            run.display(),
+            run2.display()
+        );
+        for cwd in &wheres {
+            for command in ["status", "pause", "cancel"] {
+                let r = cli(&os_args![command, run2], &bare, cwd);
+                assert_eq!(r.code, 1, "{r}");
+                assert_eq!(r.stderr_text(), another, "{r}");
+            }
+        }
+        assert_eq!(log_of(&run2), before);
+        assert!(!w2.paths().pause_flag.exists());
+        assert!(!w2.paths().cancel_flag.exists());
     }
 }

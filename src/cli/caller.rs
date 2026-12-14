@@ -456,8 +456,8 @@ impl Runs {
 /// `meta`), with its session's run in `session`, can find: that run itself, then
 /// - the runs of its repository and of its session's run's repository, found with the run's
 ///   own configuration (`config::load_run_config`: its snapshot, else the live files), as its
-///   own commands find it: the error they give when it can't be loaded, or the runs can't be
-///   read;
+///   own commands find it, else with the repository's live files, and none when neither can be
+///   loaded: the error when the runs can't be read;
 /// - the runs of the repository its working folder is in, of the one `start` creates its run
 ///   in, and of the one holding the workspace the run's `run.json` names, each found with no
 ///   Git (`runsel::repo_by_walk`) and by its live files: none from where those can't be loaded
@@ -505,14 +505,23 @@ fn found_runs(
 }
 
 /// The runs of the repository of the run in `dir`, whose `run.json` says `meta`, found with
-/// that run's configuration (`config::load_run_config`): the error its commands give when it
-/// can't be loaded, or the runs can't be read. None when `run.json` names no repository.
+/// that run's configuration (`config::load_run_config`: its snapshot, else the live files).
+/// A configuration that can't be loaded is not the check's to refuse, as `status`, `pause`
+/// and `cancel` go on without it: the repository's live files then, and none when those can't
+/// be loaded either. The error when the runs can't be read. None when `run.json` names no
+/// repository.
 fn runs_of_run(dir: &Path, meta: &Meta) -> Result<Vec<Found>> {
     let Some(repo) = &meta.repo else {
         return Ok(Vec::new());
     };
-    let config = crate::config::load_run_config(dir, repo).map_err(Error::from)?;
-    listed(&crate::config::docs_dir_for(&config, repo).join("runs"))
+    let runs = match crate::config::load_run_config(dir, repo) {
+        Ok(config) => crate::config::docs_dir_for(&config, repo).join("runs"),
+        Err(_) => match crate::runsel::runs_dir(repo) {
+            Ok(runs) => runs,
+            Err(_) => return Ok(Vec::new()),
+        },
+    };
+    listed(&runs)
 }
 
 /// The runs of the repository whose main working tree is `top`, found with its live files:
