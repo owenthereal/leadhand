@@ -1,0 +1,630 @@
+//! The CLI's caller check (spec 1.6, C30): whether a call comes from inside a run, and what a
+//! guarded run lets such a call do. It holds when the two layers before it, the session's
+//! sandbox and the run guard's hook, are wrong.
+//!
+//! A call is inside a run (`membership`) when its environment carries `LEADHAND_RUN_DIR`,
+//! `LEADHAND_RUN_ID` or `LEADHAND_DISPATCH_TAG`, set to anything, or when one of its ancestors
+//! is, by pid and start time, a process the run recorded: its supervisor, a runner or a
+//! runner's Codex. Any other call is the operator's, outside every run, and the CLI acts as
+//! 0.3.0's did.
+//!
+//! Inside a run, the run's mode decides (`launch::history::run_mode` of its event log, and of
+//! the session's run's when the call names another): in a run launched unguarded the CLI acts
+//! as 0.3.0's did too, but for `acknowledge`, the operator's alone (D27), which is refused
+//! inside any run. In a guarded run:
+//!
+//! - `guard` and `version` go on, as they do anywhere;
+//! - `run`, `start` and `launch-line` are refused;
+//! - `dispatch-runner` goes on once its worker folder's `spawn.json` names it (`spawn_proof`),
+//!   which only the `dispatch` that started it writes;
+//! - every other command needs the token the run guard's hook gave it, as the last of its
+//!   arguments, for exactly the rest of them: the session must be the one the launcher
+//!   recorded, and the stamp the token names is taken, once (`guard::stamp::take`).
+//!
+//! A run whose mode can't be told, an event log that can't be read say, refuses the call: a
+//! guard never fails open. The token goes no further than the take: no command, log line or
+//! message is given it.
+
+use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rustix::process::getpid;
+use serde_json::Value;
+use serde_json::value::RawValue;
+
+use super::{Caller, Command};
+use crate::error::{Error, Result};
+use crate::guard::stamp::{self, Stamp};
+use crate::launch::history::{self, GuardMode};
+use crate::procs::{self, Presence, ProcId};
+use crate::runsel::RunArg;
+use crate::state::{RunPaths, run_paths};
+
+/// The refusal of a call the run guard's hook did not approve.
+pub const NOT_APPROVED: &str = "refused: the run guard did not approve this call";
+
+/// Why a call the hook approved may still be refused, as the refusal lists it.
+const LIKELY: &str = "likely because the run wasn't started with the leadhand launch command, \
+                      the command isn't the one the guard approved, or it ran more than a \
+                      minute after the guard approved it";
+
+/// How long a runner in a guarded run waits for its worker folder's `spawn.json` to name it.
+pub const SPAWN_PROOF_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a runner looks at `spawn.json` while it waits.
+const SPAWN_PROOF_LOOK: Duration = Duration::from_millis(50);
+
+/// The variables that put a call inside a run: the run's folder and ID, which a launch gives
+/// its session, and a Codex dispatch's tag.
+const MEMBERSHIP_VARS: [&str; 3] = [
+    "LEADHAND_RUN_DIR",
+    "LEADHAND_RUN_ID",
+    crate::dispatch::env::TAG_VAR,
+];
+
+/// Whether a call comes from inside a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Membership {
+    /// The operator's: the CLI acts as 0.3.0's did.
+    Outside,
+    /// A call of a run's session, a runner or a worker, or of what they started.
+    Inside,
+}
+
+/// What the caller check lets a command do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    /// What 0.3.0 did: the check that the session is the recorded one (`recorded_caller`),
+    /// then the command.
+    AsBefore,
+    /// The command at once: its session is the recorded one, and its call's stamp is taken.
+    Approved,
+}
+
+/// Whether a call is inside a run (spec 1.6): it is when `env` has `LEADHAND_RUN_DIR`,
+/// `LEADHAND_RUN_ID` or `LEADHAND_DISPATCH_TAG` set, to anything, empty included; or when an
+/// ancestor of the process `me` is, by pid and start time, a process `run` recorded: its
+/// supervisor (`holder.json`), a runner (a worker folder's `spawn.json` or `runner.json`) or a
+/// runner's Codex (`runner.json`). A record that can't be read, or a process table that
+/// can't tell, is inside: a call of a run's is never taken for the operator's on what can't
+/// be read. With no run to look at, only the environment counts.
+pub fn membership(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    me: i32,
+    run: Option<&RunPaths>,
+) -> Membership {
+    if MEMBERSHIP_VARS.iter().any(|name| env(name).is_some()) {
+        return Membership::Inside;
+    }
+    match run.map(|run| below_recorded(me, run)) {
+        None | Some(Some(false)) => Membership::Outside,
+        Some(Some(true) | None) => Membership::Inside,
+    }
+}
+
+/// Whether one of `me`'s ancestors is a live process `run` recorded; `None` when that can't
+/// be told.
+fn below_recorded(me: i32, run: &RunPaths) -> Option<bool> {
+    let records = recorded(run)?;
+    if records.is_empty() {
+        return Some(false);
+    }
+    let chain = procs::ancestors(me)?;
+    for (pid, start) in records {
+        if !chain.contains(&pid) {
+            continue;
+        }
+        match (procs::presence(Some(pid), start.as_deref()), start) {
+            (Presence::Alive, _) => return Some(true),
+            // An ancestor whose record has no start time can't be told from another process
+            // that has its pid now.
+            (Presence::Unknown, _) | (Presence::Gone, None) => return None,
+            (Presence::Gone, Some(_)) => {}
+        }
+    }
+    Some(false)
+}
+
+/// The processes the run recorded as its own, each by pid and start time (`None` where its
+/// record has none): its supervisor, and each worker folder's runner and that runner's Codex.
+/// `None` when a record that is there can't be read.
+fn recorded(run: &RunPaths) -> Option<Vec<(i32, Option<String>)>> {
+    let mut found = Vec::new();
+    if let Some(holder) = json_record(&run.holder)? {
+        found.extend(proc_of(&holder, "supervisor_pid", "supervisor_start")?);
+    }
+    let workers = match std::fs::read_dir(&run.workers_dir) {
+        Ok(workers) => workers,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(found),
+        Err(_) => return None,
+    };
+    for worker in workers {
+        let wd = worker.ok()?.path();
+        if let Some(spawn) = json_record(&wd.join(crate::dispatch::own::SPAWN))? {
+            found.extend(proc_of(&spawn, "pid", "start")?);
+        }
+        if let Some(runner) = json_record(&wd.join(crate::dispatch::RUNNER))? {
+            for key in ["runner", "codex"] {
+                match runner.get(key) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(p)) => found.extend(proc_of(p, "pid", "start")?),
+                    Some(_) => return None,
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The JSON object in `path`: `Some(None)` when there is no such file, `None` when it can't be
+/// read or isn't an object.
+fn json_record(path: &Path) -> Option<Option<serde_json::Map<String, Value>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(Value::Object(map)) => Some(Some(map)),
+            _ => None,
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// The process `record` names at `pid` and `start`: `Some(None)` when it names none (no pid,
+/// or a null one), `None` when what it holds there isn't a pid and a start time.
+fn proc_of(
+    record: &serde_json::Map<String, Value>,
+    pid: &str,
+    start: &str,
+) -> Option<Option<(i32, Option<String>)>> {
+    let pid = match record.get(pid) {
+        None | Some(Value::Null) => return Some(None),
+        Some(pid) => i32::try_from(pid.as_i64()?).ok()?,
+    };
+    let start = match record.get(start) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(start)) => Some(start.clone()),
+        Some(_) => return None,
+    };
+    Some(Some((pid, start)))
+}
+
+/// The caller check of `command`, run as `argv`, with `token` its `--guard-token`, from the
+/// caller `caller` (`super::resolve_caller`): what it may do, or its refusal.
+pub fn check(
+    command: &Command,
+    argv: &[OsString],
+    token: Option<&OsStr>,
+    caller: &Result<Caller>,
+) -> Result<Pass> {
+    if matches!(command, Command::Version | Command::Guard) {
+        return Ok(Pass::AsBefore);
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let named = named_run(command, &cwd);
+    let env = |name: &str| std::env::var_os(name);
+    let me = getpid().as_raw_pid();
+    if membership(&env, me, named.as_deref().map(run_paths).as_ref()) == Membership::Outside {
+        return Ok(Pass::AsBefore);
+    }
+    if matches!(command, Command::Acknowledge { .. }) {
+        return Err(inside_a_run("acknowledge"));
+    }
+    // A cleared run anchor is refused as 0.3.0 refused it, but by a runner, whose own check
+    // refuses it in its own words.
+    let session = match caller {
+        Ok(caller) => caller.run_dir.clone(),
+        Err(_) if matches!(command, Command::DispatchRunner { .. }) => None,
+        Err(e) => return Err(e.clone()),
+    };
+    if guarded(session.as_deref(), named.as_deref())? == GuardMode::Off {
+        return Ok(Pass::AsBefore);
+    }
+    match command {
+        Command::Run { .. } => Err(inside_a_run("run")),
+        Command::Start { .. } => Err(inside_a_run("start")),
+        Command::LaunchLine { .. } => Err(inside_a_run("launch-line")),
+        Command::DispatchRunner { worker_dir } => {
+            spawn_proof(Path::new(worker_dir))?;
+            Ok(Pass::AsBefore)
+        }
+        _ => {
+            // The stamps are the hook's of the session's run, which is the run when the call
+            // names none other.
+            let run = session.or(named).expect("a guarded mode is some run's");
+            approved(argv, token, &run_paths(&run))?;
+            Ok(Pass::Approved)
+        }
+    }
+}
+
+/// The refusal of `name`, a command no run's call may make.
+fn inside_a_run(name: &str) -> Error {
+    Error::msg(format!("refused: {name} cannot run inside a run"))
+}
+
+/// The run folder `command` names by a path, from `cwd`: a run argument that is a folder or a
+/// run's `deck.md` (`runsel::RunArg`), `dispatch`'s `--run`, or the run whose worker folder
+/// (`<run>/workers/<id>`) a runner is given. `None` for a command that names none, or names
+/// its run by ID or name, which only a listing of the runs could find.
+fn named_run(command: &Command, cwd: &Path) -> Option<PathBuf> {
+    let path = |arg: &OsStr| Some(cwd.join(arg));
+    let selector = |arg: &Option<OsString>| match RunArg::parse(arg.as_deref()?, cwd) {
+        RunArg::Dir(dir) => Some(cwd.join(dir)),
+        RunArg::Deck(deck) => Some(cwd.join(deck).parent()?.to_path_buf()),
+        RunArg::Id(_) | RunArg::Name(_) => None,
+    };
+    match command {
+        Command::Next { run_dir }
+        | Command::Timer { run_dir, .. }
+        | Command::StopDispatch { run_dir, .. } => path(run_dir),
+        Command::Record(args) => path(&args.run_dir),
+        Command::Dispatch(args) => path(&args.run),
+        Command::DispatchRunner { worker_dir } => {
+            let workers = cwd.join(worker_dir).parent()?.to_path_buf();
+            let run = workers.parent()?;
+            (workers.file_name() == Some(OsStr::new("workers"))).then(|| run.to_path_buf())
+        }
+        Command::Acknowledge { run_dir, .. } => selector(&Some(run_dir.clone())),
+        Command::Status { run_dir, .. }
+        | Command::Report { run_dir, .. }
+        | Command::Pause { run_dir, .. }
+        | Command::Cancel { run_dir, .. }
+        | Command::Unpark { run_dir, .. }
+        | Command::Run { run_dir, .. }
+        | Command::LaunchLine { run_dir, .. } => {
+            selector(&run_dir.clone().filter(|dir| !dir.is_empty()))
+        }
+        Command::Version
+        | Command::Check { .. }
+        | Command::Route { .. }
+        | Command::Start { .. }
+        | Command::Guard => None,
+    }
+}
+
+/// The mode a call inside a run is checked in: `On` when the session's run or the run the
+/// call names is guarded. A refusal when neither is known or a mode can't be told.
+fn guarded(session: Option<&Path>, named: Option<&Path>) -> Result<GuardMode> {
+    let cannot_tell = |why: &str| {
+        Error::msg(format!(
+            "refused: whether this call's run is guarded can't be told: {why}"
+        ))
+    };
+    if session.is_none() && named.is_none() {
+        return Err(cannot_tell(
+            "it is from inside a run, and neither $LEADHAND_RUN_DIR nor its arguments name the \
+             run's folder",
+        ));
+    }
+    for dir in [session, named].into_iter().flatten() {
+        if mode_of(dir).map_err(|e| cannot_tell(&e.message))? == GuardMode::On {
+            return Ok(GuardMode::On);
+        }
+    }
+    Ok(GuardMode::Off)
+}
+
+/// The mode of the run in `dir` (`history::run_mode`), from its event log read whole without
+/// the state lock, which another of the run's commands may hold while this call runs: a line
+/// still being appended is not yet whole, and is left out, as `store::read_jsonl` leaves it.
+/// A run with no log has had no launch, and is `Off`. An error when the log can't be read.
+fn mode_of(dir: &Path) -> Result<GuardMode> {
+    let paths = run_paths(dir);
+    let bytes = match std::fs::read(&paths.events) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(GuardMode::Off),
+        Err(e) => return Err(Error::io(&paths.events, e)),
+    };
+    let mut lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+    lines.pop();
+    let blank = |line: &&[u8]| {
+        line.iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C))
+    };
+    let mut events = Vec::new();
+    for line in lines.into_iter().filter(|line| !blank(line)) {
+        let raw: Box<RawValue> = serde_json::from_slice(line)
+            .map_err(|e| Error::msg(format!("corrupt record in events.jsonl: {e}")))?;
+        events.push(crate::state::events::decode_event(raw)?.0);
+    }
+    Ok(history::run_mode(&events))
+}
+
+/// Waits up to `SPAWN_PROOF_WAIT` for the worker folder's `spawn.json` to name this process,
+/// by pid and start time, as the `dispatch` that started it records it; the refusal when it
+/// doesn't by then.
+fn spawn_proof(worker_dir: &Path) -> Result<()> {
+    let me = procs::identify(getpid().as_raw_pid()).ok_or_else(|| {
+        Error::msg("refused: this runner's start time can't be read, so nothing can show that a dispatch started it")
+    })?;
+    let file = worker_dir.join(crate::dispatch::own::SPAWN);
+    let deadline = Instant::now() + SPAWN_PROOF_WAIT;
+    loop {
+        if names(&file, &me) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::msg(format!(
+                "refused: no dispatch started this runner: {} doesn't name it (pid {}, started \
+                 {}) after {} s",
+                file.display(),
+                me.pid,
+                me.start,
+                SPAWN_PROOF_WAIT.as_secs()
+            )));
+        }
+        std::thread::sleep(SPAWN_PROOF_LOOK);
+    }
+}
+
+/// Whether the `spawn.json` at `file` names the process `me`.
+fn names(file: &Path, me: &ProcId) -> bool {
+    let Ok(Some(spawn)) = crate::dispatch::read_json_object(file) else {
+        return false;
+    };
+    crate::dispatch::proc_record_in(&spawn)
+        .is_some_and(|p| p.pid == me.pid && p.start.as_deref() == Some(me.start.as_str()))
+}
+
+/// Whether the call `argv`, with the token `token`, is one the run guard's hook approved for
+/// the session of the run at `run`: its token is the last of its arguments, after
+/// `--guard-token`, the session is the one the launcher recorded, and the stamp the token
+/// names is for this run, launch, session and the rest of the arguments, and is taken now.
+fn approved(argv: &[OsString], token: Option<&OsStr>, run: &RunPaths) -> Result<()> {
+    let refused = |why: &str| Error::msg(format!("{NOT_APPROVED} ({why}), {LIKELY}"));
+    let Some(token) = token else {
+        return Err(refused("it carries no token from the guard"));
+    };
+    let (words, last) = argv.split_at(argv.len().saturating_sub(2));
+    let flag = OsStr::new(crate::guard::rules::TOKEN_FLAG);
+    if last != [flag, token] {
+        return Err(refused("its token isn't the last of its arguments"));
+    }
+    let token = token
+        .to_str()
+        .ok_or_else(|| refused("its token isn't one the guard gives"))?;
+    let argv: Vec<String> = words
+        .iter()
+        .map(|word| word.to_str().map(str::to_string))
+        .collect::<Option<_>>()
+        .ok_or_else(|| refused("an argument isn't text the guard could have approved"))?;
+    let launch = crate::launch::lock::recorded_session(run, getpid().as_raw_pid())?;
+    let run_id = crate::state::read_run_meta(run)
+        .ok()
+        .and_then(|meta| meta.run_id)
+        .ok_or_else(|| refused("its run's ID can't be read"))?;
+    let session_id = std::env::var("CLAUDE_CODE_SESSION_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| refused("it carries no session ID"))?;
+    let now = crate::engine::protocol::now();
+    let mine = Stamp {
+        tool_use_id: String::new(),
+        run_id,
+        launch,
+        session_id,
+        argv,
+        at: now,
+    };
+    stamp::take(run, token, &mine, now).map_err(|e| refused(&e.message))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::{Child, Stdio};
+
+    use super::*;
+
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    /// `sleep 30`, a child of this test process: a call this process is an ancestor of.
+    struct Kid(Child);
+
+    impl Kid {
+        fn new() -> Kid {
+            let child = std::process::Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap();
+            Kid(child)
+        }
+
+        fn pid(&self) -> i32 {
+            i32::try_from(self.0.id()).unwrap()
+        }
+    }
+
+    impl Drop for Kid {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A run folder with an empty `workers/`.
+    fn run_dir() -> (tempfile::TempDir, RunPaths) {
+        let tmp = tempfile::Builder::new()
+            .prefix("lh caller ")
+            .tempdir()
+            .unwrap();
+        let paths = run_paths(tmp.path());
+        fs::create_dir(&paths.workers_dir).unwrap();
+        (tmp, paths)
+    }
+
+    fn write(path: &Path, value: &Value) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_call_carrying_any_of_the_runs_variables_is_inside_whatever_its_value() {
+        let me = getpid().as_raw_pid();
+        assert_eq!(membership(&no_env, me, None), Membership::Outside);
+        for name in MEMBERSHIP_VARS {
+            for value in ["", " ", "/some/run"] {
+                let env = |n: &str| (n == name).then(|| OsString::from(value));
+                assert_eq!(
+                    membership(&env, me, None),
+                    Membership::Inside,
+                    "{name}={value:?}"
+                );
+            }
+        }
+        // Another variable of leadhand's puts no call inside a run.
+        let env = |n: &str| (n == "LEADHAND_CLI").then(|| OsString::from("/x/leadhand"));
+        assert_eq!(membership(&env, me, None), Membership::Outside);
+    }
+
+    #[test]
+    fn a_call_below_a_live_process_the_run_records_is_inside() {
+        let me = procs::identify(getpid().as_raw_pid()).unwrap();
+        let kid = Kid::new();
+        let (_tmp, paths) = run_dir();
+        let inside = |paths: &RunPaths| membership(&no_env, kid.pid(), Some(paths));
+        assert_eq!(inside(&paths), Membership::Outside);
+        let this = serde_json::json!({"pid": me.pid, "start": me.start, "pgid": me.pid});
+        let reused = serde_json::json!({"pid": me.pid, "start": "1.000001"});
+        // The supervisor holder.json names.
+        let holder = |pid: &Value, start: &Value| serde_json::json!({"run_id": "r", "supervisor_pid": pid, "supervisor_start": start});
+        write(&paths.holder, &holder(&this["pid"], &this["start"]));
+        assert_eq!(inside(&paths), Membership::Inside);
+        // Its pid with another start time is another process: no ancestor of the call.
+        write(&paths.holder, &holder(&reused["pid"], &reused["start"]));
+        assert_eq!(inside(&paths), Membership::Outside);
+        // Its pid with no start time can't be told from another process.
+        write(&paths.holder, &holder(&this["pid"], &Value::Null));
+        assert_eq!(inside(&paths), Membership::Inside);
+        // Nor can a record that can't be read.
+        fs::write(&paths.holder, "{\"supervisor_pid\": ").unwrap();
+        assert_eq!(inside(&paths), Membership::Inside);
+        fs::remove_file(&paths.holder).unwrap();
+        // A runner `dispatch` spawned, a runner, and a runner's Codex.
+        let wd = paths.workers_dir.join("c1-a1-implement-1");
+        write(&wd.join("spawn.json"), &this);
+        assert_eq!(inside(&paths), Membership::Inside);
+        write(&wd.join("spawn.json"), &reused);
+        assert_eq!(inside(&paths), Membership::Outside);
+        for key in ["runner", "codex"] {
+            let mut runner = serde_json::json!({"runner": reused, "codex": null});
+            runner[key] = this.clone();
+            write(&wd.join("runner.json"), &runner);
+            assert_eq!(inside(&paths), Membership::Inside, "{key}");
+        }
+        write(
+            &wd.join("runner.json"),
+            &serde_json::json!({"runner": reused}),
+        );
+        assert_eq!(inside(&paths), Membership::Outside);
+        // The process a run records is no ancestor of its own.
+        write(&wd.join("spawn.json"), &this);
+        assert_eq!(
+            membership(&no_env, me.pid, Some(&paths)),
+            Membership::Outside
+        );
+    }
+
+    /// The command `args` parses as.
+    fn command(args: &[&str]) -> Command {
+        super::super::parse(std::iter::once("leadhand").chain(args.iter().copied()))
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn the_run_a_call_names_is_the_folder_its_arguments_give() {
+        let (tmp, paths) = run_dir();
+        let cwd = tmp.path().parent().unwrap();
+        let name = tmp.path().file_name().unwrap().to_str().unwrap();
+        fs::write(&paths.deck, "# Deck\n").unwrap();
+        let run = Some(tmp.path().to_path_buf());
+        let deck = format!("{name}/deck.md");
+        let worker = format!("{name}/workers/c1-a1-implement-1");
+        let elsewhere = format!("{name}/cards/c1-a1-implement-1");
+        let dispatch = [
+            "dispatch",
+            "--run",
+            name,
+            "--dispatch-id",
+            "d1",
+            "--attempt",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "m",
+            "--effort",
+            "e",
+            "--brief",
+            "b",
+            "--report",
+            "r",
+            "--cwd",
+            "c",
+        ];
+        let cases: Vec<(Vec<&str>, Option<PathBuf>)> = vec![
+            (vec!["next", name], run.clone()),
+            (vec!["timer", name, "--dispatch", "d1"], run.clone()),
+            (vec!["stop-dispatch", name, "--dispatch", "d1"], run.clone()),
+            (vec!["record", name, "park", "--card", "1"], run.clone()),
+            (dispatch.to_vec(), run.clone()),
+            (vec!["dispatch-runner", &worker], run.clone()),
+            (vec!["dispatch-runner", &elsewhere], None),
+            (vec!["status", name], run.clone()),
+            (vec!["status", &deck], run.clone()),
+            (vec!["status"], None),
+            (vec!["status", ""], None),
+            (vec!["status", "abc123abc123"], None),
+            (vec!["pause", "a-runs-name"], None),
+            (vec!["acknowledge", name, "--dispatch", "d1"], run.clone()),
+            (vec!["run", &deck], run.clone()),
+            (vec!["launch-line", name], run.clone()),
+            (vec!["start", &deck], None),
+            (vec!["check", &deck], None),
+        ];
+        for (args, want) in cases {
+            assert_eq!(named_run(&command(&args), cwd), want, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_runs_mode_is_its_logs_and_a_log_that_cant_be_read_tells_none() {
+        let (_tmp, paths) = run_dir();
+        let dir = paths.root.clone();
+        // No log: never launched.
+        assert_eq!(mode_of(&dir).unwrap(), GuardMode::Off);
+        let on = r#"{"seq":1,"ts":"t","kind":"launched","run_id":"r","launch":"n1","guard":"on"}"#;
+        let off =
+            r#"{"seq":2,"ts":"t","kind":"launched","run_id":"r","launch":"n2","guard":"off"}"#;
+        fs::write(&paths.events, format!("{on}\n")).unwrap();
+        assert_eq!(mode_of(&dir).unwrap(), GuardMode::On);
+        // A line still being written is left out.
+        fs::write(&paths.events, format!("{on}\n{}", &off[..20])).unwrap();
+        assert_eq!(mode_of(&dir).unwrap(), GuardMode::On);
+        fs::write(&paths.events, format!("{on}\n\n{off}\n")).unwrap();
+        assert_eq!(mode_of(&dir).unwrap(), GuardMode::Off);
+        fs::write(&paths.events, format!("{}\n{on}\n", &off[..20])).unwrap();
+        assert!(mode_of(&dir).is_err());
+        fs::remove_file(&paths.events).unwrap();
+        fs::create_dir(&paths.events).unwrap();
+        assert!(mode_of(&dir).is_err());
+        // Inside a run, either run guarded is a guarded call; one that can't be told refuses.
+        let (_other_tmp, other) = run_dir();
+        fs::write(&other.events, format!("{on}\n")).unwrap();
+        assert_eq!(guarded(Some(&other.root), None).unwrap(), GuardMode::On);
+        let (_off_tmp, unguarded) = run_dir();
+        fs::write(&unguarded.events, format!("{off}\n")).unwrap();
+        let both = guarded(Some(&unguarded.root), Some(&other.root));
+        assert_eq!(both.unwrap(), GuardMode::On);
+        let both = guarded(Some(&unguarded.root), Some(&unguarded.root));
+        assert_eq!(both.unwrap(), GuardMode::Off);
+        assert!(guarded(Some(&unguarded.root), Some(&dir)).is_err());
+        assert!(guarded(None, None).is_err());
+    }
+}

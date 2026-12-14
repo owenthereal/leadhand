@@ -1,13 +1,15 @@
 //! The command line: all seventeen subcommands of the Python's, with its flags, positional
 //! arguments and defaults (contract item 1), then `acknowledge` (D27) and the run guard's hidden
 //! hook, `guard` (spec 1.3), parsed by clap (usage errors exit 2, deliberate change 4); the one
-//! caller-check entry point; and how a command's result becomes output and an exit code.
+//! caller-check entry point, with the guarded run's check in `caller` (spec 1.6); and how a
+//! command's result becomes output and an exit code.
 //!
 //! The commands a person types (`run`, `start`, `status`, `pause`, `cancel`, `unpark`,
 //! `report`, `check`, `launch-line`, `version`, `acknowledge`) carry a one-line purpose and an
 //! example in their help. Long flags may be abbreviated to any unambiguous prefix, as argparse
 //! allows.
 
+pub mod caller;
 pub mod human;
 
 use std::ffi::{OsStr, OsString};
@@ -36,8 +38,8 @@ pub struct Cli {
     pub command: Command,
     /// The token the run guard's hook adds to a CLI call it approves (spec 1.6), as
     /// `--guard-token TOKEN` after the call's own arguments. Every command accepts it so that
-    /// a call the hook rewrote parses; none checks it yet: the caller check that takes the
-    /// call's stamp is a later task's.
+    /// a call the hook rewrote parses; inside a guarded run the caller check takes the call's
+    /// stamp with it (`caller::check`), and nothing else is given it.
     #[arg(long, global = true, hide = true, value_name = "TOKEN")]
     pub guard_token: Option<OsString>,
 }
@@ -413,14 +415,15 @@ pub(crate) fn resolve_caller_in(env: &dyn Fn(&str) -> Option<OsString>) -> Resul
 // --------------------------------------------------------------------------
 // Running a command
 
-/// Parses the command line `argv`, resolves the caller, checks it (`recorded_caller`), runs
-/// the command and prints its error. Started by its second name (`leadhand-probe`), the
-/// binary only probes (`guard::probe`): no command, no caller check.
+/// Parses the command line `argv`, resolves the caller, checks it (`caller::check`, then, as
+/// 0.3.0 did, `recorded_caller`), runs the command and prints its error. Started by its second
+/// name (`leadhand-probe`), the binary only probes (`guard::probe`): no command, no caller
+/// check.
 pub fn main(argv: Vec<OsString>) -> ExitCode {
     if crate::guard::probe::started_as_probe(&argv) {
         return crate::guard::probe::main(&argv);
     }
-    let (command, _) = match parse(argv) {
+    let (cli, _) = match parse_cli(argv.clone()) {
         Ok(parsed) => parsed,
         Err(e) => {
             // Help goes to stdout with exit 0; a usage error to stderr with exit 2.
@@ -434,8 +437,17 @@ pub fn main(argv: Vec<OsString>) -> ExitCode {
             return ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2));
         }
     };
+    let Cli {
+        command,
+        guard_token,
+    } = cli;
     let caller = resolve_caller();
-    match recorded_caller(&command, &caller).and_then(|()| run(command, &caller)) {
+    let checked = match caller::check(&command, &argv, guard_token.as_deref(), &caller) {
+        Ok(caller::Pass::AsBefore) => recorded_caller(&command, &caller),
+        Ok(caller::Pass::Approved) => Ok(()),
+        Err(e) => Err(e),
+    };
+    match checked.and_then(|()| run(command, &caller)) {
         Ok(code) => code,
         Err(e) => report(&e, &mut std::io::stdout(), &mut std::io::stderr().lock()),
     }
@@ -464,13 +476,21 @@ fn recorded_caller(command: &Command, caller: &Result<Caller>) -> Result<()> {
 }
 
 /// The parsed command and its name as typed (the subcommand clap matched).
+#[cfg(test)]
 fn parse(
     argv: impl IntoIterator<Item = impl Into<OsString> + Clone>,
 ) -> std::result::Result<(Command, String), clap::Error> {
+    parse_cli(argv).map(|(cli, name)| (cli.command, name))
+}
+
+/// `parse`, with the global flags.
+fn parse_cli(
+    argv: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+) -> std::result::Result<(Cli, String), clap::Error> {
     let matches = Cli::command().try_get_matches_from(argv)?;
     let name = matches.subcommand_name().unwrap_or_default().to_owned();
     let cli = Cli::from_arg_matches(&matches)?;
-    Ok((cli.command, name))
+    Ok((cli, name))
 }
 
 fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
