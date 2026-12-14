@@ -854,8 +854,11 @@ fn integration_notes(
     ));
     notes.push(&brief);
     notes.push_str(
-        "\n\nYour report needs a `## Resolutions` section again, complete: leadhand reads only \
-         the report of the worker that hands back.\n\n",
+        "\n\nWhere this brief says to read the branch's commits since the base, skip that: the \
+         card branch is at the run tip, so those commits are the run's, and reading them takes \
+         Git. Read the checkout and the integrate brief instead.\n\nYour report needs a \
+         `## Resolutions` section again, complete: leadhand reads only the report of the worker \
+         that hands back.\n\n",
     );
     // The integrate brief's own text, from the same source (E4).
     notes.push_str(RESOLUTIONS.trim_end_matches('\n'));

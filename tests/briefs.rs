@@ -850,6 +850,45 @@ mod briefs {
     }
 
     #[test]
+    fn test_a_continue_of_an_integration_reads_no_commits() {
+        // The continue brief says to read the branch's commits since the base; in an
+        // integration the card branch sits at the run tip and every Git command is forbidden,
+        // so the integration's section sets that aside. The ordinary continue brief is as it
+        // was.
+        let template = read_text(&common::plugin::root().join("templates/brief-continue.md"));
+        assert!(
+            template.contains("Read the branch's\ncommits since the base"),
+            "{template}"
+        );
+        let mut w = integrating(
+            Step {
+                crash: Some("after_commit".into()),
+                files: Some(vec![("src/shared.txt".into(), "both\n".into())]),
+                resolutions: Some(Vec::new()),
+                ..Step::default()
+            },
+            true,
+        );
+        let integrate = card_one(&mut w, "integrate");
+        w.act(&integrate);
+        common::recovery::resume_guarded(&mut w);
+        let cont = card_one(&mut w, "continue");
+        let brief = read_text(&os_path(&cont["brief"]));
+        let words = brief.split_whitespace().collect::<Vec<_>>().join(" ");
+        let section = &words[words
+            .find("## The integration")
+            .expect("the integration's section")..];
+        assert!(
+            section.contains(
+                "Where this brief says to read the branch's commits since the base, skip that: \
+                 the card branch is at the run tip, so those commits are the run's, and reading \
+                 them takes Git. Read the checkout and the integrate brief instead."
+            ),
+            "{brief}"
+        );
+    }
+
+    #[test]
     fn test_integration_briefs_carry_the_resolutions_syntax_of_parse_resolutions() {
         // E4, ruling 4: the integrate brief, and an answer or continue brief whose origin is
         // an integration, give `parse_resolutions`'s syntax word for word, from one source,
