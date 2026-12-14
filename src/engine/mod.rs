@@ -9,6 +9,8 @@
 //!   the next step;
 //! - `shell`: the engine shell around it, which gathers what `decide` asks for and carries
 //!   out its steps;
+//! - `issued`: what the engine has issued and not yet seen answered, for the guard, composed
+//!   by the code that prints the actions;
 //! - `integrate`: rebasing a card onto the run tip, which the shell does for `decide`;
 //! - `gates`: the end-of-run gates' requests, the fix waves' final branch and acceptance, and
 //!   the evidence base worktree, which the shell does for `decide`;
@@ -33,6 +35,7 @@ pub mod finish;
 pub mod gates;
 pub mod handback;
 pub mod integrate;
+pub mod issued;
 pub mod next;
 pub mod protocol;
 pub mod record;

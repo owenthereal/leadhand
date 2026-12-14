@@ -1214,6 +1214,22 @@ fn dispatch_action(st: &RunState, obs: &Observations, d: &Dispatch) -> Step<Disp
     })
 }
 
+/// The dispatch action `next` prints for `d` (`dispatch_action`), for the guard's list of what
+/// the engine has issued (`engine::issued`), so that the two are the same code.
+pub(super) fn issued_action(
+    st: &RunState,
+    obs: &Observations,
+    d: &Dispatch,
+) -> crate::error::Result<DispatchAction> {
+    dispatch_action(st, obs, d).map_err(|decision| match *decision {
+        Decision::Fail(e) => e,
+        other => Error::msg(format!(
+            "the dispatch action for {} can't be composed: {other:?}",
+            d.id()
+        )),
+    })
+}
+
 // -- after a result ------------------------------------------------------------
 
 /// A dispatch's result, acted on (`_after_result`).
@@ -2261,7 +2277,7 @@ fn resume_unparked(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::config::load_config_from;
     use crate::state::decode_event;
@@ -2274,12 +2290,12 @@ mod tests {
 
     /// A run of `DECK` with the given configuration, built without Git: the pure core never
     /// reaches the workspace.
-    pub(super) struct World {
+    pub(in crate::engine) struct World {
         _dir: tempfile::TempDir,
-        pub(super) run: Run,
+        pub(in crate::engine) run: Run,
     }
 
-    pub(super) fn world(config_text: &str) -> World {
+    pub(in crate::engine) fn world(config_text: &str) -> World {
         let dir = tempfile::Builder::new()
             .prefix("lh core ")
             .tempdir()
@@ -2310,7 +2326,7 @@ mod tests {
     }
 
     /// The events, each from `(kind, fields)`, numbered from 1.
-    pub(super) fn log(lines: &[(&str, &str)]) -> Log {
+    pub(in crate::engine) fn log(lines: &[(&str, &str)]) -> Log {
         let lines = lines
             .iter()
             .enumerate()
@@ -2326,7 +2342,7 @@ mod tests {
         Log::new(lines)
     }
 
-    pub(super) fn obs(installed: &[&str]) -> Observations {
+    pub(in crate::engine) fn obs(installed: &[&str]) -> Observations {
         Observations {
             now: 1_794_268_800.0,
             minute_seconds: 60.0,
@@ -2339,25 +2355,30 @@ mod tests {
         }
     }
 
-    const CUT: (&str, &str) = (
+    pub(in crate::engine) const CUT: (&str, &str) = (
         "card_cut",
         r#""card":1,"branch":"leadhand/demo--card-1","base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb""#,
     );
 
-    fn requested(id: &str, kind: &str, attempt: i64, route: (&str, &str, &str)) -> String {
+    pub(in crate::engine) fn requested(
+        id: &str,
+        kind: &str,
+        attempt: i64,
+        route: (&str, &str, &str),
+    ) -> String {
         format!(
             r#""dispatch_id":"{id}","card":1,"attempt":{attempt},"dispatch_kind":"{kind}","role":"implementer","vendor":"{}","model":"{}","effort":"{}","brief":"/ws/.leadhand/1/{id}/brief.md","report":"/ws/.leadhand/1/{id}/report.md","extra":{{}},"notes":"","resumes":null,"resume_worker":null,"resume_session":null,"minutes":60,"refs":{{"refs/heads/leadhand/demo":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"ref_scope":["refs/heads/leadhand/demo"],"start_tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","untracked":[]"#,
             route.0, route.1, route.2
         )
     }
 
-    fn started(id: &str, worker: &str) -> String {
+    pub(in crate::engine) fn started(id: &str, worker: &str) -> String {
         format!(
             r#""dispatch_id":"{id}","worker_id":"{worker}","card":1,"deadline":"2026-11-14T01:00:00Z","session":null"#
         )
     }
 
-    fn result(id: &str, kind: &str, status: &str, extra: &str) -> String {
+    pub(in crate::engine) fn result(id: &str, kind: &str, status: &str, extra: &str) -> String {
         format!(
             r#""dispatch_id":"{id}","card":1,"attempt":1,"dispatch_kind":"{kind}","worker_id":"w","tip":"cccccccccccccccccccccccccccccccccccccccc","session_id":null,"files":{{"report":"/run/cards/1/{id}/report.md","reply":"/run/cards/1/{id}/reply.md"}},"stopped":false,"charge_ids":[],"status":"{status}","blocked_by":"","head":"Status","verdict":null,"result":null,"source":"report","raw_kept":false{extra}"#
         )
@@ -2378,7 +2399,7 @@ mod tests {
         }
     }
 
-    const SONNET: (&str, &str, &str) = ("claude", "sonnet", "medium");
+    pub(in crate::engine) const SONNET: (&str, &str, &str) = ("claude", "sonnet", "medium");
 
     #[test]
     fn decide_requests_review_after_ready() {
