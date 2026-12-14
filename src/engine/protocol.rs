@@ -16,14 +16,15 @@ use crate::state::events::{self, Opt};
 use crate::state::{CardRef, Event};
 use crate::wire::{self, PyStr, RawLine};
 
-/// The actions `next` returns (`engine.ACTIONS`).
-pub const ACTIONS: [&str; 6] = [
+/// The actions `next` returns (`engine.ACTIONS`), then the launch probe's (design C).
+pub const ACTIONS: [&str; 7] = [
     "dispatch",
     "wait",
     "check_diff",
     "answer",
     "stop_worker",
     "done",
+    "probe",
 ];
 
 /// What `record` takes (`engine.RECORD_KINDS`).
@@ -311,6 +312,7 @@ pub mod tag {
         CheckDiff = "check_diff",
         Answer = "answer",
         StopWorker = "stop_worker",
+        Probe = "probe",
     }
 }
 
@@ -402,6 +404,14 @@ pub struct StopWorkerAction {
     pub reason: Option<String>,
 }
 
+/// The launch probe (design C): run `command`, exactly as given, as one Bash call, then
+/// `next`, which judges what it did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProbeAction {
+    pub action: tag::Probe,
+    pub command: String,
+}
+
 /// One card's state in a `done` action, with why a card that is not accepted stopped.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CardRow {
@@ -451,6 +461,7 @@ pub enum Action {
     Answer(AnswerAction),
     StopWorker(StopWorkerAction),
     Done(DoneAction),
+    Probe(ProbeAction),
 }
 
 impl Action {
@@ -463,6 +474,7 @@ impl Action {
             Action::Answer(_) => ACTIONS[3],
             Action::StopWorker(_) => ACTIONS[4],
             Action::Done(_) => ACTIONS[5],
+            Action::Probe(_) => ACTIONS[6],
         }
     }
 }
@@ -476,6 +488,7 @@ impl Serialize for Action {
             Action::Answer(a) => a.serialize(s),
             Action::StopWorker(a) => a.serialize(s),
             Action::Done(a) => a.serialize(s),
+            Action::Probe(a) => a.serialize(s),
         }
     }
 }

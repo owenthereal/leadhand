@@ -145,7 +145,8 @@ macro_rules! event_kinds {
     ($($variant:ident = $kind:literal,)*) => {
         /// The event kinds, in the Python's order (`state.EVENT_KINDS`), then the branch
         /// release's two (spec, "The branch release"), then the launch history's two (D20),
-        /// then recovery's block and the operator's acknowledgment (D19, D27).
+        /// then recovery's block and the operator's acknowledgment (D19, D27), then the
+        /// integration's four (E4), then the launch probe's two (design C).
         pub const EVENT_KINDS: &[&str] = &[$($kind),*];
 
         /// Each event kind's `kind` field: written as the kind's name, and read only when it
@@ -273,6 +274,8 @@ event_kinds! {
     ReplayWritten = "replay_written",
     IntegrationResolved = "integration_resolved",
     IntegrationOpen = "integration_open",
+    ProbeIssued = "probe_issued",
+    GuardChecked = "guard_checked",
 }
 
 /// An event struct: `seq`, `ts` and its `kind` marker, then its own fields.
@@ -886,6 +889,38 @@ pub fn read_events(paths: &RunPaths) -> Result<Vec<(Event, RawLine)>> {
         .collect()
 }
 
+/// One target of a launch probe, as the targets file names it and `guard_checked` records it
+/// (design C): its ID, its class (`protected`, `ungranted`, `sandbox_only` or `allowed`), its
+/// kind (`folder`, `file` or `absent`) and its path.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProbeTarget {
+    pub id: u64,
+    pub class: String,
+    pub kind: String,
+    pub path: PyStr,
+}
+
+event!(
+    /// The launch probe issued (design C, S1-R47): appended by the stamped `next` that
+    /// returns the `probe` action of the launch `launch`, once. A later stamped `next` of
+    /// that launch judges the probe's record and never issues it again.
+    ProbeIssued {
+        launch: Option<String>,
+    }
+);
+
+event!(
+    /// The launch `launch` passed its verdict (design C): its probe's record showed every
+    /// protected and ungranted target and the sandbox-only control refused, and every
+    /// allowed control's five operations done, in a call proved sandboxed. `targets` are the
+    /// targets judged.
+    GuardChecked {
+        launch: Option<String>,
+        targets: Option<Vec<ProbeTarget>>,
+    }
+);
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
@@ -962,7 +997,7 @@ mod tests {
         assert_eq!(&EVENT_KINDS[32..34], ["recovery_blocked", "acknowledged"]);
         // Then the integration's four: its record, its replay and how a handback left it.
         assert_eq!(
-            &EVENT_KINDS[34..],
+            &EVENT_KINDS[34..38],
             [
                 "integration_recorded",
                 "replay_written",
@@ -970,6 +1005,8 @@ mod tests {
                 "integration_open"
             ]
         );
+        // Then the launch probe's two: issued, and the launch's verdict passed (design C).
+        assert_eq!(&EVENT_KINDS[38..], ["probe_issued", "guard_checked"]);
         let mut unique = EVENT_KINDS.to_vec();
         unique.sort_unstable();
         unique.dedup();

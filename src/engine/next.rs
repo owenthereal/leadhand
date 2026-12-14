@@ -24,6 +24,7 @@
 //! a relaunched run is the shell's (`recover`), which `decide` asks for before anything else.
 
 mod gates;
+pub(crate) mod guard;
 mod recovery;
 mod run_level;
 

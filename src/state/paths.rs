@@ -52,6 +52,9 @@ pub struct RunPaths {
     pub guard_probe: PathBuf,
     /// `guard/probe-call.json`: the launch probe's call (D8).
     pub guard_probe_call: PathBuf,
+    /// `guard/probe-basis.json`: what a guarded launch recorded for its probe's judge: its
+    /// nonce, the probe's command, its sandbox folders and the targets (`launch::probe`).
+    pub guard_probe_basis: PathBuf,
     /// `probe/`: the launch probe's working folder.
     pub probe_dir: PathBuf,
 }
@@ -99,6 +102,13 @@ impl RunPaths {
         } else {
             self.root.join(rel)
         }
+    }
+
+    /// `guard/sandbox/<launch>.unproven`: why the launcher could not prove its probe's call
+    /// (`launch::probe`), in words the operator can act on; beside the record it makes when it
+    /// can.
+    pub fn guard_unproven(&self, launch: &str) -> PathBuf {
+        self.guard_sandbox(launch).with_extension("unproven")
     }
 
     /// `integrations/<id>.json`: a conflicting card's integration record (design E4, D22, D23),
@@ -151,6 +161,7 @@ pub fn run_paths(root: &Path) -> RunPaths {
         guard_used: join("guard/used"),
         guard_probe: join("guard/probe.json"),
         guard_probe_call: join("guard/probe-call.json"),
+        guard_probe_basis: join("guard/probe-basis.json"),
         probe_dir: join("probe"),
         root,
     }
