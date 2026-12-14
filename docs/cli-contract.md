@@ -114,12 +114,16 @@ Hidden forms that work today, and so are contract:
   build too: unlike the `LEADHAND_*` test hooks, it is not gated.
 - **`run --print`** appends `-p --output-format stream-json --verbose` to the `claude` argv,
   before the first message. It is for end-to-end drivers.
-- **`dispatch-runner WORKER_DIR`** is the detached runner that `dispatch` spawns.
+- **`dispatch-runner WORKER_DIR`** is the detached runner that `dispatch` spawns. In a guarded
+  run it goes on only once its worker folder's `spawn.json` names it ("The caller check",
+  below).
 - **`guard`** (0.4.0) is the run guard's hook, which a guarded launch registers in its
   session's settings ("The run guard's hook", below).
 - **`--guard-token TOKEN`** (0.4.0) is taken by every command, after the command's own
-  arguments: it is how the hook's token reaches a call of the CLI it approved. Nothing checks
-  it yet, so a command acts the same with it or without it.
+  arguments: it is how the hook's token reaches a call of the CLI it approved. Inside a guarded
+  run a command needs it, the last two of its arguments, and takes the stamp it names ("The
+  caller check", below); anywhere else it is not checked, and a command acts the same with it
+  or without it.
 
 ### The repository and the run, from where a command is typed
 
@@ -266,6 +270,61 @@ Claude Code's ten seconds to answer. Past that, the call is refused, `guard.fail
 state lock <path> is held by another process past the guard's wait of 7 s`. In a run as
 designed no worker runs while `next` does.
 
+### The caller check
+
+Every command but `version` and `guard` (0.4.0) first asks whether its call comes from inside a
+run (spec 1.6, C30). It does when its environment has `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` or
+`LEADHAND_DISPATCH_TAG` set, to anything, the empty string included; or when one of its
+ancestors is, by pid and start time, a live process of the run the call names: holder.json's
+supervisor, a worker folder's runner (its `spawn.json`, or `runner.json`'s `runner`) or that
+runner's Codex (`runner.json`'s `codex`). A record that can't be read, or a process table that
+can't tell, puts the call inside. The run a call names is the folder its arguments give: a run
+directory or a run's `deck.md` given as its run, `dispatch`'s `--run`, or the run whose worker
+folder `dispatch-runner` is given. A run named by its ID or name, or none, leaves the
+environment alone to tell.
+
+Outside every run, as at the operator's terminal, the CLI acts as 0.3.0's did: a call needs no
+token, and one given is not checked.
+
+Inside a run:
+
+- `acknowledge` is the operator's alone (D27), and is refused in any run: `error: refused:
+  acknowledge cannot run inside a run`.
+- In a run launched unguarded (its mode, section 11, "The launch history"), every other command
+  acts as 0.3.0's did.
+- A run is guarded when the session's run (`LEADHAND_RUN_DIR`'s) or the run the call names is;
+  its mode is read from the whole of its event log, without `state.lock`, so a line still being
+  appended is left out, and a run with no event log is unguarded. In a guarded run:
+  - `run`, `start` and `launch-line` are refused: `error: refused: <command> cannot run inside
+    a run`.
+  - `dispatch-runner` waits up to 10 s for its worker folder's `spawn.json`, which only the
+    `dispatch` that started it writes (section 5), to name it by pid and start time; else
+    `error: refused: no dispatch started this runner: <spawn.json> doesn't name it (pid <pid>,
+    started <start>) after 10 s`.
+  - Every other command needs the token the run guard's hook gave its call: `--guard-token`
+    and the token, the last two of its arguments. Its session must be the one the launcher
+    recorded (section 12), and the stamp named by the token's SHA-256 (section 4) a plain file
+    in the session's run's `guard/stamps/` (the run the call names, when it carries no
+    `LEADHAND_RUN_DIR`), for that run (run.json's `run_id`), the current launch (holder.json's
+    `launch`), the session (`CLAUDE_CODE_SESSION_ID`) and exactly the call's other arguments,
+    the binary's path first, approved no more than 60 s before now and not after it. The
+    command takes the stamp by moving it into `guard/used/`, which one caller alone can do, and
+    records beside it who took it (section 4); then it acts. Anything else refuses the call,
+    changing nothing: `error: refused: the run guard did not approve this call (<why>), likely
+    because the run wasn't started with the leadhand launch command, the command isn't the one
+    the guard approved, or it ran more than a minute after the guard approved it`, exit 1.
+- A run whose mode can't be told, an event log that can't be read, refuses the call, and so
+  does a call inside a run that neither `LEADHAND_RUN_DIR` nor its arguments name the folder
+  of: `error: refused: whether this call's run is guarded can't be told: <why>`. A
+  `LEADHAND_RUN_DIR` set but empty is refused as section 12 says.
+
+The token goes no further than the take: no message, log line, event or command is given it.
+
+**Commands leadhand runs for the operator** (C39), such as a notification or a hand-off
+command, are outside the run: they get their information in variables of their own
+(`LEADHAND_RUN` for the run directory), never `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` or
+`LEADHAND_DISPATCH_TAG`. This version runs none.
+
 ## 2. Output
 
 Text a person reads uses visible escapes for C0 controls except newline and tab
@@ -394,7 +453,7 @@ lowercased, every run of characters other than `[a-z0-9]` becomes `-`, then it i
 | `handoff.md` | a blocked end (pause and others) | Markdown. |
 | `run.lock` | `run` | A lock file, held by the launcher for its own life (see "Locks"). |
 | `holder.json` | `run` | JSON: `run_id`, `launcher_pid`, `launcher_start`, `supervisor_pid`, `supervisor_start`, `started_at`, `launch` (the launch's nonce: 32 hex digits, new at each launch), and `plugin_dir` when given. The two `*_start` fields use the process start-time format; `supervisor_start` is never null. |
-| `guard/` | a guarded `run`; the run guard's hook (`guard`) | A folder of mode 0700: `settings.json` (mode 0600), the session's settings; `policy-basis.json` (mode 0600), what the launch verified the managed policy against, which the hook checks it against again at each call (section 1, "The run guard's hook"): JSON `claude_dir` (Claude Code's folder as the session has it, where a server's policy is cached), `home` and `workspace` (the session's home and working folder) and `grants` (the folders the run's workers must write, as the settings grant them), each path's bytes as section 13 gives them; and `stamps/`, emptied at each guarded launch (section 11, "A guarded launch"). The hook writes the rest: see "The guard's files", below. |
+| `guard/` | a guarded `run`; the run guard's hook (`guard`) | A folder of mode 0700: `settings.json` (mode 0600), the session's settings; `policy-basis.json` (mode 0600), what the launch verified the managed policy against, which the hook checks it against again at each call (section 1, "The run guard's hook"): JSON `claude_dir` (Claude Code's folder as the session has it, where a server's policy is cached), `home` and `workspace` (the session's home and working folder) and `grants` (the folders the run's workers must write, as the settings grant them), each path's bytes as section 13 gives them; `stamps/`, emptied at each guarded launch; and `used/`, made at a guarded launch when it isn't there, never emptied (section 11, "A guarded launch"). The hook writes the rest, and a command that takes a stamp writes `used/`: see "The guard's files", below. |
 | `pause`, `cancel` | `pause`, `cancel` | Flag files, JSON `{requested_at, by_pid}`. Their existence is the request. |
 | `cards/<card>/<dispatch id>/` | `record result` | `brief.md`, `report.md` and `reply.md` (copies; a copy is never read through a symlink), plus `fix.diff` for a test-only fix's diff check. `fix.diff` is Git's diff of the fix's two commits read from leadhand's copy of the run's commits, with no external diff or textconv driver run (`--no-ext-diff --no-textconv`). Attributes from outside the commits still apply, though no diff driver they name runs: the operator's own attributes files (the global `core.attributesFile`, or, when none is set, the default `$XDG_CONFIG_HOME/git/attributes`, and the system one); a tree the operator's own `attr.tree` or `GIT_ATTR_SOURCE` names, when the copy has it (a `GIT_ATTR_SOURCE` the copy lacks fails the diff: `fatal: bad --attr-source or GIT_ATTR_SOURCE`); and any planted in the copy, such as its `info/attributes`, a file its `config` names, or a tree its `attr.tree` names (on Git 2.43.0 to 2.45.2, the 2.43 and 2.44 maintenance releases included, also the tree of a `HEAD` planted in the copy). The commits' own attributes apply only through such a tree, so a `.gitattributes` in a worker's commit (`-diff`, `binary`, a diff driver) shortens it only when such a tree is that commit's: a planted `attr.tree` can name a taken commit (`docs/compatibility.md`, the copy under the known limits). Run-level dispatches use `cards/run/<dispatch id>/`. |
 | `workers/<dispatch id>/` | `dispatch` and the runner | The Codex worker folder. See item 5. |
@@ -409,6 +468,13 @@ hook"):
   approves, written atomically with mode 0600: JSON `tool_use_id`, `run_id`, `launch`
   (holder.json's), `session_id`, `argv` (the command's words, as the hook split them) and `at`
   (when it approved the call, in seconds since the epoch). The token is in no file.
+- **`used/<SHA-256 of the token>.json`**: a stamp the command it approved took (section 1,
+  "The caller check"), moved there whole. Beside it, **`used/<SHA-256 of the token>.by.json`**,
+  written atomically with mode 0600 by that command: JSON `pid` and `start`, its own process,
+  and `parent_pid` and `parent_start`, its parent, the shell that ran the call. In a guarded
+  run, a live process one of these records names by pid and start time is a CLI call of the
+  supervisor's, or its shell, which the accounting of a worker's writers never signals and
+  never counts as a writer (design E2); with a record that can't be read, none is.
 - **`denials.jsonl`**, mode 0600: one JSON line for each refusal, `at`, `who` (`supervisor`,
   `worker`, or `unknown` when the hook couldn't tell), `agent_type`, `agent_id` and `tool`
   (each `null` where the hook doesn't have it), `rule`, `reason`, and `input`: the first 200
@@ -1098,7 +1164,8 @@ Read by leadhand:
 | `CODEX_HOME` | usage | Codex sessions: `$CODEX_HOME/sessions`, else `~/.codex/sessions`. |
 | `CLAUDE_CONFIG_DIR` | usage; a guarded `run` | Claude transcripts: `$CLAUDE_CONFIG_DIR/projects`. A relative value makes `record result` fail with `error: transcript path must be absolute: …` (S1-R13). A guarded `run` reads the operator's user settings from `settings.json` there (else `~/.claude/settings.json`). |
 | `XDG_STATE_HOME` | a guarded `run` on macOS | Where the launch's sandbox folders go, when absolute; else `~/.local/state` (section 11, "A guarded launch"). |
-| `CLAUDE_CODE_SESSION_ID` | `next`, `record` | The supervisor's session, recorded in run.json and charged. |
+| `CLAUDE_CODE_SESSION_ID` | `next`, `record`; every command inside a guarded run | The supervisor's session, recorded in run.json and charged. Inside a guarded run, the session a call's stamp must be for (section 1, "The caller check"). |
+| `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID`, `LEADHAND_DISPATCH_TAG` | every command but `version` and `guard`, first | Set to anything, the call is inside a run (section 1, "The caller check"). |
 | `LEADHAND_RUN_DIR` | every command but `version`, `dispatch-runner` and `guard`, first | Whether the caller is a command of the session the launcher recorded. See "Locks". |
 | `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` | `guard` | The run and its ID, which the hook needs both of: without either, every call is refused (section 1, "The run guard's hook"). |
 | `LEADHAND_RUN_DIR`, `LEADHAND_RUN_ID` | `dispatch`, `stop-dispatch`, `dispatch-runner` | The run anchor (H2, M1). See below. |
@@ -1135,7 +1202,7 @@ clock offset, the self path, the Codex binary override, the foreground wait and 
 | `LEADHAND_TEST_CARD_LOOP_ONLY` | `1`: `next` returns `done` with a null outcome once the card loop ends (no gates). |
 | `LEADHAND_INSTALLED_VENDORS` | A comma-separated list that replaces the `PATH` lookup of installed vendors. |
 | `LEADHAND_MINUTE_SECONDS` | Seconds per "minute" of a worker's time limit. |
-| `LEADHAND_TEST_CLOCK_OFFSET` | Seconds added to the engine's clock, `testing::now`. That is the clock for dispatch deadlines (`next`'s `deadline`, `worker_started.deadline`), deadline checks and `timer`. It does not move `ts` stamps, file times, the runner's limits or the heartbeat. |
+| `LEADHAND_TEST_CLOCK_OFFSET` | Seconds added to the engine's clock, `testing::now`. That is the clock for dispatch deadlines (`next`'s `deadline`, `worker_started.deadline`), deadline checks and `timer`, and for a CLI call's stamp: when the hook approved it, and its age when a command takes it. It does not move `ts` stamps, file times, the runner's limits or the heartbeat. |
 | `LEADHAND_TEST_CLI` | The path the binary names itself by, everywhere (see "Conventions"). |
 | `LEADHAND_TEST_FOREGROUND_WAIT` | Seconds, read as a float, that replace `FOREGROUND_WAIT` (540 s) as how long `dispatch` waits in the foreground before exit 75. It does not change the runner's limits, the heartbeat or `LEADHAND_MINUTE_SECONDS`. |
 | `LEADHAND_TEST_PROC_TABLE` | `unreadable`: the process table cannot be read. Every lookup of a process, and every read of the whole table, fails; whether a recorded process is still running is then unknown (docs/compatibility.md, "liveness has three answers"). |
@@ -1297,7 +1364,8 @@ differences:
   it made with mode 0700 and the folder itself left unwritable; `guard/` with mode 0700; the
   settings file, then beside it `guard/policy-basis.json` (section 4), what the launch's
   `managed_policy` check verified the managed policy against, each with mode 0600 and written
-  atomically; and `guard/stamps/`, empty. Nothing removes the sandbox folders.
+  atomically; `guard/stamps/`, empty; and `guard/used/` with mode 0700 when it isn't there,
+  keeping what the calls of earlier launches took. Nothing removes the sandbox folders.
 - **The environment** is the launcher's, then each variable of the operator's user settings'
   `env` (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`), then
   `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`, `GIT_NO_REPLACE_OBJECTS=1`, Git's
@@ -1418,8 +1486,9 @@ existed a Rust process and a Python process excluded each other.
 `LEADHAND_RUN_DIR` is set, a command of a supervisor's session, acts only for the session
 the launcher recorded for that run. `version` is exempt, and so is `dispatch-runner`, which
 is detached from the session, and `guard`, the run guard's hook, which checks the session
-itself and refuses as a hook does, exit 2 (section 1, "The run guard's hook"). Before it
-does anything else:
+itself and refuses as a hook does, exit 2 (section 1, "The run guard's hook"). The caller
+check (section 1) comes first: inside a guarded run this check is part of a call's approval.
+Before it does anything else:
 
 - holder.json in `$LEADHAND_RUN_DIR` must name a supervisor that is alive with its recorded
   start time and is one of the command's ancestors, and must hold a launch nonce. A `claude`
