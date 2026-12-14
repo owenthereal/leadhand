@@ -464,15 +464,23 @@ pub(crate) fn policy_problem_at(t: &Trusted, env: Var, places: &ManagedPlaces) -
             Err(why) => return found(why),
         }
     }
-    // An MDM profile, computer-wide or a user's.
+    // An MDM profile, computer-wide or a user's: at the top, or in a folder there (a link to
+    // one included). The plain files beside the users' folders hold none.
     if let Some(prefs) = &places.preferences {
         let mut profiles = vec![prefs.join(MDM_PROFILE)];
         match std::fs::read_dir(prefs) {
             Ok(entries) => {
                 for entry in entries {
-                    match entry {
-                        Ok(entry) => profiles.push(entry.path().join(MDM_PROFILE)),
+                    let path = match entry {
+                        Ok(entry) => entry.path(),
                         Err(e) => return found(format!("{} can't be listed: {e}", shown(prefs))),
+                    };
+                    match std::fs::metadata(&path) {
+                        Ok(meta) if meta.is_dir() => profiles.push(path.join(MDM_PROFILE)),
+                        Ok(_) => {}
+                        Err(e) => {
+                            return found(format!("{} can't be checked: {e}", shown(&path)));
+                        }
                     }
                 }
             }
@@ -1329,6 +1337,39 @@ mod tests {
         let p = Policy::new();
         let path = p.write("managed-mcp.json", r#"{"mcpServers": {}}"#);
         p.refused(&[text(&path)]);
+    }
+
+    /// An enrolled Mac's managed preferences hold plain files beside the users' folders: a
+    /// plain file is no folder a profile can be in, so it refuses nothing, while a profile
+    /// beside it, or in a folder or a link to one, still refuses. An entry whose type can't be
+    /// read refuses, naming it.
+    #[test]
+    fn a_plain_file_in_the_managed_preferences_hides_no_profile() {
+        let p = Policy::new();
+        let prefs = p.places.preferences.clone().unwrap();
+        fs::create_dir_all(&prefs).unwrap();
+        fs::write(prefs.join("com.apple.loginwindow.plist"), "<plist/>").unwrap();
+        assert_eq!(p.problem(), None);
+        let path = prefs.join(MDM_PROFILE);
+        fs::write(&path, "<plist/>").unwrap();
+        p.refused(&[text(&path)]);
+        // In a user's folder, reached through a link, beside a plain file.
+        let p = Policy::new();
+        let prefs = p.places.preferences.clone().unwrap();
+        let user = p.places.folder.parent().unwrap().join("someone");
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir_all(&prefs).unwrap();
+        fs::write(prefs.join("com.apple.loginwindow.plist"), "<plist/>").unwrap();
+        std::os::unix::fs::symlink(&user, prefs.join("someone")).unwrap();
+        fs::write(user.join(MDM_PROFILE), "<plist/>").unwrap();
+        p.refused(&[text(&prefs.join("someone").join(MDM_PROFILE))]);
+        // A link to nothing: what it is can't be told.
+        let p = Policy::new();
+        let prefs = p.places.preferences.clone().unwrap();
+        fs::create_dir_all(&prefs).unwrap();
+        let link = prefs.join("gone");
+        std::os::unix::fs::symlink(prefs.join("nowhere"), &link).unwrap();
+        assert!(p.refused(&[text(&link)]).contains("can't be checked"));
     }
 
     #[test]
