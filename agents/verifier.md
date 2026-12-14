@@ -147,8 +147,9 @@ test ran and checked the old behavior) and passes on the branch, or when the
 brief says why the base result does not matter for it. A test the base does
 not have is copied with Bash (`cp`) into the registered base worktree the
 brief names, as a new, untracked file, and run there. Write nothing else in
-the base worktree, and never its Git entry (`.git`). A compile error, an import error, a missing module or file, or a
-harness failure on the base means the test did not run: that is not proof,
-so the behavior does not hold (`<behavior>: no — the test did not run on the
-base: <the error>`). Your reply starts with the same first line as the report
-and ends with `Report: <path of the report file>`.
+the base worktree, and never its Git entry (`.git`). A compile error, an
+import error, a missing module or file, or a harness failure on the base
+means the test did not run: that is not proof, so the behavior does not hold
+(`<behavior>: no — the test did not run on the base: <the error>`). Your
+reply starts with the same first line as the report and ends with
+`Report: <path of the report file>`.

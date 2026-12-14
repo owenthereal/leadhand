@@ -1086,7 +1086,7 @@ fn supervisor(input: &HookInput, facts: &Facts) -> Result<Decision, Refusal> {
 
 /// The commands of the CLI the run skill calls. `run`, `start`, `launch-line`, `dispatch`,
 /// `stop-dispatch` and `guard` are not among them.
-pub const SUPERVISOR_COMMANDS: [&str; 8] = [
+const SUPERVISOR_COMMANDS: [&str; 8] = [
     "next", "record", "timer", "pause", "cancel", "unpark", "status", "report",
 ];
 
@@ -4152,6 +4152,93 @@ mod tests {
             let input = json!({"command": "printenv LEADHAND_RUN_ID", "skill": "leadhand:run"});
             refused(supervisor(tool, input), "supervisor.tool", tool);
         }
+    }
+
+    /// A file of the package, by its path from the package's root.
+    fn package_file(rel: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// The tools a prompt names: each word written as `<Name> tool`, and each CamelCase word,
+    /// which is how Claude Code's multi-word tools are named.
+    fn tools_named(text: &str) -> std::collections::BTreeSet<String> {
+        let words: Vec<&str> = text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let mut out = std::collections::BTreeSet::new();
+        for (i, word) in words.iter().enumerate() {
+            let capital = word.starts_with(|c: char| c.is_ascii_uppercase());
+            let camel = capital
+                && word.chars().skip(1).any(|c| c.is_ascii_uppercase())
+                && word.chars().any(|c| c.is_ascii_lowercase())
+                && word.chars().all(|c| c.is_ascii_alphabetic());
+            if camel || (capital && words.get(i + 1) == Some(&"tool")) {
+                out.insert(word.to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_supervisors_agent_file_lists_exactly_supervisor_tools() {
+        // Spec 1.5 (F5 held): its `tools:` line is the constant, in unguarded launches too.
+        let file = include_str!("../../agents/supervisor.md");
+        let (front_matter, _) = file
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .expect("the supervisor's front matter");
+        let lines: Vec<&str> = front_matter
+            .lines()
+            .filter_map(|line| line.strip_prefix("tools: "))
+            .collect();
+        assert_eq!(lines.len(), 1, "{front_matter}");
+        let listed: Vec<&str> = lines[0].split(", ").collect();
+        assert_eq!(listed, SUPERVISOR_TOOLS);
+    }
+
+    #[test]
+    fn the_supervisors_prompt_names_no_tool_outside_supervisor_tools() {
+        // Its body, the run skill and the launch's first message.
+        let body = include_str!("../../agents/supervisor.md");
+        let skill = package_file("skills/run/SKILL.md");
+        let first = crate::launch::argv::first_message(Path::new("/r"), Path::new("/cli"));
+        let named = tools_named(&format!("{body}\n{skill}\n{}", first.to_string_lossy()));
+        // The check sees the tools the prompt does name.
+        for tool in ["Agent", "Bash", "SendMessage", "Skill", "TaskStop", "Write"] {
+            assert!(named.contains(tool), "{tool} not found in {named:?}");
+        }
+        let outside: Vec<&String> = named
+            .iter()
+            .filter(|t| !SUPERVISOR_TOOLS.contains(&t.as_str()))
+            .collect();
+        assert!(outside.is_empty(), "{outside:?}");
+        assert_eq!(
+            tools_named("the Edit tool, NotebookEdit and Read tool; Task 3"),
+            ["Edit", "NotebookEdit", "Read"].map(String::from).into()
+        );
+    }
+
+    #[test]
+    fn every_cli_call_of_the_run_skill_is_a_command_the_guard_approves() {
+        // Each `<cli> <command>` the run skill writes is one of SUPERVISOR_COMMANDS.
+        let skill = package_file("skills/run/SKILL.md");
+        let mut seen = Vec::new();
+        for (at, _) in skill.match_indices("<cli> ") {
+            let rest = &skill[at + "<cli> ".len()..];
+            let len = rest
+                .find(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+                .unwrap_or(rest.len());
+            if len > 0 {
+                seen.push(&rest[..len]);
+            }
+        }
+        assert!(seen.len() > 10, "{seen:?}");
+        for name in &seen {
+            assert!(SUPERVISOR_COMMANDS.contains(name), "<cli> {name}");
+        }
+        assert!(!seen.contains(&"acknowledge"), "{seen:?}");
     }
 
     #[test]

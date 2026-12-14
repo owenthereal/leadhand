@@ -855,7 +855,8 @@ mod briefs {
         // an integration, give `parse_resolutions`'s syntax word for word, from one source,
         // and forbid every Git command.
         let doc = parse_resolutions_doc();
-        let shared = leadhand::briefs_write::RESOLUTIONS;
+        let shared = read_text(&common::plugin::root().join("templates/resolutions.md"));
+        let shared = shared.as_str();
         let syntax = shared
             .find("Write a `## Resolutions` section")
             .map(|at| shared[at..].trim_end());

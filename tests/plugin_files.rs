@@ -10,7 +10,7 @@
 #[macro_use]
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The contract's names: the actions `next` prints, the kinds `record` takes, the end-of-run
 /// gates.
@@ -255,67 +255,6 @@ mod supervisor_files {
         );
     }
 
-    /// Spec 1.5 (F5 held): the supervisor's `tools:` list is exactly the tools the guard's
-    /// rules give it, the same constant, in unguarded launches too.
-    #[test]
-    fn test_supervisor_tools_are_the_guards_supervisor_tools() {
-        let (fields, _) = split(&supervisor());
-        let listed: Vec<&str> = fields
-            .get("tools")
-            .map(|t| t.split(", ").collect())
-            .unwrap_or_default();
-        assert_eq!(listed, leadhand::guard::rules::SUPERVISOR_TOOLS);
-    }
-
-    /// The tools the supervisor's prompt (its body, the run skill and the launch's first
-    /// message) names: each word written as `the <Name> tool` or `<Name> tool`, and each
-    /// CamelCase word, which is how Claude Code's multi-word tools are named.
-    fn tools_named(text: &str) -> BTreeSet<String> {
-        let words: Vec<&str> = text
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|w| !w.is_empty())
-            .collect();
-        let mut out = BTreeSet::new();
-        for (i, word) in words.iter().enumerate() {
-            let camel = word.starts_with(|c: char| c.is_ascii_uppercase())
-                && word.chars().skip(1).any(|c| c.is_ascii_uppercase())
-                && word.chars().any(|c| c.is_ascii_lowercase())
-                && word.chars().all(|c| c.is_ascii_alphabetic());
-            let before_tool = words.get(i + 1) == Some(&"tool")
-                && word.starts_with(|c: char| c.is_ascii_uppercase());
-            if camel || before_tool {
-                out.insert(word.to_string());
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn test_the_supervisors_prompt_uses_no_tool_outside_its_list() {
-        let (_, body) = split(&supervisor());
-        let (_, skill_body) = split(&skill());
-        let first = leadhand::launch::argv::first_message(
-            std::path::Path::new("/r"),
-            std::path::Path::new("/cli"),
-        );
-        let text = format!("{body}\n{skill_body}\n{}", first.to_string_lossy());
-        let named = tools_named(&text);
-        // The check sees the tools the prompt does name.
-        for tool in ["Agent", "Bash", "SendMessage", "Skill", "TaskStop", "Write"] {
-            assert!(named.contains(tool), "{tool} not found in {named:?}");
-        }
-        let allowed = leadhand::guard::rules::SUPERVISOR_TOOLS;
-        let outside: Vec<&String> = named
-            .iter()
-            .filter(|t| !allowed.contains(&t.as_str()))
-            .collect();
-        assert!(outside.is_empty(), "{outside:?}");
-        assert_eq!(
-            tools_named("the Edit tool, NotebookEdit and Read tool; Task 3"),
-            BTreeSet::from(["Edit", "NotebookEdit", "Read"].map(String::from))
-        );
-    }
-
     #[test]
     fn test_run_skill_covers_every_action() {
         let (_, body) = split(&skill());
@@ -380,18 +319,12 @@ mod supervisor_files {
     }
 
     #[test]
-    fn test_run_skill_calls_only_what_the_guard_approves_and_the_timer_plainly() {
-        // Each `<cli>` call is one of the commands the guard approves for the supervisor, and
-        // matches the sandbox's exclusion as written: the timer above all, which runs in the
-        // background, is the plain command and nothing else.
+    fn test_run_skill_starts_the_timer_with_the_plain_command() {
+        // Every `<cli>` call matches the sandbox's exclusion as written: the timer above all,
+        // which runs in the background, is the plain command and nothing else. (That each
+        // call's command is one the guard approves is `guard::rules`' unit test.)
         let (_, body) = split(&skill());
         let calls = cli_calls(&body);
-        for (name, args) in &calls {
-            assert!(
-                leadhand::guard::rules::SUPERVISOR_COMMANDS.contains(&name.as_str()),
-                "<cli> {name}{args}"
-            );
-        }
         let timers: Vec<&String> = calls
             .iter()
             .filter(|(name, _)| name == "timer")
