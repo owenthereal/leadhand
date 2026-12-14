@@ -4243,7 +4243,8 @@ mod tests {
 
     #[test]
     fn every_supervisor_tool_has_its_own_rule_and_no_other_tool_passes() {
-        // The agent file's `tools:` is SUPERVISOR_TOOLS (tests/plugin_files.rs): each of them
+        // The agent file's `tools:` is SUPERVISOR_TOOLS
+        // (`the_supervisors_agent_file_lists_exactly_supervisor_tools`): each of them
         // is decided by its own arm, never by the fall-through, whatever its input; a tool
         // outside the list is refused before any arm sees it.
         let w = World::new();

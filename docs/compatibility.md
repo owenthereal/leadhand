@@ -94,14 +94,7 @@ proves the denials target by target.
 
 A guarded launch loads no settings file but its own (`--setting-sources ""`, cli-contract
 section 11), so nothing of the operator's user settings applies unless leadhand carries it
-into `<run>/guard/settings.json`. The same flag keeps the project's `CLAUDE.md` out of a guarded
-supervisor's context: in the 0.4.0 re-probe (F9) the unguarded control's supervisor loaded it
-and neither guarded one did, the one without `omitClaudeMd` included. So
-`agents/supervisor.md` has no `omitClaudeMd`: in a guarded launch it would change nothing, and
-it would stop an unguarded supervisor loading the project's `CLAUDE.md`, which 0.3.0's did
-(D1). Its `tools:` list (F5 held) is the tools the run skill uses, `Bash, Agent, SendMessage,
-TaskStop, Write, Read, Grep, Glob, Skill, ToolSearch`, the guard's `SUPERVISOR_TOOLS`; it
-applies to unguarded launches too, where the supervisor loses nothing it used. It carries these keys by name (`launch::settings::CARRIED`),
+into `<run>/guard/settings.json`. It carries these keys by name (`launch::settings::CARRIED`),
 each one the settings reference says a settings file of any scope sets, and nothing else. A
 key whose value is not of the type the reference gives refuses the launch, naming it, so a
 value Claude Code would read otherwise is never passed on.
@@ -119,6 +112,15 @@ value Claude Code would read otherwise is never passed on.
 | `permissions.deny` | Narrows. A rule of a file-editing tool (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) that would deny a folder the run's workers must write, or one above it, refuses the launch, naming both (D10). |
 | `sandbox.filesystem.denyRead` | Narrows. Each path is made absolute as a user settings file means it (`~/` the home folder, a relative one the settings file's folder), and comes after leadhand's own. The guard's hook also refuses a worker's Read under each entry that is a path; an entry with a pattern character (`*`, `?`, `[`, `{`) it leaves to the sandbox, as it can't match a pattern against a file tool's path. That takes nothing from the operator: Claude Code applies `denyRead` to Bash alone, and the operator's denials of the native tools are `permissions.deny` rules, carried as above and enforced by Claude Code. An entry the hook can't place as a path refuses a worker's Read (cli-contract section 1, "The run guard's hook"). |
 | `sandbox.filesystem.denyWrite` | Narrows, made absolute the same way, after leadhand's own. One that would deny a folder the run's workers must write, or one above it, refuses the launch, naming both (D10). |
+
+The same `--setting-sources ""` keeps the project's `CLAUDE.md` out of a guarded supervisor's
+context: in the 0.4.0 re-probe (F9) the unguarded control's supervisor loaded it and neither
+guarded one did, the one without `omitClaudeMd` included. So `agents/supervisor.md` has no
+`omitClaudeMd`: in a guarded launch it would change nothing, and it would stop an unguarded
+supervisor loading the project's `CLAUDE.md`, which 0.3.0's did (D1). Its `tools:` list (F5
+held) is the tools the run skill uses, `Bash, Agent, SendMessage, TaskStop, Write, Read, Grep,
+Glob, Skill, ToolSearch`, the guard's `SUPERVISOR_TOOLS`; it applies to unguarded launches too,
+where the supervisor loses nothing it used.
 
 The carried helper commands (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
 `gcpAuthRefresh`) may hold a secret inline (`echo sk-…`), and the carry writes them to
@@ -557,7 +559,9 @@ Codex workers and the runner:
 ## The prompts' contracts (0.4.0)
 
 From 0.4.0 leadhand commits every worker's work (E1), so the agent files, the briefs and the
-run skill say what 0.3.0's didn't. `tests/plugin_files.rs` and `tests/briefs.rs` pin each.
+run skill say what 0.3.0's didn't. `tests/plugin_files.rs` and `tests/briefs.rs` pin each;
+the supervisor's `tools:` list and the run skill's commands are checked against the guard's
+constants by the unit tests in `src/guard/rules.rs`.
 
 - **One worker contract, for Claude and Codex.** A worker edits the files and writes its
   report, and never stages, commits, changes branches or worktrees, or runs Git that writes;
