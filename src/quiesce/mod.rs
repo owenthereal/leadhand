@@ -42,8 +42,11 @@
 //!
 //! Every input that can't be read is a gap or an error, never a pass: the transcript, a census
 //! line, `holder.json`, the process table, the file a process runs. Nothing is signalled once
-//! one of them couldn't be read. In an unguarded run a worker could have written the census,
-//! so recovery there reads none of it and stops nothing.
+//! the process table or `holder.json` couldn't be read. A transcript that can't be read, or a
+//! dispatch with no worker recorded, leaves the census's attribution out (no line is known to
+//! be the dispatch's); what the mechanism holds and the tag sweep finds are stopped all the
+//! same. In an unguarded run a worker could have written the census, so recovery there reads
+//! none of it and stops nothing.
 
 pub mod census;
 pub mod coverage;
@@ -152,15 +155,18 @@ const STOP_WAIT: Duration = crate::dispatch::cancel::CANCEL_TIMEOUT;
 
 /// Whether every process the worker of dispatch `d` could have left writing is accounted for,
 /// under the mechanism established for a launch in `mode` (`coverage::for_mode`), as the
-/// launch the worker ran under has it (`coverage::of_launch`). What it can attribute to the
-/// dispatch it stops first.
+/// launch the worker ran under has it (`coverage::of_launch`, `ran_under`). What it can
+/// attribute to the dispatch it stops first.
 pub fn account(run: &Run, d: &Dispatch, mode: GuardMode, when: When) -> Result<Accounting> {
     let worker = worker_of(&run.paths, d, &projects_dir())?;
-    let launch = worker.as_ref().ok().and_then(|w| w.launch.as_deref());
+    let launch = match &worker {
+        Ok(w) => w.launch.as_deref(),
+        Err(u) => u.launch.as_deref(),
+    };
     let coverage = coverage::of_launch(coverage::for_mode(mode), &run.paths, launch)?;
     account_with(
         &run.paths,
-        worker.as_ref().map_err(String::as_str),
+        worker.as_ref(),
         coverage.as_ref(),
         mode,
         when,
@@ -183,59 +189,101 @@ struct Worker {
     floor: Option<String>,
 }
 
+/// Why a dispatch's worker's calls can't be read, with what the accounting still knows of the
+/// dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unread {
+    /// Why, naming the dispatch or the worker.
+    why: String,
+    /// The nonce of the launch the dispatch's worker ran under, as far as the run's events say.
+    launch: Option<String>,
+    /// The start of the process that issued the dispatch, when its request records one.
+    floor: Option<String>,
+}
+
 /// The worker of dispatch `d`, with its transcript under `projects`; or why its transcript
 /// can't be read for the dispatch.
 fn worker_of(
     paths: &RunPaths,
     d: &Dispatch,
     projects: &Path,
-) -> Result<std::result::Result<Worker, String>> {
+) -> Result<std::result::Result<Worker, Unread>> {
     let id = d.id();
-    let recorded = d.started.and_then(|s| s.worker_id.as_ref());
-    let recorded = recorded.or(d.result.and_then(|r| r.worker_id.as_ref()));
-    let Some(worker_id) = recorded.filter(|w| !w.is_empty()) else {
-        return Ok(Err(format!(
+    let log = Log::read(paths)?;
+    let launch = ran_under(&log.events, d).and_then(|l| l.launch.clone());
+    let floor = given(&d.req.issuer_start).cloned();
+    let unread = |why: String| Unread {
+        why,
+        launch: launch.clone(),
+        floor: floor.clone(),
+    };
+    let Some(worker_id) = recorded_worker(d) else {
+        return Ok(Err(unread(format!(
             "dispatch {id} has no worker recorded, so no transcript shows its calls"
-        )));
+        ))));
     };
     let Ok(agent_id) = worker_id.encode_utf8() else {
-        return Ok(Err(format!(
+        return Ok(Err(unread(format!(
             "the worker ID of dispatch {id} is not UTF-8, so no transcript is its"
-        )));
+        ))));
     };
     let brief = d.req.brief.as_ref().filter(|b| !b.is_empty());
     let Some(Ok(opener)) = brief.map(|b| b.encode_utf8()) else {
-        return Ok(Err(format!(
+        return Ok(Err(unread(format!(
             "dispatch {id} has no brief path a transcript's prompt could hold"
-        )));
+        ))));
     };
     let Some(transcript) = claude_subagent_transcript(worker_id, projects) else {
-        return Ok(Err(format!(
+        return Ok(Err(unread(format!(
             "no transcript of worker {agent_id} (dispatch {id}) under {}",
             projects.display()
-        )));
+        ))));
     };
-    // The launch the worker ran under: the last before it started.
-    let log = Log::read(paths)?;
-    let began = d.started.map_or(d.req.seq, |s| s.seq);
-    let launch = launches(&log.events)
-        .filter(|l| l.seq < began)
-        .last()
-        .and_then(|l| l.launch.clone());
     Ok(Ok(Worker {
         agent_id: agent_id.to_string(),
         launch,
         transcript,
         opener: opener.to_string(),
-        floor: given(&d.req.issuer_start).cloned(),
+        floor,
     }))
+}
+
+/// The worker recorded for dispatch `d`: its start's, else its result's; none when its start
+/// is one recovery made up for it (`made_up`), whose worker no one recorded.
+fn recorded_worker<'a>(d: &Dispatch<'a>) -> Option<&'a crate::wire::PyStr> {
+    if d.started.is_some_and(made_up) {
+        return None;
+    }
+    let recorded = d.started.and_then(|s| s.worker_id.as_ref());
+    let recorded = recorded.or(d.result.and_then(|r| r.worker_id.as_ref()));
+    recorded.filter(|w| !w.is_empty())
+}
+
+/// The launch dispatch `d`'s worker ran under, as the run's `events` record it: the last before
+/// its start; or, when its own start was never recorded, the last before its request, which a
+/// start recovery made up (`made_up`) lands after (C-I1).
+fn ran_under<'a>(
+    events: &'a [crate::state::Event],
+    d: &Dispatch,
+) -> Option<&'a crate::state::events::Launched> {
+    let began = d
+        .started
+        .filter(|s| !made_up(s))
+        .map_or(d.req.seq, |s| s.seq);
+    launches(events).filter(|l| l.seq < began).last()
+}
+
+/// Whether `s` is the start recovery made up for a dispatch whose own start was never recorded
+/// (`<id>:unrecorded`, `reconciled`), in the launch that recovered it.
+fn made_up(s: &crate::state::events::WorkerStarted) -> bool {
+    given(&s.reconciled).copied().unwrap_or(false)
 }
 
 /// `account`, for `worker` (or why there is no transcript to read) under `coverage`, waiting
 /// `wait` for a stop.
 fn account_with(
     paths: &RunPaths,
-    worker: std::result::Result<&Worker, &str>,
+    worker: std::result::Result<&Worker, &Unread>,
     coverage: &dyn Coverage,
     mode: GuardMode,
     when: When,
@@ -282,7 +330,7 @@ fn runs_leadhand(pid: i32) -> Option<bool> {
 /// `account_with`, reading the process table through `table`.
 fn account_on(
     paths: &RunPaths,
-    worker: std::result::Result<&Worker, &str>,
+    worker: std::result::Result<&Worker, &Unread>,
     coverage: &dyn Coverage,
     mode: GuardMode,
     when: When,
@@ -305,62 +353,68 @@ fn account_on(
         }
     };
 
-    // The dispatch's calls. Without them no census line is known to be its.
-    let read = worker.map_err(str::to_string).and_then(|worker| {
+    // The dispatch's calls. Without them no census line is known to be its, and only the
+    // census's attribution is left out: what the mechanism holds and what the tag sweep finds
+    // are stopped all the same, from the floor the request gives on (C-I1, C-M5).
+    let read = worker.map_err(|u| u.why.clone()).and_then(|worker| {
         let calls = transcript::calls(&worker.transcript, &worker.opener);
         calls.map(|calls| (worker, calls)).map_err(|e| e.message)
     });
-    let (worker, calls) = match read {
-        Ok(read) => read,
-        Err(why) => {
-            gaps.push(Gap::Transcript(why));
-            return Ok(Accounting::Unaccounted { gaps });
-        }
+    let floor = match worker {
+        Ok(worker) => worker.floor.as_deref(),
+        Err(unread) => unread.floor.as_deref(),
     };
-    let census = census::read(paths)?;
-    let mine: Vec<&Line> = census
-        .lines
-        .iter()
-        .filter(|l| {
-            l.agent_id == worker.agent_id
-                && Some(&l.launch) == worker.launch.as_ref()
-                && calls.iter().any(|c| c.call.tool_use_id == l.tool_use_id)
-        })
-        .collect();
+    let mut recorded: Vec<ProcRecord> = Vec::new();
+    match read {
+        Err(why) => gaps.push(Gap::Transcript(why)),
+        Ok((worker, calls)) => {
+            let census = census::read(paths)?;
+            let mine: Vec<&Line> = census
+                .lines
+                .iter()
+                .filter(|l| {
+                    l.agent_id == worker.agent_id
+                        && Some(&l.launch) == worker.launch.as_ref()
+                        && calls.iter().any(|c| c.call.tool_use_id == l.tool_use_id)
+                })
+                .collect();
 
-    // What the census must hold: every line, and each call that ran whole, which a mechanism
-    // that holds the recorded calls' descendants needs. With none by rule, a line that can't
-    // be read and a call with no result still block (either may name a writer), and a call
-    // that returned is owed a record only where the launch is guarded, which carries the hook:
-    // an unguarded launch carries none, so it keeps no census.
-    if reach == Some(Reach::Recorded) || reach == Some(Reach::Attributed) {
-        gaps.extend(census.losses.iter().map(|loss| Gap::CensusLine(loss.line)));
-        let unguarded_attributed = reach == Some(Reach::Attributed) && mode == GuardMode::Off;
-        for call in calls.iter().filter(|c| c.tool == "Bash") {
-            let tool_use_id = call.call.tool_use_id.clone();
-            match call.call.end {
-                CallEnd::Denied => {}
-                CallEnd::NoResult => gaps.push(Gap::NoResult { tool_use_id }),
-                CallEnd::Result if whole(&mine, &tool_use_id) => {}
-                CallEnd::Result if unguarded_attributed => {}
-                CallEnd::Result => gaps.push(Gap::LostRecord { tool_use_id }),
+            // What the census must hold: every line, and each call that ran whole, which a
+            // mechanism that holds the recorded calls' descendants needs. With none by rule, a
+            // line that can't be read and a call with no result still block (either may name a
+            // writer), and a call that returned is owed a record only where the launch is
+            // guarded, which carries the hook: an unguarded launch carries none, so it keeps no
+            // census.
+            if reach == Some(Reach::Recorded) || reach == Some(Reach::Attributed) {
+                gaps.extend(census.losses.iter().map(|loss| Gap::CensusLine(loss.line)));
+                let unguarded_attributed =
+                    reach == Some(Reach::Attributed) && mode == GuardMode::Off;
+                for call in calls.iter().filter(|c| c.tool == "Bash") {
+                    let tool_use_id = call.call.tool_use_id.clone();
+                    match call.call.end {
+                        CallEnd::Denied => {}
+                        CallEnd::NoResult => gaps.push(Gap::NoResult { tool_use_id }),
+                        CallEnd::Result if whole(&mine, &tool_use_id) => {}
+                        CallEnd::Result if unguarded_attributed => {}
+                        CallEnd::Result => gaps.push(Gap::LostRecord { tool_use_id }),
+                    }
+                }
+            }
+            for p in mine.iter().flat_map(|l| &l.procs) {
+                if !recorded.iter().any(|r| same(r, p)) {
+                    recorded.push(p.clone());
+                }
             }
         }
     }
 
     // Stop what is the dispatch's, whatever the answer will be.
-    let mut recorded: Vec<ProcRecord> = Vec::new();
-    for p in mine.iter().flat_map(|l| &l.procs) {
-        if !recorded.iter().any(|r| same(r, p)) {
-            recorded.push(p.clone());
-        }
-    }
     let held = matches!(reach, Some(Reach::Recorded | Reach::Session));
     let mut stop = Stop {
         paths,
         mechanism: held.then_some(coverage),
         mode,
-        floor: worker.floor.as_deref().filter(|floor| orders(floor)),
+        floor: floor.filter(|floor| orders(floor)),
         table,
         recorded: &recorded,
         calls: match mode {
@@ -919,12 +973,14 @@ pub struct SecondLook {
 /// there is one, the acknowledgment changes nothing. It looks at
 ///
 /// - every process recorded for it, by its identity (pid and start time): in the census
-///   lines of its worker (any call, any launch), and in the gaps its blocked results and
+///   lines of its worker (any call, any launch), or with no worker recorded in every line of
+///   the launch its worker ran under (`ran_under`), and in the gaps its blocked results and
 ///   `recovery_blocked` record;
 /// - every member of a recorded process group or session, but for a group or session whose
 ///   recorded leader's pid is another process's now (its number reused);
 /// - what carries the run's variable (`LEADHAND_RUN_DIR`), the tag sweep's matches;
-/// - whatever the coverage mechanism of the launch the worker ran under holds now.
+/// - whatever the coverage mechanism of the launch the worker ran under holds now, asked in
+///   that launch's own mode, whatever the run's is now.
 ///
 /// A process recorded for the dispatch, or held by the mechanism, is a writer whoever it is:
 /// this process or an ancestor of it too. Of a member or a match, one that started before the
@@ -941,8 +997,25 @@ pub struct SecondLook {
 /// a look that found nothing. So is a look that can't be made now: a leadhand that runs in a
 /// sandbox itself is no judge of the launch's (`coverage::Sandbox`).
 pub fn look_again(run: &Run, d: &Dispatch) -> Result<SecondLook> {
-    let log = Log::read(&run.paths)?;
-    let mode = crate::launch::history::run_mode(&log.events);
+    look_again_with(&run.paths, d, &|mode, launch| {
+        coverage::of_launch(coverage::for_mode(mode), &run.paths, launch)
+    })
+}
+
+/// What covers a launch in a mode, by its nonce (`coverage::of_launch`), or a test's.
+type MechanismOf<'a> = dyn Fn(GuardMode, Option<&str>) -> Result<Box<dyn Coverage>> + 'a;
+
+/// `look_again` at the run whose paths are `paths`, asking `mechanism` what covers the launch.
+fn look_again_with(paths: &RunPaths, d: &Dispatch, mechanism: &MechanismOf) -> Result<SecondLook> {
+    let log = Log::read(paths)?;
+    // The launch the dispatch's worker ran under (`ran_under`), in its own mode, whatever the
+    // run's is now.
+    let ran = ran_under(&log.events, d);
+    let launch = ran.and_then(|l| l.launch.clone());
+    let mode = match ran {
+        Some(l) if l.guard.as_deref() == Some(GuardMode::On.as_str()) => GuardMode::On,
+        _ => GuardMode::Off,
+    };
     let mut recorded: Vec<ProcRecord> = Vec::new();
     let mut uncovered: Vec<Gap> = Vec::new();
     let note = |p: ProcRecord, recorded: &mut Vec<ProcRecord>| {
@@ -976,33 +1049,29 @@ pub fn look_again(run: &Run, d: &Dispatch) -> Result<SecondLook> {
             note(p, &mut recorded);
         }
     }
-    let worker = d.started.and_then(|s| s.worker_id.as_ref());
-    let worker = worker.or(d.result.and_then(|r| r.worker_id.as_ref()));
+    let worker = recorded_worker(d);
     let agent = worker.and_then(|w| w.encode_utf8().ok());
     // A census that is there and can't be read is no gap: what it records is not known now.
-    let read = census::read(&run.paths).map_err(|e| {
+    let read = census::read(paths).map_err(|e| {
         crate::error::Error::msg(format!(
             "the census {} can't be read, so what it records for dispatch {} is not known: {}",
-            run.paths.guard_census.display(),
+            paths.guard_census.display(),
             d.id(),
             e.message
         ))
     })?;
     // A line of it lost is.
     uncovered.extend(read.losses.iter().map(|l| Gap::CensusLine(l.line)));
-    let mine = read
-        .lines
-        .into_iter()
-        .filter(|l| Some(l.agent_id.as_str()) == agent);
+    // Its worker's lines; with no worker recorded, every line of the launch it ran under may
+    // be its.
+    let mine = read.lines.into_iter().filter(|l| match worker {
+        Some(_) => Some(l.agent_id.as_str()) == agent,
+        None => launch.as_deref() == Some(l.launch.as_str()),
+    });
     for p in mine.flat_map(|l| l.procs) {
         note(p, &mut recorded);
     }
-    let began = d.started.map_or(d.req.seq, |s| s.seq);
-    let launch = launches(&log.events)
-        .filter(|l| l.seq < began)
-        .last()
-        .and_then(|l| l.launch.clone());
-    let mechanism = coverage::of_launch(coverage::for_mode(mode), &run.paths, launch.as_deref())?;
+    let mechanism = mechanism(mode, launch.as_deref())?;
     let held = held_now(mechanism.as_ref(), &recorded, &mut uncovered)?;
     // A record that names no process that can be told from another can't be looked for.
     for p in recorded.iter().chain(&held).filter(|p| malformed(p)) {
@@ -1012,7 +1081,7 @@ pub fn look_again(run: &Run, d: &Dispatch) -> Result<SecondLook> {
     }
     let floor = given(&d.req.issuer_start).filter(|floor| orders(floor));
     let alive = look_on(
-        &run.paths.root,
+        &paths.root,
         &recorded,
         &held,
         floor.map(String::as_str),
@@ -2248,7 +2317,7 @@ mod tests {
         w.record_whole(&ALL);
         let (_kid, sleeping) = running();
         w.record(3, ended(Outcome::Succeeded), vec![sleeping.clone()]);
-        let handback = |worker: std::result::Result<&Worker, &str>, coverage: &dyn Coverage| {
+        let handback = |worker: std::result::Result<&Worker, &Unread>, coverage: &dyn Coverage| {
             account_with(
                 &w.paths,
                 worker,
@@ -2300,10 +2369,12 @@ mod tests {
         };
         let why = transcript_gap(handback(Ok(&elsewhere), &covers()));
         assert!(why.contains("worker-handback.jsonl"), "{why}");
-        let why = transcript_gap(handback(
-            Err("dispatch c1-a1-fix-1 has no worker"),
-            &covers(),
-        ));
+        let no_worker = Unread {
+            why: "dispatch c1-a1-fix-1 has no worker".to_string(),
+            launch: w.worker.launch.clone(),
+            floor: w.worker.floor.clone(),
+        };
+        let why = transcript_gap(handback(Err(&no_worker), &covers()));
         assert_eq!(why, "dispatch c1-a1-fix-1 has no worker");
         // With a guarded launch's mechanism missing as well, both are named.
         assert_eq!(
@@ -3061,7 +3132,7 @@ mod tests {
     }
 
     /// The worker of dispatch `ID`, with Claude Code's folder at `claude`.
-    fn found(paths: &RunPaths, claude: &Path) -> std::result::Result<Worker, String> {
+    fn found(paths: &RunPaths, claude: &Path) -> std::result::Result<Worker, Unread> {
         let log = Log::read(paths).unwrap();
         let d = log.dispatch(Some(ID)).unwrap();
         worker_of(paths, &d, &claude.join("projects")).unwrap()
@@ -3098,7 +3169,7 @@ mod tests {
         assert_eq!(got.unwrap(), unaccounted(&all_lost));
 
         // What gives no transcript to read, each said with the dispatch or the worker named.
-        let why = |paths: &RunPaths, projects: &Path| found(paths, projects).unwrap_err();
+        let why = |paths: &RunPaths, projects: &Path| found(paths, projects).unwrap_err().why;
         let (_tmp, never_started) = events(&quoted, "");
         assert!(why(&never_started, projects_tmp.path()).contains(ID));
         let (_tmp, no_worker) = events(&quoted, &started(4, "null"));
@@ -3110,10 +3181,11 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         assert!(why(&paths, empty.path()).contains(AGENT));
         // Every one of them blocks.
-        let reason = why(&no_worker, projects_tmp.path());
+        let unread = found(&no_worker, projects_tmp.path()).unwrap_err();
+        let reason = unread.why.clone();
         let got = account_with(
             &paths,
-            Err(&reason),
+            Err(&unread),
             &covers(),
             GuardMode::On,
             When::Handback,
@@ -3148,6 +3220,90 @@ mod tests {
         issued(&paths, "1797038463.000001");
         let worker = found(&paths, projects_tmp.path()).unwrap();
         assert_eq!(worker.floor.as_deref(), Some("1797038463.000001"));
+    }
+
+    /// C-I1: a start recovery made up for a dispatch (`<id>:unrecorded`, `reconciled`), after
+    /// the relaunch's `launched`, records no worker: no transcript is looked for, and what the
+    /// accounting knows of the dispatch is its request's, the launch it was issued under and
+    /// the start of the process that issued it, never the relaunch. So it is with no start at
+    /// all. A worker recorded whose transcript isn't there ran under the launch before its
+    /// start.
+    #[test]
+    fn a_dispatch_with_no_worker_recorded_is_known_by_its_requests_launch_and_floor() {
+        const FLOOR: &str = "1797038463.000001";
+        let brief = format!("\"{}\"", handback_brief());
+        let (projects_tmp, _) = projects(AGENT);
+        let synthesized = format!(
+            r#"{{"seq":4,"ts":"t","kind":"worker_started","dispatch_id":"{ID}","worker_id":"{ID}:unrecorded","card":1,"deadline":"2099-01-01T00:00:00Z","session":null,"reconciled":true}}
+"#
+        );
+        let no_worker = Unread {
+            why: format!("dispatch {ID} has no worker recorded, so no transcript shows its calls"),
+            launch: Some("n1".to_string()),
+            floor: Some(FLOOR.to_string()),
+        };
+        for more in [format!("{synthesized}{LATER}"), String::new()] {
+            let (_tmp, paths) = events(&brief, &more);
+            issued(&paths, FLOOR);
+            assert_eq!(found(&paths, projects_tmp.path()), Err(no_worker.clone()));
+        }
+        let elsewhere = format!("{}{LATER}", started(4, "\"a0000000000000009\""));
+        let (_tmp, paths) = events(&brief, &elsewhere);
+        issued(&paths, FLOOR);
+        let unread = found(&paths, projects_tmp.path()).unwrap_err();
+        let known = (unread.launch.as_deref(), unread.floor.as_deref());
+        assert_eq!(known, (Some("n2"), Some(FLOOR)));
+    }
+
+    /// C-I1 and C-M5: when the dispatch's calls can't be read (no worker recorded, in
+    /// recovery; a transcript that isn't there, at a handback), the accounting still stops
+    /// what is the dispatch's by proofs that need no transcript: what the mechanism holds, and
+    /// what the tag sweep finds outside the session's tree, each started no earlier than the
+    /// dispatch was issued (its request's floor). It still blocks, naming why.
+    #[test]
+    fn what_is_held_and_swept_is_stopped_even_when_the_dispatchs_calls_cant_be_read() {
+        let w = world();
+        w.record_whole(&ALL);
+        // The session's `claude` is a process whose tree holds none of these.
+        let (_claude_kid, claude) = running();
+        w.names(&claude);
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = Worker {
+            transcript: tmp.path().join("agent-gone.jsonl"),
+            ..w.worker.clone()
+        };
+        let no_worker = Unread {
+            why: format!("dispatch {ID} has no worker recorded, so no transcript shows its calls"),
+            launch: w.worker.launch.clone(),
+            floor: w.worker.floor.clone(),
+        };
+        for (worker, when) in [
+            (Err(&no_worker), When::Recovery),
+            (Ok(&missing), When::Handback),
+        ] {
+            let (_held_kid, held) = running();
+            let (_tagged_kid, tagged) = running_with(&[w.tag()]);
+            let holding = holds(Reach::Session, vec![held.clone()]);
+            let got = account_with(&w.paths, worker, &holding, GuardMode::On, when, WAIT);
+            let Accounting::Unaccounted { gaps } = got.unwrap() else {
+                panic!("accounted: {when:?}");
+            };
+            let [Gap::Transcript(why)] = gaps.as_slice() else {
+                panic!("{when:?}: {gaps:?}");
+            };
+            match worker {
+                Err(unread) => assert_eq!(why, &unread.why),
+                Ok(_) => assert!(why.contains("agent-gone.jsonl"), "{why}"),
+            }
+            assert!(
+                !alive(&held),
+                "{when:?}: what the mechanism holds was left running"
+            );
+            assert!(
+                !alive(&tagged),
+                "{when:?}: what the sweep finds was left running"
+            );
+        }
     }
 
     /// Writes what `Run::load` reads in the run directory `root`, beside its events.
@@ -3685,5 +3841,60 @@ mod tests {
             w.account(&session(vec![]), GuardMode::On, When::Recovery),
             accounted(&[])
         );
+    }
+
+    /// C-I1: a Claude dispatch whose `record started` never landed has the start recovery made
+    /// up for it (`<id>:unrecorded`, `reconciled`), after the relaunch's `launched`. Its second
+    /// look asks what covers the launch it was issued under, in that launch's own mode,
+    /// whatever the relaunch's or the run's; and with no worker recorded, every census line of
+    /// that launch, any agent's, is one that may be its. So a process that launch's mechanism
+    /// holds and one its census records are named alive; one a line of the relaunch's records
+    /// is not.
+    #[test]
+    fn the_second_look_at_a_dispatch_no_worker_was_recorded_for_asks_the_launch_that_issued_it() {
+        let (_held_kid, issued_held) = running();
+        let (_recorded_kid, recorded) = running();
+        let (_others_kid, others) = running();
+        for relaunch in ["on", "off"] {
+            let synthesized = format!(
+                r#"{{"seq":4,"ts":"t","kind":"worker_started","dispatch_id":"{ID}","worker_id":"{ID}:unrecorded","card":1,"deadline":"2099-01-01T00:00:00Z","session":null,"reconciled":true}}
+"#
+            );
+            let (_tmp, paths) = events("null", &synthesized);
+            let text = std::fs::read_to_string(&paths.events).unwrap();
+            let guard = format!(r#""launch":"n2","guard":"{relaunch}""#);
+            let relaunched = text.replace(r#""launch":"n2","guard":"on""#, &guard);
+            std::fs::write(&paths.events, relaunched).unwrap();
+            let lines = [
+                ("n1", AGENT, 2, &recorded),
+                ("n2", "a0000000000000002", 9, &others),
+            ];
+            for (launch, agent, n, p) in lines {
+                let end = ended(Outcome::Succeeded);
+                census::append(&paths, &line(launch, agent, &call(n), end, vec![p.clone()]))
+                    .unwrap();
+            }
+            let asked = std::cell::RefCell::new(Vec::new());
+            let mechanism = |mode: GuardMode, launch: Option<&str>| -> Result<Box<dyn Coverage>> {
+                asked.borrow_mut().push((mode, launch.map(str::to_string)));
+                let held = if (mode, launch) == (GuardMode::On, Some("n1")) {
+                    vec![issued_held.clone()]
+                } else {
+                    Vec::new()
+                };
+                Ok(Box::new(session(held)))
+            };
+            let log = Log::read(&paths).unwrap();
+            let d = log.dispatch(Some(ID)).unwrap();
+            let look = look_again_with(&paths, &d, &mechanism).unwrap();
+            let want_asked = [(GuardMode::On, Some("n1".to_string()))];
+            assert_eq!(*asked.borrow(), want_asked, "{relaunch}");
+            let mut alive: Vec<i32> = look.alive.iter().map(|p| p.pid).collect();
+            alive.sort_unstable();
+            let mut want = vec![issued_held.pid, recorded.pid];
+            want.sort_unstable();
+            assert_eq!(alive, want, "{relaunch}");
+            assert_eq!(look.uncovered, Vec::<Gap>::new(), "{relaunch}");
+        }
     }
 }

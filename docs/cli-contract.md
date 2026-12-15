@@ -955,7 +955,13 @@ what it left uncommitted committed on its branch once, as a partial commit (`par
 `<id>: partial work (stopped)` with the `Leadhand-Dispatch` trailer); and a read-only kind's
 result stands. Otherwise, and always in an unguarded run, the dispatch is blocked:
 `result_recorded` with `source` `unaccounted` and `gaps`, then `recovery_blocked`, nothing staged
-or committed and the checkout as found. While a dispatch is blocked this way, at its handback or
+or committed and the checkout as found. In a guarded run the block comes after the stop, as at a
+handback: what the worker's launch's mechanism holds and what the tag sweep finds, each started
+no earlier than the dispatch was issued, are signalled whatever the answer, even when the
+worker's transcript can't be read or no worker was recorded (a session that died before
+`record started` landed, whose start recovery makes up as `<id>:unrecorded`). Such a dispatch's
+worker ran under the launch its request was issued under, never the relaunch that recovered
+it. While a dispatch is blocked this way, at its handback or
 in recovery, no ending moves the workspace's HEAD, index or files (the branch release records
 `skipped`), `next` ends the run `blocked` (`environment`, or `paused` for a pending pause) naming
 the dispatch with the `acknowledge` command, and `status` names them too.
@@ -965,9 +971,11 @@ does (section 12), so it is refused while any launch holds the run. It is refuse
 nothing, for a dispatch the run doesn't have, one not blocked this way, and one acknowledged
 already. Under the lock it looks again, signalling nothing, for every
 writer leadhand knows of: each process recorded for the dispatch (by pid and start time, in its
-worker's census lines and its recorded gaps), the members of a recorded process group or
-session (but one whose recorded leader's pid is another process's now), what carries the run's
-`LEADHAND_RUN_DIR`, and what the coverage mechanism of the worker's launch holds. A process
+worker's census lines, or with no worker recorded in every census line of the launch its worker
+ran under, and in its recorded gaps), the members of a recorded process group or session (but
+one whose recorded leader's pid is another process's now), what carries the run's
+`LEADHAND_RUN_DIR`, and what the coverage mechanism of the worker's launch holds, asked in that
+launch's own mode whatever the run's is now. A process
 recorded for the dispatch or held by the mechanism is a writer whoever it is, the command or
 one of its ancestors too; of a member or a match, one started before the dispatch was issued is
 not its, and neither is the command or one of its ancestors (the operator's shell may share a
