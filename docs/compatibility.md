@@ -321,13 +321,13 @@ From hook inputs saved with Claude Code 2.1.334, 2.1.341 and 2.1.346
   file or builds from its input (`xargs env`, say), gets past it.
 - Known refusal of honest work: quoting doesn't help a `-c` or `--config-env` value, which
   is refused when it holds one of those characters even in quotes (`git -c
-  core.sshCommand='ssh -i ~/.ssh/k' fetch`). Set the value with `git config` in a command of
-  its own, or give it as `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`,
-  where only the key is judged.
+  core.excludesFile='~/.gitignore' status`). Give it as `GIT_CONFIG_COUNT`,
+  `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, where only the key is judged.
 - Known refusal of honest work: a here-document's body is checked as a quoted word is, so a
   body in which `git push` or `gh` stands where a command could start (at a line's start,
-  say) is refused, even when it is only data for a file or a commit message. Write the body
-  without them there, or give the commit message from a file (`git commit -F <file>`).
+  say) is refused, even when it is only data for a file. Write the body without them there,
+  or, as a worker with the Write tool, write the file with it: the hook doesn't read what
+  Write writes.
 
 ## Worker lifecycle
 
