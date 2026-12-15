@@ -3505,6 +3505,16 @@ mod h4_copy_differences {
         (stage("found"), stage("restored"))
     }
 
+    /// `start`s the world's run, and makes it a guarded one whose launch passed its verdict
+    /// when `guarded` (`FakeSupervisor::guarded`).
+    #[track_caller]
+    fn begin(w: &mut FakeSupervisor, guarded: bool) {
+        w.start();
+        if guarded {
+            w.guarded();
+        }
+    }
+
     /// A step whose worker saves README.md's bytes, as it finds them in the tree `at` names
     /// (the workspace, or the evidence base worktree), in `seen`.
     fn looking(
@@ -3534,9 +3544,9 @@ mod h4_copy_differences {
     /// When a check hands the workspace back: the review that left README.md changed is void,
     /// its violation names the file under `copy_differs`, the file is put back, and the
     /// review's re-run finds the base's bytes.
-    fn at_a_checks_handback() {
+    fn at_a_checks_handback(guarded: bool) {
         let mut w = lf_world(&[card(1)], Options::default());
-        w.start();
+        begin(&mut w, guarded);
         let seen = Rc::new(RefCell::new(Vec::new()));
         w.script(
             1,
@@ -3562,9 +3572,9 @@ mod h4_copy_differences {
     /// its commit. Before the review is requested the change is a violation no dispatch is
     /// charged with (`by: unattributed`), the file is put back, and the reviewer finds the
     /// base's bytes; no check is voided.
-    fn before_a_check_is_given_the_workspace() {
+    fn before_a_check_is_given_the_workspace(guarded: bool) {
         let mut w = lf_world(&[card(1)], Options::default());
-        w.start();
+        begin(&mut w, guarded);
         let seen = Rc::new(RefCell::new(Vec::new()));
         w.script(1, "implement", [implementing_with_crlf()]);
         w.script(1, "review", [looking(&seen, workspace)]);
@@ -3585,7 +3595,7 @@ mod h4_copy_differences {
     /// line endings. The reset's result is a violation (`by: unattributed`, naming the base
     /// worktree), the file is put back from the copy, and the evidence worker finds the base's
     /// bytes.
-    fn after_an_evidence_reset() {
+    fn after_an_evidence_reset(guarded: bool) {
         let mut w = lf_world(
             &[card(1)],
             Options {
@@ -3593,7 +3603,7 @@ mod h4_copy_differences {
                 ..Options::default()
             },
         );
-        w.start();
+        begin(&mut w, guarded);
         let info = w.repo.join(".git").join("info");
         w.script(
             1,
@@ -3627,7 +3637,7 @@ mod h4_copy_differences {
     /// accepted with no review, and its implementer left README.md changed beside its commit.
     /// The acceptance finds it (`by: unattributed`, against the tip it accepts) and puts the
     /// file back.
-    fn when_a_cards_tip_is_accepted() {
+    fn when_a_cards_tip_is_accepted(guarded: bool) {
         let mut w = lf_world(
             &[card(1)],
             Options {
@@ -3635,7 +3645,7 @@ mod h4_copy_differences {
                 ..Options::default()
             },
         );
-        w.start();
+        begin(&mut w, guarded);
         w.script(1, "implement", [implementing_with_crlf()]);
         w.run();
         let accepted = text(&one(w.events("accepted"))["sha"]).to_string();
@@ -3651,9 +3661,9 @@ mod h4_copy_differences {
     /// When the outcome's head is recorded: README.md is changed in the workspace and the run
     /// is cancelled before any dispatch. The outcome finds it (`by: unattributed`, against the
     /// head it records), and it is put back before the outcome is recorded.
-    fn when_the_outcomes_head_is_recorded() {
+    fn when_the_outcomes_head_is_recorded(guarded: bool) {
         let mut w = lf_world(&[card(1)], Options::default());
-        w.start();
+        begin(&mut w, guarded);
         let ws = w.workspace();
         crlf(&ws);
         w.cli(&os_args!["cancel", run_dir(&w)]).ok();
@@ -3674,7 +3684,22 @@ mod h4_copy_differences {
     /// not a violation with a restore are named together.
     #[test]
     fn test_a_changed_workspace_is_a_violation_and_restored() {
-        let points: [(&str, fn()); 5] = [
+        every_point(false);
+    }
+
+    /// D12c: as in an unguarded run, in a guarded one whose launch passed its verdict (the
+    /// sandbox's coverage stood in for), every point records the change under `copy_differs`
+    /// and puts the file back.
+    #[test]
+    fn test_a_changed_workspace_is_a_violation_and_restored_in_a_guarded_run() {
+        every_point(true);
+    }
+
+    /// Each point of spec 1.8's, in a world of its own, guarded or not; the points where the
+    /// change was not a violation with a restore are named together.
+    #[track_caller]
+    fn every_point(guarded: bool) {
+        let points: [(&str, fn(bool)); 5] = [
             ("at a check's handback", at_a_checks_handback),
             (
                 "before a check is given the workspace",
@@ -3692,7 +3717,7 @@ mod h4_copy_differences {
         ];
         let failed: Vec<&str> = points
             .iter()
-            .filter(|(_, point)| catch_unwind(AssertUnwindSafe(point)).is_err())
+            .filter(|(_, point)| catch_unwind(AssertUnwindSafe(|| point(guarded))).is_err())
             .map(|(name, _)| *name)
             .collect();
         assert!(
