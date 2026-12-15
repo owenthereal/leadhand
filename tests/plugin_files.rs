@@ -426,6 +426,27 @@ mod supervisor_files {
     }
 
     #[test]
+    fn test_run_skill_prints_the_reasons_of_a_blocked_run_that_give_the_operator_a_command() {
+        // Any run that ends blocked with a reason giving the operator a command (D23's
+        // integration waiting on the operator's check of its tree, a parked card's open
+        // integration): the supervisor prints the reasons verbatim, as the report's first ten
+        // lines may not reach the command, and runs none of it.
+        let (_, body) = split(&skill());
+        let done = section(&body, "### `done`");
+        let words = done.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "If `outcome` is `blocked` and any reason gives the operator a command",
+            "an `acknowledge` or `unpark` command",
+            "an integration waiting on the operator to check the tree leadhand would commit",
+            "also print the action's `reasons` verbatim, then stop",
+            "the report's first ten lines may not reach it",
+            "Run none of those commands yourself",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+    }
+
+    #[test]
     fn test_run_skill_runs_the_probe_as_given_then_next() {
         // A guarded launch's first action (design C): the probe's command, exactly as given,
         // in the foreground so its output stays bound to its call (D8), then `next`, which

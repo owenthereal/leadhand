@@ -204,6 +204,14 @@ the action's `reasons` verbatim, among them the operator's `acknowledge`
 command, then stop. Never run `acknowledge` yourself: it is the operator's,
 and the CLI refuses it inside a run.
 
+If `outcome` is `blocked` and any reason gives the operator a command (an
+`acknowledge` or `unpark` command: an integration waiting on the operator to
+check the tree leadhand would commit gives one, and so does a parked card
+whose integration is open), also print the action's `reasons` verbatim, then
+stop: the report's first ten lines may not reach it. Run none of those
+commands yourself: `acknowledge` is the operator's, and you run `unpark` only
+when the operator tells you to (Steering).
+
 If a reason names the launch probe (`the launch probe: …`), the session's
 sandbox did not hold as the run needs, and no worker started: also print the
 action's `reasons` verbatim, then stop.
