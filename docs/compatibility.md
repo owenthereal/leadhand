@@ -1029,7 +1029,9 @@ The supervisor runs the leadhand CLI outside Claude Code's sandbox (the `"<cli> 
 exclusion). In an unguarded run any Claude worker of the session can run it too; in a guarded
 run the hook refuses a worker's command that names it, and inside the run every command but
 `version`, `guard`, `check`, `route` and a runner `dispatch` started acts only on a call the
-hook approved ("What the run guard holds, and what it doesn't", below). What the
+hook approved ("What the run guard holds, and what it doesn't", below). `guard` and `version`
+have no caller check: a worker's call of them rests on that refusal and on the exclusion
+matching only the literal `<cli> *` ("The caller check's limits", below). What the
 CLI checks in both modes:
 
 - `dispatch`, `stop-dispatch` and `dispatch-runner` act only on one run. With
@@ -1109,7 +1111,7 @@ layers, and a launch probe:
 | Workers can't read `<run>/guard/` or the session's records (1.2, 1.6) | Layer 1 for Bash (`denyRead`); layer 2 for Read (`worker.read.denied`), and Grep and Glob refused to workers (`worker.tool`). | Nothing stops a worker reading the session's records, or a `<run>/guard/` an earlier guarded launch of the run left; an unguarded launch writes no guard folder, and its calls are given no stamps. |
 | A worker uses only its agent's tools, and a Bash call the guard can read (1.4) | Claude Code (the agent file's `tools:`), and layer 2: a tool outside the list, an input key the guard doesn't know, a command naming the CLI, a push or `gh`, or a command it can't split is refused, each logged in `guard/denials.jsonl` and counted by `status`. A refused call voids nothing: it didn't happen. | The `tools:` lists only. |
 | The supervisor does only what the run skill does (1.5) | Claude Code (its `tools:` list) and layer 2: plain CLI calls, the dispatches and resumes the engine issued, the reply file of an open dispatch, the run skill. | Its `tools:` list only. |
-| The CLI acts inside a run only on a call the hook approved (1.6) | Layer 3, resting on layer 1: nothing a worker runs can write `<run>/guard/`, where the stamps are. `run`, `start` and `launch-line` are refused inside the run, and a runner goes on only once `dispatch` names it. | A worker can run any CLI step of its own run (`record`, `next`, `unpark`, `pause`, `cancel`) and pass its own gates (M6). `acknowledge` is refused inside any run, in both modes. |
+| The CLI acts inside a run only on a call the hook approved (1.6) | Layer 3, resting on layer 1: nothing a worker runs can write `<run>/guard/`, where the stamps are. `run`, `start` and `launch-line` are refused inside the run, and a runner goes on only once `dispatch` names it. `guard` and `version` have no caller check: a worker's call of them rests on layer 2's `worker.bash.cli` and on the exclusion matching only the literal `<cli> *` ("The caller check's limits"). | A worker can run any CLI step of its own run (`record`, `next`, `unpark`, `pause`, `cancel`) and pass its own gates (M6). `acknowledge` is refused inside any run, in both modes. |
 | The launch is checked before the session starts (1.7) | The platform, the Codex routes, Claude Code's version, the managed policy and the login refuse a launch ("The launch's refusals"); the probe's verdict ends the run `blocked (environment)` before its first step when it fails. | The same checks are made and refuse nothing; `launched` records what a guarded launch would have refused, and the report names it. |
 | No worker commits; leadhand commits only once no process of the worker's is writing (1.8, E1, D19) | Leadhand's handback, with the sandbox's profile as the mechanism that holds every process a worker's calls started ("Writer coverage for Claude workers"). Re-probe F6 lifetime (guarded). | Best effort: with no census, at a live handback leadhand stops only what the tag sweep finds, the processes outside the session's process tree whose environment it can read and that carry the run's `LEADHAND_RUN_DIR`, started no earlier than the dispatch was issued (when its environment reader fails its self-check, it finds none), then commits. Five kinds of process are neither stopped nor counted, and can still be writing after the commit: one the worker left running inside the session's tree (a background command's shell, say); one outside it whose environment the sweep can't read (a macOS system shell, such as `/bin/sh`); one that dropped the variable; one that runs leadhand's own binary, which the sweep takes for the supervisor's CLI call (D4); and one started after the sweep's one look at the process table (a child a stopped process starts as it ends, say). Recovery after a crash still blocks. |
 | Git selection (1.8) | Leadhand's checks of the registered entries, in both modes ("Git checks in an attended run"), and layer 1, which keeps every worker off them. | The checks alone: a change is refused when found, never prevented. |
@@ -1191,6 +1193,16 @@ take to fail:
   unreadable process table, or an unreadable record of any guarded run that has a
   `holder.json` (which outlives its session), refuses calls naming the repository's other runs,
   the operator's included, naming why. It fails closed.
+- **`guard` and `version` have no caller check.** `version` prints the version, and `guard`
+  answers the session's hook and checks the session itself, so neither judges its call (nor
+  do `check` and `route`, which read and change no run). The CLI's exclusion is the workers'
+  one way out of the sandbox, and the caller check holds it for each command that acts on a
+  run but `guard`, which writes the run's stamps. A worker's call of `guard` or `version` is
+  held by layer 2 alone, which refuses a worker's command that names the CLI
+  (`worker.bash.cli`), and by Claude Code's exclusion matching only the literal `<cli> *`, so a
+  spelling that hides the CLI runs sandboxed. Were both to fail, a worker's `guard` given a
+  forged supervisor input would pass its session check (the session's `claude` is its
+  ancestor) and could make a stamp and print its token; `version` would print the version.
 
 Two refusals that fail closed, and what to do:
 
@@ -1403,7 +1415,9 @@ Each of these holds in a guarded Claude run by the test named, and is closed onl
 live row (`tests/live.rs`) has passed:
 
 - **Run forgery (M6):** a worker's call of the CLI is refused by the hook, and any call the
-  hook didn't approve by the caller check. Tests: `guard::rules::tests::a_command_that_names_the_cli_is_refused`,
+  hook didn't approve by the caller check, but for `guard` and `version`, which have none and
+  rest on the hook's refusal and the exclusion's literal match ("The caller check's limits",
+  above). Tests: `guard::rules::tests::a_command_that_names_the_cli_is_refused`,
   and `tests/security.rs`'s `m6_worker_cli_calls` (among them
   `test_a_call_with_an_approved_calls_arguments_but_no_token_is_refused` and
   `test_a_cli_call_from_a_codex_shell_is_refused`). Live row: `live_guard_run`.
