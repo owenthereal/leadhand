@@ -119,7 +119,7 @@ const ATTENDED_WARNING: [&str; 2] = [
      fixture and trial repositories. Workers run under your own settings with no run guard, so \
      nothing of leadhand's stops one writing the run's state or Git metadata. At a worker's \
      handback leadhand stops every process it can attribute to the worker before it commits; \
-     one that left its session can still be writing after the commit.\nleadhand: the \
+     one that left its call's tree can still be writing after the commit.\nleadhand: the \
      supervisor runs with --permission-mode auto. Its --settings overlay holds one \
      sandbox.excludedCommands entry, the leadhand CLI (",
     " *); whether it merges with or replaces your own excludedCommands is not established.\n",
