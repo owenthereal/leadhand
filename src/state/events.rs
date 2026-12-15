@@ -600,8 +600,9 @@ event!(
         /// stash, a branch or tag that isn't the run's, any other) that moved during the
         /// attempt, with what it held when the dispatch was issued and after it (`None`: no
         /// ref; a symbolic one as `ref:<target>`). Kept as found: nothing is put back. One
-        /// under `refs/remotes/`, `refs/heads/leadhand/` or `refs/leadhand/` voids nothing, and
-        /// is named only beside a change that voids. Left out when there is none.
+        /// under `refs/remotes/`, `refs/prefetch/`, `refs/heads/leadhand/` or `refs/leadhand/`
+        /// voids nothing, and is named only beside a change that voids. Left out when there is
+        /// none.
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         shared_refs: Opt<PyMap<RefMove>>,
         /// D27: `true` on the `found` record of the implementer's leftovers that the operator's

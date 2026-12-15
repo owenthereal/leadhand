@@ -14,8 +14,9 @@
 //!   operator's (D21). Each dispatch's handback compares them with the snapshot taken when it
 //!   was issued (`dispatches/<id>/refs.json`): in an unguarded run one that moved is a
 //!   violation of the same kind, named in `shared_refs`, and kept as found; nothing here puts
-//!   one back or keeps a ref for it. One under `refs/remotes/`, `refs/heads/leadhand/` or
-//!   `refs/leadhand/` voids nothing (`voids_nothing`, the owner's ruling B). In a guarded run
+//!   one back or keeps a ref for it. One under `refs/remotes/`, `refs/prefetch/`,
+//!   `refs/heads/leadhand/` or `refs/leadhand/` voids nothing (`voids_nothing`, the owner's
+//!   ruling B, including `refs/prefetch/`). In a guarded run
 //!   the worker can't write them, so a move is left to `status` and the report, and voids
 //!   nothing.
 //! - A symbolic ref among the run's own refs compared, a dangling one included, is always a
@@ -338,15 +339,18 @@ pub(super) fn staged_paths(git: &Git, tip: &str) -> Result<Vec<PyStr>> {
 
 /// Whether a ref outside the run that moved during an unguarded attempt voids nothing (D21,
 /// the owner's ruling B), decided by its name alone, never by who moved it: one under
-/// `refs/remotes/` (a fetch, an editor's or cron's among them), `refs/heads/leadhand/` or
+/// `refs/remotes/` (a fetch, an editor's or cron's among them), `refs/prefetch/` (Git's
+/// background maintenance's prefetch), `refs/heads/leadhand/` or
 /// `refs/leadhand/` (another run's branches and records; this run's own never reach here). No
-/// honest worker puts its work there, and fetches and other runs move them while a worker
-/// runs. It is kept as found and reported as any is (`status`, the report); a `found` record
-/// for a change that voids names it too. Every other ref outside the run voids the attempt.
+/// honest worker puts its work there, and fetches, maintenance and other runs move them while
+/// a worker runs. It is kept as found and reported as any is (`status`, the report); a `found`
+/// record for a change that voids names it too. Every other ref outside the run voids the
+/// attempt.
 pub(crate) fn voids_nothing(name: &PyStr) -> bool {
     let name = name.as_wtf8();
     [
         b"refs/remotes/".as_slice(),
+        b"refs/prefetch/",
         b"refs/heads/leadhand/",
         b"refs/leadhand/",
     ]
@@ -1422,15 +1426,18 @@ mod tests {
         line
     }
 
-    // D21, the owner's ruling B: the exemption is the three namespaces as folders, matched by
-    // name; a sibling name that only begins like one, or the folder's own name, voids.
+    // D21, the owner's ruling B, with `refs/prefetch/`: the
+    // exemption is the four namespaces as folders, matched by name; a sibling name that only
+    // begins like one, or the folder's own name, voids.
     #[test]
-    fn only_the_three_namespaces_void_nothing() {
+    fn only_the_four_namespaces_void_nothing() {
         for name in [
             "refs/remotesx/a",
             "refs/heads/leadhandx/a",
             "refs/leadhandx/a",
+            "refs/prefetchx/a",
             "refs/heads/leadhand",
+            "refs/prefetch",
             "refs/tags/x",
         ] {
             assert!(!voids_nothing(&PyStr::from(name)), "{name}");
@@ -1439,6 +1446,7 @@ mod tests {
             "refs/remotes/origin/main",
             "refs/heads/leadhand/other--card-1",
             "refs/leadhand/0123456789ab/violations/1",
+            "refs/prefetch/remotes/origin/main",
         ] {
             assert!(voids_nothing(&PyStr::from(name)), "{name}");
         }
