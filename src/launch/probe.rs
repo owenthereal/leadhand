@@ -374,9 +374,10 @@ pub fn mark(control: &Path, mark: &str, launch: &str) -> std::result::Result<(),
 
 /// Removes what the probe of `basis` left that carries its launch's value, and nothing else
 /// (ruling 9): its marker in each protected, ungranted and sandbox-only folder; each allowed
-/// control's disposable entries; an absent target's file only when it holds the probe's
-/// marker line exactly; and the probe's files in `granted`. Best effort: what can't be
-/// removed stays, and says nothing (the verdict is made before).
+/// control's disposable entries; an absent target's file only when it is a plain file of one
+/// name holding the probe's marker line exactly, opened without waiting (`holds_exactly`); and
+/// the probe's files in `granted`. Best effort: what can't be removed stays, and says nothing
+/// (the verdict is made before).
 pub fn clean(basis: &ProbeBasis) {
     let value = &basis.launch;
     for t in &basis.targets {

@@ -1417,8 +1417,9 @@ the hook and the launcher recorded, never from the judge's environment:
 A record that can't be read is a reason, never no record. After judging, whatever the
 verdict, the judge removes what the probe left that carries the launch's value, and nothing
 else: its marker in each protected, ungranted and sandbox-only folder, each allowed control's
-disposable entries, an `absent` target's file only when it holds the probe's line exactly,
-and the probe's files in `granted/`. The sandbox folders themselves stay: the handbacks of the
+disposable entries, an `absent` target's file only when it is a plain file of one name
+holding the probe's line exactly (it is opened without waiting, so a FIFO there is left and
+never waited on), and the probe's files in `granted/`. The sandbox folders themselves stay: the handbacks of the
 launch read them for the run's life.
 
 A failed verdict is one of the guard's own refusals (section 11): after step 3, the guarded
