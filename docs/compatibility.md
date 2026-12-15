@@ -623,10 +623,13 @@ them all, which a launch has or lacks by its mode and platform (`quiesce::covera
   alive after the stop block the handback as before, with nothing staged or committed. A
   call that returned with no census record blocks it only where the launch is guarded (on
   Linux), which carries the hook that keeps the census; an unguarded launch carries none, so
-  there it does not. The limit: a process that left its
-  call's tree can still be writing after the commit. Recovery after a crash still blocks the
-  dispatch. Leadhand's guarantee that no process of the worker's is writing when its work is
-  committed holds for guarded launches only.
+  there it does not. The limit: with no census, what leadhand can attribute is only what the
+  tag sweep finds, the processes outside the session's process tree that carry the run's
+  `LEADHAND_RUN_DIR` and started no earlier than the dispatch was issued. A process the worker
+  left running inside the session's tree (a background command's shell, say) is neither
+  stopped nor counted, and can still be writing after the commit. Recovery after a crash still
+  blocks the dispatch. Leadhand's guarantee that no process of the worker's is writing when
+  its work is committed holds for guarded launches only.
 - A guarded launch on macOS whose folders are not recorded was promised the sandbox and has
   no mechanism: each Claude worker's handback in it is blocked, with nothing staged or
   committed, named "the launch's sandbox folders are not recorded".
@@ -1086,7 +1089,7 @@ layers, and a launch probe:
 | The supervisor does only what the run skill does (1.5) | Claude Code (its `tools:` list) and layer 2: plain CLI calls, the dispatches and resumes the engine issued, the reply file of an open dispatch, the run skill. | Its `tools:` list only. |
 | The CLI acts inside a run only on a call the hook approved (1.6) | Layer 3, resting on layer 1: nothing a worker runs can write `<run>/guard/`, where the stamps are. `run`, `start` and `launch-line` are refused inside the run, and a runner goes on only once `dispatch` names it. | A worker can run any CLI step of its own run (`record`, `next`, `unpark`, `pause`, `cancel`) and pass its own gates (M6). `acknowledge` is refused inside any run, in both modes. |
 | The launch is checked before the session starts (1.7) | The platform, the Codex routes, Claude Code's version, the managed policy and the login refuse a launch ("The launch's refusals"); the probe's verdict ends the run `blocked (environment)` before its first step when it fails. | The same checks are made and refuse nothing; `launched` records what a guarded launch would have refused, and the report names it. |
-| No worker commits; leadhand commits only once no process of the worker's is writing (1.8, E1, D19) | Leadhand's handback, with the sandbox's profile as the mechanism that holds every process a worker's calls started ("Writer coverage for Claude workers"). Re-probe F6 lifetime (guarded). | Best effort: at a live handback leadhand stops every process it can attribute to the worker, then commits; a process that left its call's tree can still be writing after the commit. Recovery after a crash still blocks. |
+| No worker commits; leadhand commits only once no process of the worker's is writing (1.8, E1, D19) | Leadhand's handback, with the sandbox's profile as the mechanism that holds every process a worker's calls started ("Writer coverage for Claude workers"). Re-probe F6 lifetime (guarded). | Best effort: with no census, at a live handback leadhand stops only what the tag sweep finds, the processes outside the session's process tree that carry the run's `LEADHAND_RUN_DIR` and started no earlier than the dispatch was issued, then commits. A process the worker left running inside the session's tree (a background command's shell, say) is neither stopped nor counted, and can still be writing after the commit. Recovery after a crash still blocks. |
 | Git selection (1.8) | Leadhand's checks of the registered entries, in both modes ("Git checks in an attended run"), and layer 1, which keeps every worker off them. | The checks alone: a change is refused when found, never prevented. |
 | Refs outside the run (C5) | Layer 1: a worker can't write them; a change is listed by `status` and `report`, and voids nothing. | A change during an attempt (outside the exempt namespaces) voids it, kept as found. |
 | Replacement refs (1.8, D21) | Leadhand's Git calls ignore them, and `GIT_NO_REPLACE_OBJECTS=1` is in the session's environment; a changed one is kept as found and named, never put back. | The same, but the session's environment is the operator's: a Claude worker's Git reads them unless the operator's environment says otherwise. |
@@ -1191,9 +1194,11 @@ Two refusals that fail closed, and what to do:
 - **What no coverage holds:** a process another service starts on a worker's behalf
   (`launchd`, `systemd`, a daemon it asks to), which is no descendant of any call. In a run
   with no coverage mechanism (unguarded on macOS, and every run on Linux) a live handback is
-  best effort: leadhand stops every process it can attribute to the worker, then commits, and a
-  process that left its call's tree can still be writing after the commit ("Writer coverage for
-  Claude workers").
+  best effort: with no census, leadhand stops only what the tag sweep finds, the processes
+  outside the session's process tree that carry the run's `LEADHAND_RUN_DIR` and started no
+  earlier than the dispatch was issued, then commits. A process the worker left running inside
+  the session's tree (a background command's shell, say) is neither stopped nor counted, and
+  can still be writing after the commit ("Writer coverage for Claude workers").
 - **A run 0.3.0 started never runs guarded** (D20): `start --new` gives it a new run, which can.
   And 0.3.0 can't open a run 0.4.0 started: it refuses the `requires_leadhand_0_4` event its
   log holds (`docs/cli-contract.md`, section 11, "The launch history").
@@ -1314,8 +1319,8 @@ Two refusals that fail closed, and what to do:
   not to follow a symbolic ref, so leadhand checks the refs they write just before running
   them. In a guarded run no worker can write a ref, and every process of the worker's is
   accounted for before its handback's Git calls. In an unguarded run the accounting is best
-  effort, so a process that left its call's tree could change a ref between that check and the
-  command.
+  effort (only what the tag sweep finds is stopped), so a process the worker left running
+  inside the session's tree could change a ref between that check and the command.
 - **No Unix sockets, and unsigned commits** (C37, C38): a socket to an agent or a daemon is a
   way to act outside the sandbox, so a guarded session carries no socket allowance and no
   signing socket, and every commit leadhand makes is unsigned. The operator signs what they
@@ -1520,9 +1525,10 @@ These behaviours have not been observed in a live run on Linux:
 - The runner as a child subreaper, and the walk below it and the session sweep, under the
   real Codex (Plan 2's 1.11; CI's tests run them with the fake).
 - A mechanism that holds a Claude worker's processes (Writer coverage for Claude workers,
-  above): none is built for Linux, so a Claude worker's handback there is accounted for by
-  what leadhand can attribute to the worker, and a process that left its call's tree can
-  still be writing after the commit.
+  above): none is built for Linux, and a guarded launch is refused there, so a Claude worker's
+  handback there is best effort as in an unguarded launch on macOS: with no census, leadhand
+  stops only what the tag sweep finds, and a process the worker left running inside the
+  session's tree can still be writing after the commit.
 
 A live Linux run is a prerequisite for Plan 2's unattended mode. Until a live probe passes
 there, a guarded launch is refused on Linux (D14, "The launch's refusals", above).

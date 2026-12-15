@@ -113,13 +113,15 @@ const SIGNING_SOCKETS: [&str; 2] = ["SSH_AUTH_SOCK", "GPG_AGENT_INFO"];
 const SIGNING_OFF_PARAMETERS: &str = "'commit.gpgsign=false' 'tag.gpgsign=false'";
 
 /// An unguarded launch's warning, around the CLI's path. At a handback with no mechanism, what
-/// the census attributes is all that is stopped (`quiesce::coverage::Mechanism::None`).
+/// the census attributes is all that is stopped (`quiesce::coverage::Mechanism::None`), and an
+/// unguarded launch keeps no census: so what the tag sweep finds is (`quiesce`'s `sweep`).
 const ATTENDED_WARNING: [&str; 2] = [
     "leadhand: unguarded, attended use only: keep this session in view and run it only on \
      fixture and trial repositories. Workers run under your own settings with no run guard, so \
      nothing of leadhand's stops one writing the run's state or Git metadata. At a worker's \
-     handback leadhand stops every process it can attribute to the worker before it commits; \
-     one that left its call's tree can still be writing after the commit.\nleadhand: the \
+     handback leadhand stops only the processes outside this session's process tree that carry \
+     the run's variable and started after the dispatch was issued, then commits; one the worker \
+     left running inside the session's tree can still be writing after the commit.\nleadhand: the \
      supervisor runs with --permission-mode auto. Its --settings overlay holds one \
      sandbox.excludedCommands entry, the leadhand CLI (",
     " *); whether it merges with or replaces your own excludedCommands is not established.\n",
