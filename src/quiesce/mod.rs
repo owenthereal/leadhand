@@ -2,8 +2,12 @@
 //! started is accounted for, asked at its handback and again in recovery, before leadhand
 //! stages or commits anything of the worker's. No commit happens beside a writer it can't
 //! account for, but in a launch with no mechanism by rule (unguarded on macOS; Linux): there a
-//! handback is accounted by what the census attributes alone (`coverage::Reach::Attributed`),
-//! and a process that left its call's tree can still be writing after the commit. That is the
+//! handback stops what the census attributes and what the tag sweep finds in its one look
+//! (`coverage::Reach::Attributed`), and five kinds of process are neither stopped nor counted,
+//! so can still be writing after the commit: one inside the session's tree that no census
+//! record names (an unguarded launch keeps none), one outside it whose environment the sweep
+//! can't read or that dropped the run's variable, one that runs leadhand's own binary (taken
+//! for the supervisor's CLI call, D4), and one started after the sweep's look. That is the
 //! limit such a launch is named with; D19's guarantee holds for guarded runs only.
 //!
 //! - `census`: what the guard's hook recorded of each call, and of the processes it had;

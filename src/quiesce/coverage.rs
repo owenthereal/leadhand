@@ -294,9 +294,12 @@ pub(crate) enum Reach {
     /// `None`), at a handback. What the census attributes to the dispatch, with its live
     /// descendants, and what the tag sweep finds are all that is stopped. A census line that
     /// can't be read and a call with no result still block, but a call that returned is owed
-    /// no record: an unguarded launch carries no hook. A process that left its call's tree, or
-    /// that no record names, can still be writing after the commit: the limit such a launch
-    /// is named with.
+    /// no record: an unguarded launch carries no hook. Five kinds of process are neither
+    /// stopped nor counted, and can still be writing after the commit, the limit such a launch
+    /// is named with: one inside the session's tree that no record names, one outside it whose
+    /// environment the sweep can't read or that dropped the run's variable, one that runs
+    /// leadhand's own binary (taken for the supervisor's CLI call), and one started after the
+    /// sweep's one look.
     Attributed,
 }
 

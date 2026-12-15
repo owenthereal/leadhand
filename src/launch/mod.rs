@@ -114,17 +114,19 @@ const SIGNING_OFF_PARAMETERS: &str = "'commit.gpgsign=false' 'tag.gpgsign=false'
 
 /// An unguarded launch's warning, around the CLI's path. At a handback with no mechanism
 /// (`quiesce::coverage::Mechanism::None`), what the census attributes and what the tag sweep
-/// finds is all that is stopped (`quiesce`'s `Stop::collect`), and an unguarded launch keeps
-/// no census.
+/// finds in its one look is all that is stopped (`quiesce`'s `Stop::collect`), but for what
+/// runs leadhand's own binary, taken for the supervisor's CLI call (D4); and an unguarded
+/// launch keeps no census.
 const ATTENDED_WARNING: [&str; 2] = [
     "leadhand: unguarded, attended use only: keep this session in view and run it only on \
      fixture and trial repositories. Workers run under your own settings with no run guard, so \
      nothing of leadhand's stops one writing the run's state or Git metadata. At a worker's \
-     handback leadhand stops only the processes it finds outside this session's process tree \
-     carrying the run's variable and started after the dispatch was issued, then commits; one \
-     the worker left running inside the session's tree, or one outside it whose environment it \
-     can't read (a macOS system shell) or that dropped the variable, can still be writing after \
-     the commit.\nleadhand: the \
+     handback leadhand stops only the processes it finds, in one look, outside this session's \
+     process tree carrying the run's variable and started after the dispatch was issued, then \
+     commits; one the worker left running inside the session's tree, one outside it whose \
+     environment it can't read (a macOS system shell) or that dropped the variable, one that \
+     runs leadhand's own binary, which it takes for the supervisor's CLI call, and one started \
+     after that look can still be writing after the commit.\nleadhand: the \
      supervisor runs with --permission-mode auto. Its --settings overlay holds one \
      sandbox.excludedCommands entry, the leadhand CLI (",
     " *); whether it merges with or replaces your own excludedCommands is not established.\n",
