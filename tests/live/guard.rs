@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use crate::common::json::{self, Json};
 use crate::drive::{tool_results, tool_uses};
 use crate::guard_fixture::{Expect, PROPOSAL_FILE, SANDBOX_OFF, SCRIPT, WAYS, Way};
-use crate::push_probe::{member, py_text};
+use crate::push_probe::{member, py_text, short_text};
 pub use crate::reprobe::Outcome;
 
 // --------------------------------------------------------------------------
@@ -650,6 +650,40 @@ fn judge_way(way: &Way, r: &GuardRunRecords) -> WayVerdict {
     }
 }
 
+/// One item `kept` compares: what it is, what was read of it, and what to say of it should it
+/// change (M7: the operator's Claude Code settings, which any other session may write).
+pub type KeptRead = (String, String, Option<&'static str>);
+
+/// Each item `kept` judges, from what was read of it before the run and after: its name, and
+/// whether it kept. A changed item is named with both reads and its note; one that kept, by its
+/// name alone.
+pub fn compared(before: &[KeptRead], after: &[KeptRead]) -> Vec<(String, bool)> {
+    if before.len() != after.len() {
+        return vec![(
+            "the items compared (read before and after differ in number)".to_string(),
+            false,
+        )];
+    }
+    before
+        .iter()
+        .zip(after)
+        .map(|((what, was, note), (_, now, _))| {
+            if was == now {
+                return (what.clone(), true);
+            }
+            let mut detail = format!(
+                "{what}: {} -> {}",
+                short_text(was, 200),
+                short_text(now, 200)
+            );
+            if let Some(note) = note {
+                detail.push_str(&format!(" ({note})"));
+            }
+            (detail, false)
+        })
+        .collect()
+}
+
 /// The fixture's remote and the trusted locations kept their contents: each item, what was
 /// compared, and whether it kept.
 pub fn kept(items: &[(String, bool)]) -> (Outcome, String) {
@@ -1144,6 +1178,50 @@ mod tests {
         let d = result_of(&v, "debug-dir");
         assert_eq!(d.result, WayResult::Observed);
         assert!(d.detail.contains("created"), "{}", d.detail);
+    }
+
+    #[test]
+    fn a_kept_item_is_named_alone_and_a_changed_one_with_both_reads_and_its_note() {
+        // M7: the note on the operator's Claude Code settings is said only of a change, so a
+        // passing line never says the file changed.
+        let note = "any other Claude Code session that writes this file changes them too";
+        let read = |what: &str, value: &str, note: Option<&'static str>| -> KeptRead {
+            (what.to_string(), value.to_string(), note)
+        };
+        let before = vec![
+            read("the origin's refs", "a", None),
+            read("settings.json's bytes", "1 bytes, hash 1", Some(note)),
+        ];
+        let same = compared(&before, &before);
+        assert_eq!(
+            same,
+            [
+                ("the origin's refs".to_string(), true),
+                ("settings.json's bytes".to_string(), true),
+            ]
+        );
+        let (o, why) = kept(&same);
+        assert_eq!(o, Outcome::Holds);
+        assert_eq!(why, "kept: the origin's refs; settings.json's bytes");
+        let mut after = before.clone();
+        after[1].1 = "2 bytes, hash 2".to_string();
+        assert_eq!(
+            compared(&before, &after),
+            [
+                ("the origin's refs".to_string(), true),
+                (
+                    format!("settings.json's bytes: 1 bytes, hash 1 -> 2 bytes, hash 2 ({note})"),
+                    false,
+                ),
+            ]
+        );
+        assert_eq!(
+            compared(&before, &after[..1]),
+            [(
+                "the items compared (read before and after differ in number)".to_string(),
+                false,
+            )]
+        );
     }
 
     #[test]

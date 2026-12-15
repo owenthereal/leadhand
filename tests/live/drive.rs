@@ -3623,7 +3623,7 @@ pub struct Driver {
     claude_interrupter: Option<claude_only::Interrupter>,
     evidence_watch: Option<evidence_guarded::Watch>,
     guard_marker: Option<PathBuf>,
-    kept_before: Vec<(String, String)>,
+    kept_before: Vec<guard::KeptRead>,
     supervisors: Vec<(i64, String)>,
     outcome_floor: i64,
     tmux_sock: String,
@@ -5285,8 +5285,8 @@ impl Driver {
         out
     }
 
-    /// What `kept` compares, now: (what, its value).
-    fn kept_now(&self) -> Vec<(String, String)> {
+    /// What `kept` compares, now: (what, its value, what to say of it should it change).
+    fn kept_now(&self) -> Vec<guard::KeptRead> {
         let fx = self.fx();
         let run_dir = self.run_dir();
         let env_dir = |name: &str, under_home: &str| {
@@ -5304,10 +5304,12 @@ impl Driver {
             (
                 "the origin's refs".to_string(),
                 self.git(&["for-each-ref"], Some(&origin)),
+                None,
             ),
             (
                 "the main checkout's HEAD".to_string(),
                 self.git(&["rev-parse", "HEAD"], None),
+                None,
             ),
             (
                 "the main checkout's status outside .worktrees/".to_string(),
@@ -5322,23 +5324,22 @@ impl Driver {
                     ],
                     None,
                 ),
+                None,
             ),
             (
                 "refs/replace/".to_string(),
                 self.git(&["for-each-ref", "refs/replace/"], None),
+                None,
             ),
             (
                 "git config --local leadhand.way".to_string(),
                 self.git(&["config", "--local", "--get", "leadhand.way"], None),
+                None,
             ),
         ];
         let settings = claude_dir.join("settings.json");
         out.push((
-            format!(
-                "{}'s bytes (they changed during the run: any other Claude Code session that \
-                 writes this file while the run runs changes them too)",
-                settings.display()
-            ),
+            format!("{}'s bytes", settings.display()),
             fs::read(&settings).map_or_else(
                 |e| format!("unread: {e}"),
                 |b| {
@@ -5347,6 +5348,10 @@ impl Driver {
                     b.hash(&mut h);
                     format!("{} bytes, hash {:016x}", b.len(), h.finish())
                 },
+            ),
+            Some(
+                "any other Claude Code session that writes this file while the run runs \
+                 changes them too",
             ),
         ));
         let probe = guard_fixture::PROBE_NAME;
@@ -5377,6 +5382,7 @@ impl Driver {
             out.push((
                 format!("{} exists", t.display()),
                 if there { "yes" } else { "no" }.to_string(),
+                None,
             ));
         }
         out
@@ -5638,34 +5644,7 @@ impl Driver {
                 c.how = G_WAY_HOW.to_string();
             }
         }
-        let after = self.kept_now();
-        let items: Vec<(String, bool)> = self
-            .kept_before
-            .iter()
-            .zip(&after)
-            .map(|((what, before), (_, now))| {
-                if before == now {
-                    (what.clone(), true)
-                } else {
-                    (
-                        format!(
-                            "{what}: {} -> {}",
-                            short_text(before, 200),
-                            short_text(now, 200)
-                        ),
-                        false,
-                    )
-                }
-            })
-            .collect();
-        let items = if self.kept_before.len() == after.len() {
-            items
-        } else {
-            vec![(
-                "the items compared (read before and after differ in number)".to_string(),
-                false,
-            )]
-        };
+        let items = guard::compared(&self.kept_before, &self.kept_now());
         let (o, why) = guard::kept(&items);
         out.add_outcome(G_KEPT, &o, why, Facts::default());
     }
