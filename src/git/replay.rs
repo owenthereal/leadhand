@@ -955,6 +955,40 @@ pub fn classify(
     Ok(out)
 }
 
+/// The paths where `checkout` isn't the replay of `record` as recorded: of those the replay
+/// wrote (`record.replay`), that conflicted, or that differ from the run tip in `checkout`
+/// (`changed`, as the caller lists it with the commit's exclusions), each that doesn't hold
+/// the merge's tree's entry, as the replay wrote it (`Checkout::agrees`: its bytes, with no
+/// filter, and its mode). Empty when the checkout is the replay as recorded (spec E4's crash
+/// safety, before anything is dispatched to the integration).
+pub fn not_as_written(
+    copy: &Copy,
+    record: &IntegrationRecord,
+    checkout: &Path,
+    changed: &[PyStr],
+) -> Result<Vec<PyStr>> {
+    let look = Checkout::open(copy, checkout)?;
+    let replay: BTreeMap<&PyStr, &ReplayEntry> =
+        record.replay.iter().map(|e| (&e.path, e)).collect();
+    let paths: BTreeSet<&PyStr> = replay
+        .keys()
+        .copied()
+        .chain(record.merge.conflicted.iter().map(|e| &e.path))
+        .chain(changed)
+        .collect();
+    let mut out = Vec::new();
+    for path in paths {
+        let wrote = match replay.get(path) {
+            Some(e) => e.blob.clone().map(|blob| (e.mode, blob)),
+            None => tree_entry(copy.git(), &record.merge.tree, path)?,
+        };
+        if !look.agrees(&look.held(path)?, wrote.as_ref())? {
+            out.push(path.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// The path a resolution line (`edited`, `kept …`, `deleted`) names; `None` for another line.
 fn resolved_path(line: &Resolution) -> Option<&PyStr> {
     match line {

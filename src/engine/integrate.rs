@@ -29,7 +29,9 @@
 //! 2. **The replay** (`write_replay`): the card branch is put at the run tip, its commits kept
 //!    on the integration's `keep` ref, and the merge's tree written into the checkout, once;
 //!    then `replay_written`. It is written again only after the checkout was kept and put back
-//!    (a void, the operator's acknowledgment of a blocked dispatch: `Log::needs_replay`).
+//!    (a void, the operator's acknowledgment of a blocked dispatch: `Log::needs_replay`), or
+//!    when, before anything was dispatched to it, the checkout isn't the replay as recorded
+//!    (`replay_held`): what it holds is kept and cleared first (`write_replay_again`).
 //! 3. **The dispatch**: an integrate worker, on a Claude route, briefed with each conflict,
 //!    the files that hold its sides (`brief_values`) and Git's records, and told to run no Git.
 //! 4. **The handback** (`handback`), of the integrate or of an answer or continuation of it,
@@ -46,7 +48,8 @@
 //!
 //! Crash points, only on a conflict's path: `before_integration_record`, `before_replay`
 //! (the card branch is at the run tip, nothing written), `after_replay` (written, not
-//! recorded) and `after_integrate_request` (`shell::request_dispatch`).
+//! recorded), `after_replay_recorded` (written and recorded, nothing dispatched) and
+//! `after_integrate_request` (`shell::request_dispatch`).
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -65,7 +68,9 @@ use crate::dispatch::commit::{
     commit_dispatch_at, sparse_removed_done, sparse_removed_kept, untracked_to_take,
 };
 use crate::error::{Error, Result};
-use crate::git::cards::{branch_ref, is_ancestor, keep_ref, merge_base, rebase_onto};
+use crate::git::cards::{
+    branch_ref, current_branch, is_ancestor, keep_ref, merge_base, rebase_onto,
+};
 use crate::git::preserve::hide_again;
 use crate::git::replay::{
     self, AllowedPaths, ConflictedEntry, InfoRecord, IntegrationRecord, MergeRecord, Reason, Side,
@@ -410,7 +415,53 @@ pub(super) fn write_replay(st: &RunState, card: u32) -> Result<()> {
             ..events::ReplayWritten::default()
         }),
     )?;
+    crash_point("after_replay_recorded");
     Ok(())
+}
+
+/// Whether the checkout is the replay of `card`'s open integration as recorded (spec E4's
+/// crash safety, before anything is dispatched to it): the workspace on the card's branch, at
+/// the run tip, and every path the replay wrote, that conflicted or that differs from the run
+/// tip holding what the replay wrote (`replay::not_as_written`).
+pub(super) fn replay_held(st: &RunState, card: u32) -> Result<bool> {
+    let run = st.run;
+    let (_, _, record) = open_record(run, &st.log, card)?;
+    let c = st
+        .cards
+        .get(&card)
+        .ok_or_else(|| Error::msg(format!("KeyError: {card}")))?;
+    let branch = card_branch(run, c);
+    let git = run.git()?;
+    if current_branch(&git)?.as_ref() != Some(&branch)
+        || head(&git, &branch_ref(&branch)?)? != record.run_tip
+    {
+        return Ok(false);
+    }
+    let changed = changed_paths(run, &git, &record, &[])?;
+    let copy = holding(run, &[&record.run_tip, &record.card_tip])?;
+    Ok(replay::not_as_written(&copy, &record, &run.ws, &changed)?.is_empty())
+}
+
+/// Writes the replay of `card`'s open integration again when the checkout, which nothing was
+/// dispatched to since the replay was written, isn't the replay as recorded (`replay_held`):
+/// whatever it holds is kept and cleared first, as an implementer's leftovers are (R30,
+/// `ensure_clean`), so an edit made before the dispatch is kept on its own ref, never taken
+/// for the integrator's; then the replay is written from the record (`write_replay`).
+pub(super) fn write_replay_again(st: &RunState, card: u32) -> Result<()> {
+    let run = st.run;
+    let (_, id, _) = open_record(run, &st.log, card)?;
+    let c = st
+        .cards
+        .get(&card)
+        .ok_or_else(|| Error::msg(format!("KeyError: {card}")))?;
+    let branch = card_branch(run, c);
+    check_out(st, Some(card), &branch)?;
+    let why = PyStr::from(format!(
+        "before writing card {card}'s replay again: the checkout wasn't the replay of \
+         integration {id} as recorded"
+    ));
+    ensure_clean(run, &branch, &why, None, false, true)?;
+    write_replay(st, card)
 }
 
 /// What an integrate brief says of integration `id` (step 3 of the module's doc), for the

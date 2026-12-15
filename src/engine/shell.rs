@@ -239,6 +239,10 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
             let sha = ref_sha(&run.git()?, &name.to_os()?)?;
             obs.ref_shas.insert(name, sha);
         }
+        Need::ReplayHeld(card) => {
+            let held = integrate::replay_held(st, card)?;
+            obs.replays_held.insert(card, held);
+        }
     }
     Ok(())
 }
@@ -409,6 +413,7 @@ fn execute(st: &RunState, obs: &Observations, decision: Decision) -> Result<Opti
             integrate::record_integration(st, card).map(|()| None)
         }
         Decision::WriteReplay { card } => integrate::write_replay(st, card).map(|()| None),
+        Decision::ReplayAgain { card } => integrate::write_replay_again(st, card).map(|()| None),
         Decision::CommitIntegration { card } => {
             integrate::commit_acknowledged(run, card).map(|()| None)
         }

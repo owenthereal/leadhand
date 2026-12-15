@@ -3562,6 +3562,75 @@ mod replay {
         }
     }
 
+    /// Spec E4's crash safety (B-M1): a relaunch that finds the replay written and nothing
+    /// dispatched checks that the checkout is the replay as recorded before it dispatches. As
+    /// recorded, the integrate is issued on it as it is. Changed (here by hand: a file the
+    /// replay wrote and a file outside it), what the checkout holds is kept and cleared as
+    /// leftovers, and the replay is written again from the record before the integrate is
+    /// issued, so no edit made before the dispatch is taken for the integrator's.
+    #[test]
+    fn test_a_relaunch_finding_the_replay_changed_before_any_dispatch_writes_it_again() {
+        let status = |w: &FakeSupervisor| {
+            run_git(
+                &w.workspace(),
+                &["status", "--porcelain", "--untracked-files=all"],
+            )
+        };
+        let replayed = " M src/shared.txt\n?? src/card1/c1-a1-answer-1.txt";
+        // As recorded: nothing is kept or written again.
+        let mut w = shared();
+        crash_next(&mut w, "after_replay_recorded");
+        assert_eq!(w.events("replay_written").len(), 1);
+        assert_empty!(
+            w.events("dispatch_requested")
+                .into_iter()
+                .filter(|e| e["dispatch_kind"] == "integrate")
+                .collect::<Vec<_>>()
+        );
+        let integrate = drive_to(&mut w, "integrate", 1);
+        assert_eq!(integrate["dispatch_id"], INTEGRATE);
+        assert_eq!(w.events("replay_written").len(), 1);
+        assert_empty!(w.events("violation"));
+        assert_eq!(status(&w), replayed);
+
+        // Changed before the relaunch.
+        let mut w = shared();
+        let run_tip = w.branch_tip(RUN);
+        crash_next(&mut w, "after_replay_recorded");
+        let ws = w.workspace();
+        std::fs::write(ws.join("src/shared.txt"), "the operator's\n").unwrap();
+        std::fs::write(ws.join("README.md"), "the operator's readme\n").unwrap();
+        let integrate = drive_to(&mut w, "integrate", 1);
+        assert_eq!(integrate["dispatch_id"], INTEGRATE);
+        assert_eq!(w.events("replay_written").len(), 2);
+        let kept = one(found_by(&w, "implementer"));
+        let at = text(&kept["ref"]);
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{at}:README.md")]),
+            "the operator's readme"
+        );
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{at}:src/shared.txt")]),
+            "the operator's"
+        );
+        assert!(
+            seq(&kept) < seq(&w.events("replay_written").pop().unwrap()),
+            "{kept}"
+        );
+        // The checkout is the replay again: the run tip's README.md, the conflict's markers.
+        assert_eq!(ws_text(&w, "README.md"), "hello\n");
+        assert!(ws_text(&w, "src/shared.txt").contains("<<<<<<<"));
+        assert_eq!(status(&w), replayed);
+        assert_untouched(&w, &run_tip);
+        w.act(&integrate);
+        w.run();
+        assert_eq!(
+            one(w.events("integration_resolved"))["dispatch_id"],
+            INTEGRATE
+        );
+        assert_json_eq!(accepted_cards(&w), jv("[2, 1]"));
+    }
+
     #[test]
     fn test_a_crash_after_an_answers_handback_commits_once() {
         let mut w = shared();

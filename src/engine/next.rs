@@ -129,6 +129,8 @@ pub struct Observations {
     pub ancestors: HashMap<(PyStr, String), bool>,
     /// A ref's commit, `None` when there is none (`_ref_sha`), by ref.
     pub ref_shas: HashMap<PyStr, Option<String>>,
+    /// Whether a card's checkout is the replay of its open integration as recorded, by card.
+    pub replays_held: HashMap<u32, bool>,
 }
 
 /// One more thing to observe before deciding.
@@ -160,6 +162,9 @@ pub enum Need {
     Ancestor(PyStr, String),
     /// This ref's commit, if it has one (`_ref_sha`).
     RefSha(PyStr),
+    /// Whether this card's checkout is the replay of its open integration as recorded
+    /// (`integrate::replay_held`, E4).
+    ReplayHeld(u32),
 }
 
 /// A dispatch to request (`engine._request`): the shell checks out the card branch, takes the
@@ -322,6 +327,10 @@ pub enum Decision {
     /// Write the replay of the card's open integration into its checkout, the card branch put
     /// at the run tip first (`integrate::write_replay`).
     WriteReplay { card: u32 },
+    /// Write the replay of the card's open integration again, its checkout, which nothing was
+    /// dispatched to since the replay was written, found not to be the replay as recorded:
+    /// what it holds kept and cleared first (`integrate::write_replay_again`, E4).
+    ReplayAgain { card: u32 },
     /// Commit the card's open integration at the tree the operator acknowledged, or record it
     /// open with the candidate the checkout gives now (`integrate::commit_acknowledged`, D27).
     CommitIntegration { card: u32 },
@@ -785,13 +794,15 @@ fn integrated(st: &RunState, card: u32) -> bool {
 /// The request, with its deterministic dispatch ID and the card's base.
 ///
 /// An implementer-side step of a card whose integration is open works in its replay (E4): the
-/// replay is written first when it has to be (`Log::needs_replay`), an integrate is given the
-/// integration's ID, which its brief is written from, and any other step is told what the
-/// checkout holds. An integrate with no integration open (a conflict just recorded; one an
-/// older leadhand recorded, whose worker rebased) has the integration recorded first. Every
-/// such step runs on a Claude route (`request_integrate`, `integrate_attempt`, and an answer or
-/// a continuation on the route of the step it follows): one asked for on another route is an
-/// error naming the card, the integration and the route, and nothing is dispatched.
+/// replay is written first when it has to be (`Log::needs_replay`), and again when nothing was
+/// dispatched since it was written and the checkout isn't the replay as recorded
+/// (`replay_as_recorded`); an integrate is given the integration's ID, which its brief is
+/// written from, and any other step is told what the checkout holds. An integrate with no
+/// integration open (a conflict just recorded; one an older leadhand recorded, whose worker
+/// rebased) has the integration recorded first. Every such step runs on a Claude route
+/// (`request_integrate`, `integrate_attempt`, and an answer or a continuation on the route of
+/// the step it follows): one asked for on another route is an error naming the card, the
+/// integration and the route, and nothing is dispatched.
 fn request(st: &RunState, obs: &Observations, c: &CardState, mut r: Request) -> Step<Decision> {
     if IMPLEMENTER_KINDS.contains(&r.kind.as_str()) {
         let open = st.log.open_integration(c.number);
@@ -808,6 +819,9 @@ fn request(st: &RunState, obs: &Observations, c: &CardState, mut r: Request) -> 
             }
             Some((_, id)) if st.log.needs_replay(id) => {
                 return Ok(Decision::WriteReplay { card: c.number });
+            }
+            Some((_, id)) if !replay_as_recorded(st, obs, c.number, id)? => {
+                return Ok(Decision::ReplayAgain { card: c.number });
             }
             Some((integ, id)) if r.kind == "integrate" => {
                 *r.extra.entry(&PyStr::from("integration"), || None) = Some(id.into());
@@ -835,6 +849,33 @@ fn request(st: &RunState, obs: &Observations, c: &CardState, mut r: Request) -> 
     r.dispatch_id = card_dispatch_id(c.number, r.attempt, &r.kind, n);
     r.base = card_base(st, obs, c)?;
     Ok(Decision::Request(Box::new(r)))
+}
+
+/// Whether the checkout of `card`'s open integration `id`, whose replay is written, can be
+/// taken as that replay (spec E4's crash safety). Before anything is dispatched after the
+/// replay was written, only when the shell finds it the replay as recorded
+/// (`Need::ReplayHeld`). Once something was dispatched since, that dispatch's handback and
+/// recovery look at the checkout; once it was written again for not being the replay, the
+/// handback classifies what is still left, so it is written again at most once.
+fn replay_as_recorded(st: &RunState, obs: &Observations, card: u32, id: &str) -> Step<bool> {
+    let dispatched = st.log.events.iter().rev().find_map(|e| match e {
+        Event::DispatchRequested(d) if is_card(d.card.as_ref(), card) => Some(e.seq()),
+        _ => None,
+    });
+    let written = st
+        .log
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::ReplayWritten(w) if w.id.as_deref() == Some(id)))
+        .filter(|e| dispatched.is_none_or(|at| e.seq() > at))
+        .count();
+    if written != 1 {
+        return Ok(true);
+    }
+    match obs.replays_held.get(&card) {
+        Some(&held) => Ok(held),
+        None => need(Need::ReplayHeld(card)),
+    }
 }
 
 /// What an answer or a continuation is told of the open integration `id` it works in: its
@@ -2410,7 +2451,8 @@ pub(super) mod tests {
         )
     }
 
-    /// Decides with every guard observed clean and every card branch holding the run tip.
+    /// Decides with every guard observed clean, every card branch holding the run tip and
+    /// every replay's checkout as recorded.
     fn decide_clean(st: &RunState, obs: &mut Observations) -> Decision {
         loop {
             match decide(st, obs) {
@@ -2419,6 +2461,9 @@ pub(super) mod tests {
                 }
                 Decision::Need(Need::NeedsIntegration(branch)) => {
                     obs.needs_integration.insert(branch, false);
+                }
+                Decision::Need(Need::ReplayHeld(card)) => {
+                    obs.replays_held.insert(card, true);
                 }
                 d => return d,
             }
@@ -3273,6 +3318,68 @@ pub(super) mod tests {
             ),
         ];
         assert_eq!(after(&dead), replays);
+    }
+
+    // E4's crash safety (B-M1): before anything is dispatched after the replay was written,
+    // the checkout must be the replay as recorded, else the replay is written again; once it
+    // was written again, or once something was dispatched since, it isn't asked again.
+    #[test]
+    fn decide_checks_the_replay_before_its_first_dispatch_and_writes_it_again_once() {
+        let w = world("");
+        let onto = "e".repeat(40);
+        let mut owned = implemented();
+        owned.push((
+            "integration_started",
+            format!(r#""card":1,"onto":"{onto}","tip":"{}","keep":"refs/leadhand/abc123abc123/integration/1-1""#, "c".repeat(40)),
+        ));
+        owned.push((
+            "conflict",
+            format!(r#""card":1,"onto":"{onto}","paths":[]"#),
+        ));
+        let [recorded, written] = replayed(&onto);
+        owned.push(recorded);
+        owned.push(written.clone());
+        let decide_now = |owned: &[(&'static str, String)], held: bool| {
+            let st = RunState::new(&w.run, log(&lines(owned)));
+            let mut o = obs(&["claude"]);
+            let key = (
+                PyStr::from("refs/heads/leadhand/demo"),
+                PyStr::from("refs/heads/leadhand/demo--card-1"),
+            );
+            o.merge_bases.insert(key, "b".repeat(40));
+            o.replays_held.insert(1, held);
+            decide_clean(&st, &mut o)
+        };
+        let is_request =
+            |d: Decision| matches!(d, Decision::Request(r) if r.dispatch_id == "c1-a2-integrate-1");
+        assert!(is_request(decide_now(&owned, true)));
+        assert_eq!(decide_now(&owned, false), Decision::ReplayAgain { card: 1 });
+        // Unobserved, it is asked for.
+        let st = RunState::new(&w.run, log(&lines(&owned)));
+        let mut o = obs(&["claude"]);
+        let key = (
+            PyStr::from("refs/heads/leadhand/demo"),
+            PyStr::from("refs/heads/leadhand/demo--card-1"),
+        );
+        o.merge_bases.insert(key, "b".repeat(40));
+        o.guards.insert("c1-a1-implement-1".into(), None);
+        assert_eq!(decide(&st, &o), Decision::Need(Need::ReplayHeld(1)));
+        // Written again: the integrate is issued on the checkout as it is.
+        let mut again = owned.clone();
+        again.push(written);
+        assert!(is_request(decide_now(&again, false)));
+        // Dispatched since: its handback and recovery look at the checkout.
+        let id = "c1-a2-integrate-1";
+        let mut dispatched = owned.clone();
+        dispatched.push((
+            "dispatch_requested",
+            requested(id, "integrate", 2, SONNET)
+                .replace(r#""extra":{}"#, r#""extra":{"integration":"c1-i1"}"#),
+        ));
+        assert_ne!(
+            decide_now(&dispatched, false),
+            Decision::ReplayAgain { card: 1 }
+        );
     }
 
     // E4, D23, D27: what an integrate's READY leads to is what its handback recorded of the

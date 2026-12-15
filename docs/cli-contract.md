@@ -1115,7 +1115,13 @@ no worker rebases. leadhand integrates the card itself, in steps each recorded b
    `git checkout-index` would write it (an untouched gitlink of the card's is a folder),
    staging nothing; then `replay_written`. It is written once, and again only after the
    checkout was kept and put back: after a violation voided an attempt, and after the operator
-   acknowledged a blocked dispatch of the integration.
+   acknowledged a blocked dispatch of the integration. Before the first dispatch after
+   `replay_written` (a relaunch after a crash or a failure in between, say), `next` checks
+   that the checkout is the replay as recorded: on the card branch at the run tip, and every
+   path the replay wrote, that conflicted or that differs from the run tip holding what the
+   replay wrote. If not, whatever the checkout holds is kept and cleared as an implementer's
+   leftovers (`violation{by: implementer}`, `leftovers/<n>`), and the replay is written again
+   from the record (another `replay_written`) before the dispatch.
 3. **The dispatch.** An `integrate` dispatch, always on the role's Claude route. Its brief
    names the run tip, each conflicted path with the scratch file that holds each of its sides
    (section 7), and each of Git's informational records with its number, counted from 1,
@@ -1254,6 +1260,7 @@ A testing build exits 97 at a crash point when `LEADHAND_CRASH_AT` names it:
 | `before_integration_record` | a conflicting card's integration, before its record is made or written |
 | `before_replay` | the replay, the card branch at the run tip, nothing written yet |
 | `after_replay` | the replay written, before `replay_written` |
+| `after_replay_recorded` | after `replay_written`, before anything is dispatched |
 | `after_integrate_request` | after the `dispatch_requested` of an integration's integrate dispatch, before the action is printed |
 | `before_fast_forward` | acceptance, before the run branch moves |
 | `after_fast_forward` | acceptance, after the run branch moves, before `accepted` |
