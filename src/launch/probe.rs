@@ -430,21 +430,12 @@ fn read_plain(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     Ok(held)
 }
 
-/// Whether `path` is a file, not a link, holding exactly `bytes`.
+/// Whether `path` is a plain file of one name, not a link, holding exactly `bytes`, read as
+/// `read_plain` reads it: opened without waiting, so a FIFO there (which has no writer to wait
+/// for) is none, and neither is a file with a second name (one of the operator's, say).
 fn holds_exactly(path: &Path, bytes: &[u8]) -> bool {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path);
-    let Ok(file) = file else {
-        return false;
-    };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return false;
-    }
-    let mut held = Vec::new();
     let limit = u64::try_from(bytes.len()).unwrap_or(u64::MAX) + 1;
-    file.take(limit).read_to_end(&mut held).is_ok() && held == bytes
+    read_plain(path, limit).is_ok_and(|held| held == bytes)
 }
 
 /// What the launcher watches for, for its launch's probe (ruling 1): the probe's pid file in
@@ -1010,6 +1001,57 @@ mod tests {
         // An absent target's file only when it holds the probe's line exactly.
         assert!(!absent.exists());
         assert!(other_absent.exists());
+    }
+
+    /// An absent target's path that holds a FIFO, which only an unsandboxed process could
+    /// make there, is never waited on (C-M3): the cleanup that runs before the judging `next`
+    /// records its verdict opens it without waiting for a writer, and leaves it. Nor is a file
+    /// that holds the probe's line exactly but has a second name, which could be one of the
+    /// operator's files, removed.
+    #[test]
+    fn cleanup_never_waits_on_a_fifo_and_leaves_a_file_of_two_names() {
+        use std::os::unix::fs::FileTypeExt;
+        let made = a_launch();
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("absent-fifo");
+        let named_twice = tmp.path().join("absent-named-twice");
+        let basis = ProbeBasis {
+            launch: NONCE.into(),
+            command: "c".into(),
+            root: Some(text(made.folders.root())),
+            targets: vec![
+                target(1, "protected", "absent", &fifo),
+                target(2, "protected", "absent", &named_twice),
+            ],
+            covered: Vec::new(),
+            absent: Vec::new(),
+        };
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo {}", fifo.display());
+        fs::write(&named_twice, format!("leadhand-probe {NONCE}\n")).unwrap();
+        let second = tmp.path().join("the operator's name for it");
+        fs::hard_link(&named_twice, &second).unwrap();
+        let (done, returned) = std::sync::mpsc::channel();
+        let in_time = std::thread::scope(|s| {
+            s.spawn(|| {
+                clean(&basis);
+                let _ = done.send(());
+            });
+            let in_time = returned.recv_timeout(Duration::from_secs(5)).is_ok();
+            if !in_time {
+                // A writer lets a cleanup that waits on the FIFO go on, so the test ends.
+                drop(fs::OpenOptions::new().write(true).open(&fifo));
+            }
+            in_time
+        });
+        assert!(
+            in_time,
+            "the cleanup waited on a FIFO at {}",
+            fifo.display()
+        );
+        assert!(fs::symlink_metadata(&fifo).is_ok_and(|m| m.file_type().is_fifo()));
+        assert!(named_twice.exists(), "a file of two names was removed");
+        assert!(second.exists());
     }
 
     /// A protected entry that is a link is a `link` target (fix round 1, B), which the probe
