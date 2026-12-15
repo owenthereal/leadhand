@@ -11401,6 +11401,40 @@ mod r12_launch_probe {
         );
     }
 
+    /// A-I2 (D20): a failed launch proof is one of the guard's own refusals, so it ends with
+    /// the line that launches the run unguarded. After a verdict that fails (the probe never
+    /// ran, here), the handoff's "What to do" ends with it, after the guarded relaunch: exactly
+    /// the line `launch-line --unguarded` prints, the plugin folder the launch was given kept.
+    #[test]
+    fn test_a_failed_verdicts_handoff_ends_with_the_line_that_launches_the_run_unguarded() {
+        let (w, s, left) = launched();
+        held(&w);
+        let next = os_args!["next", w.run_dir];
+        let r = s.through_hook(&next);
+        assert_eq!(r.json()["action"], "probe", "{r}");
+        let r = s.through_hook(&next);
+        assert_eq!(r.json()["outcome"], "blocked", "{r}");
+        // The session ends; the operator asks for the line from outside it.
+        drop(s);
+        fs::write(&w.paths.holder, &left).unwrap();
+        let r = w.launch_line(&os_args![w.run_dir, "--unguarded"]).ok();
+        let line = r.stdout_text().trim_end_matches('\n').to_string();
+        let deck = w.run_dir.join("deck.md");
+        let plugin = w.tmp.join("plugin");
+        let words = ["run", path_str(&deck), "--plugin-dir", path_str(&plugin)];
+        let tail = format!(
+            " {} --unguarded",
+            common::shlex_join(&common::os_vec(&words))
+        );
+        assert!(common::is_bin_command(&line, "", &tail), "{line}");
+        let handoff = fs::read_to_string(w.run_dir.join("handoff.md")).unwrap();
+        let want = format!(
+            "\n4. To launch it without the run guard, as leadhand 0.3.0 launched every run \
+             (attended use only): `{line}`\n"
+        );
+        assert!(handoff.ends_with(&want), "{handoff}");
+    }
+
     /// Ruling 4 (stage 1's `test_the_probe_targets_are_the_settings_files_denials`), as
     /// amended: each `denyWrite` entry leadhand gives the launch's settings file that is there
     /// is a protected target of its own, with its kind (`folder`, `file`, or `link` for a link,

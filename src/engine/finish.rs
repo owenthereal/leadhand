@@ -19,6 +19,7 @@ use rustix::fs::{FlockOperation, OFlags, flock};
 use rustix::io::Errno;
 
 use super::cards::{Log, Run, card_summary, os, short_sha};
+use super::next::guard::{ProbeState, probe_state};
 use super::next::{Ending, RunState, head_problem, waiting_on_decisions};
 use super::protocol::{Action, DoneAction};
 use super::record::cancel_codex;
@@ -418,6 +419,21 @@ fn write_handoff(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
                 .into(),
         ]),
     ]);
+    // A failed launch proof is one of the guard's own refusals (D20), so it ends with the line
+    // that launches the run unguarded, as `launch-line --unguarded` prints it (A-I2): the run
+    // ended before its guarded launch's verdict passed, on the judge's reasons.
+    if probe_state(&log.events) == ProbeState::Ended
+        && reasons.iter().any(|r| r.starts_with("the launch probe: "))
+    {
+        let line = crate::launch::launch_line(&run.root, None, history::GuardMode::Off)?;
+        lines.push(join(&[
+            &"4. To launch it without the run guard, as leadhand 0.3.0 launched every run \
+               (attended use only): `"
+                .into(),
+            &PyStr::from_os(&line),
+            &"`".into(),
+        ]));
+    }
     let mut text = PyStr::join(&lines, "\n");
     text.push_str("\n");
     write_file_atomic(

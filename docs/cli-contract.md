@@ -1411,6 +1411,14 @@ disposable entries, an `absent` target's file only when it holds the probe's lin
 and the probe's files in `granted/`. The sandbox folders themselves stay: the handbacks of the
 launch read them for the run's life.
 
+A failed verdict is one of the guard's own refusals (section 11): after step 3, the guarded
+relaunch, the handoff's "What to do" ends with `4. To launch it without the run guard, as
+leadhand 0.3.0 launched every run (attended use only): ` and, in backquotes, the line
+`launch-line --unguarded` prints (a plugin folder given at the launch kept). It is there when
+the run ended before its guarded launch's `guard_checked`, with a reason starting `the launch
+probe: `; the launcher's own end before `claude` starts (its marker in the control, above)
+gives the guarded line alone.
+
 ## 9. Environment variables
 
 ### Production
