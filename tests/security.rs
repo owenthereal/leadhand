@@ -3695,11 +3695,14 @@ mod h4_copy_differences {
         every_point(true);
     }
 
+    /// A point of spec 1.8's, checked in a world of its own, guarded when given `true`.
+    type Point = fn(bool);
+
     /// Each point of spec 1.8's, in a world of its own, guarded or not; the points where the
     /// change was not a violation with a restore are named together.
     #[track_caller]
     fn every_point(guarded: bool) {
-        let points: [(&str, fn(bool)); 5] = [
+        let points: [(&str, Point); 5] = [
             ("at a check's handback", at_a_checks_handback),
             (
                 "before a check is given the workspace",
