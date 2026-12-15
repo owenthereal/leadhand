@@ -434,6 +434,12 @@ event!(
         /// it names.
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         gaps: Opt<Vec<GapRecord>>,
+        /// A Claude handback whose worker's own commits or staged index were kept (G5,
+        /// `violation{by: kept}`): each kept path leadhand's commit of the work didn't take
+        /// (one Git ignores, one untracked when the dispatch was issued, one no commit takes),
+        /// which is only on the kept ref. Left out when there is none.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        kept_only: Opt<Vec<PyStr>>,
     }
 );
 

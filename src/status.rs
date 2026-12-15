@@ -578,8 +578,20 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
             "its changes were preserved at "
         });
         line.push(&place);
+        // What of it leadhand's commit didn't take is only on the kept ref (B-M5).
+        let left = if kept {
+            kept_only(events, v)
+        } else {
+            Vec::new()
+        };
         if kept {
             line.push_str(" and undone; the attempt went on, its work re-committed by leadhand");
+        }
+        if !left.is_empty() {
+            line.push_str(
+                " but for each path below, which leadhand's commit didn't take and is kept only \
+                 there",
+            );
         }
         line.push_str(" — next: inspect ");
         line.push(&place);
@@ -589,9 +601,29 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
                  whether you intended them",
             );
         }
-        out.push(listed_under(line, moved));
+        let mut items = left;
+        items.extend(moved);
+        out.push(listed_under(line, items));
     }
     out
+}
+
+/// The paths of a kept record (`by: kept`, G5) that leadhand's commit didn't take, as the
+/// result of its dispatch names them (`kept_only`).
+fn kept_only(events: &[Event], v: &events::Violation) -> Vec<PyStr> {
+    let Some(id) = given(&v.dispatch_id) else {
+        return Vec::new();
+    };
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::ResultRecorded(r) if r.dispatch_id.as_ref() == Some(id) => {
+                Some(given(&r.kept_only).cloned().unwrap_or_default())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The line of a tree that wasn't its commit's checkout where no dispatch handed it back (H4,
@@ -1564,6 +1596,37 @@ mod tests {
                      evidence base worktree /runs/r/base wasn't 0123456789ab's checkout; \
                      {done}\n  - README.md"
                 ),
+            ]
+        );
+    }
+
+    /// B-M5: a kept path leadhand's commit didn't take, as the dispatch's result names it
+    /// (`kept_only`), is listed under the line, which says the work was committed again but
+    /// for it.
+    #[test]
+    fn a_kept_line_names_each_kept_path_leadhands_commit_did_not_take() {
+        let dir = run_dir();
+        let root = dir.path();
+        write_events(
+            root,
+            &[
+                r#""kind":"violation","stage":"found","by":"kept","dispatch_id":"c1-a1-implement-1","card":1,"dispatch_kind":"implement","n":1,"ref":"refs/leadhand/r/violations/kept-1","paths":["fixture.log","src/a.txt"]"#,
+                r#""kind":"violation","stage":"restored","by":"kept","dispatch_id":"c1-a1-implement-1","card":1,"n":1,"ref":"refs/leadhand/r/violations/kept-1""#,
+                r#""kind":"result_recorded","dispatch_id":"c1-a1-implement-1","card":1,"attempt":1,"dispatch_kind":"implement","status":"READY","committed":"cccccccccccccccccccccccccccccccccccccccc","kept_only":["fixture.log"]"#,
+            ],
+        );
+        let lines: Vec<String> = violation_lines(&load(root).events)
+            .iter()
+            .map(|l| l.lossy().into_owned())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Violation by a implement worker on card 1 (dispatch c1-a1-implement-1): its own \
+                 commits and staged changes were kept at refs/leadhand/r/violations/kept-1 and \
+                 undone; the attempt went on, its work re-committed by leadhand but for each \
+                 path below, which leadhand's commit didn't take and is kept only there — next: \
+                 inspect refs/leadhand/r/violations/kept-1\n  - fixture.log",
             ]
         );
     }

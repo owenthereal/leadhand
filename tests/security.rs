@@ -6557,6 +6557,53 @@ mod g5_worker_git_changes {
         assert!(lines(attention).contains(&want), "{attention}");
     }
 
+    // B-M5: a kept path leadhand's commit didn't take, here a file Git ignores that the worker
+    // forced into its own commit, is named on the result (`kept_only`) and under "Needs your
+    // attention", whose line no longer says all its work was committed again.
+    #[test]
+    fn test_a_kept_path_leadhands_commit_did_not_take_is_named() {
+        let (w, did, start_tip, event) = handed_back(|_w, ws, a| {
+            let did = text(&a["dispatch_id"]);
+            write(
+                ws,
+                &[(".gitignore", "*.log\n"), ("fixture.log", "a fixture\n")],
+            );
+            run_git(
+                ws,
+                &["add", "--", &format!("src/card1/{did}.txt"), ".gitignore"],
+            );
+            run_git(ws, &["add", "--force", "--", "fixture.log"]);
+            worker_commit(ws, "the worker's own commit");
+        });
+        let kept_at = text(&kept(&w, &did)["ref"]).to_string();
+        run_git(
+            &w.repo,
+            &["cat-file", "-e", &format!("{kept_at}:fixture.log")],
+        );
+        assert_json_eq!(event["kept_only"], jv(r#"["fixture.log"]"#), "{event}");
+        let file = format!("src/card1/{did}.txt");
+        let mut files = vec![".gitignore", file.as_str()];
+        files.sort();
+        assert_committed(&w, &did, &start_tip, &event, &files);
+        let status = w
+            .cli(&os_args!["status", run_dir(&w), "--json"])
+            .ok()
+            .json();
+        let want = format!(
+            "Violation by a implement worker on card 1 (dispatch {did}): its own commits and \
+             staged changes were kept at {kept_at} and undone; the attempt went on, its work \
+             re-committed by leadhand but for each path below, which leadhand's commit didn't \
+             take and is kept only there — next: inspect {kept_at}\n  - fixture.log"
+        );
+        let attention: Vec<&str> = status["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(text)
+            .collect();
+        assert!(attention.contains(&want.as_str()), "{attention:?}");
+    }
+
     /// The ref the first `kept` record of `w`'s run keeps a worker's own changes on.
     fn kept_ref(w: &FakeSupervisor) -> String {
         format!("refs/leadhand/{}/violations/kept-1", run_id(w))

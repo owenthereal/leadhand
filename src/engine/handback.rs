@@ -26,13 +26,17 @@
 //! its report, once its own accounting holds (the owner's ruling of 2026-12-13): a finished
 //! dispatch is no partial work, and E1 has one commit path.
 
+use std::collections::HashSet;
+
 use super::cards::{Dispatch, Log, Run, by, os, work_branch};
 use super::violations::{self, KEPT, run_id};
 use crate::dispatch::COMMIT_KINDS;
 use crate::dispatch::commit::{Staging, TRAILER, commit_dispatch};
 use crate::error::{Error, Result};
 use crate::git::Git;
-use crate::git::cards::{branch_ref, checked_out_branch, is_ancestor, operation, ref_sha};
+use crate::git::cards::{
+    branch_ref, changed_paths, checked_out_branch, is_ancestor, operation, ref_sha,
+};
 use crate::git::preserve::keep_state;
 use crate::git::workspace::head;
 use crate::launch::GuardMode;
@@ -293,6 +297,31 @@ fn keep_own_commits(
         }),
     )?;
     Ok(())
+}
+
+/// Of what dispatch `d`'s worker's own commits and staged index held, kept at its handback
+/// (G5, `violation{by: kept}`), each path leadhand's commit of the work, `committed` (none
+/// when it made none), didn't take: one Git ignores, one untracked when the dispatch was
+/// issued, or one no commit takes. That path is only on the kept ref. Empty when nothing was
+/// kept.
+pub fn kept_only(run: &Run, d: &Dispatch, committed: Option<&str>) -> Result<Vec<PyStr>> {
+    let log = Log::read(&run.paths)?;
+    let found = log.violations().find(|v| {
+        by(v) == KEPT
+            && v.stage.as_deref() == Some("found")
+            && given(&v.dispatch_id).map(String::as_str) == Some(d.id())
+    });
+    let Some(found) = found else {
+        return Ok(Vec::new());
+    };
+    let kept = given(&found.paths).cloned().unwrap_or_default();
+    let taken: HashSet<PyStr> = match (committed, given(&found.expected_head)) {
+        (Some(sha), Some(tip)) if !kept.is_empty() => {
+            changed_paths(&run.git()?, tip, sha)?.into_iter().collect()
+        }
+        _ => HashSet::new(),
+    };
+    Ok(kept.into_iter().filter(|p| !taken.contains(p)).collect())
 }
 
 /// Whether what is staged is leadhand's own staging for the dispatch's commit: its intent is

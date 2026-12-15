@@ -1285,7 +1285,8 @@ mod worktree_rewrites {
         let want = format!(
             "Violation by a implement worker on card 1 (dispatch c1-a1-implement-1): its own \
              commits and staged changes were kept at {vref} and undone; the attempt went on, its \
-             work re-committed by leadhand — next: inspect {vref}"
+             work re-committed by leadhand but for each path below, which leadhand's commit \
+             didn't take and is kept only there — next: inspect {vref}"
         );
         assert!(lines(&st.stdout_text()).contains(&want), "{st}");
     }

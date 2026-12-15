@@ -544,6 +544,10 @@ pub(crate) fn store_result(
             }
         }
     }
+    if d.vendor() == "claude" {
+        let left = handback::kept_only(run, d, commit.committed.as_deref())?;
+        commit.kept_only = (!left.is_empty()).then_some(left);
+    }
     let tip = if IMPLEMENTER_KINDS.contains(&d.kind()) {
         let log = Log::read(&run.paths)?;
         let cards = log.cards(&run.numbers());
@@ -706,6 +710,9 @@ struct ClaudeCommit {
     gitlinks_skipped: Option<Vec<PyStr>>,
     /// The gaps that blocked it, at its handback or in recovery (D19).
     gaps: Option<Vec<events::GapRecord>>,
+    /// Each path of the worker's own commits or staged index, kept at its handback (G5), that
+    /// leadhand's commit didn't take (`handback::kept_only`), when there are some.
+    kept_only: Option<Vec<PyStr>>,
 }
 
 impl ClaudeCommit {
@@ -804,6 +811,7 @@ fn result_event(
         e.commit_error = commit.commit_error.clone().map(Some);
         e.gitlinks_skipped = commit.gitlinks_skipped.clone().map(Some);
         e.gaps = commit.gaps.clone().map(Some);
+        e.kept_only = commit.kept_only.clone().map(Some);
     }
     Event::ResultRecorded(e)
 }
