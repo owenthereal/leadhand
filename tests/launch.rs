@@ -1438,9 +1438,15 @@ mod launch_history {
         shlex_split(line).unwrap_or_else(|| panic!("not a shell line: {line}"))
     }
 
-    /// The words, after the binary, of the line that launches the world's run unguarded.
-    fn unguarded_line(w: &World) -> Vec<String> {
-        str_vec(&["run", path_str(&w.run_dir), "--unguarded"])
+    /// The words, after the binary, of the line that launches the world's run unguarded,
+    /// keeping `plugin`, the plugin folder the refused launch was given (A-M2).
+    fn unguarded_line(w: &World, plugin: Option<&Path>) -> Vec<String> {
+        let mut line = str_vec(&["run", path_str(&w.run_dir)]);
+        if let Some(dir) = plugin {
+            line.extend(str_vec(&["--plugin-dir", path_str(dir)]));
+        }
+        line.push("--unguarded".to_string());
+        line
     }
 
     /// The words, after the binary, of the line that starts a new run of the world's deck.
@@ -1472,6 +1478,19 @@ mod launch_history {
         before: &(Vec<String>, usize),
         start_new: bool,
     ) -> Vec<String> {
+        assert_guard_refusal_given(w, r, before, start_new, None)
+    }
+
+    /// `assert_guard_refusal` of a launch given the plugin folder `plugin`, which the line
+    /// that launches the run unguarded keeps.
+    #[track_caller]
+    fn assert_guard_refusal_given(
+        w: &World,
+        r: &Out,
+        before: &(Vec<String>, usize),
+        start_new: bool,
+        plugin: Option<&Path>,
+    ) -> Vec<String> {
         assert_eq!(r.code, 1, "{r}");
         assert_eq!(w.starts().len(), before.1, "{r}");
         assert_eq!(w.kinds(), before.0, "{r}");
@@ -1482,7 +1501,7 @@ mod launch_history {
             .filter(|l| shlex_split(l).is_some_and(|w| w.first().is_some_and(names_bin)))
             .map(|l| words(l))
             .collect();
-        let mut want = vec![unguarded_line(w)];
+        let mut want = vec![unguarded_line(w, plugin)];
         if start_new {
             want.push(new_run_line(w));
         }
@@ -2143,7 +2162,7 @@ mod launch_history {
         );
         let was = before(&w);
         let r = guarded_with(&w, &plugin, &[]);
-        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        let stderr = assert_guard_refusal_given(&w, &r, &was, false, Some(&plugin));
         assert!(stderr[0].contains(repo), "{r}");
         assert!(stderr[0].contains(path_str(&realpath(&w.workspace))), "{r}");
         assert!(!w.paths.holder.exists());
@@ -2163,7 +2182,7 @@ mod launch_history {
         w.env.set("LEADHAND_TEST_CLI", &link);
         let was = before(&w);
         let r = guarded_with(&w, &plugin, &[]);
-        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        let stderr = assert_guard_refusal_given(&w, &r, &was, false, Some(&plugin));
         assert!(stderr[0].contains(path_str(&link)), "{r}");
         assert!(stderr[0].contains("a path without it"), "{r}");
         assert!(!w.run_dir.join("guard").exists());
@@ -2288,6 +2307,36 @@ To launch guarded, choose the claude-only preset: set preset = \"claude-only\" i
             "{r}"
         );
         assert_nothing_made(&w);
+    }
+
+    /// A-M2: a guarded launch given `--plugin-dir` and refused offers the unguarded launch with
+    /// that plugin folder kept, as `launch-line --unguarded` keeps one, so the run loads the
+    /// plugin the same way.
+    #[test]
+    fn test_a_guard_refusals_unguarded_line_keeps_the_plugin_dir_given() {
+        let mut w = World::guarded();
+        not_macos(&mut w);
+        let plugin = made_plugin(&w.tmp);
+        let was = before(&w);
+        let r = guarded_with(&w, &plugin, &[]);
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(before(&w), was, "{r}");
+        let stderr = lines(&r.stderr_text());
+        assert_eq!(
+            stderr[0], "error: the run guard has not been observed on Linux yet",
+            "{r}"
+        );
+        assert_eq!(
+            words(stderr.last().unwrap())[1..],
+            str_vec(&[
+                "run",
+                path_str(&w.run_dir),
+                "--plugin-dir",
+                path_str(&plugin),
+                "--unguarded"
+            ]),
+            "{r}"
+        );
     }
 
     /// Ruling 4: each refusal is the first of those left, in the module's order; each names

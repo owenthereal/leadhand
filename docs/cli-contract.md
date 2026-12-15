@@ -1584,8 +1584,10 @@ claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor
   `--unguarded`, which would refuse them too. A run started before 0.3.0 gets `start --new`
   alone, as before.
 - **The guard's own refusals** (exit 1) end with the line that launches the run unguarded,
-  `<cli> run <run dir> --unguarded`, and, where a new run could be guarded, the line that
-  starts one, `<cli> start <deck source> --repo <repo> --new`, last.
+  `<cli> run <run dir> --unguarded` (with `--plugin-dir <folder>` before `--unguarded` when
+  the refused launch was given one, as `launch-line --unguarded` keeps it), and, where a new
+  run could be guarded, the line that starts one, `<cli> start <deck source> --repo <repo>
+  --new`, last.
 - **`launched`.** Every launch, the first included, appends it once it holds the run lock and
   before `claude` starts, with this launch's nonce (the one holder.json gets), its `guard` and,
   unguarded, the refusals it passed (the launch history's first, then the launch's checks',

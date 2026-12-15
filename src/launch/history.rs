@@ -413,7 +413,7 @@ mod tests {
             HistoryRefusal::WorkBeforeLaunch { seq: 3 },
             HistoryRefusal::ResumedWithoutLaunch { seq: 5 },
         ] {
-            let shown = refusal.refusal().render(&run, &start);
+            let shown = refusal.refusal().render(&run, None, &start);
             let shown = String::from_utf8(shown).unwrap();
             assert!(shown.starts_with("error: "), "{refusal:?}: {shown}");
             assert!(shown.ends_with(&ways), "{refusal:?}: {shown}");

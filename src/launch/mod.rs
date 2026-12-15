@@ -583,7 +583,8 @@ fn launch_owned(
                 Ok(g) => (Some(g), Vec::new()),
                 Err(refusal) => {
                     let run = PyStr::from_os(root.as_os_str());
-                    return refuse(&refusal.render(&run, &workspace::start_args(&meta.map)));
+                    let start = workspace::start_args(&meta.map);
+                    return refuse(&refusal.render(&run, plugin.as_deref(), &start));
                 }
             }
         }
@@ -890,16 +891,22 @@ pub enum LaunchRefusal {
 
 impl LaunchRefusal {
     /// The refusal as `run` prints it, `error: <text>` first: `run` is the run, as the line
-    /// that launches it unguarded names it, and `start_args` are the words of the command that
-    /// starts a new run of its deck after the CLI (`workspace::start_args`).
-    pub fn render(&self, run: &PyStr, start_args: &[OsString]) -> Vec<u8> {
+    /// that launches it unguarded names it, keeping `plugin`, the plugin folder the refused
+    /// launch was given, as `launch-line --unguarded` keeps one; `start_args` are the words of
+    /// the command that starts a new run of its deck after the CLI (`workspace::start_args`).
+    pub fn render(&self, run: &PyStr, plugin: Option<&Path>, start_args: &[OsString]) -> Vec<u8> {
         match self {
             LaunchRefusal::Both { text, fix } => format!("error: {text}\n{fix}\n").into_bytes(),
             LaunchRefusal::GuardOnly { text, start_new } => {
                 // The lines are copied and pasted, so each path keeps its exact bytes.
                 let cli = testing::self_path().into_os_string();
                 let run = run.to_os().unwrap_or_else(|_| run.to_os_lossy());
-                let unguarded = [cli.clone(), "run".into(), run, "--unguarded".into()];
+                let mut unguarded = vec![cli.clone(), "run".into(), run];
+                if let Some(dir) = plugin {
+                    unguarded.push("--plugin-dir".into());
+                    unguarded.push(dir.into());
+                }
+                unguarded.push("--unguarded".into());
                 let mut out = format!(
                     "error: {text}\nTo launch it without the run guard, as leadhand 0.3.0 \
                      launched every run (attended use only):\n"
@@ -1206,7 +1213,7 @@ mod tests {
             text: "Claude Code's version can't be read".into(),
             start_new: false,
         }
-        .render(&run, &start);
+        .render(&run, None, &start);
         let only = String::from_utf8(only).unwrap();
         let lines: Vec<&str> = only.lines().collect();
         assert_eq!(
@@ -1220,7 +1227,7 @@ mod tests {
             text: "a launch no event records".into(),
             start_new: true,
         }
-        .render(&run, &start);
+        .render(&run, None, &start);
         let both_ways = String::from_utf8(both_ways).unwrap();
         let lines: Vec<&str> = both_ways.lines().collect();
         assert_eq!(lines[0], "error: a launch no event records", "{both_ways}");
@@ -1230,7 +1237,7 @@ mod tests {
             text: "this run has ended".into(),
             fix: "leadhand start d.md --new".into(),
         }
-        .render(&run, &start);
+        .render(&run, None, &start);
         let shared = String::from_utf8(shared).unwrap();
         assert_eq!(
             shared,
@@ -1256,7 +1263,7 @@ mod tests {
             text: "a launch no event records".into(),
             start_new: true,
         }
-        .render(&run, &start);
+        .render(&run, None, &start);
         let mut want = Vec::new();
         want.extend_from_slice(cli.as_bytes());
         want.extend_from_slice(b" run '/runs/my \xff run' --unguarded\n");
