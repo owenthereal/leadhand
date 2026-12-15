@@ -372,7 +372,7 @@ row names exists.
 | test_engine_integration::OneCardInFlight::test_engine_ref_moves_after_dispatch_are_not_violations | integration::one_card_in_flight::test_engine_ref_moves_after_dispatch_are_not_violations |
 | test_engine_integration::FixRound1::test_repeated_check_violations_park_the_card | integration::fix_round1::test_repeated_check_violations_park_the_card |
 | test_engine_integration::FixRound1::test_unpark_after_relaunch_starts_fresh_attempt_with_note | integration::fix_round1::test_unpark_after_relaunch_starts_fresh_attempt_with_note |
-| test_engine_integration::FixRound1::test_operation_left_in_progress_is_blocked_and_preserved | integration::fix_round1::test_operation_left_in_progress_is_blocked_and_preserved |
+| test_engine_integration::FixRound1::test_operation_left_in_progress_is_blocked_and_preserved | integration::fix_round1::test_operation_left_in_progress_voids_the_attempt_and_is_preserved |
 | test_engine_integration::FixRound1::test_implementer_leftovers_are_preserved_before_review_without_voiding | integration::fix_round1::test_implementer_leftovers_are_preserved_before_review_without_voiding |
 | test_engine_integration::FixRound1::test_integration_keeps_the_pre_integration_tip | integration::fix_round1::test_integration_keeps_the_pre_integration_tip |
 | test_engine_integration::FixRound1::test_integrate_moving_run_branch_is_violation | integration::fix_round1::test_integrate_moving_run_branch_is_violation |

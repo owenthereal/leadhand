@@ -1340,7 +1340,7 @@ mod fix_round1 {
     }
 
     #[test]
-    fn test_operation_left_in_progress_is_blocked_and_preserved() {
+    fn test_operation_left_in_progress_voids_the_attempt_and_is_preserved() {
         let leave_merge = |_w: &FakeSupervisor, ws: &Path, _a: &Json| {
             let back = current_branch(ws).expect("a checked-out branch");
             run_git(ws, &["checkout", "--quiet", "-b", "side"]);
