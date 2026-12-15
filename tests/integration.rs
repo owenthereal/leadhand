@@ -2785,6 +2785,39 @@ mod replay {
         assert!(out.starts_with(&want), "{out}");
     }
 
+    /// N2 in status: once the run is blocked on the integration, its pause flag still waiting
+    /// (written while the step that ended the run was deciding, so the flag `pause` refuses
+    /// afterwards is written here as it wrote it), the acknowledged integration's line says
+    /// what the acknowledgment said: the pause ends the run first.
+    #[test]
+    fn test_status_says_a_requested_pause_ends_the_run_before_the_acknowledged_commit() {
+        let mut w = directory_rename();
+        w.run();
+        let tree = text(&open(&w)["tree"]).to_string();
+        std::fs::write(
+            run_dir(&w).join("pause"),
+            r#"{"requested_at": "2026-12-14T00:00:00Z", "by_pid": 1}"#,
+        )
+        .unwrap();
+        let out = acknowledge(&w, &tree).ok().stdout_text();
+        assert!(out.contains("a pause is requested"), "{out}");
+        let want = format!(
+            "integration {ID} was acknowledged by the operator at the tree {tree}: a pause is \
+             requested, so the run's next step ends it paused; once it is launched again after \
+             that, its next step commits exactly that tree, or nothing if the checkout has \
+             changed — next: "
+        );
+        let run = format!(" run '{}'", run_dir(&w).to_str().unwrap());
+        for lines in [status_text(&w), report_attention(&w)] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&want) && l.ends_with(&run)),
+                "{want:?} … {run:?} in {lines:?}"
+            );
+        }
+    }
+
     /// Task 8's mixed record: Git's record names the conflicted path and one that isn't.
     const MIXED: &str = r#"{"messages": [{"paths": ["src/shared.txt", "src/gone.txt"],
         "kind": "CONFLICT (rename/delete)",

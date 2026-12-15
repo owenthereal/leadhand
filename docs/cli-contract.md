@@ -1189,8 +1189,11 @@ committed`) and opens the wrap-up again, which then removes the run's copy. Once
 cancel is requested or recorded, it commits nothing either, as the cancel comes before any
 other step, and says so: `integration <id> acknowledged: the run is cancelled, so nothing is
 committed.`; the cancel's ending then removes the run's copy. While a pause is requested
-and not yet recorded (and no cancel), the next step ends the run paused first, so the command says that the step
-after the next launch commits the tree.
+and not yet recorded (and no cancel), the next step ends the run paused first, so the command
+says that the step after the next launch commits the tree, and the outcome's line says the
+same: `…: a pause is requested, so the run's next step ends it paused; once it is launched again
+after that, its next step commits exactly that tree, or nothing if the checkout has changed —
+next: <cli> run <run dir>`.
 
 ### Values
 

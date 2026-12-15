@@ -532,9 +532,18 @@ fn acknowledged_integration(
         // commit included (N1).
         line.push_str("the run is cancelled, so nothing is committed");
     } else if ended.outcome.as_deref() == Some("blocked") {
-        line.push_str(
-            "the next step commits exactly that tree, or nothing if the checkout has changed",
-        );
+        // A pause the next step records ends the run first, as the acknowledgment said (N2).
+        if crate::state::run_paths(root).pause_flag.exists() {
+            line.push_str(
+                "a pause is requested, so the run's next step ends it paused; once it is \
+                 launched again after that, its next step commits exactly that tree, or nothing \
+                 if the checkout has changed",
+            );
+        } else {
+            line.push_str(
+                "the next step commits exactly that tree, or nothing if the checkout has changed",
+            );
+        }
         line.push(&PyStr::from_os_parts(&[
             OsStr::new(" — next: "),
             &shell_quote(crate::testing::self_path().as_os_str()),
