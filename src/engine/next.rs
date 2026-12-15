@@ -410,7 +410,7 @@ fn decide_step(st: &RunState, obs: &Observations) -> Step<Decision> {
             launch,
             issued: true,
         } => return Ok(Decision::JudgeProbe { launch }),
-        guard::ProbeState::None | guard::ProbeState::Judged => {}
+        guard::ProbeState::None | guard::ProbeState::Passed | guard::ProbeState::Ended => {}
     }
     if st.log.ended().is_some() {
         return Ok(Decision::WrapUp);

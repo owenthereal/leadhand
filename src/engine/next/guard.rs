@@ -44,8 +44,11 @@ use crate::wire::PyStr;
 pub(crate) enum ProbeState {
     /// No launch, or an unguarded one: there is no probe.
     None,
-    /// The launch has its verdict: `guard_checked` of it, or an outcome since it launched.
-    Judged,
+    /// The launch passed its verdict: its log records `guard_checked` of it.
+    Passed,
+    /// The run ended since the launch, with no `guard_checked` of it: its verdict failed, or
+    /// the run ended before one. That is its verdict too, and no verdict that holds.
+    Ended,
     /// A guarded launch with no verdict yet; `issued` once `probe_issued` records its probe.
     Due { launch: String, issued: bool },
 }
@@ -66,13 +69,14 @@ pub(crate) fn probe_state(events: &[Event]) -> ProbeState {
     let launch = launched.launch.clone().unwrap_or_default();
     let ours = |of: &Option<String>| of.as_deref() == Some(launch.as_str());
     let since = &events[at + 1..];
-    let judged = since.iter().any(|e| match e {
-        Event::GuardChecked(g) => ours(&g.launch),
-        Event::Outcome(_) => true,
-        _ => false,
-    });
-    if judged {
-        return ProbeState::Judged;
+    if since
+        .iter()
+        .any(|e| matches!(e, Event::GuardChecked(g) if ours(&g.launch)))
+    {
+        return ProbeState::Passed;
+    }
+    if since.iter().any(|e| matches!(e, Event::Outcome(_))) {
+        return ProbeState::Ended;
     }
     let issued = since
         .iter()
@@ -981,7 +985,7 @@ mod tests {
         log.push(("probe_issued", &iss));
         assert_eq!(probe_state(&events(&log)), due(true));
         log.push(("guard_checked", &chk));
-        assert_eq!(probe_state(&events(&log)), ProbeState::Judged);
+        assert_eq!(probe_state(&events(&log)), ProbeState::Passed);
         // A relaunch: an earlier launch's issue and verdict don't count.
         let (on_o, iss_o, chk_o) = (on(OTHER), issued(OTHER), checked(OTHER));
         let relaunched = [
@@ -1001,6 +1005,6 @@ mod tests {
         let mut log = launched.to_vec();
         log.push(("probe_issued", &iss));
         log.push(("outcome", r#""outcome":"blocked""#));
-        assert_eq!(probe_state(&events(&log)), ProbeState::Judged);
+        assert_eq!(probe_state(&events(&log)), ProbeState::Ended);
     }
 }

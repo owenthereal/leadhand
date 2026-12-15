@@ -1339,6 +1339,10 @@ exit 1, deciding nothing and appending nothing: `error: refused: this launch of 
 guarded and has no verdict yet: …`; and the hook's issued set (section 1) holds the probe's
 command alone, once issued, as the launch recorded it (none when the launch's record can't be
 read or is another launch's: the hook then passes no probe, and the judging `next` names why).
+After the verdict, the issued set is what the engine issued, as `next` prints it, only while
+the launch's own `guard_checked` is recorded: once an outcome follows its `launched` with
+none (a failed verdict ends the run so), it holds nothing, and the hook passes no Agent call,
+resume, Codex line or reply file's Write, an earlier launch's open dispatch's included.
 
 **The targets** (`probe/targets.json`), numbered from 1, the marker value the launch's nonce:
 

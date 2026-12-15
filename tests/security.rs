@@ -11357,6 +11357,50 @@ mod r12_launch_probe {
         assert_eq!(done["reasons"], Json::from(&reasons[..]), "{r}");
     }
 
+    /// A-I1: a failed verdict ends the run, and with it what the run guard lets the supervisor
+    /// start. A dispatch an earlier guarded launch printed, whose worker never started, stays
+    /// without a result; once the relaunch's probe fails its verdict (never run, here), the
+    /// supervisor's Agent call for it, made just as `next` printed it, is refused: a session
+    /// whose guard failed its proof gets no work, whatever its supervisor does after `done`.
+    #[test]
+    fn test_after_a_failed_verdict_no_dispatch_an_earlier_launch_printed_is_started() {
+        let (w, s, left) = launched();
+        let (_, r) = passed_probe(&w, &s);
+        let dispatch = r.json();
+        assert_eq!(dispatch["action"], "dispatch", "{r}");
+        let mut agent = vec![("subagent_type", dispatch["agent"].clone())];
+        for (key, field) in [("model", "agent_model"), ("effort", "agent_effort")] {
+            if !dispatch[field].is_null() {
+                agent.push((key, dispatch[field].clone()));
+            }
+        }
+        agent.push(("description", Json::from("Implement card 1")));
+        agent.push(("prompt", dispatch["message"].clone()));
+        let agent = Json::object(agent);
+        // The session ends before the worker starts, and the relaunch's probe never runs.
+        drop(s);
+        fs::write(&w.paths.holder, &left).unwrap();
+        let r = launch(&w, &[]);
+        assert_eq!(r.code, 0, "{r}");
+        let s = w.guarded_session();
+        held(&w);
+        let next = os_args!["next", w.run_dir];
+        let r = s.through_hook(&next);
+        assert_eq!(r.json()["action"], "probe", "{r}");
+        let r = s.through_hook(&next);
+        assert_eq!(r.code, 0, "{r}");
+        let done = r.json();
+        assert_eq!(
+            (&done["action"], &done["outcome"]),
+            (&Json::from("done"), &Json::from("blocked")),
+            "{r}"
+        );
+        refused(
+            &s.hook("PreToolUse", "Agent", "toolu_02AGT", &agent, &[]),
+            "supervisor.agent",
+        );
+    }
+
     /// Ruling 4 (stage 1's `test_the_probe_targets_are_the_settings_files_denials`), as
     /// amended: each `denyWrite` entry leadhand gives the launch's settings file that is there
     /// is a protected target of its own, with its kind (`folder`, `file`, or `link` for a link,

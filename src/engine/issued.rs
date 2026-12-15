@@ -18,11 +18,15 @@ use crate::launch::probe::read_basis;
 /// a guarded launch's verdict, that is its probe alone, once issued, with the command the
 /// launch recorded (design C): no earlier launch's dispatch, resume, Codex line or reply file.
 /// A record that isn't this launch's, or can't be read, gives no probe: the hook passes none,
-/// and the `next` that judges the probe ends the run blocked, naming why.
+/// and the `next` that judges the probe ends the run blocked, naming why. A guarded launch
+/// whose run ended with no `guard_checked` of its own has nothing issued at all: no verdict
+/// of its holds, so the hook passes no worker for an earlier launch's dispatch (A-I1).
 pub fn read(run: &Run) -> Result<Issued> {
     let st = RunState::new(run, Log::read(&run.paths)?);
     match probe_state(&st.log.events) {
-        ProbeState::Due { issued: false, .. } => return Ok(Issued::default()),
+        ProbeState::Due { issued: false, .. } | ProbeState::Ended => {
+            return Ok(Issued::default());
+        }
         ProbeState::Due {
             launch,
             issued: true,
@@ -33,7 +37,7 @@ pub fn read(run: &Run) -> Result<Issued> {
                 ..Issued::default()
             });
         }
-        ProbeState::None | ProbeState::Judged => {}
+        ProbeState::None | ProbeState::Passed => {}
     }
     // Of what the engine shell observes, the entries rest on the path that names the CLI
     // alone: a Codex dispatch's line starts with it.
@@ -296,5 +300,54 @@ mod tests {
         // Judged: what the engine issued, as before.
         lines.push(("guard_checked", checked2.as_str()));
         assert_eq!(read_with(&lines, Some(&b2)).dispatches.len(), 1);
+    }
+
+    /// A-I1: a guarded launch whose run ended with no `guard_checked` of its own (its verdict
+    /// failed, ending the run blocked) has no verdict that holds, so `read` lists nothing: not
+    /// the dispatch an earlier launch issued and never saw answered. The hook passes no worker
+    /// in a session whose guard failed its proof, whatever its supervisor does after `done`.
+    /// With the launch's own `guard_checked` in the outcome's place, the dispatch is listed.
+    #[test]
+    fn a_guarded_launch_whose_run_ended_without_its_own_verdict_has_nothing_issued() {
+        const L1: &str = "11111111111111111111111111111111";
+        const L2: &str = "22222222222222222222222222222222";
+        let w = world("");
+        let on = |nonce: &str| format!(r#""launch":"{nonce}","guard":"on","passed":[]"#);
+        let of_launch = |nonce: &str| format!(r#""launch":"{nonce}""#);
+        let checked = |nonce: &str| format!(r#""launch":"{nonce}","targets":[]"#);
+        let req = requested(ID, "implement", 1, SONNET);
+        let (on1, on2) = (on(L1), on(L2));
+        let (l1, l2) = (of_launch(L1), of_launch(L2));
+        let (checked1, checked2) = (checked(L1), checked(L2));
+        let lines = |verdict: (&'static str, &str)| {
+            let lines = [
+                ("launched", on1.as_str()),
+                ("probe_issued", l1.as_str()),
+                ("guard_checked", checked1.as_str()),
+                CUT,
+                ("dispatch_requested", req.as_str()),
+                ("launched", on2.as_str()),
+                ("probe_issued", l2.as_str()),
+                verdict,
+            ];
+            lines
+                .iter()
+                .enumerate()
+                .map(|(i, (kind, fields))| {
+                    format!(
+                        "{{\"seq\":{},\"ts\":\"2026-11-14T00:00:00.000Z\",\"kind\":\"{kind}\",{fields}}}\n",
+                        i + 1
+                    )
+                })
+                .collect::<String>()
+        };
+        std::fs::write(
+            &w.run.paths.events,
+            lines(("outcome", r#""outcome":"blocked""#)),
+        )
+        .unwrap();
+        assert_eq!(read(&w.run).unwrap(), Issued::default());
+        std::fs::write(&w.run.paths.events, lines(("guard_checked", &checked2))).unwrap();
+        assert_eq!(read(&w.run).unwrap().dispatches.len(), 1);
     }
 }
