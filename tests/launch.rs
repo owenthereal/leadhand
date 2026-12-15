@@ -1622,6 +1622,59 @@ mod launch_history {
         assert_eq!(launched[1]["passed"], Json::from(&["unguarded_launch"][..]));
     }
 
+    /// A-M3: a guarded launch too appends its `launched`, `guard: on` with the nonce
+    /// holder.json gets, before `claude` starts: the first launch's last, and a relaunch's,
+    /// once its supervisor worked, followed only by `resumed`.
+    #[test]
+    fn test_every_guarded_launch_appends_launched_with_its_nonce_before_claude_starts() {
+        let w = World::guarded();
+        let seeing = || RunOpts {
+            guarded: true,
+            env: &[("FAKE_CLAUDE_EVENTS", "1")],
+            ..RunOpts::default()
+        };
+        let kinds = |events: &[Json]| -> Vec<String> {
+            events
+                .iter()
+                .map(|e| e["kind"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let r = w.run_with(&[], seeing());
+        assert_eq!(r.code, 0, "{r}");
+        let first_holder = w.holder();
+        let starts = w.starts();
+        assert_eq!(starts.len(), 1, "{r}");
+        let first = starts[0].rec["events"].as_array().unwrap().to_vec();
+        assert_eq!(
+            kinds(&first),
+            ["run_started", "requires_leadhand_0_4", "launched"]
+        );
+        let launched = first.last().unwrap();
+        assert_eq!(launched["launch"], first_holder["launch"], "{launched}");
+        assert_eq!(launched["guard"], "on", "{launched}");
+        assert_eq!(launched["run_id"], w.run_id.as_str(), "{launched}");
+        assert_eq!(launched["passed"], Json::Arr(Vec::new()), "{launched}");
+        // Its supervisor worked: the launch's probe was issued and passed.
+        let launch = || ("launch", first_holder["launch"].clone());
+        common::rundir::append_event(&w.run_dir, "probe_issued", [launch()]);
+        common::rundir::append_event(
+            &w.run_dir,
+            "guard_checked",
+            [launch(), ("targets", Json::Arr(Vec::new()))],
+        );
+        let r = w.run_with(&[], seeing());
+        assert_eq!(r.code, 0, "{r}");
+        let starts = w.starts();
+        assert_eq!(starts.len(), 2, "{r}");
+        let second = starts[1].rec["events"].as_array().unwrap().to_vec();
+        assert_eq!(kinds(&second[second.len() - 2..]), ["launched", "resumed"]);
+        let relaunched = &second[second.len() - 2];
+        assert_eq!(relaunched["launch"], w.holder()["launch"], "{relaunched}");
+        assert_ne!(relaunched["launch"], first_holder["launch"], "{relaunched}");
+        assert_eq!(relaunched["guard"], "on", "{relaunched}");
+        assert_eq!(w.events("launched").len(), 2);
+    }
+
     #[test]
     fn test_a_launch_that_cannot_append_its_event_never_starts_claude() {
         let w = World::new();
