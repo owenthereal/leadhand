@@ -3726,6 +3726,51 @@ mod h4_copy_differences {
         );
     }
 
+    /// D12d, H4 at the evidence worker's handback: the worker leaves README.md in the base
+    /// worktree with CRLF line endings, which Git reads as unchanged. The handback records it
+    /// once, a violation of the evidence dispatch naming the file under `copy_differs`, and
+    /// puts it back: the reset that puts the base worktree back finds nothing more, so no
+    /// violation no dispatch is charged with is recorded for it. The re-run evidence worker
+    /// finds the base's bytes.
+    #[test]
+    fn test_an_evidence_workers_changed_base_worktree_is_a_violation_and_restored() {
+        let mut w = lf_world(
+            &[card(1)],
+            Options {
+                gates: true,
+                ..Options::default()
+            },
+        );
+        w.start();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        w.script(
+            None,
+            "evidence",
+            [
+                tampering(|w, _, _| crlf(&base_wt(w))),
+                looking(&seen, base_worktree),
+            ],
+        );
+        w.run();
+        let (found, restored) = records(&w, "check");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0]["dispatch_id"], "run-evidence-1", "{found:?}");
+        assert_eq!(common::strs(&found[0]["copy_differs"]), ["README.md"]);
+        assert_eq!(restored.len(), 1, "{restored:?}");
+        assert_eq!(restored[0]["dispatch_id"], "run-evidence-1", "{restored:?}");
+        assert_eq!(
+            records(&w, "unattributed"),
+            (Vec::new(), Vec::new()),
+            "the change was recorded twice"
+        );
+        assert_eq!(
+            *seen.borrow(),
+            [LF.to_vec()],
+            "the re-run evidence worker's README.md"
+        );
+        assert_eq!(readme(&base_wt(&w)), LF);
+    }
+
     /// Arms the test hook at point `at`, after the leftovers are cleared and before the
     /// workspace is compared: the workspace's HEAD is detached at the base there, as by a
     /// writer leadhand doesn't account for, so it no longer names the tip the check is given.

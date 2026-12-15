@@ -764,15 +764,16 @@ run ends again (a resumed blocked run):
     error naming it. A path Git itself shows as changed against HEAD is left to the other rules.
     The points: when a check hands the workspace back (the difference is that check's violation,
     `copy_differs`, and voids it); when an evidence worker hands the base worktree back
-    (likewise); and, recorded `violation{by: unattributed}`, which voids nothing, before a check
-    is given the workspace, after each evidence reset (the base worktree compared whole:
-    anything untracked, ignored files included, but its `.git`), when a card's or a fix wave's
-    tip is accepted, and when the outcome's head is recorded, before `outcome`. A tree whose
-    HEAD names another commit is not compared at those points, but before a check, where the
-    leftovers clearing has just put HEAD on the tip, and after each evidence reset, which has
-    just put the base worktree's HEAD on the base, a HEAD that names another commit stops `next`
-    with an error: no check is requested, and nothing is recorded. The same holds in either run
-    mode.
+    (likewise, put back after the reset that restores the base worktree and before that reset's
+    comparison, so it is recorded once); and, recorded `violation{by: unattributed}`, which
+    voids nothing, before a check is given the workspace, after each evidence reset (the base
+    worktree compared whole: anything untracked, ignored files included, but its `.git`), when a
+    card's or a fix wave's tip is accepted, and when the outcome's head is recorded, before
+    `outcome`. A tree whose HEAD names another commit is not compared at those points, but
+    before a check, where the leftovers clearing has just put HEAD on the tip, and after each
+    evidence reset, which has just put the base worktree's HEAD on the base, a HEAD that names
+    another commit stops `next` with an error: no check is requested, and nothing is recorded.
+    The same holds in either run mode.
   - Its refs are `refs/leadhand/base`, and `refs/leadhand/taken/<commit id>` for each commit
     taken with every commit from the base to it.
   - A commit that can't be fetched whole fails with `the repository's objects no longer match

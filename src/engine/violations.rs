@@ -812,7 +812,7 @@ fn copy_differs(copy: &Copy, tree: &Tree, sha: &str, pristine: bool) -> Result<V
 /// `copy_differs` lists it), then compares again. An error, with nothing put back, unless the
 /// tree's HEAD names `sha`; an error too for a path still differing afterwards, never passed
 /// over.
-fn put_back_from_copy(run: &Run, path: &Path, sha: &str, pristine: bool) -> Result<()> {
+pub(super) fn put_back_from_copy(run: &Run, path: &Path, sha: &str, pristine: bool) -> Result<()> {
     let tree = run.tree(path)?;
     let at = ref_sha(&Git::in_tree(&tree)?, os("HEAD"))?;
     if at.as_deref() != Some(sha) {
@@ -1130,9 +1130,9 @@ fn base_state(git: &Git, path: &Path) -> Result<(Vec<PyStr>, Option<String>, Vec
     Ok((hidden, Some(now), dirty))
 }
 
-/// Keeps the base HEAD an evidence worker moved on its ref, puts the base worktree back and
-/// records `restored` (`_restore_base`). Repeat-safe: after a crash in between, `void` calls it
-/// again.
+/// Keeps the base HEAD an evidence worker moved on its ref, puts the base worktree back (and
+/// what the violation lists under `copy_differs` from the run's copy, H4) and records
+/// `restored` (`_restore_base`). Repeat-safe: after a crash in between, `void` calls it again.
 fn restore_base(run: &Run, found: &events::Violation) -> Result<()> {
     let preserved = given(&found.preserved).cloned().unwrap_or_default();
     let base_head = given(&found.base_head).cloned();
@@ -1149,7 +1149,8 @@ fn restore_base(run: &Run, found: &events::Violation) -> Result<()> {
             "leadhand: keep a base worktree a verifier moved",
         )?;
     }
-    super::gates::base_worktree(run)?;
+    let listed = given(&found.copy_differs).is_some_and(|p| !p.is_empty());
+    super::gates::base_worktree(run, listed)?;
     let preserved = given(&found.preserved)
         .cloned()
         .ok_or_else(|| key_error("preserved"))?;
