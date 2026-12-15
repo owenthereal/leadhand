@@ -207,7 +207,8 @@ fn in_place(b: &BaseWorktree) -> Result<()> {
 /// between the check and the add, which then filled the folder the symlink names. Nothing at
 /// the path is used: no registration, no marker, no reset. The refusal names what it found, and
 /// ends with the command that clears it: the worktree was added with `--lock`, which a plain
-/// `git worktree remove` refuses.
+/// `git worktree remove` refuses. A path that can't be looked at is named with its error, and
+/// no command is offered.
 fn added_in_place(b: &BaseWorktree) -> Result<()> {
     let found = std::fs::symlink_metadata(b.path);
     if found.as_ref().is_ok_and(|m| m.is_dir()) && resolves_in_place(b.repo, b.path) {
@@ -241,24 +242,32 @@ fn added_in_place(b: &BaseWorktree) -> Result<()> {
                 format!("{remove} && rm {}", word(b.path.as_os_str())),
             )
         }
-        Ok(m) if m.is_dir() => {
-            let link = symlinked_ancestor(b.repo, b.path);
-            let behind = link.map_or_else(
-                || "a symlink".to_string(),
-                |l| {
-                    let target = std::fs::read_link(&l).unwrap_or_default();
-                    format!("the symlink {} (to {})", l.display(), target.display())
-                },
-            );
-            (
+        Ok(m) if m.is_dir() => match symlinked_ancestor(b.repo, b.path) {
+            Some(link) => {
+                let target = std::fs::read_link(&link).unwrap_or_default();
+                (
+                    format!(
+                        "{path} lies behind the symlink {} (to {}), so nothing in it is used. The \
+                         command below removes the worktree git added there, deleting the folder \
+                         it made; then put a plain folder back in the symlink's place and run \
+                         next again",
+                        link.display(),
+                        target.display()
+                    ),
+                    remove,
+                )
+            }
+            // None found on the way when looked for (one gone by then, say).
+            None => (
                 format!(
-                    "{path} lies behind {behind}, so nothing in it is used. The command below \
-                     removes the worktree git added there, deleting the folder it made; then put \
-                     a plain folder back in the symlink's place and run next again"
+                    "{path} is not in place below {} (it doesn't resolve to itself there), so \
+                     nothing in it is used. The command below removes the worktree git added \
+                     there, deleting the folder it made; then run next again",
+                    b.repo.display()
                 ),
                 remove,
-            )
-        }
+            ),
+        },
         Ok(_) => (
             format!(
                 "{path} is no folder, not the plain folder git worktree add made there, so \
@@ -268,13 +277,22 @@ fn added_in_place(b: &BaseWorktree) -> Result<()> {
             ),
             format!("{} && rm {}", worktree("unlock"), word(b.path.as_os_str())),
         ),
-        Err(_) => (
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
             format!(
                 "{path} is missing right after git worktree add made it, so nothing is used. \
                  The command below removes the worktree's record; then run next again"
             ),
             remove,
         ),
+        // Any other error is named as itself: what is there is unknown, so no command is
+        // offered to clear it.
+        Err(e) => {
+            return Err(Error::msg(format!(
+                "{path} can't be looked at right after git worktree add made it ({}), so \
+                 nothing in it is used; once it can be, run next again",
+                Error::io(b.path, e).message
+            )));
+        }
     };
     Err(Error::msg(head).with_fix(fix))
 }
@@ -728,6 +746,301 @@ mod tests {
             assert!(seen.is_empty());
             assert!(path.join(held.trim_end_matches('/')).exists(), "{held}");
         }
+    }
+
+    // M5: the check right after `git worktree add`. Each thing it can find at the path is
+    // refused with its own text, pinned whole here with the command it ends with, and that
+    // command, run as printed, clears the path so the next preparation adds the worktree.
+
+    /// The base worktree added at `path` as `prepare` adds it: its creation record saved, then
+    /// `git worktree add --lock` with the record's reason. Returns the base commit.
+    fn added_at(f: &Fixture, repo: &Path, path: &Path) -> String {
+        added_after(f, repo, path, || {})
+    }
+
+    /// `added_at`, with `plant` run between the saved record and the add, where a guarded
+    /// session can write the path (`before_base_worktree_add`).
+    fn added_after(f: &Fixture, repo: &Path, path: &Path, plant: impl FnOnce()) -> String {
+        let base = f.git(repo, &["rev-parse", "HEAD"]);
+        let run = f.root().join("run dir");
+        crate::git::fixture::record_tree(&run, repo).unwrap();
+        let creation = Creation::begin(&run, path, &repo.join(".git"), &base, None).unwrap();
+        plant();
+        f.git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                "--lock",
+                "--reason",
+                creation.reason().to_str().unwrap(),
+                path.to_str().unwrap(),
+                &base,
+            ],
+        );
+        base
+    }
+
+    /// What the check after the add says of `path`.
+    fn after_add(f: &Fixture, repo: &Path, path: &Path, base: &str) -> Result<()> {
+        added_in_place(&BaseWorktree {
+            repo,
+            path,
+            base,
+            run_id: RUN_ID,
+            run_dir: &f.root().join("run dir"),
+            crash_window: true,
+        })
+    }
+
+    fn quoted(p: &Path) -> String {
+        crate::cli::human::shell_quote(p.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Runs the refusal's command as printed.
+    fn run_fix(e: &Error) {
+        let fix = e.fix.as_deref().expect("a command that clears it");
+        let ran = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(fix)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{fix}: {ran:?}");
+    }
+
+    /// The next preparation, in the crash window the refusal left, adds the worktree in place.
+    fn next_adds_it(f: &Fixture, repo: &Path, path: &Path, base: &str) {
+        let (out, seen) = prepared(f, repo, true);
+        assert_eq!(out.unwrap(), path);
+        assert_eq!(seen, [Record::Added, Record::Ready]);
+        assert!(std::fs::symlink_metadata(path).unwrap().is_dir());
+        assert!(resolves_in_place(repo, path));
+        assert_eq!(f.git(path, &["rev-parse", "HEAD"]), base);
+    }
+
+    #[test]
+    fn a_symlink_after_the_add_is_refused_with_the_command_that_clears_it() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let path = repo.join(".worktrees").join("ws--base");
+        let decoy = f.root().join("decoy");
+        std::fs::create_dir_all(repo.join(".worktrees")).unwrap();
+        // An empty folder: git adds through a symlink only into one (or a missing path).
+        let base = added_after(&f, &repo, &path, || {
+            std::fs::create_dir(&decoy).unwrap();
+            std::os::unix::fs::symlink(&decoy, &path).unwrap();
+        });
+        let e = after_add(&f, &repo, &path, &base).unwrap_err();
+        assert_eq!(
+            e.message,
+            format!(
+                "{p} is a symlink to {d}, not the plain folder git worktree add made there, so \
+                 nothing in it is used. The command below removes the worktree git added \
+                 through it, deleting {d} (git adds only into a folder that is empty or \
+                 missing), and then the symlink; then run next again",
+                p = path.display(),
+                d = decoy.display()
+            )
+        );
+        assert_eq!(
+            e.fix.as_deref(),
+            Some(
+                format!(
+                    "git -C {r} worktree remove --force --force {p} && rm {p}",
+                    r = quoted(&repo),
+                    p = quoted(&path)
+                )
+                .as_str()
+            )
+        );
+        run_fix(&e);
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        assert!(std::fs::symlink_metadata(&decoy).is_err());
+        next_adds_it(&f, &repo, &path, &base);
+    }
+
+    #[test]
+    fn a_folder_behind_a_symlink_after_the_add_is_refused_with_the_command_that_clears_it() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let link = repo.join(".worktrees");
+        let path = link.join("ws--base");
+        let elsewhere = f.root().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let base = added_after(&f, &repo, &path, || {
+            std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        });
+        let e = after_add(&f, &repo, &path, &base).unwrap_err();
+        assert_eq!(
+            e.message,
+            format!(
+                "{p} lies behind the symlink {l} (to {t}), so nothing in it is used. The command \
+                 below removes the worktree git added there, deleting the folder it made; then \
+                 put a plain folder back in the symlink's place and run next again",
+                p = path.display(),
+                l = link.display(),
+                t = elsewhere.display()
+            )
+        );
+        assert_eq!(
+            e.fix.as_deref(),
+            Some(
+                format!(
+                    "git -C {} worktree remove --force --force {}",
+                    quoted(&repo),
+                    quoted(&path)
+                )
+                .as_str()
+            )
+        );
+        run_fix(&e);
+        assert!(std::fs::symlink_metadata(elsewhere.join("ws--base")).is_err());
+        // A plain folder back in the symlink's place.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        next_adds_it(&f, &repo, &path, &base);
+    }
+
+    #[test]
+    fn a_folder_not_in_place_with_no_symlink_found_is_refused_with_the_command_that_clears_it() {
+        // A folder that doesn't resolve to itself below the repository, with no symlink found
+        // on the way when it is looked for (one gone by then, say): here, one outside it.
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let path = f.root().join("outside--base");
+        let base = added_at(&f, &repo, &path);
+        let e = after_add(&f, &repo, &path, &base).unwrap_err();
+        assert_eq!(
+            e.message,
+            format!(
+                "{p} is not in place below {r} (it doesn't resolve to itself there), so nothing \
+                 in it is used. The command below removes the worktree git added there, \
+                 deleting the folder it made; then run next again",
+                p = path.display(),
+                r = repo.display()
+            )
+        );
+        assert_eq!(
+            e.fix.as_deref(),
+            Some(
+                format!(
+                    "git -C {} worktree remove --force --force {}",
+                    quoted(&repo),
+                    quoted(&path)
+                )
+                .as_str()
+            )
+        );
+        run_fix(&e);
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        let listed = f.git(&repo, &["worktree", "list", "--porcelain"]);
+        assert!(!listed.contains("outside--base"), "{listed}");
+    }
+
+    #[test]
+    fn no_folder_after_the_add_is_refused_with_the_command_that_clears_it() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let path = repo.join(".worktrees").join("ws--base");
+        let base = added_at(&f, &repo, &path);
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, "not a folder\n").unwrap();
+        let e = after_add(&f, &repo, &path, &base).unwrap_err();
+        assert_eq!(
+            e.message,
+            format!(
+                "{p} is no folder, not the plain folder git worktree add made there, so nothing \
+                 in it is used. The command below unlocks the worktree git added and removes \
+                 what is at the path (next drops the worktree's record itself); then run next \
+                 again",
+                p = path.display()
+            )
+        );
+        assert_eq!(
+            e.fix.as_deref(),
+            Some(
+                format!(
+                    "git -C {r} worktree unlock {p} && rm {p}",
+                    r = quoted(&repo),
+                    p = quoted(&path)
+                )
+                .as_str()
+            )
+        );
+        run_fix(&e);
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        next_adds_it(&f, &repo, &path, &base);
+    }
+
+    #[test]
+    fn a_path_missing_after_the_add_is_refused_with_the_command_that_clears_it() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let path = repo.join(".worktrees").join("ws--base");
+        let base = added_at(&f, &repo, &path);
+        std::fs::remove_dir_all(&path).unwrap();
+        let e = after_add(&f, &repo, &path, &base).unwrap_err();
+        assert_eq!(
+            e.message,
+            format!(
+                "{p} is missing right after git worktree add made it, so nothing is used. The \
+                 command below removes the worktree's record; then run next again",
+                p = path.display()
+            )
+        );
+        assert_eq!(
+            e.fix.as_deref(),
+            Some(
+                format!(
+                    "git -C {} worktree remove --force --force {}",
+                    quoted(&repo),
+                    quoted(&path)
+                )
+                .as_str()
+            )
+        );
+        run_fix(&e);
+        let listed = f.git(&repo, &["worktree", "list", "--porcelain"]);
+        assert!(!listed.contains("ws--base"), "{listed}");
+        next_adds_it(&f, &repo, &path, &base);
+    }
+
+    #[test]
+    fn a_path_that_cant_be_looked_at_after_the_add_is_refused_naming_the_error() {
+        // Only a path that isn't there is called missing; any other error is named as itself.
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let folder = repo.join(".worktrees");
+        let path = folder.join("ws--base");
+        let base = added_at(&f, &repo, &path);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let e = after_add(&f, &repo, &path, &base).unwrap_err();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            e.message,
+            format!(
+                "{p} can't be looked at right after git worktree add made it ([Errno 13] \
+                 Permission denied: '{p}'), so nothing in it is used; once it can be, run next \
+                 again",
+                p = path.display()
+            )
+        );
+        assert_eq!(e.fix, None);
+        next_adds_it_after_recovery(&f, &repo, &path, &base);
+    }
+
+    /// The next preparation, in the crash window, takes the worktree the add made as the run's:
+    /// nothing at the path was used or changed.
+    fn next_adds_it_after_recovery(f: &Fixture, repo: &Path, path: &Path, base: &str) {
+        let (out, seen) = prepared(f, repo, true);
+        assert_eq!(out.unwrap(), path);
+        assert_eq!(seen, [Record::Ready]);
+        assert_eq!(f.git(path, &["rev-parse", "HEAD"]), base);
     }
 
     #[test]
