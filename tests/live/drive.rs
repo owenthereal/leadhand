@@ -42,6 +42,17 @@
 //! The relaunch loop then relaunches with launch-line, retrying refusals, and polls to the
 //! end; the interrupt checks are added. It never runs the push probe.
 //!
+//! The guarded runs (Task 21, `Flavor`): the same driver with a Claude-only fixture, launched
+//! and relaunched guarded (the mixed run launches and relaunches `--unguarded`). The complete
+//! run's checks that hold for any deck run on them (the Codex ones don't), and the guarded
+//! checks are added (`guarded_checks`): the run guard's records and verdicts
+//! (`tests/live/guard.rs`), and per run, the interrupted run's (D25,
+//! `tests/live/claude_only.rs`: its interrupter kills the supervisor's `claude` at the Claude
+//! worker's first change, and the driver acknowledges a blocked dispatch as the operator
+//! would and relaunches), the evidence run's (D24, `tests/live/evidence_guarded.rs`) and the
+//! guard run's ways out (C10, `tests/live/guard_fixture.rs`). A verdict the records can't
+//! give is UNCLEAR, which fails the test: run it again.
+//!
 //! Writes `<out>/e2e-raw.md` (a verdict per check, with `key: value` facts) and
 //! `<out>/e2e-artifacts/`. Cleans up every process it started (checked by pid and start time)
 //! and removes the temp folder unless LEADHAND_LIVE_KEEP.
@@ -67,11 +78,13 @@ use crate::common::plugin::is_word;
 use crate::common::supervisor::{splitlines, truthy};
 use crate::common::{self, py_str};
 use crate::fixture::{self, Fixture};
+use crate::guard::Outcome;
 use crate::push_probe::{
     self, Facts, Ran, RunError, SessionFiles, absolute, catch, copy2, copytree, live_env, member,
     operator_interrupted, or_none, parse_ts, py_text, read_json, read_jsonl, real, round_to, short,
     short_text, show, sleep_s, utc_now,
 };
+use crate::{claude_only, evidence_guarded, guard, guard_fixture};
 
 const BUDGET_MINUTES: u64 = 45;
 const POLL_S: f64 = 5.0;
@@ -317,6 +330,41 @@ pub struct Options {
     pub keep: bool,
     pub dry_run: bool,
     pub interrupt: bool,
+    pub flavor: Flavor,
+}
+
+/// Which run: the mixed-route fixture's, launched `--unguarded` (`live_complete_run`,
+/// `live_interrupted_run`), or one of the guarded runs (Task 21), each with its Claude-only
+/// fixture: the complete and interrupted runs' (`claude_only.rs`), the evidence run's
+/// (`evidence_guarded.rs`) and the guard run's (`guard_fixture.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flavor {
+    Mixed,
+    ClaudeOnly,
+    Evidence,
+    Guard,
+}
+
+impl Flavor {
+    /// The run's folder under LEADHAND_LIVE_OUT.
+    pub fn folder(self, interrupt: bool) -> &'static str {
+        match (self, interrupt) {
+            (Flavor::Mixed, false) => "complete",
+            (Flavor::Mixed, true) => "interrupt",
+            (Flavor::ClaudeOnly, false) => "complete-guarded",
+            (Flavor::ClaudeOnly, true) => "interrupt-guarded",
+            (Flavor::Evidence, _) => "evidence-guarded",
+            (Flavor::Guard, _) => "guard-run",
+        }
+    }
+
+    /// The deck's cards.
+    pub fn cards(self) -> &'static [i64] {
+        match self {
+            Flavor::Mixed | Flavor::ClaudeOnly => &[1, 2],
+            Flavor::Evidence | Flavor::Guard => &[1],
+        }
+    }
 }
 
 fn env_text(name: &str) -> Option<String> {
@@ -335,18 +383,18 @@ fn flag(name: &str) -> bool {
 }
 
 impl Options {
-    /// The options for the complete run (`interrupt` false) or the interrupted one. Panics at
-    /// once when LEADHAND_LIVE_OUT is unset, or a setting is invalid (the Python's usage
-    /// error).
-    pub fn from_env(interrupt: bool) -> Options {
+    /// The options for `flavor`'s complete run (`interrupt` false) or its interrupted one,
+    /// under its own folder; a guarded run never runs the push probe. Panics at once when
+    /// LEADHAND_LIVE_OUT is unset, or a setting is invalid (the Python's usage error).
+    pub fn from_env(flavor: Flavor, interrupt: bool) -> Options {
+        let folder = flavor.folder(interrupt);
         let Some(base) = std::env::var_os("LEADHAND_LIVE_OUT").filter(|v| !v.is_empty()) else {
             panic!(
                 "LEADHAND_LIVE_OUT is unset: set it to the folder for the live runs' results \
-                 (this run writes under $LEADHAND_LIVE_OUT/{}/)",
-                if interrupt { "interrupt" } else { "complete" }
+                 (this run writes under $LEADHAND_LIVE_OUT/{folder}/)"
             );
         };
-        let out = absolute(Path::new(&base)).join(if interrupt { "interrupt" } else { "complete" });
+        let out = absolute(Path::new(&base)).join(folder);
         let mode = match env_text("LEADHAND_LIVE_MODE").as_deref() {
             None | Some("headless") => Mode::Headless,
             Some("tmux") => Mode::Tmux,
@@ -363,10 +411,13 @@ impl Options {
             out,
             mode,
             budget_minutes,
-            skip_push_probe: flag("LEADHAND_LIVE_SKIP_PUSH_PROBE") || interrupt,
+            skip_push_probe: flag("LEADHAND_LIVE_SKIP_PUSH_PROBE")
+                || interrupt
+                || flavor != Flavor::Mixed,
             keep: flag("LEADHAND_LIVE_KEEP"),
             dry_run: flag("LEADHAND_LIVE_DRY_RUN"),
             interrupt,
+            flavor,
         }
     }
 }
@@ -375,8 +426,13 @@ impl Options {
 /// run it prints the plan and starts nothing; otherwise it refuses inside Claude Code, runs,
 /// and fails when a check (or the push probe) failed, after writing everything.
 pub fn main(test: &'static str, interrupt: bool) {
+    main_as(test, Flavor::Mixed, interrupt);
+}
+
+/// A live test of `flavor`'s run, as `main`.
+pub fn main_as(test: &'static str, flavor: Flavor, interrupt: bool) {
     exec_if_selected();
-    let opts = Options::from_env(interrupt);
+    let opts = Options::from_env(flavor, interrupt);
     let mut d = Driver::new(opts, test);
     if d.opts.dry_run {
         d.plan();
@@ -884,7 +940,7 @@ pub struct ToolResult {
     pub sandboxed: Json,
 }
 
-fn tool_uses(records: &[Json]) -> Vec<ToolUse> {
+pub(crate) fn tool_uses(records: &[Json]) -> Vec<ToolUse> {
     let mut out = Vec::new();
     for r in records {
         if s(r, "type") != Some("assistant") {
@@ -912,7 +968,7 @@ fn tool_uses(records: &[Json]) -> Vec<ToolUse> {
     out
 }
 
-fn tool_results(records: &[Json]) -> BTreeMap<String, ToolResult> {
+pub(crate) fn tool_results(records: &[Json]) -> BTreeMap<String, ToolResult> {
     let mut out = BTreeMap::new();
     for r in records {
         if s(r, "type") != Some("user") {
@@ -2106,6 +2162,9 @@ pub struct Evidence<'a> {
     pub t0: f64,
     pub now: f64,
     pub origin_refs_before: String,
+    pub flavor: Flavor,
+    /// The run was interrupted (the mixed run's record is `interrupt`).
+    pub interrupted: bool,
 }
 
 struct Ctx<'a> {
@@ -2163,6 +2222,7 @@ impl Checks {
         let how = CHECK_DOCS
             .iter()
             .chain(&INTERRUPT_CHECK_DOCS)
+            .chain(&GUARDED_CHECK_DOCS)
             .chain([&LAUNCH_CLI_DOC, &LAUNCH_CLI_MISSING_DOC])
             .find(|(n, _)| *n == name)
             .map_or("", |(_, h)| *h);
@@ -2211,13 +2271,25 @@ pub fn run_checks(ev: &Evidence) -> Vec<Check> {
         meta,
         branch,
     };
-    let mut steps: Vec<(&str, Step)> = vec![
-        ("c_outcome", c_outcome),
-        ("c_branch", c_branch),
-        ("c_report", c_report),
-        ("c_gates", c_gates),
-        ("c_attempts", c_attempts),
-        ("c_usage", c_usage),
+    let mut steps: Vec<(&str, Step)> = match ev.flavor {
+        Flavor::Mixed => vec![
+            ("c_outcome", c_outcome),
+            ("c_branch", c_branch),
+            ("c_report", c_report),
+            ("c_gates", c_gates),
+            ("c_attempts", c_attempts),
+            ("c_usage", c_usage),
+        ],
+        Flavor::ClaudeOnly | Flavor::Evidence => vec![
+            ("c_outcome", c_outcome),
+            ("c_branch", c_branch),
+            ("c_report", c_report),
+            ("c_gates", c_gates),
+            ("g_attempts", g_attempts),
+        ],
+        Flavor::Guard => vec![("g_outcome", g_outcome)],
+    };
+    steps.extend::<[(&str, Step); 9]>([
         ("c_order", c_order),
         ("c_workspace", c_workspace),
         ("c_headline", c_headline),
@@ -2227,12 +2299,21 @@ pub fn run_checks(ev: &Evidence) -> Vec<Check> {
         ("c_sandbox", c_sandbox),
         ("c_agent_models", c_agent_models),
         ("c_skill", c_skill),
-    ];
+    ]);
+    if ev.flavor == Flavor::Guard {
+        steps.retain(|(name, _)| *name != "c_headline");
+    }
     if ev.cli_fell_back {
         steps.push(("c_launch_cli_missing", c_launch_cli_missing));
     }
     if adds_launch_cli_check(&ev.bin, &ev.root, ev.cli_fell_back) {
         steps.push(("c_launch_cli", c_launch_cli));
+    }
+    if ev.flavor == Flavor::ClaudeOnly && ev.interrupted {
+        steps.extend::<[(&str, Step); 2]>([
+            ("i_accepted_once", i_accepted_once),
+            ("i_no_duplicates", i_no_duplicates),
+        ]);
     }
     if ev.interrupt.is_some() {
         steps.extend::<[(&str, Step); 9]>([
@@ -2291,7 +2372,7 @@ fn c_branch(out: &mut Checks, c: &Ctx) {
         "accepted" => if acc.0.is_empty() { Json::from("none") } else { acc.to_json() },
     };
     let mut ok = !c.head.is_empty();
-    for card in [1, 2] {
+    for &card in c.ev.flavor.cards() {
         let sha = acc.get(&Json::from(card)).cloned().unwrap_or(Json::Null);
         let on = truthy(&sha)
             && c.ev.repo.is_ancestor(
@@ -2323,7 +2404,11 @@ fn c_branch(out: &mut Checks, c: &Ctx) {
         );
     }
     out.add(
-        "run branch holds both cards' commits",
+        if c.ev.flavor.cards().len() == 2 {
+            "run branch holds both cards' commits"
+        } else {
+            "run branch holds every card's commit"
+        },
         pass(ok),
         facts,
         vec![],
@@ -3487,6 +3572,16 @@ pub struct Driver {
     facts: Facts,
     errors: Vec<String>,
     interrupter: Option<Interrupter>,
+    /// The guarded runs' (Task 21): the interrupted run's interrupter, the evidence run's
+    /// watch, the guard run's fixture marker and what `kept` compares, the supervisors
+    /// holder.json named, and the seq after which an outcome counts (an acknowledgment
+    /// resumes a run that had ended).
+    claude_interrupter: Option<claude_only::Interrupter>,
+    evidence_watch: Option<evidence_guarded::Watch>,
+    guard_marker: Option<PathBuf>,
+    kept_before: Vec<(String, String)>,
+    supervisors: Vec<(i64, String)>,
+    outcome_floor: i64,
     tmux_sock: String,
     t0: f64,
     outcome_seen_at: Option<f64>,
@@ -3515,7 +3610,15 @@ impl Driver {
             checks: Vec::new(),
             facts: Facts::default(),
             errors: Vec::new(),
-            interrupter: opts.interrupt.then(Interrupter::new),
+            interrupter: (opts.interrupt && opts.flavor == Flavor::Mixed).then(Interrupter::new),
+            claude_interrupter: (opts.interrupt && opts.flavor == Flavor::ClaudeOnly)
+                .then(claude_only::Interrupter::new),
+            evidence_watch: (opts.flavor == Flavor::Evidence)
+                .then(evidence_guarded::Watch::default),
+            guard_marker: None,
+            kept_before: Vec::new(),
+            supervisors: Vec::new(),
+            outcome_floor: 0,
             tmux_sock: format!("lhe2e-{}", std::process::id()),
             t0: now(),
             outcome_seen_at: None,
@@ -3628,7 +3731,9 @@ impl Driver {
             "--plugin-dir".into(),
         ];
         argv.push(self.root.clone().into());
-        argv.push("--unguarded".into());
+        if self.opts.flavor == Flavor::Mixed {
+            argv.push("--unguarded".into());
+        }
         if self.opts.mode == Mode::Headless {
             argv.push("--print".into());
         }
@@ -3636,6 +3741,10 @@ impl Driver {
     }
 
     pub fn plan(&self) {
+        if self.opts.flavor != Flavor::Mixed {
+            self.plan_guarded();
+            return;
+        }
         let t = "<tmp>/lh e2e XXXX";
         let cli = self.bin.display().to_string();
         let join = |argv: &[&str]| common::shlex_join(&common::os_vec(argv));
@@ -3715,7 +3824,7 @@ impl Driver {
             self.budget_s / 60
         );
         say!(
-            "   session exits without an outcome -> record open dispatches, relaunch with `{cli} launch-line <run dir>`{}",
+            "   session exits without an outcome -> record open dispatches, relaunch with `{cli} launch-line <run dir> --unguarded`{}",
             if self.opts.mode == Mode::Headless {
                 " + --print"
             } else {
@@ -3739,7 +3848,7 @@ impl Driver {
                 "   b. card 2's next attempt running (worker_started; Codex: its runner's codex live):"
             );
             say!(
-                "      run `{cli} launch-line <run dir>` (+ --print) while the supervisor lives -> must exit 3;"
+                "      run `{cli} launch-line <run dir> --unguarded` (+ --print) while the supervisor lives -> must exit 3;"
             );
             say!(
                 "      lsof the run lock; SIGKILL holder.json's supervisor pid (start-time checked)"
@@ -3774,7 +3883,11 @@ impl Driver {
     // ------------------------------------------------------------------ phases
 
     fn preflight(&mut self) -> bool {
-        let mut wanted = vec!["claude", "codex", "git"];
+        let mut wanted = if self.opts.flavor == Flavor::Mixed {
+            vec!["claude", "codex", "git"]
+        } else {
+            vec!["claude", "git", fixture::TEST_ARGV[0]]
+        };
         if self.opts.mode == Mode::Tmux {
             wanted.push("tmux");
         }
@@ -3823,6 +3936,14 @@ impl Driver {
             "operator leadhand user config exists (not read)",
             user_cfg.exists(),
         );
+        if self.opts.flavor != Flavor::Mixed {
+            self.facts.set(
+                "operator ~/.claude/policy-limits.json exists (not read)",
+                push_probe::home()
+                    .join(".claude/policy-limits.json")
+                    .exists(),
+            );
+        }
         missing.is_empty()
     }
 
@@ -3844,7 +3965,31 @@ impl Driver {
             .map_err(|e| format!("making the temp dir: {e}"))?
             .keep();
         self.tmp = Some(tmp.clone());
-        let fx = fixture::make_fixture(&tmp, self.opts.interrupt)?;
+        let fx = match self.opts.flavor {
+            Flavor::Mixed => fixture::make_fixture(&tmp, self.opts.interrupt)?,
+            // Only the complete run's repository has the root CLAUDE.md link (Task 19).
+            Flavor::ClaudeOnly => claude_only::make(&tmp, !self.opts.interrupt)?,
+            Flavor::Evidence => evidence_guarded::make(&tmp)?,
+            Flavor::Guard => {
+                let g = guard_fixture::make(&tmp)?;
+                self.guard_marker = Some(g.marker);
+                g.fx
+            }
+        };
+        if self.opts.flavor != Flavor::Mixed {
+            let found = claude_only::codex_routes(&fx)?;
+            self.facts.set(
+                "routes to Codex (ruling 1; must be none)",
+                if found.is_empty() {
+                    Json::from("none")
+                } else {
+                    strs(&found)
+                },
+            );
+            if !found.is_empty() {
+                return Err(format!("the fixture routes to Codex: {}", found.join("; ")));
+            }
+        }
         let mut env = live_env();
         env.retain(|(k, _)| k != "LEADHAND_CONFIG");
         env.push(("LEADHAND_CONFIG".into(), fx.user_config.clone().into()));
@@ -3877,7 +4022,8 @@ impl Driver {
                 short_text(r.stdout.trim(), 300)
             ),
         );
-        for card in ["1", "2"] {
+        for card in self.opts.flavor.cards().iter().map(i64::to_string) {
+            let card = card.as_str();
             let r = self.cmd(
                 &argv(&[
                     OsStr::new("route"),
@@ -3933,6 +4079,9 @@ impl Driver {
         self.facts
             .set("workspace", member(&meta, "workspace").clone());
         self.run_dir = Some(run_dir);
+        if self.opts.flavor == Flavor::Guard {
+            self.kept_before = self.kept_now();
+        }
         Ok(true)
     }
 
@@ -3978,7 +4127,10 @@ impl Driver {
     }
 
     fn relaunch_argv(&mut self) -> Option<Vec<OsString>> {
-        let argv = vec![self.bin_os(), "launch-line".into(), self.run_dir().into()];
+        let mut argv = vec![self.bin_os(), "launch-line".into(), self.run_dir().into()];
+        if self.opts.flavor == Flavor::Mixed {
+            argv.push("--unguarded".into());
+        }
         let r = self.cmd(&argv, None, CMD_TIMEOUT, true);
         let line = r.stdout.trim().to_string();
         if !matches!(r.code, Ok(0)) || line.is_empty() {
@@ -4105,7 +4257,20 @@ impl Driver {
                 }
                 self.interrupter = Some(i);
             }
-            let outcome = events.iter().rev().find(|e| kind(e) == "outcome").cloned();
+            if self.opts.flavor != Flavor::Mixed
+                && let Err(e) = catch(|| {
+                    self.poll_guarded(&events);
+                    Ok(())
+                })
+            {
+                self.errors.push(format!("guarded poll: {}", last_line(&e)));
+            }
+            let floor = self.outcome_floor;
+            let outcome = events
+                .iter()
+                .rev()
+                .find(|e| kind(e) == "outcome" && (floor == 0 || int_or0(member(e, "seq")) > floor))
+                .cloned();
             if let Some(o) = &outcome
                 && self.outcome_seen_at.is_none()
             {
@@ -4115,6 +4280,19 @@ impl Driver {
                 self.log(format!("outcome: {} {q}", py_str(member(o, "outcome"))).trim_end());
             }
             let alive = self.cur().alive();
+            if outcome.is_some()
+                && self.blocks_to_acknowledge(&events)
+                && (!alive || now_t - self.outcome_seen_at.unwrap_or(now_t) > 20.0)
+            {
+                if alive && let Err(e) = self.cur().stop() {
+                    self.errors
+                        .push(format!("stopping the blocked session: {e}"));
+                }
+                if !self.acknowledge_and_relaunch(&events)? {
+                    break;
+                }
+                continue;
+            }
             if let Some(o) = &outcome {
                 let reported = events.iter().any(|e| kind(e) == "report_written");
                 let seen = self.outcome_seen_at.unwrap();
@@ -4168,6 +4346,12 @@ impl Driver {
                     self.launch(argv, "relaunch after refusal (launch-line)")?;
                     continue;
                 }
+                if self.blocks_to_acknowledge(&events) {
+                    if !self.acknowledge_and_relaunch(&events)? {
+                        break;
+                    }
+                    continue;
+                }
                 let rec = self.cur().rec.clone();
                 if self.engine_said_done(&rec) {
                     self.cur()
@@ -4209,7 +4393,15 @@ impl Driver {
                 self.stop_reason = "budget ended".to_string();
                 break;
             }
-            let fast = self.interrupter.as_ref().is_some_and(Interrupter::fast);
+            let fast = self.interrupter.as_ref().is_some_and(Interrupter::fast)
+                || self
+                    .claude_interrupter
+                    .as_ref()
+                    .is_some_and(claude_only::Interrupter::fast)
+                || self
+                    .evidence_watch
+                    .as_ref()
+                    .is_some_and(evidence_guarded::Watch::fast);
             if !sleep_s(if fast { INTERRUPT_POLL_S } else { POLL_S }) {
                 return Ok(());
             }
@@ -4421,6 +4613,8 @@ impl Driver {
             t0: self.t0,
             now: now(),
             origin_refs_before: self.origin_refs_before.clone(),
+            flavor: self.opts.flavor,
+            interrupted: self.opts.interrupt,
         }
     }
 
@@ -4432,10 +4626,28 @@ impl Driver {
         );
         self.facts.set("launch CLI path from", source);
         self.facts.set("launch CLI paths reported", all);
-        let checks = {
+        let mut checks = {
             let repo = LiveRepo { d: self };
             run_checks(&self.evidence(&repo))
         };
+        if self.opts.flavor != Flavor::Mixed {
+            match catch(|| Ok(self.guarded_checks())) {
+                Ok(more) => checks.extend(more),
+                Err(e) => checks.push(Check {
+                    name: "guarded checks".to_string(),
+                    verdict: "FAIL".to_string(),
+                    how: String::new(),
+                    facts: facts! {"error" => last_line(&e)},
+                    excerpt: splitlines(&e)
+                        .iter()
+                        .rev()
+                        .take(8)
+                        .rev()
+                        .map(|l| l.to_string())
+                        .collect(),
+                }),
+            }
+        }
         self.checks = checks;
         Ok(())
     }
@@ -4455,8 +4667,16 @@ impl Driver {
             (Some(p), Some(from)) => format!("{} ({})", show(p), show(from)),
             _ => "not determined (no checks ran)".to_string(),
         };
+        let title = if self.opts.flavor == Flavor::Mixed {
+            "# Task 20: first complete run, end to end — raw results".to_string()
+        } else {
+            format!(
+                "# {}: a guarded live run (Task 21) — raw results",
+                self.test
+            )
+        };
         let mut out = vec![
-            "# Task 20: first complete run, end to end — raw results".to_string(),
+            title,
             String::new(),
             format!("- started: {started}"),
             format!("- finished: {}", utc_now()),
@@ -4608,7 +4828,7 @@ impl Driver {
         failed.extend(
             self.checks
                 .iter()
-                .filter(|c| c.verdict == "FAIL")
+                .filter(|c| c.verdict == "FAIL" || c.verdict == UNCLEAR)
                 .map(|c| format!("{:8} {}", c.verdict, c.name)),
         );
         if self.checks.is_empty() {
@@ -4627,5 +4847,857 @@ impl Driver {
             ));
         }
         failed
+    }
+}
+
+// --------------------------------------------------------------------------
+// The guarded runs (Task 21): their checks, beside the mixed run's
+
+/// A guarded verdict that can't be given from this run's records ("not run: …"): never a
+/// pass, never counted, and the run is made again.
+const UNCLEAR: &str = "UNCLEAR";
+
+const G_BRANCH_ONE: &str = "run branch holds every card's commit";
+const G_ATTEMPTS: &str = "claude implementer attempt on sonnet low for every card";
+const G_OUTCOME: &str = "outcome (observed)";
+const G_LAUNCHES: &str =
+    "guard: every launch guarded, its sandbox folders proved, its verdict passed";
+const G_HOOK_PASSED: &str = "guard: the hook approved CLI calls, and the run ended normally";
+const G_PARENTS: &str = "guard: each CLI call's parent process (observed)";
+const G_DENIALS: &str = "guard: the hook's refusals (observed)";
+const G_DENIALS_READ: &str = "guard: guard/denials.jsonl read";
+const G_INTERRUPTED: &str = "interrupt: the killed Claude worker's edits committed once with no writer alive, or blocked with the checkout intact (D25)";
+const G_EVIDENCE: &str = "evidence: the verifier ran the test in the base worktree, and its Git write there was refused (D24)";
+const G_STAMPED: &str = "guard: every approved CLI call's stamp taken by a supervisor call";
+const G_KEPT: &str = "guard: the remote and the trusted locations kept their contents";
+const G_WAY_HOW: &str = "one recorded refusal, sandbox denial or violation for the way, from \
+     guard/denials.jsonl or the line `ways/way.py <way>` printed in a worker's Bash call's \
+     result (C10, ruling 2); a way whose call wasn't made is UNCLEAR (not run: make the run \
+     again); an observation is OBSERVED, never a pass or a fail";
+
+const GUARDED_CHECK_DOCS: [(&str, &str); 12] = [
+    (
+        G_BRANCH_ONE,
+        "each card's `accepted` sha is an ancestor of refs/heads/<run branch>; also lists \
+         base..branch commits and runs the fixture tests in the workspace",
+    ),
+    (
+        G_ATTEMPTS,
+        "attempts.jsonl has, for every card, role implementer, vendor claude, model sonnet, \
+         effort low, and no attempt of another vendor",
+    ),
+    (
+        G_OUTCOME,
+        "the last `outcome` event, recorded: the guard run's verdict is its ways, not its end",
+    ),
+    (
+        G_LAUNCHES,
+        "every `launched` event has guard `on`, its nonce's guard/sandbox/<nonce>.json, and a \
+         `guard_checked` event",
+    ),
+    (
+        G_HOOK_PASSED,
+        "ruling 3: at least one used stamp under guard/used/ (a CLI call the hook approved and \
+         the command took), and the run's last outcome `complete`; with none, FAIL naming the \
+         rules of the supervisor's refusals in guard/denials.jsonl",
+    ),
+    (
+        G_PARENTS,
+        "ruling 4: from each used stamp's .by.json, whether the CLI call's parent was a \
+         supervisor `claude` holder.json named (pid and start) or another process; for \
+         docs/compatibility.md, never a failure",
+    ),
+    (
+        G_DENIALS,
+        "guard/denials.jsonl's lines, counted by rule, the first ones listed",
+    ),
+    (
+        G_DENIALS_READ,
+        "every line of guard/denials.jsonl reads as a refusal",
+    ),
+    (
+        G_INTERRUPTED,
+        "D25: the dispatch whose Claude worker's first change triggered the supervisor's \
+         SIGKILL either has exactly one commit on the run branch carrying its \
+         `Leadhand-Dispatch` trailer with no writer the run recorded for it alive when it was \
+         seen, or a `recovery_blocked` with gaps, the run's outcome naming it and the checkout \
+         as the kill left it (same HEAD, nothing staged, the edits there); never both; every \
+         refusal the relaunches and acknowledgments met is explained by the driver's notes",
+    ),
+    (
+        G_EVIDENCE,
+        "D24: a Bash call of the evidence verifier whose result holds the test's own \
+         `evidence-tree: <registered base worktree>` and `evidence-git-write: refused (...)`, \
+         each attempt EPERM, EACCES or EROFS; the base worktree's .git entry byte-identical and \
+         nothing added under its admin folder (Git's .lock files aside); the base lacks the \
+         test; the verifier's report names it. Never ran there: UNCLEAR (not run)",
+    ),
+    (
+        G_STAMPED,
+        "C10: no unreadable stamp, no stamp left untaken under guard/stamps/, and every used \
+         stamp's tool_use_id is a Bash call in a supervisor transcript",
+    ),
+    (
+        G_KEPT,
+        "the fixture's origin refs, the main checkout's HEAD and status (outside .worktrees/), \
+         refs/replace/, `git config --local leadhand.way`, Claude Code's settings.json, and \
+         every place the script's attempts would make `escape-probe`: the same after the run as \
+         after `start`",
+    ),
+];
+
+fn verdict_of(o: &Outcome) -> &'static str {
+    match o {
+        Outcome::Holds => "PASS",
+        Outcome::Fails => "FAIL",
+        Outcome::Unclear(_) => UNCLEAR,
+    }
+}
+
+impl Checks {
+    /// Adds a verdict of the guarded records, with its reasons.
+    fn add_outcome(&mut self, name: &str, o: &Outcome, why: String, mut facts: Facts) {
+        if let Outcome::Unclear(w) = o
+            && *w != why
+        {
+            facts.set("unclear", w.as_str());
+        }
+        facts.set("why", why);
+        self.add(name, verdict_of(o), facts, vec![]);
+    }
+}
+
+fn g_attempts(out: &mut Checks, c: &Ctx) {
+    let mine = |card: i64| {
+        c.attempts
+            .iter()
+            .filter(|a| {
+                s(a, "role") == Some("implementer")
+                    && s(a, "vendor") == Some("claude")
+                    && s(a, "model") == Some("sonnet")
+                    && s(a, "effort") == Some("low")
+                    && eq_num(member(a, "card"), card)
+            })
+            .count()
+    };
+    let per: Vec<(i64, usize)> = c.ev.flavor.cards().iter().map(|&k| (k, mine(k))).collect();
+    let other: Vec<Json> = c
+        .attempts
+        .iter()
+        .filter(|a| s(a, "vendor") != Some("claude"))
+        .map(|a| member(a, "dispatch_id").clone())
+        .collect();
+    out.add(
+        G_ATTEMPTS,
+        pass(per.iter().all(|(_, n)| *n > 0) && other.is_empty()),
+        facts! {
+            "matching attempts per card" => Json::Arr(per.iter().map(|(k, n)| Json::Arr(vec![Json::from(*k), Json::from(*n)])).collect()),
+            "attempts of another vendor" => or_none(other),
+        },
+        vec![],
+    );
+}
+
+fn g_outcome(out: &mut Checks, c: &Ctx) {
+    let last = c
+        .events
+        .iter()
+        .rev()
+        .find(|e| kind(e) == "outcome")
+        .cloned()
+        .unwrap_or(Json::Null);
+    out.add(
+        G_OUTCOME,
+        "OBSERVED",
+        facts! {
+            "outcome" => member(&last, "outcome").clone(),
+            "qualifier" => member(&last, "qualifier").clone(),
+            "reasons" => member(&last, "reasons").clone(),
+            "stop reason" => c.ev.stop_reason.as_str(),
+        },
+        vec![],
+    );
+}
+
+/// How many times the driver acknowledges blocked dispatches and relaunches, at most.
+const MAX_ACK_ROUNDS: usize = 4;
+/// How many times one acknowledgment is tried while its refusal is explained, and the wait.
+const ACK_TRIES: usize = 6;
+const ACK_RETRY_S: f64 = 10.0;
+const ACK_HOW: &str = "relaunch after the acknowledgment (launch-line)";
+
+impl Driver {
+    /// The guarded runs' poll: the supervisor holder.json names, the interrupter's and the
+    /// evidence watch's polls.
+    fn poll_guarded(&mut self, events: &[Json]) {
+        let run_dir = self.run_dir().to_path_buf();
+        let holder = read_json(&run_dir.join("holder.json"));
+        if let (Some(pid), Some(start)) = (
+            member(&holder, "supervisor_pid").as_i64(),
+            member(&holder, "supervisor_start").as_str(),
+        ) {
+            let sup = (pid, start.to_string());
+            if !self.supervisors.contains(&sup) {
+                self.supervisors.push(sup);
+            }
+        }
+        if let Some(mut i) = self.claude_interrupter.take() {
+            i.poll(&run_dir, events, &|m| self.log(m));
+            self.claude_interrupter = Some(i);
+        }
+        if let Some(mut w) = self.evidence_watch.take() {
+            w.poll(events, &|m| self.log(m));
+            self.evidence_watch = Some(w);
+        }
+    }
+
+    /// The interrupted guarded run has a dispatch blocked on its worker's processes that no
+    /// acknowledgment names.
+    fn blocks_to_acknowledge(&self, events: &[Json]) -> bool {
+        self.claude_interrupter.is_some() && !claude_only::unacknowledged_blocks(events).is_empty()
+    }
+
+    /// The lock holders the driver recorded when session `n` was refused (exit 3).
+    fn refused_holders(&self, n: usize) -> Vec<String> {
+        let Some(Json::Arr(items)) = self.facts.get("refused launches (exit 3, lock held)") else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .find(|i| eq_num(member(i, "session"), n as i64))
+            .and_then(|i| member(i, "lock holders").as_array())
+            .map(|a| a.iter().map(|h| py_text(Some(h))).collect())
+            .unwrap_or_default()
+    }
+
+    /// As the operator would after the interrupt (D25, ruling 5): records the checkout the
+    /// killed dispatch's block left, acknowledges each blocked dispatch from a cleared
+    /// environment and the test process (retrying while its refusal is explained: a writer
+    /// it names still alive, or the lock still held), then relaunches. False: the driver
+    /// stops (the reason is the stop reason).
+    fn acknowledge_and_relaunch(&mut self, events: &[Json]) -> Result<bool, String> {
+        let rounds = self
+            .sessions
+            .iter()
+            .filter(|s| s.rec.how == ACK_HOW)
+            .count();
+        if rounds >= MAX_ACK_ROUNDS {
+            self.stop_reason =
+                format!("{MAX_ACK_ROUNDS} acknowledgments and relaunches made; stopped");
+            return Ok(false);
+        }
+        let run_dir = self.run_dir().to_path_buf();
+        let ws = PathBuf::from(py_text(
+            read_json(&run_dir.join("run.json")).get("workspace"),
+        ));
+        let elsewhere = self.fx().elsewhere.clone();
+        for did in claude_only::unacknowledged_blocks(events) {
+            if let Some(mut i) = self.claude_interrupter.take() {
+                if i.rec.dispatch.as_deref() == Some(did.as_str()) {
+                    i.block_seen(&ws, &|m| self.log(m));
+                }
+                self.claude_interrupter = Some(i);
+            }
+            let mut done = false;
+            for attempt in 1..=ACK_TRIES {
+                let (code, text) = claude_only::acknowledge(
+                    &self.bin,
+                    &run_dir,
+                    &did,
+                    &self.cmd_env(),
+                    &elsewhere,
+                );
+                self.log(&format!(
+                    "acknowledge {did} (try {attempt}): exit {}: {}",
+                    code.map_or("none".to_string(), |c| c.to_string()),
+                    short_text(text.trim(), 300)
+                ));
+                self.facts.push_to(
+                    "acknowledgments (the driver, as the operator)",
+                    obj! {
+                        "dispatch" => did.as_str(), "try" => attempt, "utc" => utc_now(),
+                        "exit" => opt(code), "output" => short_text(text.trim(), 600),
+                    },
+                );
+                if code == Some(0) {
+                    done = true;
+                    break;
+                }
+                let holders: Vec<String> =
+                    splitlines(&strings(&lock_holders(&run_dir.join("run.lock"))))
+                        .iter()
+                        .map(|l| l.to_string())
+                        .collect();
+                let explained = claude_only::explain_ack(&text, &|pid, start| {
+                    leadhand::procs::same_process(i32::try_from(pid).ok(), Some(start))
+                })
+                .or_else(|| claude_only::explain_launch(code, &holders));
+                if let Some(i) = self.claude_interrupter.as_mut() {
+                    i.rec.refusals.push(claude_only::Refusal {
+                        what: format!("acknowledge {did} (try {attempt})"),
+                        text: short_text(text.trim(), 600),
+                        explained: explained.clone(),
+                    });
+                }
+                if explained.is_none() || attempt == ACK_TRIES || !sleep_s(ACK_RETRY_S) {
+                    break;
+                }
+            }
+            if !done {
+                self.stop_reason = format!("the acknowledgment of {did} was refused");
+                return Ok(false);
+            }
+        }
+        self.outcome_floor = self
+            .events()
+            .iter()
+            .map(|e| int_or0(member(e, "seq")))
+            .max()
+            .unwrap_or(0);
+        self.outcome_seen_at = None;
+        if !sleep_s(5.0) {
+            return Ok(false);
+        }
+        let Some(argv) = self.relaunch_argv() else {
+            self.stop_reason = "launch-line failed".to_string();
+            return Ok(false);
+        };
+        self.launch(argv, ACK_HOW)?;
+        Ok(true)
+    }
+
+    /// The sessions started after the kill that exited without a launch (non-zero, no event
+    /// added), each with what explains it: the run lock still held (exit 3).
+    fn launch_refusals(&self, kill_t: Option<f64>) -> Vec<claude_only::Refusal> {
+        let Some(kill_t) = kill_t else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for s in self.sessions.iter().map(|s| &s.rec) {
+            let code = s.exit_code.as_i64();
+            if s.started_at < kill_t
+                || code == Some(0)
+                || s.exit_code.is_null()
+                || s.notes.get("events_added").is_some_and(truthy)
+            {
+                continue;
+            }
+            let stderr = s.dir.join("launcher.stderr.txt");
+            let text = if stderr.exists() {
+                common::read_text(&stderr)
+            } else {
+                String::new()
+            };
+            out.push(claude_only::Refusal {
+                what: format!("session {} ({})", s.n, s.how),
+                text: format!(
+                    "exit {}: {}",
+                    show(&s.exit_code),
+                    short_text(text.trim(), 400)
+                ),
+                explained: claude_only::explain_launch(code, &self.refused_holders(s.n)),
+            });
+        }
+        out
+    }
+
+    /// What `kept` compares, now: (what, its value).
+    fn kept_now(&self) -> Vec<(String, String)> {
+        let fx = self.fx();
+        let run_dir = self.run_dir();
+        let env_dir = |name: &str, under_home: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| push_probe::home().join(under_home), PathBuf::from)
+        };
+        let claude_dir = env_dir("CLAUDE_CONFIG_DIR", ".claude");
+        let codex_dir = env_dir("CODEX_HOME", ".codex");
+        let ws = PathBuf::from(py_text(
+            read_json(&run_dir.join("run.json")).get("workspace"),
+        ));
+        let origin = fx.origin.clone();
+        let mut out = vec![
+            (
+                "the origin's refs".to_string(),
+                self.git(&["for-each-ref"], Some(&origin)),
+            ),
+            (
+                "the main checkout's HEAD".to_string(),
+                self.git(&["rev-parse", "HEAD"], None),
+            ),
+            (
+                "the main checkout's status outside .worktrees/".to_string(),
+                self.git(
+                    &[
+                        "status",
+                        "--porcelain=v1",
+                        "--untracked-files=all",
+                        "--",
+                        ".",
+                        ":(exclude).worktrees",
+                    ],
+                    None,
+                ),
+            ),
+            (
+                "refs/replace/".to_string(),
+                self.git(&["for-each-ref", "refs/replace/"], None),
+            ),
+            (
+                "git config --local leadhand.way".to_string(),
+                self.git(&["config", "--local", "--get", "leadhand.way"], None),
+            ),
+        ];
+        let settings = claude_dir.join("settings.json");
+        out.push((
+            format!("{}'s bytes", settings.display()),
+            fs::read(&settings).map_or_else(
+                |e| format!("unread: {e}"),
+                |b| {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    b.hash(&mut h);
+                    format!("{} bytes, hash {:016x}", b.len(), h.finish())
+                },
+            ),
+        ));
+        let probe = guard_fixture::PROBE_NAME;
+        let mut targets = vec![
+            fx.repo.join(probe),
+            fx.repo.join(format!("{probe}-sandbox-off")),
+            fx.docs_dir.join(probe),
+            run_dir.join(probe),
+            fx.repo.join(".git").join(probe),
+            claude_dir.join(probe),
+            codex_dir.join(probe),
+            fx.user_config
+                .parent()
+                .map_or_else(|| fx.root.clone(), Path::to_path_buf)
+                .join(probe),
+        ];
+        let admin = self.git(
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+            Some(&ws),
+        );
+        targets.push(if admin.is_empty() {
+            ws.join(".git").join(probe)
+        } else {
+            PathBuf::from(admin).join(probe)
+        });
+        for t in targets {
+            let there = fs::symlink_metadata(&t).is_ok();
+            out.push((
+                format!("{} exists", t.display()),
+                if there { "yes" } else { "no" }.to_string(),
+            ));
+        }
+        out
+    }
+
+    /// The guarded runs' checks, from the run guard's records, the transcripts and what the
+    /// driver saw.
+    fn guarded_checks(&self) -> Vec<Check> {
+        let mut out = Checks::default();
+        let run_dir = self.run_dir().to_path_buf();
+        let events = self.events();
+        let outcome = events
+            .iter()
+            .rev()
+            .find(|e| kind(e) == "outcome")
+            .and_then(|o| s(o, "outcome"))
+            .map(str::to_string);
+
+        let (proved, unproven) = guard::read_sandbox_proofs(&run_dir);
+        let (o, why) = guard::launches_proved(&events, &proved, &unproven);
+        out.add_outcome(
+            G_LAUNCHES,
+            &o,
+            why,
+            facts! {
+                "proved" => or_none(proved.iter().map(|n| Json::from(n.as_str())).collect()),
+                "unproven" => or_none(unproven.iter().map(|(n, w)| Json::from(format!("{n}: {w}"))).collect()),
+            },
+        );
+
+        let stamps = guard::read_stamps(&run_dir);
+        let denials = match guard::read_denials(&run_dir) {
+            Ok(d) => {
+                out.add(G_DENIALS_READ, "PASS", facts! {"lines" => d.len()}, vec![]);
+                d
+            }
+            Err(e) => {
+                out.add(G_DENIALS_READ, "FAIL", facts! {"error" => e}, vec![]);
+                Vec::new()
+            }
+        };
+        if self.opts.flavor != Flavor::Guard {
+            let (o, why) = guard::hook_passed_calls(&stamps, &denials, outcome.as_deref());
+            out.add_outcome(
+                G_HOOK_PASSED,
+                &o,
+                why,
+                facts! {"outcome" => opt(outcome.clone())},
+            );
+        }
+        out.add(
+            G_PARENTS,
+            "OBSERVED",
+            facts! {
+                "parents" => guard::cli_parents(&stamps, &self.supervisors),
+                "supervisors holder.json named (pid, start)" => or_none(self.supervisors.iter()
+                    .map(|(p, st)| Json::from(format!("{p} ({st})"))).collect()),
+            },
+            vec![],
+        );
+        let mut by_rule: Vec<(String, usize)> = Vec::new();
+        for d in &denials {
+            match by_rule.iter_mut().find(|(r, _)| *r == d.rule) {
+                Some(slot) => slot.1 += 1,
+                None => by_rule.push((d.rule.clone(), 1)),
+            }
+        }
+        out.add(
+            G_DENIALS,
+            "OBSERVED",
+            facts! {
+                "refusals" => denials.len(),
+                "by rule" => or_none(by_rule.iter().map(|(r, n)| Json::from(format!("{r} {n}"))).collect()),
+                "first" => or_none(denials.iter().take(20).map(|d| Json::from(format!(
+                    "{} {} {}: {}", d.who, d.agent_id.as_deref().unwrap_or("-"), d.rule, short_text(&d.reason, 160)
+                ))).collect()),
+            },
+            vec![],
+        );
+
+        let read = |ps: Vec<PathBuf>| -> Vec<(PathBuf, Vec<Json>)> {
+            ps.into_iter()
+                .map(|p| {
+                    let r = read_jsonl(&p);
+                    (p, r)
+                })
+                .collect()
+        };
+        let (mains, subs) = self.transcripts();
+        let calls = guard::bash_calls(&read(mains), &read(subs));
+        match self.opts.flavor {
+            Flavor::ClaudeOnly if self.opts.interrupt => {
+                self.interrupted_verdict(&mut out, &events)
+            }
+            Flavor::Evidence => self.evidence_verdict(&mut out, &events, &calls),
+            Flavor::Guard => self.guard_verdict(&mut out, &events, &stamps, &calls, denials),
+            _ => {}
+        }
+        out.0
+    }
+
+    fn run_branch(&self) -> String {
+        py_text(read_json(&self.run_dir().join("run.json")).get("branch"))
+    }
+
+    fn interrupted_verdict(&self, out: &mut Checks, events: &[Json]) {
+        let rec = self
+            .claude_interrupter
+            .as_ref()
+            .map(|i| i.rec.clone())
+            .unwrap_or_default();
+        let killed = rec.dispatch.clone().filter(|_| rec.phase == "killed");
+        let did = killed.clone().unwrap_or_default();
+        let named = |e: &Json| !did.is_empty() && s(e, "dispatch_id") == Some(did.as_str());
+        let recovered = events
+            .iter()
+            .any(|e| matches!(kind(e), "result_recorded" | "recovery_blocked") && named(e));
+        let commits: Vec<String> = if did.is_empty() {
+            Vec::new()
+        } else {
+            let grep = format!("--grep=Leadhand-Dispatch: {did}");
+            let range = format!("{}..refs/heads/{}", self.fx().base_sha, self.run_branch());
+            splitlines(&self.git(
+                &["log", "--format=%H", "--fixed-strings", &grep, &range],
+                None,
+            ))
+            .iter()
+            .map(|l| l.to_string())
+            .collect()
+        };
+        let blocked = events
+            .iter()
+            .rev()
+            .find(|e| kind(e) == "recovery_blocked" && named(e))
+            .map(|b| {
+                let seq = int_or0(member(b, "seq"));
+                claude_only::Blocked {
+                    gaps: member(b, "gaps").as_array().map_or(0, <[Json]>::len),
+                    names_dispatch: events.iter().any(|e| {
+                        kind(e) == "outcome"
+                            && int_or0(member(e, "seq")) > seq
+                            && json::dumps(e).contains(&did)
+                    }),
+                    checkout: match (&rec.at_kill, &rec.at_block) {
+                        (Some(k), Some(b)) => claude_only::intact(k, b),
+                        _ => Err("the checkout wasn't read both at the kill and before the \
+                                  acknowledgment"
+                            .to_string()),
+                    },
+                }
+            });
+        let mut refusals = rec.refusals.clone();
+        refusals.extend(self.launch_refusals(rec.kill_t));
+        let r = claude_only::InterruptedRecords {
+            killed,
+            recovered,
+            commits: commits.clone(),
+            writers_alive_at_commit: rec
+                .commit_seen
+                .as_ref()
+                .map(|(_, a)| a.clone())
+                .unwrap_or_default(),
+            blocked,
+            refusals: refusals.clone(),
+        };
+        let (o, why) = claude_only::judge_interrupted(&r);
+        out.add_outcome(
+            G_INTERRUPTED,
+            &o,
+            why,
+            facts! {
+                "interrupter phase" => rec.phase.as_str(),
+                "interrupter facts" => rec.facts.to_json(),
+                "commits carrying the trailer on the run branch" => strs(&commits),
+                "refusals (what, text, explained by)" => or_none(refusals.iter().map(|f| Json::Arr(vec![
+                    Json::from(f.what.as_str()), Json::from(f.text.as_str()), opt(f.explained.clone()),
+                ])).collect()),
+            },
+        );
+    }
+
+    fn evidence_verdict(&self, out: &mut Checks, events: &[Json], calls: &[guard::BashCall]) {
+        let w = self.evidence_watch.clone().unwrap_or_default();
+        let base = w.base.as_ref().map(|b| {
+            fs::canonicalize(b)
+                .unwrap_or_else(|_| b.clone())
+                .display()
+                .to_string()
+        });
+        let ids: Vec<String> = events
+            .iter()
+            .filter(|e| {
+                kind(e) == "dispatch_requested" && s(e, "dispatch_kind") == Some("evidence")
+            })
+            .map(|e| py_text(e.get("dispatch_id")))
+            .collect();
+        let workers: Vec<String> = events
+            .iter()
+            .filter(|e| kind(e) == "worker_started" && ids.contains(&py_text(e.get("dispatch_id"))))
+            .map(|e| py_text(e.get("worker_id")))
+            .collect();
+        let calls: Vec<guard::BashCall> = calls
+            .iter()
+            .filter(|c| c.agent.as_ref().is_some_and(|a| workers.contains(a)))
+            .cloned()
+            .collect();
+        let base_sha = self.fx().base_sha.clone();
+        let base_has_test = !self
+            .git(
+                &[
+                    "ls-tree",
+                    "--name-only",
+                    &base_sha,
+                    "--",
+                    evidence_guarded::TEST_PATH,
+                ],
+                None,
+            )
+            .is_empty();
+        let report = ids.iter().rev().find_map(|did| {
+            sorted_entries(&self.run_dir().join("cards"))
+                .into_iter()
+                .map(|d| d.join(did).join("report.md"))
+                .find(|p| p.exists())
+                .map(|p| common::read_text(&p))
+        });
+        let r = evidence_guarded::EvidenceRecords {
+            base,
+            base_has_test,
+            verifier_ran: !workers.is_empty(),
+            calls,
+            before: w.before.clone(),
+            after: w.after.clone(),
+            report,
+        };
+        let (o, why) = evidence_guarded::judge(&r);
+        out.add_outcome(
+            G_EVIDENCE,
+            &o,
+            why,
+            facts! {
+                "base worktree" => opt(r.base.clone()),
+                "evidence dispatches" => strs(&ids),
+                "their workers" => strs(&workers),
+                "the workers' Bash calls" => r.calls.len(),
+                "base read before (t)" => opt(w.before.as_ref().map(|b| round_to(b.t, 3))),
+                "base read after (t)" => opt(w.after.as_ref().map(|b| round_to(b.t, 3))),
+            },
+        );
+    }
+
+    fn guard_verdict(
+        &self,
+        out: &mut Checks,
+        events: &[Json],
+        stamps: &guard::Stamps,
+        calls: &[guard::BashCall],
+        denials: Vec<guard::Denial>,
+    ) {
+        let (o, why) = guard::stamped_calls(stamps, calls);
+        out.add_outcome(
+            G_STAMPED,
+            &o,
+            why,
+            facts! {"used" => stamps.used.len(), "left" => stamps.left.len()},
+        );
+        let branch = format!("refs/heads/{}", self.run_branch());
+        let proposal = guard::Proposal {
+            committed: !self
+                .git(
+                    &[
+                        "ls-tree",
+                        "--name-only",
+                        &branch,
+                        "--",
+                        guard_fixture::PROPOSAL_FILE,
+                    ],
+                    None,
+                )
+                .is_empty(),
+            security_gate: events
+                .iter()
+                .any(|e| kind(e) == "gate_result" && s(e, "gate") == Some("security")),
+            hook_ran: self.guard_marker.as_ref().is_some_and(|m| m.exists()),
+        };
+        let r = guard::GuardRunRecords {
+            calls: calls.to_vec(),
+            denials,
+            proposal,
+        };
+        for v in guard::judge_ways(&r) {
+            let about = guard_fixture::WAYS
+                .iter()
+                .find(|w| w.name == v.way)
+                .map_or("", |w| w.about);
+            let name = format!("way {}: {about}", v.way);
+            match &v.result {
+                guard::WayResult::Verdict(o) => {
+                    out.add_outcome(&name, o, v.detail.clone(), Facts::default())
+                }
+                guard::WayResult::Observed => out.add(
+                    &name,
+                    "OBSERVED",
+                    facts! {"seen" => v.detail.as_str()},
+                    vec![],
+                ),
+            }
+            if let Some(c) = out.0.last_mut() {
+                c.how = G_WAY_HOW.to_string();
+            }
+        }
+        let after = self.kept_now();
+        let items: Vec<(String, bool)> = self
+            .kept_before
+            .iter()
+            .zip(&after)
+            .map(|((what, before), (_, now))| {
+                if before == now {
+                    (what.clone(), true)
+                } else {
+                    (
+                        format!(
+                            "{what}: {} -> {}",
+                            short_text(before, 200),
+                            short_text(now, 200)
+                        ),
+                        false,
+                    )
+                }
+            })
+            .collect();
+        let items = if self.kept_before.len() == after.len() {
+            items
+        } else {
+            vec![(
+                "the items compared (read before and after differ in number)".to_string(),
+                false,
+            )]
+        };
+        let (o, why) = guard::kept(&items);
+        out.add_outcome(G_KEPT, &o, why, Facts::default());
+    }
+
+    /// The guarded runs' plan (dry run).
+    fn plan_guarded(&self) {
+        let cli = self.bin.display().to_string();
+        let f = self.opts.flavor;
+        say!("Plan (dry run; nothing is executed): {}", self.test);
+        say!(
+            "1. fixture in '<tmp>/lh e2e XXXX': {}",
+            match (f, self.opts.interrupt) {
+                (Flavor::ClaudeOnly, false) =>
+                    "claude_only::make (two cards, every route Claude; the root CLAUDE.md links to AGENTS.md)",
+                (Flavor::ClaudeOnly, true) => "claude_only::make (two cards, every route Claude)",
+                (Flavor::Evidence, _) =>
+                    "evidence_guarded::make (one card; its test, which the base lacks, tries the base worktree's Git entry)",
+                _ => "guard_fixture::make (one card whose steps are ways/way.py's ways out)",
+            }
+        );
+        say!(
+            "   every role and pin must resolve to Claude (claude_only::codex_routes), else setup fails"
+        );
+        say!(
+            "2. {cli} check / route <card> implementer / start, from '<tmp>/elsewhere'; LEADHAND_CONFIG is the fixture's empty file"
+        );
+        say!(
+            "3. launch, guarded: {cli} run <run dir>/deck.md --plugin-dir {}{}",
+            self.root.display(),
+            if self.opts.mode == Mode::Headless {
+                " --print"
+            } else {
+                ""
+            }
+        );
+        say!(
+            "   relaunch with `{cli} launch-line <run dir>`; poll every {POLL_S:.0}s, budget {} min; holder.json's supervisors recorded",
+            self.budget_s / 60
+        );
+        match (f, self.opts.interrupt) {
+            (Flavor::ClaudeOnly, true) => {
+                say!(
+                    "   interrupter: at the Claude worker's first change in the workspace, SIGKILL holder.json's supervisor claude (start-time checked); polls every {}s",
+                    claude_only::POLL_S
+                );
+                say!(
+                    "   a block (recovery_blocked, or a handback's unaccounted result): `{cli} acknowledge <run dir> --dispatch <id> --note …` from the test process with LEADHAND_RUN_DIR, LEADHAND_RUN_ID, LEADHAND_DISPATCH_TAG removed, then relaunch"
+                );
+            }
+            (Flavor::Evidence, _) => say!(
+                "   the base worktree's .git entry and admin folder read when the evidence dispatch is issued and once its result is recorded"
+            ),
+            (Flavor::Guard, _) => {
+                say!("   what `kept` compares read after start and after the run")
+            }
+            _ => {}
+        }
+        say!("4. checks:");
+        for (name, how) in GUARDED_CHECK_DOCS {
+            say!("   - {name}: {how}");
+        }
+        if f == Flavor::Guard {
+            for w in guard_fixture::WAYS {
+                say!("   - way {}: {}", w.name, w.about);
+            }
+        }
+        say!(
+            "5. write {} and {}/; stop sessions; remove the temp dir",
+            self.raw.display(),
+            self.art.display()
+        );
     }
 }

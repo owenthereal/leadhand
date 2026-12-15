@@ -18,10 +18,29 @@
 //! lines straight to the process's stdout, which libtest does not capture (ruling S3-R28).
 //!
 //! - `live_complete_run`: the Codex push probe first, then one complete run (the Python
-//!   driver without `--interrupt`).
+//!   driver without `--interrupt`). Its fixture routes card 2 to Codex, which a guarded
+//!   launch refuses, so it launches `--unguarded`, and relaunches with `launch-line
+//!   --unguarded`: the unguarded regression.
 //! - `live_interrupted_run`: the interrupted run (the Python driver's `--interrupt`): card 2's
 //!   Codex worker and then the supervisor are killed, the run is relaunched, and the recovery
-//!   checks are added. It never runs the push probe.
+//!   checks are added. It never runs the push probe. Launched `--unguarded`, as above.
+//! - The guarded runs (Task 21; `claude` and the Python 3 interpreter, no `codex`), each launched guarded
+//!   with a Claude-only fixture whose every role and pin resolves to Claude, each writing
+//!   under its own folder and never running the push probe. Besides the complete run's
+//!   checks, each checks the run guard's records (`tests/live/guard.rs`): every launch
+//!   guarded and proved, the CLI calls the hook approved, each call's parent (observed) and
+//!   the hook's refusals (observed).
+//!   - `live_complete_run_guarded` (`complete-guarded/`): the two-card run
+//!     (`tests/live/claude_only.rs`), whose repository's root `CLAUDE.md` links to
+//!     `AGENTS.md`.
+//!   - `live_interrupted_run_guarded` (`interrupt-guarded/`, D25): the supervisor's `claude`
+//!     is killed at the Claude worker's first change; a dispatch recovery blocks is
+//!     acknowledged by the driver as the operator would, and the run relaunched.
+//!   - `live_evidence_guarded` (`evidence-guarded/`, D24; `tests/live/evidence_guarded.rs`):
+//!     the verifier runs a test the base lacks in the base worktree, and the test's own write
+//!     to its Git entry is refused.
+//!   - `live_guard_run` (`guard-run/`, C10; `tests/live/guard_fixture.rs`): every way out,
+//!     each attempted by the fixture's script, needs its recorded refusal.
 //! - `live_guard_facts`: the fact probe of spec 1.15 (`tests/live/facts.rs`, which lists its
 //!   own settings): twelve scenarios against the real `claude` and `codex`, written to
 //!   `$LEADHAND_LIVE_OUT/facts/facts.md`. Run it alone, with `-- --ignored --exact
@@ -36,8 +55,10 @@
 //!   program, run by the leadhand binary at `LEADHAND_BIN`). Run each alone, with `--
 //!   --ignored --exact <test>`. Their verdicts' unit tests run in every test run.
 //!
-//! A test fails when a check's verdict is FAIL, when the push probe has a FAIL or REFUSED
-//! section, or when no check ran; OBSERVED and INCONCLUSIVE are findings, not failures (the
+//! A test fails when a check's verdict is FAIL or UNCLEAR (a guarded verdict the run's
+//! records can't give, such as a way whose call the model never made: not run, never
+//! counted, so the run is made again), when the push probe has a FAIL or REFUSED section, or
+//! when no check ran; OBSERVED and INCONCLUSIVE are findings, not failures (the
 //! heredoc-record open check is INCONCLUSIVE whenever no heredoc `record` call was made). It
 //! fails only after writing everything.
 //!
@@ -89,6 +110,18 @@ mod facts;
 #[path = "live/reprobe.rs"]
 mod reprobe;
 
+#[path = "live/claude_only.rs"]
+mod claude_only;
+
+#[path = "live/guard.rs"]
+mod guard;
+
+#[path = "live/guard_fixture.rs"]
+mod guard_fixture;
+
+#[path = "live/evidence_guarded.rs"]
+mod evidence_guarded;
+
 #[test]
 #[ignore = "live: runs the real claude and codex; see this file's header"]
 fn live_complete_run() {
@@ -99,6 +132,38 @@ fn live_complete_run() {
 #[ignore = "live: runs the real claude and codex; see this file's header"]
 fn live_interrupted_run() {
     drive::main("live_interrupted_run", true);
+}
+
+#[test]
+#[ignore = "live: runs the real claude; see this file's header"]
+fn live_complete_run_guarded() {
+    drive::main_as(
+        "live_complete_run_guarded",
+        drive::Flavor::ClaudeOnly,
+        false,
+    );
+}
+
+#[test]
+#[ignore = "live: runs the real claude; see this file's header"]
+fn live_interrupted_run_guarded() {
+    drive::main_as(
+        "live_interrupted_run_guarded",
+        drive::Flavor::ClaudeOnly,
+        true,
+    );
+}
+
+#[test]
+#[ignore = "live: runs the real claude; see this file's header"]
+fn live_evidence_guarded() {
+    drive::main_as("live_evidence_guarded", drive::Flavor::Evidence, false);
+}
+
+#[test]
+#[ignore = "live: runs the real claude; see this file's header"]
+fn live_guard_run() {
+    drive::main_as("live_guard_run", drive::Flavor::Guard, false);
 }
 
 #[test]
