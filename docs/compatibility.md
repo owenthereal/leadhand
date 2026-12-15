@@ -1311,13 +1311,19 @@ Two refusals that fail closed, and what to do:
   session of its own is the first M4 escape above. The Python reference had the same limit,
   without the session sweep. For a Claude worker of a guarded run the sandbox's profile holds
   such a shell, which no tag is needed for ("Writer coverage for Claude workers").
-- **Credentials (M5).** A Claude worker shares the session's environment and reads what the
-  sandbox lets it read. In a guarded run the session holds no signing socket, the sandbox's
-  default hides stored credentials from sandboxed commands (by Claude Code's documentation, not
-  observed live: "The guarded session's settings", above), and a command reaches only the
-  hosts the operator's carried network lists allow; a credential within reach plus an allowed
-  Git host still lets a worker publish with a tool the guard doesn't recognise. In an
-  unguarded run a Claude worker gets no stripping at all: tokens, `SSH_AUTH_SOCK` and the
+- **Credentials (M5).** A Claude worker shares the session's environment, and its Bash
+  commands read what the sandbox lets them read. In a guarded run the session holds no
+  signing socket, the sandbox's default hides stored credentials from sandboxed commands (by
+  Claude Code's documentation, not observed live: "The guarded session's settings", above),
+  and a command reaches only the hosts the operator's carried network lists allow; a
+  credential within reach plus an allowed Git host still lets a worker publish with a tool the
+  guard doesn't recognise. That hiding is the sandbox's, so it doesn't hold a worker's native
+  Read, which runs in `claude`, outside the sandbox: the hook refuses a Read only inside a
+  path the session's settings deny reading (`worker.read.denied`), and any Read while a
+  process a call of the session started may still be running (`worker.file.alive`).
+  Otherwise a stored credential, such as `~/.netrc`, `~/.ssh/id_*` or
+  `~/.config/gh/hosts.yml`, is held from a worker's Read only by Claude Code's permission
+  flow. In an unguarded run a Claude worker gets no stripping at all: tokens, `SSH_AUTH_SOCK` and the
   keychain helper through Git, and only the operator's sandbox network policy stands in the
   way. A Codex worker can read credential files such as `~/.netrc` or the gh hosts file and
   run credential helpers directly; network-off is the barrier. The runner commits whatever a
