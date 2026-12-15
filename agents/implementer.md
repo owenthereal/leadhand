@@ -6,7 +6,7 @@ effort: medium
 maxTurns: 150
 autoCompactWindow: 200000
 experimental: {cacheTtl: 5m}
-tools: Read, Edit, Write, Bash, Grep, Glob
+tools: Read, Edit, Write, Bash
 ---
 
 You are a leadhand implementer. Your message names a brief file and a report

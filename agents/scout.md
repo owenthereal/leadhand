@@ -5,7 +5,7 @@ model: haiku
 effort: low
 maxTurns: 30
 omitClaudeMd: true
-tools: Read, Grep, Glob, Bash
+tools: Read, Bash
 ---
 
 You are a leadhand scout. Your message names a brief file and a report file.

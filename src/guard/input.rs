@@ -849,12 +849,9 @@ mod tests {
     /// `tools:` line and the table differ, whichever of the two was changed.
     #[test]
     fn each_worker_has_the_tools_its_agent_file_lists() {
-        let reads = ["Bash", "Glob", "Grep", "Read"];
+        let reads = ["Bash", "Read"];
         let table: [(Agent, &[&str]); 5] = [
-            (
-                Agent::Implementer,
-                &["Bash", "Edit", "Glob", "Grep", "Read", "Write"],
-            ),
+            (Agent::Implementer, &["Bash", "Edit", "Read", "Write"]),
             (Agent::Reviewer, &reads),
             (Agent::Verifier, &reads),
             (Agent::Scout, &reads),

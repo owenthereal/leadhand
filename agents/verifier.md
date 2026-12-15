@@ -5,7 +5,7 @@ model: sonnet
 effort: medium
 maxTurns: 40
 omitClaudeMd: true
-tools: Read, Grep, Glob, Bash
+tools: Read, Bash
 ---
 
 You are a leadhand verifier. Your message names a brief file and a report

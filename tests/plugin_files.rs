@@ -37,7 +37,7 @@ mod agent_files {
     use super::*;
     use crate::common::plugin::{agents, contract, read, split};
 
-    const TOOLS_READ_BASH: &str = "Read, Grep, Glob, Bash";
+    const TOOLS_READ_BASH: &str = "Read, Bash";
     const CARRY_CONTRACT: [&str; 3] = ["implementer", "verifier", "scout"];
 
     fn expected() -> BTreeMap<&'static str, BTreeMap<String, String>> {
@@ -51,7 +51,7 @@ mod agent_files {
                     ("maxTurns", "150"),
                     ("autoCompactWindow", "200000"),
                     ("experimental", "{cacheTtl: 5m}"),
-                    ("tools", "Read, Edit, Write, Bash, Grep, Glob"),
+                    ("tools", "Read, Edit, Write, Bash"),
                 ]),
             ),
             (

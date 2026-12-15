@@ -4,7 +4,7 @@ description: "leadhand worker: reviews one leadhand card's diff, or a whole run'
 model: sonnet
 effort: medium
 maxTurns: 60
-tools: Read, Grep, Glob, Bash
+tools: Read, Bash
 ---
 
 You are a leadhand reviewer. Your message names a brief file and a report

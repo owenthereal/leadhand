@@ -608,6 +608,10 @@ constants by the unit tests in `src/guard/rules.rs`.
 - **The verifier** copies a test the base lacks into the registered base worktree the
   evidence brief names with Bash (`cp`), and writes nothing else there (D24): the session's
   `allowWrite` keeps that worktree writable until 0.6.0's evidence tree replaces it.
+- **The workers' tools.** The implementer's `tools:` list is `Read, Edit, Write, Bash`, and
+  the reviewer's, the verifier's and the scout's is `Read, Bash`: Grep and Glob, which the run
+  guard refuses to every worker (`worker.tool`), are no longer offered. A worker searches with Bash.
+  An unguarded launch also starts workers without either search tool.
 - **The supervisor** has the `tools:` list above. `record result` is the handback, where
   leadhand commits, and the supervisor waits for it; a worker's reply, a finished Agent call
   or a TaskStop is never the commit nor proof that the worker stopped. A dispatch blocked
