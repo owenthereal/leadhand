@@ -1087,8 +1087,9 @@ CLI checks in both modes:
 ## What the run guard holds, and what it doesn't
 
 `run` launches a run guarded unless it is given `--unguarded` (`docs/cli-contract.md`,
-section 11). A guarded launch is taken only on macOS, only when every worker role of the run
-resolves to Claude, and only once its checks pass ("The launch's refusals", above). An
+section 11). A guarded launch is taken only on macOS, only when no worker role of the run can
+resolve to Codex, by its routes, by an escalation or by a card's `Route:` pin, and only once
+its checks pass ("The launch's refusals", above). An
 unguarded launch is 0.3.0's, with everything that isn't containment. The guard has three
 layers, and a launch probe:
 
