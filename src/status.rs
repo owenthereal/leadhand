@@ -554,6 +554,12 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
             out.push(line);
             continue;
         }
+        // H4 where no dispatch hands the tree back (spec 1.8): put back from the run's copy,
+        // never kept, voiding nothing.
+        if v.by.as_deref() == Some(crate::engine::violations::UNATTRIBUTED) {
+            out.push(unattributed_line(v));
+            continue;
+        }
         // A Claude worker's own Git changes, kept at its handback (G5), void nothing.
         let kept = v.by.as_deref() == Some(crate::engine::violations::KEPT);
         line.push_str(&format!(" (dispatch {dispatch}): "));
@@ -586,6 +592,37 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
         out.push(listed_under(line, moved));
     }
     out
+}
+
+/// The line of a tree that wasn't its commit's checkout where no dispatch handed it back (H4,
+/// `by: unattributed`, `violations::copy_check`): the tree, why it was compared, that each path
+/// is put back from the run's copy with nothing kept and no attempt voided, and what may have
+/// written it, then the paths, each on a line of its own.
+fn unattributed_line(v: &events::Violation) -> PyStr {
+    let mut line = PyStr::from("A change no worker is charged with");
+    if let Some(why) = given(&v.why).filter(|w| !w.is_empty()) {
+        line.push_str(" (");
+        line.push(why);
+        line.push_str(")");
+    }
+    line.push_str(": ");
+    match given(&v.base_worktree).filter(|p| !p.is_empty()) {
+        Some(path) => {
+            line.push_str("the evidence base worktree ");
+            line.push(path);
+        }
+        None => line.push_str("the run's worktree"),
+    }
+    let commit = given(&v.expected_head)
+        .filter(|h| !h.is_empty())
+        .map_or_else(|| "its commit".to_string(), |h| short_sha(h));
+    line.push_str(&format!(
+        " wasn't {commit}'s checkout; each path below is put back from leadhand's copy, nothing \
+         kept, no attempt voided — next: find what wrote it (a worker's change Git doesn't show, \
+         a process outside the run, or a filter or line-ending conversion in the repository's \
+         attributes)"
+    ));
+    listed_under(line, given(&v.copy_differs).cloned().unwrap_or_default())
 }
 
 /// Each ref outside the run that a `found` record names in `shared_refs` (D21), as
@@ -1479,6 +1516,54 @@ mod tests {
                  commits and staged changes were kept at refs/leadhand/r/violations/kept-1 and \
                  undone; the attempt went on, its work re-committed by leadhand — next: inspect \
                  refs/leadhand/r/violations/kept-1",
+            ]
+        );
+    }
+
+    /// H4 (spec 1.8): a tree that wasn't its commit's checkout where no dispatch handed it back
+    /// is recorded `by: unattributed`, put back from the run's copy and never kept. Its line
+    /// says so, naming the tree, why it was compared and each path, and what to look for; it
+    /// names no ref, since none was kept.
+    #[test]
+    fn an_unattributed_line_names_the_tree_and_the_paths_put_back() {
+        let dir = run_dir();
+        let root = dir.path();
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        write_events(
+            root,
+            &[
+                &format!(
+                    r#""kind":"violation","stage":"found","by":"unattributed","n":1,"expected_head":"{head}","why":"before review c1-a1-review-1","copy_differs":["README.md","src/a b.py"]"#
+                ),
+                &format!(
+                    r#""kind":"violation","stage":"restored","by":"unattributed","n":1,"expected_head":"{head}","copy_differs":["README.md","src/a b.py"]"#
+                ),
+                &format!(
+                    r#""kind":"violation","stage":"found","by":"unattributed","n":2,"expected_head":"{head}","base_worktree":"/runs/r/base","why":"after the evidence reset","copy_differs":["README.md"]"#
+                ),
+            ],
+        );
+        let lines: Vec<String> = violation_lines(&load(root).events)
+            .iter()
+            .map(|l| l.lossy().into_owned())
+            .collect();
+        let done = "each path below is put back from leadhand's copy, nothing kept, no attempt \
+                    voided — next: find what wrote it (a worker's change Git doesn't show, a \
+                    process outside the run, or a filter or line-ending conversion in the \
+                    repository's attributes)";
+        assert_eq!(
+            lines,
+            [
+                format!(
+                    "A change no worker is charged with (before review c1-a1-review-1): the \
+                     run's worktree wasn't 0123456789ab's checkout; {done}\n  - README.md\n  - \
+                     src/a b.py"
+                ),
+                format!(
+                    "A change no worker is charged with (after the evidence reset): the \
+                     evidence base worktree /runs/r/base wasn't 0123456789ab's checkout; \
+                     {done}\n  - README.md"
+                ),
             ]
         );
     }
