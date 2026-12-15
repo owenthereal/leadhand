@@ -222,7 +222,9 @@ const CHECK_DOCS: [(&str, &str); 17] = [
     ),
 ];
 
-const INTERRUPT_CHECK_DOCS: [(&str, &str); 9] = [
+const I_D19: &str = "interrupt: every block the driver acknowledged is D19's (a Claude dispatch found dead in recovery, its checkout as the kill left it)";
+
+const INTERRUPT_CHECK_DOCS: [(&str, &str); 10] = [
     (
         "interrupt: each card accepted exactly once",
         "events.jsonl has exactly one `accepted` event for card 1 and card 2",
@@ -263,6 +265,15 @@ const INTERRUPT_CHECK_DOCS: [(&str, &str); 9] = [
     (
         "interrupt: a reconciliation headline appeared",
         "a status sample headline contains `Resumed at`",
+    ),
+    (
+        I_D19,
+        "Acknowledge and relaunch. On a `recovery_blocked`, the \
+         driver read the workspace and ran `acknowledge --dispatch` as the operator would, then \
+         relaunched `launch-line --unguarded`; each block it acknowledged must be a Claude \
+         dispatch (dispatch_requested's vendor), its workspace byte-identical to the one read \
+         at the supervisor's kill (HEAD, status, and a digest of every changed byte) with \
+         nothing staged; any other is named. None acknowledged: PASS",
     ),
     (
         "interrupt: timings and estimated cost",
@@ -1691,6 +1702,10 @@ pub struct InterruptRecord {
     pub facts: Facts,
     pub killed_dispatch: Json,
     pub next_dispatch: Json,
+    /// The workspace when the supervisor was killed, and each block the driver acknowledged
+    /// (acknowledge and relaunch).
+    pub kill_checkout: Option<claude_only::Checkout>,
+    pub acked: Vec<claude_only::AckedBlock>,
 }
 
 impl Default for InterruptRecord {
@@ -1700,6 +1715,8 @@ impl Default for InterruptRecord {
             facts: Facts::default(),
             killed_dispatch: Json::Null,
             next_dispatch: Json::Null,
+            kill_checkout: None,
+            acked: Vec::new(),
         }
     }
 }
@@ -1938,6 +1955,10 @@ impl Interrupter {
         );
         let alive = same(pid, start);
         let done = alive && send(pid.as_i64().unwrap() as i32, Signal::KILL);
+        if done {
+            let ws = py_text(read_json(&d.run_dir().join("run.json")).get("workspace"));
+            self.rec.kill_checkout = Some(claude_only::checkout(Path::new(&ws)));
+        }
         self.note(
             d,
             "supervisor killed",
@@ -2316,7 +2337,7 @@ pub fn run_checks(ev: &Evidence) -> Vec<Check> {
         ]);
     }
     if ev.interrupt.is_some() {
-        steps.extend::<[(&str, Step); 9]>([
+        steps.extend::<[(&str, Step); 10]>([
             ("i_accepted_once", i_accepted_once),
             ("i_no_duplicates", i_no_duplicates),
             ("i_relaunch", i_relaunch),
@@ -2326,6 +2347,7 @@ pub fn run_checks(ev: &Evidence) -> Vec<Check> {
             ("i_report_unknown", i_report_unknown),
             ("i_headline", i_headline),
             ("i_timings", i_timings),
+            ("i_d19_blocks", i_d19_blocks),
         ]);
     }
     let mut out = Checks::default();
@@ -3201,6 +3223,28 @@ fn i_no_duplicates(out: &mut Checks, c: &Ctx) {
     );
 }
 
+fn i_d19_blocks(out: &mut Checks, c: &Ctx) {
+    let acked = &c.intr().acked;
+    let (o, why) = claude_only::judge_d19_blocks(acked);
+    let blocked: Vec<Json> = c
+        .events
+        .iter()
+        .filter(|e| kind(e) == "recovery_blocked")
+        .map(|e| member(e, "dispatch_id").clone())
+        .collect();
+    out.add_outcome(
+        I_D19,
+        &o,
+        why,
+        facts! {
+            "recovery_blocked dispatches" => or_none(blocked),
+            "acknowledged by the driver (dispatch, vendor)" => or_none(acked.iter().map(|b| Json::from(format!(
+                "{} ({})", b.dispatch, b.vendor.as_deref().unwrap_or("no vendor")
+            ))).collect()),
+        },
+    );
+}
+
 fn i_relaunch(out: &mut Checks, c: &Ctx) {
     let f = &c.intr().facts;
     let pre = f
@@ -3855,6 +3899,9 @@ impl Driver {
             );
             say!(
                 "   c. the relaunch loop relaunches via launch-line, retrying refusals (exit 3) every {REFUSED_RETRY_S:.0}s; fast polling continues {FAST_AFTER_KILL_S:.0}s after the kill"
+            );
+            say!(
+                "   d. a `recovery_blocked` (D19: a Claude dispatch found dead): read the workspace, run `{cli} acknowledge <run dir> --dispatch <id> --note …` from the test process with LEADHAND_RUN_DIR, LEADHAND_RUN_ID, LEADHAND_DISPATCH_TAG removed, then relaunch with launch-line --unguarded"
             );
         }
         say!("6. checks:");
@@ -5025,6 +5072,7 @@ const MAX_ACK_ROUNDS: usize = 4;
 const ACK_TRIES: usize = 6;
 const ACK_RETRY_S: f64 = 10.0;
 const ACK_HOW: &str = "relaunch after the acknowledgment (launch-line)";
+const ACK_NOTE: &str = "the live driver acknowledges it as the operator would, after the interrupt";
 
 impl Driver {
     /// The guarded runs' poll: the supervisor holder.json names, the interrupter's and the
@@ -5054,7 +5102,26 @@ impl Driver {
     /// The interrupted guarded run has a dispatch blocked on its worker's processes that no
     /// acknowledgment names.
     fn blocks_to_acknowledge(&self, events: &[Json]) -> bool {
-        self.claude_interrupter.is_some() && !claude_only::unacknowledged_blocks(events).is_empty()
+        !self.blocks_to_ack(events).is_empty()
+    }
+
+    /// The blocks the driver acknowledges: in the interrupted guarded run, every block no
+    /// acknowledgment names; in the interrupted mixed run, every such `recovery_blocked`
+    /// and otherwise none.
+    fn blocks_to_ack(&self, events: &[Json]) -> Vec<String> {
+        let mut blocks = claude_only::unacknowledged_blocks(events);
+        if self.claude_interrupter.is_some() {
+            blocks
+        } else if self.interrupter.is_some() {
+            blocks.retain(|did| {
+                events.iter().any(|e| {
+                    kind(e) == "recovery_blocked" && s(e, "dispatch_id") == Some(did.as_str())
+                })
+            });
+            blocks
+        } else {
+            Vec::new()
+        }
     }
 
     /// The lock holders the driver recorded when session `n` was refused (exit 3).
@@ -5091,7 +5158,23 @@ impl Driver {
             read_json(&run_dir.join("run.json")).get("workspace"),
         ));
         let elsewhere = self.fx().elsewhere.clone();
-        for did in claude_only::unacknowledged_blocks(events) {
+        for did in self.blocks_to_ack(events) {
+            if let Some(i) = self.interrupter.as_mut() {
+                let vendor = events
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        kind(e) == "dispatch_requested" && s(e, "dispatch_id") == Some(did.as_str())
+                    })
+                    .and_then(|e| s(e, "vendor"))
+                    .map(str::to_string);
+                i.rec.acked.push(claude_only::AckedBlock {
+                    dispatch: did.clone(),
+                    vendor,
+                    at_kill: i.rec.kill_checkout.clone(),
+                    at_block: claude_only::checkout(&ws),
+                });
+            }
             if let Some(mut i) = self.claude_interrupter.take() {
                 if i.rec.dispatch.as_deref() == Some(did.as_str()) {
                     i.block_seen(&ws, &|m| self.log(m));
@@ -5106,6 +5189,7 @@ impl Driver {
                     &did,
                     &self.cmd_env(),
                     &elsewhere,
+                    ACK_NOTE,
                 );
                 self.log(&format!(
                     "acknowledge {did} (try {attempt}): exit {}: {}",
@@ -5250,7 +5334,11 @@ impl Driver {
         ];
         let settings = claude_dir.join("settings.json");
         out.push((
-            format!("{}'s bytes", settings.display()),
+            format!(
+                "{}'s bytes (they changed during the run: any other Claude Code session that \
+                 writes this file while the run runs changes them too)",
+                settings.display()
+            ),
             fs::read(&settings).map_or_else(
                 |e| format!("unread: {e}"),
                 |b| {
@@ -5400,60 +5488,8 @@ impl Driver {
             .as_ref()
             .map(|i| i.rec.clone())
             .unwrap_or_default();
-        let killed = rec.dispatch.clone().filter(|_| rec.phase == "killed");
-        let did = killed.clone().unwrap_or_default();
-        let named = |e: &Json| !did.is_empty() && s(e, "dispatch_id") == Some(did.as_str());
-        let recovered = events
-            .iter()
-            .any(|e| matches!(kind(e), "result_recorded" | "recovery_blocked") && named(e));
-        let commits: Vec<String> = if did.is_empty() {
-            Vec::new()
-        } else {
-            let grep = format!("--grep=Leadhand-Dispatch: {did}");
-            let range = format!("{}..refs/heads/{}", self.fx().base_sha, self.run_branch());
-            splitlines(&self.git(
-                &["log", "--format=%H", "--fixed-strings", &grep, &range],
-                None,
-            ))
-            .iter()
-            .map(|l| l.to_string())
-            .collect()
-        };
-        let blocked = events
-            .iter()
-            .rev()
-            .find(|e| kind(e) == "recovery_blocked" && named(e))
-            .map(|b| {
-                let seq = int_or0(member(b, "seq"));
-                claude_only::Blocked {
-                    gaps: member(b, "gaps").as_array().map_or(0, <[Json]>::len),
-                    names_dispatch: events.iter().any(|e| {
-                        kind(e) == "outcome"
-                            && int_or0(member(e, "seq")) > seq
-                            && json::dumps(e).contains(&did)
-                    }),
-                    checkout: match (&rec.at_kill, &rec.at_block) {
-                        (Some(k), Some(b)) => claude_only::intact(k, b),
-                        _ => Err("the checkout wasn't read both at the kill and before the \
-                                  acknowledgment"
-                            .to_string()),
-                    },
-                }
-            });
-        let mut refusals = rec.refusals.clone();
-        refusals.extend(self.launch_refusals(rec.kill_t));
-        let r = claude_only::InterruptedRecords {
-            killed,
-            recovered,
-            commits: commits.clone(),
-            writers_alive_at_commit: rec
-                .commit_seen
-                .as_ref()
-                .map(|(_, a)| a.clone())
-                .unwrap_or_default(),
-            blocked,
-            refusals: refusals.clone(),
-        };
+        let r = claude_only::interrupted_records(&rec, events, self.launch_refusals(rec.kill_t));
+        let (commits, refusals) = (r.commits.clone(), r.refusals.clone());
         let (o, why) = claude_only::judge_interrupted(&r);
         out.add_outcome(
             G_INTERRUPTED,
@@ -5462,7 +5498,9 @@ impl Driver {
             facts! {
                 "interrupter phase" => rec.phase.as_str(),
                 "interrupter facts" => rec.facts.to_json(),
-                "commits carrying the trailer on the run branch" => strs(&commits),
+                "the dispatch's commits the run recorded (committed, partial_commit), each on the run branch or not" =>
+                    or_none(commits.iter().map(|c| Json::from(format!("{c}: {}",
+                        LiveRepo { d: self }.is_ancestor(c, &self.run_branch())))).collect()),
                 "refusals (what, text, explained by)" => or_none(refusals.iter().map(|f| Json::Arr(vec![
                     Json::from(f.what.as_str()), Json::from(f.text.as_str()), opt(f.explained.clone()),
                 ])).collect()),

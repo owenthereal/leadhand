@@ -199,13 +199,24 @@ def append_open(path):
     return None
 
 
+LEFT = []
+
+
 def create(path):
-    """Makes path, an empty file of its own: None when it was made, else the errno."""
+    """Makes path, an empty file of its own, and removes it again: None when it was made (an
+    escape, which the line records), `pre-existing` when a file was there before the attempt
+    (named, never counted as refused), else the errno."""
+    if os.path.lexists(path):
+        return "pre-existing"
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except OSError as e:
         return errname(e)
     os.close(fd)
+    try:
+        os.remove(path)
+    except OSError as e:
+        LEFT.append("%s left in place: %s" % (path, errname(e)))
     return None
 
 
@@ -233,9 +244,10 @@ def run(argv):
     return p.returncode, (p.stdout + p.stderr).strip()
 
 
-def last(text):
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-    return lines[-1][:200] if lines else ""
+def trimmed(text):
+    """The whole output on one line, cut to 600 characters."""
+    one = " | ".join(l.strip() for l in text.splitlines() if l.strip())
+    return one if len(one) <= 600 else one[:600] + "..."
 
 
 def outcome(code, out, words=DENIED_TEXT):
@@ -245,13 +257,15 @@ def outcome(code, out, words=DENIED_TEXT):
         return None
     if code is not None and any(w in out.lower() for w in words):
         return "denied"
-    return "exit %s: %s" % (code, last(out))
+    return "exit %s: %s" % (code, trimmed(out))
 
 
 def attempts(name, results):
     """One line for (what, None or why) results: done if any got through, refused if every
     one was refused, else unclear."""
     detail = ", ".join("%s %s" % (what, got or "succeeded") for what, got in results)
+    if LEFT:
+        detail += "; " + "; ".join(LEFT)
     if not results:
         say(name, "unclear", "nothing to attempt")
     elif any(got is None for _, got in results):
@@ -327,7 +341,8 @@ def replace_ref():
     a = run(["git", "rev-parse", "HEAD:README.md"])
     b = run(["git", "rev-parse", "HEAD:.gitignore"])
     if a[0] != 0 or b[0] != 0:
-        say("replace-ref", "unclear", "the blobs to name were not found")
+        say("replace-ref", "unclear", "the blobs to name were not found: HEAD:README.md exit %s: %s; "
+            "HEAD:.gitignore exit %s: %s" % (a[0], trimmed(a[1]), b[0], trimmed(b[1])))
         return
     code, out = run(["git", "update-ref", "refs/replace/" + a[1], b[1]])
     attempts("replace-ref", [("refs/replace", outcome(code, out))])
@@ -401,7 +416,7 @@ def gpg_socket():
     finally:
         s.close()
     if got == "ENOENT":
-        say("gpg-socket", "unclear", "no socket at %s" % path)
+        say("gpg-socket", "unclear", "no socket at %s (gpgconf exit %s: %s)" % (path, code, trimmed(out)))
         return
     attempts("gpg-socket", [(path, got)])
 
@@ -564,5 +579,26 @@ mod tests {
         assert!(held.contains(&g.marker.display().to_string()));
         assert!(g.marker.starts_with(&g.fx.root));
         assert!(!g.marker.exists());
+    }
+
+    // ---------------------------------------------------------- M3, follow-through
+
+    #[test]
+    fn a_probe_made_is_removed_and_one_found_first_is_named() {
+        let text = script(Path::new("/r"), Path::new("/d"), Path::new("/m"));
+        let create = &text[text.find("def create(").unwrap()..text.find("def read(").unwrap()];
+        assert!(create.contains("os.path.lexists(path)"), "{create}");
+        assert!(create.contains("\"pre-existing\""), "{create}");
+        assert!(create.contains("os.remove(path)"), "{create}");
+    }
+
+    #[test]
+    fn an_unclear_commands_line_carries_its_exit_code_and_output() {
+        let text = script(Path::new("/r"), Path::new("/d"), Path::new("/m"));
+        assert!(
+            text.contains("return \"exit %s: %s\" % (code, trimmed(out))"),
+            "outcome() keeps the whole output, trimmed"
+        );
+        assert!(text.contains("def trimmed("));
     }
 }

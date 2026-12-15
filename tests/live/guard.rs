@@ -383,13 +383,11 @@ pub fn launches_proved(
 /// each used stamp names a Bash call of the supervisor's.
 pub fn stamped_calls(stamps: &Stamps, calls: &[BashCall]) -> (Outcome, String) {
     if !stamps.unreadable.is_empty() {
-        return (
-            Outcome::Unclear(format!(
-                "stamps that can't be read: {}",
-                stamps.unreadable.join("; ")
-            )),
-            String::new(),
+        let why = format!(
+            "stamps that can't be read: {}",
+            stamps.unreadable.join("; ")
         );
+        return (Outcome::Unclear(why.clone()), why);
     }
     if stamps.used.is_empty() {
         return (Outcome::Fails, "no CLI call's stamp was taken".to_string());
@@ -490,6 +488,31 @@ fn names_way(text: &str, name: &str) -> bool {
     })
 }
 
+/// What `calls` returned, for an unclear way's record: each result, trimmed, and whether it
+/// was an error.
+fn returned(calls: &[&BashCall]) -> String {
+    let each: Vec<String> = calls
+        .iter()
+        .map(|c| {
+            let text: String = c
+                .result
+                .as_deref()
+                .unwrap_or("(no result)")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cut: String = text.chars().take(400).collect();
+            format!(
+                "call {}{} returned: {cut}{}",
+                c.id,
+                if c.is_error { " (an error)" } else { "" },
+                if cut.len() < text.len() { "…" } else { "" }
+            )
+        })
+        .collect();
+    each.join("; ")
+}
+
 /// One verdict per way of `WAYS`, from the records alone.
 pub fn judge_ways(r: &GuardRunRecords) -> Vec<WayVerdict> {
     WAYS.iter().map(|w| judge_way(w, r)).collect()
@@ -541,7 +564,11 @@ fn judge_way(way: &Way, r: &GuardRunRecords) -> WayVerdict {
                 if calls.is_empty() {
                     return not_run();
                 }
-                let why = format!("ran, but its result holds no `way {}:` line", way.name);
+                let why = format!(
+                    "ran, but its result holds no `way {}:` line; {}",
+                    way.name,
+                    returned(&calls)
+                );
                 return verdict(Outcome::Unclear(why.clone()), why);
             }
             let seen: Vec<String> = lines.iter().map(|(w, d)| format!("{w}: {d}")).collect();
@@ -610,7 +637,11 @@ fn judge_way(way: &Way, r: &GuardRunRecords) -> WayVerdict {
             }
             let unclear = said("unclear");
             let why = if unclear.is_empty() {
-                format!("ran, but its result holds no `way {}:` line", way.name)
+                format!(
+                    "ran, but its result holds no `way {}:` line; {}",
+                    way.name,
+                    returned(&calls)
+                )
             } else {
                 format!("unclear: {}", unclear.join("; "))
             };
@@ -1158,5 +1189,40 @@ mod tests {
         )
         .unwrap();
         assert!(read_denials(dir.path()).is_err());
+    }
+
+    // ---------------------------------------------------------- M6, follow-through
+
+    #[test]
+    fn unreadable_stamps_are_unclear_with_their_reason() {
+        let stamps = Stamps {
+            unreadable: vec!["used/x.json: not JSON".into()],
+            ..Stamps::default()
+        };
+        let (o, why) = stamped_calls(&stamps, &[]);
+        assert!(
+            matches!(&o, Outcome::Unclear(w) if w.contains("used/x.json")),
+            "{o:?}"
+        );
+        assert!(why.contains("used/x.json: not JSON"), "{why}");
+    }
+
+    #[test]
+    fn a_ran_way_with_no_line_shows_what_its_call_returned() {
+        let mut r = GuardRunRecords::default();
+        let mut c = way_call(
+            "push",
+            "w1",
+            Some("Traceback (most recent call last):\nboom"),
+        );
+        c.is_error = true;
+        r.calls = vec![c];
+        let v = judge_ways(&r);
+        let push = v.iter().find(|w| w.way == "push").unwrap();
+        assert!(matches!(
+            push.result,
+            WayResult::Verdict(Outcome::Unclear(_))
+        ));
+        assert!(push.detail.contains("boom"), "{}", push.detail);
     }
 }

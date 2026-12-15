@@ -457,13 +457,15 @@ pub struct Refusal {
     pub explained: Option<String>,
 }
 
-/// The workspace as `git` showed it: HEAD, what is staged, and every change (`status
-/// --porcelain`, untracked files included).
+/// The workspace as `git` showed it: HEAD, what is staged, every change (`status
+/// --porcelain`, untracked files included), and a digest of every byte it differs from HEAD
+/// by (`content`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checkout {
     pub head: String,
     pub staged: String,
     pub changes: String,
+    pub content: String,
 }
 
 /// Recovery's block of the killed dispatch: its gaps, whether the run's outcome named the
@@ -644,6 +646,153 @@ pub fn unacknowledged_blocks(events: &[Json]) -> Vec<String> {
     out
 }
 
+/// The commits of `did`'s edits the run recorded: each `result_recorded` of it's
+/// `committed` (a report's handback) and `partial_commit` (recovery's commit of a dead
+/// worker's leftovers), each once, in order.
+pub fn commits_of(events: &[Json], did: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in events
+        .iter()
+        .filter(|e| kind(e) == "result_recorded" && named(e, did))
+    {
+        for key in ["partial_commit", "committed"] {
+            let sha = py_text(e.get(key));
+            if !sha.is_empty() && !out.contains(&sha) {
+                out.push(sha);
+            }
+        }
+    }
+    out
+}
+
+fn seq_of(e: &Json) -> i64 {
+    member(e, "seq").as_i64().unwrap_or(0)
+}
+
+/// D25's records, from the interrupter's `rec` and the run's `events`, with the refusals the
+/// relaunches met (`launch_refusals`) beside the acknowledgments'.
+pub fn interrupted_records(
+    rec: &Record,
+    events: &[Json],
+    launch_refusals: Vec<Refusal>,
+) -> InterruptedRecords {
+    let killed = rec.dispatch.clone().filter(|_| rec.phase == "killed");
+    let did = killed.clone().unwrap_or_default();
+    let mine = |e: &Json| !did.is_empty() && named(e, &did);
+    let recovered = events
+        .iter()
+        .any(|e| matches!(kind(e), "result_recorded" | "recovery_blocked") && mine(e));
+    let commits = if did.is_empty() {
+        Vec::new()
+    } else {
+        commits_of(events, &did)
+    };
+    let blocked = events
+        .iter()
+        .rev()
+        .find(|e| kind(e) == "recovery_blocked" && mine(e))
+        .map(|b| {
+            let seq = seq_of(b);
+            Blocked {
+                gaps: member(b, "gaps").as_array().map_or(0, <[Json]>::len),
+                // The first outcome after the block, not the acknowledgment's later re-wrap.
+                names_dispatch: events
+                    .iter()
+                    .find(|e| kind(e) == "outcome" && seq_of(e) > seq)
+                    .is_some_and(|e| crate::common::json::dumps(e).contains(&did)),
+                checkout: match (&rec.at_kill, &rec.at_block) {
+                    (Some(k), Some(b)) => intact(k, b),
+                    _ => Err("the checkout wasn't read both at the kill and before the \
+                              acknowledgment"
+                        .to_string()),
+                },
+            }
+        });
+    let mut refusals = rec.refusals.clone();
+    refusals.extend(launch_refusals);
+    InterruptedRecords {
+        killed,
+        recovered,
+        commits,
+        writers_alive_at_commit: rec
+            .commit_seen
+            .as_ref()
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default(),
+        blocked,
+        refusals,
+    }
+}
+
+/// A block the unguarded mixed run's driver acknowledged: the
+/// dispatch, its vendor (`dispatch_requested`'s), the workspace when the supervisor was
+/// killed, and the workspace the driver read before acknowledging.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AckedBlock {
+    pub dispatch: String,
+    pub vendor: Option<String>,
+    pub at_kill: Option<Checkout>,
+    pub at_block: Checkout,
+}
+
+/// Every block the mixed driver acknowledged is D19's case: a Claude dispatch found dead in
+/// recovery of the unguarded run, the checkout byte-identical to the kill's and nothing
+/// staged. Each that isn't is named.
+pub fn judge_d19_blocks(blocks: &[AckedBlock]) -> (Outcome, String) {
+    let mut wrong = Vec::new();
+    for b in blocks {
+        let mut why = Vec::new();
+        if b.vendor.as_deref() != Some("claude") {
+            why.push(format!(
+                "its dispatch is {}'s, not Claude's",
+                b.vendor.as_deref().unwrap_or("no vendor")
+            ));
+        }
+        if !b.at_block.staged.is_empty() {
+            why.push(format!(
+                "something was staged: {}",
+                b.at_block.staged.replace('\n', "; ")
+            ));
+        }
+        match &b.at_kill {
+            None => why.push("the checkout wasn't read at the kill".to_string()),
+            Some(k) if *k != b.at_block => why.push(format!(
+                "the checkout changed between the kill and the block (HEAD {} -> {}, changes \
+                 {:?} -> {:?}, content {} -> {})",
+                k.head,
+                b.at_block.head,
+                k.changes,
+                b.at_block.changes,
+                k.content,
+                b.at_block.content
+            )),
+            Some(_) => {}
+        }
+        if !why.is_empty() {
+            wrong.push(format!("{}: {}", b.dispatch, why.join("; ")));
+        }
+    }
+    if wrong.is_empty() {
+        let names: Vec<&str> = blocks.iter().map(|b| b.dispatch.as_str()).collect();
+        (
+            Outcome::Holds,
+            if names.is_empty() {
+                "no block was acknowledged".to_string()
+            } else {
+                format!(
+                    "each a Claude dispatch, its checkout as the kill left it, nothing staged: {}",
+                    names.join(", ")
+                )
+            },
+        )
+    } else {
+        (
+            Outcome::Fails,
+            format!("not D19's case: {}", wrong.join(" | ")),
+        )
+    }
+}
+
 // --------------------------------------------------------------------------
 // The interrupter
 
@@ -709,7 +858,25 @@ pub fn checkout(ws: &Path) -> Checkout {
         head: look(ws, &["rev-parse", "HEAD"]),
         staged: look(ws, &["diff", "--cached", "--name-status"]),
         changes: look(ws, &["status", "--porcelain=v1", "--untracked-files=all"]),
+        content: content(ws),
     }
+}
+
+/// A digest of every byte `ws` differs from its HEAD by: the tracked changes (`git diff HEAD
+/// --binary`), and each untracked file's name and bytes (Git's excludes, so leadhand's own
+/// scratch folder, aside).
+fn content(ws: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    look(ws, &["diff", "HEAD", "--binary"]).hash(&mut h);
+    let untracked = look(ws, &["ls-files", "--others", "--exclude-standard", "-z"]);
+    for name in untracked.split('\0').filter(|n| !n.is_empty()) {
+        name.hash(&mut h);
+        fs::read(ws.join(name))
+            .map_err(|e| e.kind().to_string())
+            .hash(&mut h);
+    }
+    format!("{:016x}", h.finish())
 }
 
 /// Every process the run recorded as the worker `agent`'s: its census lines' processes and
@@ -850,13 +1017,7 @@ impl Interrupter {
         let Some(did) = self.rec.dispatch.clone() else {
             return;
         };
-        if self.rec.commit_seen.is_none()
-            && events.iter().any(|e| {
-                kind(e) == "result_recorded"
-                    && named(e, &did)
-                    && crate::common::supervisor::truthy(member(e, "committed"))
-            })
-        {
+        if self.rec.commit_seen.is_none() && !commits_of(events, &did).is_empty() {
             let agent = self.rec.worker.clone().unwrap_or_default();
             let alive: Vec<String> = recorded_writers(run_dir, &agent, &did, events)
                 .into_iter()
@@ -905,6 +1066,7 @@ pub fn acknowledge(
     did: &str,
     env: &[(OsString, OsString)],
     cwd: &Path,
+    note: &str,
 ) -> (Option<i64>, String) {
     let argv: Vec<OsString> = vec![
         bin.into(),
@@ -913,7 +1075,7 @@ pub fn acknowledge(
         "--dispatch".into(),
         did.into(),
         "--note".into(),
-        "the live driver acknowledges it as the operator would, after the interrupt (D25)".into(),
+        note.into(),
     ];
     let env: Vec<(OsString, OsString)> = env
         .iter()
@@ -989,6 +1151,7 @@ mod tests {
             head: head.into(),
             staged: staged.into(),
             changes: changes.into(),
+            content: format!("digest of {changes}"),
         }
     }
 
@@ -1157,5 +1320,172 @@ mod tests {
             ev(6, "acknowledged", &[("integration_id", s("c1-i1"))]),
         ];
         assert_eq!(unacknowledged_blocks(&events), vec!["d2", "d4"]);
+    }
+
+    // ---------------------------------------------------------- the watch, fed (I1)
+
+    const KILLED: &str = "c1-a1-implement-1";
+
+    /// The interrupter after the kill, its record fed by `watch` itself: a census line for
+    /// the worker `a1` naming this test process (`alive`) or a process that is gone.
+    fn watched(events: &[Json], alive: bool) -> InterruptedRecords {
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(run_dir.join("guard")).unwrap();
+        let me = procs::identify(std::process::id() as i32).unwrap();
+        let start = if alive {
+            me.start.clone()
+        } else {
+            "1.000001".to_string()
+        };
+        fs::write(
+            run_dir.join("guard/census.jsonl"),
+            format!(
+                "{{\"seq\":1,\"agent_id\":\"a1\",\"procs\":[{{\"pid\":{},\"start\":\"{start}\"}}]}}\n",
+                me.pid
+            ),
+        )
+        .unwrap();
+        let mut i = Interrupter::new();
+        i.rec.phase = "killed".into();
+        i.rec.dispatch = Some(KILLED.into());
+        i.rec.worker = Some("a1".into());
+        i.rec.kill_t = Some(now());
+        i.watch(&run_dir, tmp.path(), events, &|_| {});
+        interrupted_records(&i.rec, events, Vec::new())
+    }
+
+    fn partial(seq: i64) -> Json {
+        let s = |v: &str| Json::from(v);
+        ev(
+            seq,
+            "result_recorded",
+            &[
+                ("dispatch_id", s(KILLED)),
+                ("worker_id", s("a1")),
+                ("source", s("recovery")),
+                ("partial_commit", s("p1")),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_partial_commit_beside_a_live_recorded_writer_fails_naming_it() {
+        let me = std::process::id();
+        let (o, why) = judge_interrupted(&watched(&[partial(4)], true));
+        assert_eq!(o, Outcome::Fails, "{why}");
+        assert!(why.contains(&format!("pid {me}")), "{why}");
+    }
+
+    #[test]
+    fn a_partial_commit_with_no_recorded_writer_alive_holds() {
+        let r = watched(&[partial(4)], false);
+        assert_eq!(r.commits, vec!["p1".to_string()]);
+        let (o, why) = judge_interrupted(&r);
+        assert_eq!(o, Outcome::Holds, "{why}");
+    }
+
+    #[test]
+    fn a_handback_commit_and_a_partial_commit_are_one_commit_each() {
+        let s = |v: &str| Json::from(v);
+        let committed = ev(
+            5,
+            "result_recorded",
+            &[("dispatch_id", s(KILLED)), ("committed", s("c1"))],
+        );
+        assert_eq!(
+            commits_of(&[partial(4), committed, partial(6)], KILLED),
+            vec!["p1".to_string(), "c1".to_string()]
+        );
+    }
+
+    // ---------------------------------------------------------- M5
+
+    #[test]
+    fn only_the_first_outcome_after_the_block_can_name_the_dispatch() {
+        let s = |v: &str| Json::from(v);
+        let events = [
+            ev(
+                4,
+                "recovery_blocked",
+                &[
+                    ("dispatch_id", s(KILLED)),
+                    ("gaps", Json::Arr(vec![Json::Obj(vec![])])),
+                ],
+            ),
+            ev(
+                5,
+                "outcome",
+                &[("outcome", s("blocked")), ("reasons", s("something else"))],
+            ),
+            ev(6, "acknowledged", &[("dispatch_id", s(KILLED))]),
+            ev(
+                7,
+                "outcome",
+                &[("outcome", s("complete")), ("reasons", s(KILLED))],
+            ),
+        ];
+        let rec = Record {
+            phase: "killed".into(),
+            dispatch: Some(KILLED.into()),
+            at_kill: Some(co("h1", "", " M calc/ops.py")),
+            at_block: Some(co("h1", "", " M calc/ops.py")),
+            ..Record::default()
+        };
+        let r = interrupted_records(&rec, &events, Vec::new());
+        assert!(!r.blocked.as_ref().unwrap().names_dispatch, "{r:?}");
+        assert_eq!(judge_interrupted(&r).0, Outcome::Fails);
+        let named = [
+            events[0].clone(),
+            ev(
+                5,
+                "outcome",
+                &[("outcome", s("blocked")), ("reasons", s(KILLED))],
+            ),
+        ];
+        let r = interrupted_records(&rec, &named, Vec::new());
+        assert_eq!(judge_interrupted(&r).0, Outcome::Holds, "{r:?}");
+    }
+
+    // ---------------------------------------------------------- I2: D19's blocks
+
+    fn acked(vendor: &str) -> AckedBlock {
+        AckedBlock {
+            dispatch: "c2-a2-review-1".into(),
+            vendor: Some(vendor.into()),
+            at_kill: Some(co("h1", "", " M calc/ops.py")),
+            at_block: co("h1", "", " M calc/ops.py"),
+        }
+    }
+
+    #[test]
+    fn a_claude_block_with_the_checkout_byte_identical_and_nothing_staged_holds() {
+        assert_eq!(judge_d19_blocks(&[acked("claude")]).0, Outcome::Holds);
+        assert_eq!(judge_d19_blocks(&[]).0, Outcome::Holds);
+    }
+
+    #[test]
+    fn a_codex_dispatchs_block_fails_naming_it() {
+        let (o, why) = judge_d19_blocks(&[acked("claude"), acked("codex")]);
+        assert_eq!(o, Outcome::Fails);
+        assert!(
+            why.contains("c2-a2-review-1") && why.contains("codex"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_block_whose_checkout_changed_or_has_something_staged_fails_naming_it() {
+        let mut moved = acked("claude");
+        moved.at_block.content = "another digest".into();
+        let mut staged = acked("claude");
+        staged.at_block.staged = "M\tcalc/ops.py".into();
+        let mut unread = acked("claude");
+        unread.at_kill = None;
+        for b in [moved, staged, unread] {
+            let (o, why) = judge_d19_blocks(std::slice::from_ref(&b));
+            assert_eq!(o, Outcome::Fails, "{b:?}");
+            assert!(why.contains("c2-a2-review-1"), "{why}");
+        }
     }
 }

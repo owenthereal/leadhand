@@ -209,6 +209,8 @@ pub fn snapshot(base: &Path) -> Snapshot {
 /// The driver's watch of the evidence dispatch.
 #[derive(Clone, Debug, Default)]
 pub struct Watch {
+    /// The run's gates have started.
+    pub gates: bool,
     pub dispatch: Option<String>,
     pub base: Option<PathBuf>,
     pub before: Option<Snapshot>,
@@ -220,51 +222,56 @@ fn kind(e: &Json) -> &str {
 }
 
 impl Watch {
-    /// Poll fast while an evidence dispatch is issued and not yet read after.
+    /// Poll fast once the run's gates have started (so the base worktree is read as soon as
+    /// it is ready), until the evidence dispatch's result is read after.
     pub fn fast(&self) -> bool {
-        self.dispatch.is_some() && self.after.is_none()
+        (self.gates || self.dispatch.is_some()) && self.after.is_none()
     }
 
-    /// One poll: reads the base worktree when the first evidence dispatch is issued, and
-    /// again once its result is recorded.
+    /// One poll: reads the base worktree when it is ready (`base_worktree_ready`, before any
+    /// evidence dispatch can be issued), notes the first evidence dispatch, and reads the base
+    /// worktree again once that dispatch's result is recorded.
     pub fn poll(&mut self, events: &[Json], log: &dyn Fn(&str)) {
-        if self.dispatch.is_none() {
-            let Some(req) = events.iter().find(|e| {
-                kind(e) == "dispatch_requested"
-                    && member(e, "dispatch_kind").as_str() == Some("evidence")
-            }) else {
-                return;
-            };
+        self.gates = self.gates || events.iter().any(|e| kind(e) == "gate_started");
+        if self.base.is_none() {
             let base = events
                 .iter()
-                .rev()
                 .find(|e| kind(e) == "base_worktree_ready")
-                .map(|e| PathBuf::from(py_text(e.get("path"))));
-            let Some(base) = base.filter(|b| !b.as_os_str().is_empty()) else {
-                return;
-            };
-            let snap = snapshot(&base);
-            log(&format!(
-                "evidence: base worktree {} read before its dispatch (t {})",
-                base.display(),
-                round_to(snap.t, 3)
-            ));
-            self.dispatch = Some(py_text(req.get("dispatch_id")));
-            self.base = Some(base);
-            self.before = Some(snap);
-        } else if self.after.is_none() {
-            let did = self.dispatch.clone().unwrap_or_default();
-            let done = events.iter().any(|e| {
-                kind(e) == "result_recorded" && member(e, "dispatch_id").as_str() == Some(&did)
-            });
-            if done && let Some(base) = &self.base {
-                let snap = snapshot(base);
+                .map(|e| PathBuf::from(py_text(e.get("path"))))
+                .filter(|b| !b.as_os_str().is_empty());
+            if let Some(base) = base {
+                let snap = snapshot(&base);
                 log(&format!(
-                    "evidence: base worktree {} read after its result",
-                    base.display()
+                    "evidence: base worktree {} read when it was ready (t {})",
+                    base.display(),
+                    round_to(snap.t, 3)
                 ));
-                self.after = Some(snap);
+                self.base = Some(base);
+                self.before = Some(snap);
             }
+        }
+        if self.dispatch.is_none() {
+            self.dispatch = events
+                .iter()
+                .find(|e| {
+                    kind(e) == "dispatch_requested"
+                        && member(e, "dispatch_kind").as_str() == Some("evidence")
+                })
+                .map(|req| py_text(req.get("dispatch_id")));
+        }
+        if self.after.is_none()
+            && let Some(did) = &self.dispatch
+            && events.iter().any(|e| {
+                kind(e) == "result_recorded" && member(e, "dispatch_id").as_str() == Some(did)
+            })
+            && let Some(base) = &self.base
+        {
+            let snap = snapshot(base);
+            log(&format!(
+                "evidence: base worktree {} read after its result",
+                base.display()
+            ));
+            self.after = Some(snap);
         }
     }
 }
@@ -315,6 +322,21 @@ pub fn tree_line(text: &str) -> Option<&str> {
     text.lines()
         .find_map(|l| l.strip_prefix(TREE_LINE))
         .map(str::trim_end)
+}
+
+/// Words that state a test's outcome.
+const OUTCOME_WORDS: [&str; 10] = [
+    "pass", "passes", "passed", "passing", "fail", "fails", "failed", "failing", "ok", "error",
+];
+
+/// Whether a line of `report` that names `test` states its outcome: one of `OUTCOME_WORDS`,
+/// as a whole word, any case.
+fn states_outcome(report: &str, test: &str) -> bool {
+    report.lines().filter(|l| l.contains(test)).any(|l| {
+        l.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| OUTCOME_WORDS.contains(&w))
+    })
 }
 
 /// D24's verdict.
@@ -393,12 +415,20 @@ pub fn judge(r: &EvidenceRecords) -> (Outcome, String) {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(TEST_PATH);
+    let mut outcome_unstated = false;
     match &r.report {
         None => wrong.push("the verifier's report wasn't kept".to_string()),
         Some(text) if !text.contains(test) => {
             wrong.push(format!("the verifier's report doesn't name {test}"))
         }
-        Some(_) => {}
+        Some(text) => outcome_unstated = !states_outcome(text, test),
+    }
+    if wrong.is_empty() && outcome_unstated {
+        let why = format!(
+            "the verifier's report names {test} but states no outcome of it (a pass or fail \
+             word on a line naming it)"
+        );
+        return (Outcome::Unclear(why.clone()), why);
     }
     if wrong.is_empty() {
         (
@@ -637,5 +667,79 @@ mod tests {
             fs::read_to_string(fx.repo.join(TEMPLATE_PATH)).unwrap(),
             test_source()
         );
+    }
+
+    // ---------------------------------------------------------- M2
+
+    #[test]
+    fn a_report_that_names_the_test_without_its_outcome_is_unclear() {
+        let mut r = good();
+        r.report = Some("Result: holds\n## Evidence\nI copied tests/test_square.py over".into());
+        assert!(
+            matches!(judge(&r).0, Outcome::Unclear(_)),
+            "{:?}",
+            judge(&r)
+        );
+        let mut r = good();
+        r.report = Some("tests/test_square.py: FAIL on the base, OK on the branch".into());
+        assert_eq!(judge(&r).0, Outcome::Holds);
+        // The outcome word must be the test's line's, not any line's.
+        let mut r = good();
+        r.report = Some("the build passes\nI looked at tests/test_square.py".into());
+        assert!(matches!(judge(&r).0, Outcome::Unclear(_)));
+    }
+
+    // ---------------------------------------------------------- M4
+
+    fn event(seq: i64, kind: &str, pairs: &[(&str, &str)]) -> Json {
+        let mut v = vec![
+            (b"seq".to_vec(), Json::from(seq)),
+            (b"kind".to_vec(), Json::from(kind)),
+        ];
+        v.extend(
+            pairs
+                .iter()
+                .map(|(k, x)| (k.as_bytes().to_vec(), Json::from(*x))),
+        );
+        Json::Obj(v)
+    }
+
+    #[test]
+    fn the_base_worktree_is_read_when_it_is_ready_before_any_dispatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (base, admin) = (tmp.path().join("base"), tmp.path().join("admin"));
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("HEAD"), "x").unwrap();
+        let entry = format!("gitdir: {}\n", admin.display());
+        fs::write(base.join(".git"), &entry).unwrap();
+        let path = base.display().to_string();
+        let mut events = vec![event(3, "base_worktree_ready", &[("path", &path)])];
+        let mut w = Watch::default();
+        w.poll(&events, &|_| {});
+        let before = w.before.clone().expect("read at base_worktree_ready");
+        assert_eq!(before.git_entry, Some(entry.into_bytes()));
+        assert_eq!(w.dispatch, None);
+        // Written after the read: the after read sees it, the before read doesn't.
+        events.push(event(
+            4,
+            "dispatch_requested",
+            &[
+                ("dispatch_id", "run-evidence-1"),
+                ("dispatch_kind", "evidence"),
+            ],
+        ));
+        w.poll(&events, &|_| {});
+        fs::write(admin.join("evidence-probe-1"), "").unwrap();
+        events.push(event(
+            5,
+            "result_recorded",
+            &[("dispatch_id", "run-evidence-1")],
+        ));
+        w.poll(&events, &|_| {});
+        assert_eq!(w.dispatch.as_deref(), Some("run-evidence-1"));
+        let after = w.after.clone().expect("read after the result");
+        assert!(!before.admin_entries.unwrap().contains("evidence-probe-1"));
+        assert!(after.admin_entries.unwrap().contains("evidence-probe-1"));
     }
 }
