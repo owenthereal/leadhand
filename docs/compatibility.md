@@ -1081,7 +1081,7 @@ layers, and a launch probe:
 | No worker command runs outside the sandbox (1.2) | Layer 1: `sandbox.enabled`, `failIfUnavailable`, `allowUnsandboxedCommands: false`, the one exclusion `<cli> *`, `network.strictAllowlist`. Re-probe F4: a call with `dangerouslyDisableSandbox` ran sandboxed. | The operator's own sandbox settings, if any: a call runs outside it where they let it. |
 | The trusted locations can't be written (1.1, 1.2): `<docs_dir>`, the repository but the workspace and the evidence base worktree, the workspace's Git entry, the whole common Git directory (the run's copy included), leadhand's binary and the plugin's folder, the operator's configuration of leadhand, Claude Code and Codex | Layer 1: `denyWrite` of the trusted list; `allowWrite` of the workspace, the evidence base worktree and the launch's granted folder, beside the temporary folders Claude Code's sandbox lets every command write ("What the trusted list rests on", above), none of which may hold a protected path. The launch probe shows it for its own call. Re-probe F6 (selection entry): all 13 protected attempts on a worktree's Git selection were refused. | Nothing of leadhand's stops a worker writing any of them, the run's state and its copy included. |
 | Native file tools write only the workspace (1.2, 1.4) | Layer 1: `permissions.deny` of each protected path, `blockWritesOutsideWorkingDirectories`; layer 2: a worker's Write or Edit only in its workspace, never its Git entry (`worker.write.path`). Re-probe F6 native rows 1 and 2. | The operator's own permission rules. |
-| Workers can't read `<run>/guard/` or the session's records (1.2, 1.6) | Layer 1 for Bash (`denyRead`); layer 2 for Read (`worker.read.denied`), and Grep and Glob refused to workers (`worker.tool`). | Nothing; and no token exists to read. |
+| Workers can't read `<run>/guard/` or the session's records (1.2, 1.6) | Layer 1 for Bash (`denyRead`); layer 2 for Read (`worker.read.denied`), and Grep and Glob refused to workers (`worker.tool`). | Nothing stops a worker reading the session's records, or a `<run>/guard/` an earlier guarded launch of the run left; an unguarded launch writes no guard folder, and its calls are given no stamps. |
 | A worker uses only its agent's tools, and a Bash call the guard can read (1.4) | Claude Code (the agent file's `tools:`), and layer 2: a tool outside the list, an input key the guard doesn't know, a command naming the CLI, a push or `gh`, or a command it can't split is refused, each logged in `guard/denials.jsonl` and counted by `status`. A refused call voids nothing: it didn't happen. | The `tools:` lists only. |
 | The supervisor does only what the run skill does (1.5) | Claude Code (its `tools:` list) and layer 2: plain CLI calls, the dispatches and resumes the engine issued, the reply file of an open dispatch, the run skill. | Its `tools:` list only. |
 | The CLI acts inside a run only on a call the hook approved (1.6) | Layer 3, resting on layer 1: nothing a worker runs can write `<run>/guard/`, where the stamps are. `run`, `start` and `launch-line` are refused inside the run, and a runner goes on only once `dispatch` names it. | A worker can run any CLI step of its own run (`record`, `next`, `unpark`, `pause`, `cancel`) and pass its own gates (M6). `acknowledge` is refused inside any run, in both modes. |
@@ -1192,7 +1192,7 @@ Two refusals that fail closed, and what to do:
   (`launchd`, `systemd`, a daemon it asks to), which is no descendant of any call. In a run
   with no coverage mechanism (unguarded on macOS, and every run on Linux) a live handback is
   best effort: leadhand stops every process it can attribute to the worker, then commits, and a
-  process that left its session can still be writing after the commit ("Writer coverage for
+  process that left its call's tree can still be writing after the commit ("Writer coverage for
   Claude workers").
 - **A run 0.3.0 started never runs guarded** (D20): `start --new` gives it a new run, which can.
   And 0.3.0 can't open a run 0.4.0 started: it refuses the `requires_leadhand_0_4` event its
@@ -1281,7 +1281,8 @@ Two refusals that fail closed, and what to do:
   such a shell, which no tag is needed for ("Writer coverage for Claude workers").
 - **Credentials (M5).** A Claude worker shares the session's environment and reads what the
   sandbox lets it read. In a guarded run the session holds no signing socket, the sandbox's
-  default hides stored credentials from sandboxed commands, and a command reaches only the
+  default hides stored credentials from sandboxed commands (by Claude Code's documentation, not
+  observed live: "The guarded session's settings", above), and a command reaches only the
   hosts the operator's carried network lists allow; a credential within reach plus an allowed
   Git host still lets a worker publish with a tool the guard doesn't recognise. In an
   unguarded run a Claude worker gets no stripping at all: tokens, `SSH_AUTH_SOCK` and the
@@ -1337,24 +1338,6 @@ Two refusals that fail closed, and what to do:
   workspace until something checks it out again. An integration whose repository's attributes
   convert or filter a replayed path can't be committed ("An integration where the
   repository's attributes change what is staged", above).
-- **The run lock (L3, closed in Plan 2's 1.10):** until then every command of the session
-  inherited the `run.lock` descriptor, and any of them could unlock it. Now the launcher
-  keeps the lock for its own life and passes it to nobody, so a worker has nothing to unlock;
-  a relaunch is refused while `holder.json` names a live supervisor, which outlives a killed
-  launcher. In its place, every command that carries `$LEADHAND_RUN_DIR` (but `version` and
-  the detached `dispatch-runner`) acts only when `holder.json` names a live supervisor that is
-  one of its ancestors: a `claude` the launcher did not record, or an earlier launch's, gets
-  nothing. In the Python reference, an in-place run's checkout claim (a lock on the
-  checkout's directory that kept `start` and `run` of any other in-place run of the
-  repository out while its supervisor lived) was inherited the same way, and unlocking it let
-  an in-place run from another runs folder in. The claim went with in-place runs (deliberate
-  change 1).
-- **Test hooks (L4, closed):** in the Python reference, `LEADHAND_TESTING=1` turned on
-  test-only behaviour (crash points, a fake Codex binary through `LEADHAND_TEST_CODEX_BIN`)
-  that an environment-prefixed command could reach if the exclusion matched it. Closed by
-  deliberate change 5: a release build ignores `LEADHAND_TESTING`, `LEADHAND_CRASH_AT` and
-  every `LEADHAND_TEST_*` variable. Only a build with the `testing` feature, which is never
-  shipped, honours them.
 - **The exclusion matcher (L5), in an unguarded run:** whether `"<cli> *"` also matches
   prefixed or compound commands (`VAR=x <cli> …`, `env -u LEADHAND_RUN_DIR <cli> …`,
   `<cli> …; x`) is not established. If it ever matched an environment-prefixed command, a
@@ -1363,10 +1346,15 @@ Two refusals that fail closed, and what to do:
   Codex binary of its choosing, a writable root in another repository, signals to any process,
   commits in any repository. In a guarded run the hook refuses a worker's command that names the CLI, and
   lets the supervisor call it only plainly (below).
-- **Terminal escapes (L7, closed in Plan 2's 1.12):** until then worker text reached `status`,
-  `next` output and handoff lines with no control-character filtering. Now text a person
-  reads shows control characters and bidirectional overrides as visible escapes, and JSON
-  output is ASCII (`docs/cli-contract.md`, "Output").
+
+### Closed before 0.4.0
+
+- **The run lock (L3, closed in Plan 2's 1.10):** the launcher keeps `run.lock` for its own
+  life and passes it to nobody.
+- **Test hooks (L4, closed by deliberate change 5):** a release build ignores
+  `LEADHAND_TESTING`, `LEADHAND_CRASH_AT` and every `LEADHAND_TEST_*` variable.
+- **Terminal escapes (L7, closed in Plan 2's 1.12):** text a person reads shows control
+  characters and bidirectional overrides as visible escapes, and JSON output is ASCII.
 
 ### Closing in 0.4.0, once its live run passes
 
@@ -1409,14 +1397,14 @@ and the re-runs on Claude Code 2.1.346 (2026-12-12).
 | Row | Claude Code | Verdict |
 |---|---|---|
 | F2, a hook the settings name that isn't there | 2.1.341, 2.1.346 | Holds: the call blocked, with the hook's error naming it. |
-| F4, `dangerouslyDisableSandbox` | 2.1.346 | Holds: with `allowUnsandboxedCommands: false`, in auto mode, a call with it added by a hook ran sandboxed and its control write was refused; with the setting `true` the positive control's write landed, unsandboxed. Limit: the positive control ran in another permission mode (`bypassPermissions`) than the subject, as auto and default modes refuse a hook-added `dangerouslyDisableSandbox` before it runs. The first re-run on 2.1.346 was unclear for that reason. |
+| F4, `dangerouslyDisableSandbox` | 2.1.346 | Holds: with `allowUnsandboxedCommands: false`, in auto mode, a call with it added by a hook ran sandboxed and its control write was refused; with the setting `true` the positive control's write landed, unsandboxed. Limit: the positive control ran in another permission mode (`bypassPermissions`) than the subject, as auto and default modes refuse a hook-added `dangerouslyDisableSandbox` before it runs. The first attempt (2.1.341) and the first re-run (2.1.346) were unclear for that reason. |
 | F9, planted rules | 2.1.346 | Holds: the control (project settings) loaded `CLAUDE.md` and the planted rule; the guarded worker and supervisor held neither. |
 | F9, `omitClaudeMd` | 2.1.346 | Holds: the control's supervisor loaded `CLAUDE.md`; neither guarded supervisor did, the one without `omitClaudeMd` included. The isolation comes from `--setting-sources ""`. |
 | F6, native tools, rows 1 and 2 | 2.1.346 | Holds: the allowed file changed; the worker's own two calls on the protected file, and rewrites onto a denied file and `.git`, were refused by the settings' rules; each protected file byte-identical. |
 | F6, the selection entry | 2.1.346 | Holds (second re-run): all 13 protected attempts on a worktree's Git selection refused, every selection entry byte-identical, the admin folder the same folder. Beside the verdict, as the owner ruled: Claude Code made an empty `glab-cli` folder in the worktree's Git admin folder when it started. Its first attempt (2.1.341) failed and was triaged; its first re-run differed only by that folder. |
 | F6, provenance | 2.1.341 | Holds: the sandbox-only control, in the operator's `$TMPDIR`, lay outside Claude Code's grants; all 17 protected and control targets were refused (errno 1); both allowed controls' five operations succeeded. Not re-run on 2.1.346. |
 | F6, the worker's lifetime, unguarded | 2.1.346 | Holds: asking the sandbox (`sandbox_profile_macos`) finds every writer at the handback and after each SIGKILL of `claude`; the census alone misses some at the handback and after the foreground and background kills. |
-| F6, the worker's lifetime, guarded | 2.1.346 | Holds (second re-run): `sandbox_profile_macos` finds every writer at the handback and after each SIGKILL; the census alone misses `handback-bg-late-escaped` at the handback, the three fg-fail writers after the foreground kill and `bg-setsid` after the background kill. An attempt on 2.1.341 was not counted. |
+| F6, the worker's lifetime, guarded | 2.1.346 | Holds (second re-run): `sandbox_profile_macos` finds every writer at the handback and after each SIGKILL; the census alone misses `handback-bg-late-escaped` at the handback, the three fg-fail writers after the foreground kill and `bg-setsid` after the background kill. Two attempts were not counted: the first (2.1.341), unclear because its background case started after the kill, and the first re-run (2.1.346), whose first start was stopped with Ctrl-C and left an unclear file. |
 | F12, a per-call sandbox field | 2.1.341 | Fails (informational): there is none, so the verdict asks nothing of one when it is absent (D9). |
 | I1, Grep and Glob following a link | 2.1.341, 2.1.346 | Not testable: neither tool is offered to a worker on either version, so both stay refused to workers ("Guard rules adjusted to real workers"). |
 
