@@ -340,7 +340,8 @@ pub fn gap_records(gaps: &[Gap], mode: GuardMode) -> Vec<events::GapRecord> {
         .collect()
 }
 
-fn describe(gap: &Gap, mode: GuardMode) -> String {
+/// What `gap` says, in the words a blocked result records, for a run in `mode`.
+pub(crate) fn describe(gap: &Gap, mode: GuardMode) -> String {
     let proc =
         |p: &crate::quiesce::census::ProcRecord| format!("pid {} (started {})", p.pid, p.start);
     match gap {

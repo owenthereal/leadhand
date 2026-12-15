@@ -58,6 +58,9 @@ pub mod rule {
     pub const WORKER_WRITE_PATH: &str = "worker.write.path";
     /// A worker's Read inside a path the session's settings deny reading.
     pub const WORKER_READ_DENIED: &str = "worker.read.denied";
+    /// A worker's Read, Write, Edit or NotebookEdit while a process a call of the session
+    /// started may still be running: one that is, or one the guard can't tell isn't.
+    pub const WORKER_FILE_ALIVE: &str = "worker.file.alive";
     /// The supervisor's call of a tool the run skill doesn't use.
     pub const SUPERVISOR_TOOL: &str = "supervisor.tool";
     /// The supervisor's Bash call that isn't one plain call of the CLI it may make.
@@ -66,7 +69,8 @@ pub mod rule {
     pub const SUPERVISOR_AGENT: &str = "supervisor.agent";
     /// The supervisor's SendMessage call that isn't a resume the engine issued.
     pub const SUPERVISOR_SEND: &str = "supervisor.send";
-    /// The supervisor's Write to anything but an open dispatch's reply file.
+    /// The supervisor's Write to anything but an open dispatch's reply file, and to one while
+    /// a process a call of the session started may still be running.
     pub const SUPERVISOR_WRITE: &str = "supervisor.write";
     /// The supervisor's Skill call for anything but the run skill.
     pub const SUPERVISOR_SKILL: &str = "supervisor.skill";

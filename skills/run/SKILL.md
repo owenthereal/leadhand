@@ -117,7 +117,10 @@ that worker. Only if you have lost them, run `next`: a `wait` names
 
 1. Write the worker's reply to `reply_file` with the Write tool: the notice's
    result text, verbatim, never a summary. If the Write tool refuses because
-   the file already exists, Read it, then write it.
+   the file already exists, Read it, then write it. If the run guard refuses
+   it because a process is still running, leave the file unwritten and go on
+   to step 2: the handback stops that process, and takes the worker's status
+   from its report.
 2. Record it with one plain command:
    `<cli> record <run_dir> result --dispatch <dispatch_id> --worker <agent id> --reply-file '<reply_file>'`
    This is the handback: before the command returns, leadhand checks the

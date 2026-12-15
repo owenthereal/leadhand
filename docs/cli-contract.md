@@ -239,11 +239,12 @@ names its rule:
 | `worker.bash.split` | A worker's command the guard can't split into words. |
 | `worker.write.path` | A worker's Write or Edit outside its workspace, or to the workspace's Git entry. |
 | `worker.read.denied` | A worker's Read inside a path the session's settings deny reading. |
+| `worker.file.alive` | A worker's Read, Write, Edit or NotebookEdit while a process a call of the session started may still be running: one the census records, alive by its pid and start time, or one the launch's sandbox holds now, in the session's tree or out of it (its profile query, as the handback asks it); or while that can't be told (the census, the process table or the sandbox can't be read, or the launch has no sandbox folders recorded). These tools run in `claude`, outside the sandbox, after the checks, and follow a link on their path: such a process could put one there in between. The reason names the process and the two ways on: stop it (`kill <pid>`) and call again, or do the work with Bash, where the sandbox applies. |
 | `supervisor.tool` | The supervisor's call of a tool the run skill doesn't use: one outside `SUPERVISOR_TOOLS`, which is its agent file's `tools:` list. |
 | `supervisor.bash` | The supervisor's Bash call that isn't one plain call of the CLI it may make, or the launch probe's command while it is due. |
 | `supervisor.agent` | The supervisor's Agent call that isn't a dispatch the engine issued. |
 | `supervisor.send` | The supervisor's SendMessage call that isn't a resume the engine issued. |
-| `supervisor.write` | The supervisor's Write to anything but an open dispatch's reply file. |
+| `supervisor.write` | The supervisor's Write to anything but an open dispatch's reply file; and to one while a process a call of the session started may still be running, as for `worker.file.alive`: the reply file is in the workspace, whose folders every sandboxed call may replace. The reason says to leave the reply file unwritten and record the result now, with its `--reply-file` as ever: the handback stops what is the worker's, and takes its status from its report. |
 | `supervisor.skill` | The supervisor's Skill call for anything but the run skill. |
 | `policy.changed` | Every call, once a managed policy source has appeared or changed since the launch. |
 | `guard.failed` | Every call the hook itself fails on: its standard input it can't read or that is longer than 4 MiB, a file, the run's state, the census or the process table it can't read, a file it can't write, `state.lock` held past its wait, a decision it can't print, or a panic anywhere, the giving of its answer included (`the guard panicked: <message>`, or on stderr `the guard panicked` alone should the message itself fail to be shown). |

@@ -8433,8 +8433,14 @@ mod guard_hook {
             let cli = exclusion.strip_suffix(" *").unwrap().to_string();
             let holder = value(&w.paths.holder);
             let mut env = w.env.clone();
+            // No probe runs here, so the launch's sandbox folders are never recorded, and
+            // where the test runs in a sandbox the hook can't ask one: the test mechanism
+            // stands in for the sandbox a launch has after its verdict, holding what the
+            // census records alive (a worker's file tools wait for none of the session's
+            // processes to run).
             env.set("LEADHAND_RUN_DIR", &w.run_dir)
-                .set("LEADHAND_RUN_ID", &w.run_id);
+                .set("LEADHAND_RUN_ID", &w.run_id)
+                .set("LEADHAND_TEST_COVERAGE", "covers");
             Hooked {
                 w,
                 cli,
@@ -9318,6 +9324,118 @@ mod guard_hook {
         passed(&h.call(&read("toolu_01B", &readme)));
         let settings = h.guard("settings.json");
         refused(&h.call(&read("toolu_01C", &settings)), "worker.read.denied");
+    }
+
+    /// The link race: a worker's file tools run in `claude`,
+    /// outside the sandbox, after the checks; a process its calls left running could put a link
+    /// on the path in between. While one is, the census records it (the line of its background
+    /// call's end lists it, as the hook writes that line) and the worker's Read, Write and Edit
+    /// are refused, each naming it and the two ways on: stop it, or use Bash. NotebookEdit,
+    /// which no worker's agent file lists, is refused either way. Once it has ended, the same
+    /// calls go on. A Bash call doesn't wait: the sandbox applies there.
+    #[test]
+    fn test_a_workers_file_calls_wait_for_the_processes_its_calls_left_running() {
+        let h = Hooked::new();
+        // What the worker's background call left running: a `sleep` of the test's, which the
+        // census line of that call's end lists.
+        let mut sleep = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(sleep.id()).unwrap();
+        let start = start_time(pid).expect("the sleep's start");
+        let ended = json!({
+            "seq": 1,
+            "at": 1_797_038_463.25,
+            "launch": h.holder["launch"],
+            "agent_id": WORKER.1,
+            "tool_use_id": "toolu_01BG",
+            "tool": "Bash",
+            "event": {"kind": "ended", "outcome": {"kind": "failed", "exit": null, "interrupt": false}},
+            "procs": [{"pid": pid, "start": start, "ppid": pid, "pgid": pid, "sid": pid}],
+        });
+        write_text(&h.guard("census.jsonl"), format!("{ended}\n"));
+        let readme = h.w.workspace.join("README.md");
+        let path = path_str(&readme);
+        let calls = [
+            ("Read", json!({"file_path": path})),
+            ("Write", json!({"file_path": path, "content": "x\n"})),
+            (
+                "Edit",
+                json!({"file_path": path, "old_string": "a", "new_string": "b", "replace_all": false}),
+            ),
+        ];
+        let notebook = || {
+            let input = json!({"notebook_path": path, "new_source": "x"});
+            worker("PreToolUse", "toolu_01NB", "NotebookEdit", input)
+        };
+        let reason = format!(
+            "pid {pid} (started {start}), which a call of this session started, is still running. \
+             While one may be, a worker's Read, Write, Edit and NotebookEdit are refused: it \
+             could put a link on the file's path after this check. Stop it (`kill {pid}`) and \
+             call again, or do this with Bash, where the sandbox applies"
+        );
+        for (n, (tool, input)) in calls.iter().enumerate() {
+            let call = worker("PreToolUse", &format!("toolu_01R{n}"), tool, input.clone());
+            assert_eq!(
+                refused(&h.call(&call), "worker.file.alive"),
+                reason,
+                "{tool}"
+            );
+        }
+        refused(&h.call(&notebook()), "worker.tool");
+        let bash_call = worker("PreToolUse", "toolu_01B", "Bash", bash("ls"));
+        passed(&h.call(&bash_call));
+        let denials = h.denials();
+        let rules: Vec<&str> = denials
+            .iter()
+            .map(|d| d["rule"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                "worker.file.alive",
+                "worker.file.alive",
+                "worker.file.alive",
+                "worker.tool"
+            ]
+        );
+        sleep.kill().unwrap();
+        sleep.wait().unwrap();
+        for (n, (tool, input)) in calls.iter().enumerate() {
+            let call = worker("PreToolUse", &format!("toolu_01P{n}"), tool, input.clone());
+            passed(&h.call(&call));
+        }
+        refused(&h.call(&notebook()), "worker.tool");
+        // A refused call is on the census as one that never ran; one that went on, started.
+        let seen: Vec<(String, Value)> = h
+            .census()
+            .iter()
+            .map(|l| {
+                (
+                    l["tool_use_id"].as_str().unwrap().to_string(),
+                    l["event"].clone(),
+                )
+            })
+            .collect();
+        let refused_line = json!({"kind": "refused"});
+        let start_line = json!({"kind": "start"});
+        let want: Vec<(String, Value)> = [
+            ("toolu_01BG", &ended["event"]),
+            ("toolu_01R0", &refused_line),
+            ("toolu_01R1", &refused_line),
+            ("toolu_01R2", &refused_line),
+            ("toolu_01NB", &refused_line),
+            ("toolu_01B", &start_line),
+            ("toolu_01P0", &start_line),
+            ("toolu_01P1", &start_line),
+            ("toolu_01P2", &start_line),
+            ("toolu_01NB", &refused_line),
+        ]
+        .into_iter()
+        .map(|(id, event)| (id.to_string(), event.clone()))
+        .collect();
+        assert_eq!(seen, want);
     }
 
     /// The live processes a worker's call has when it ends, and when the worker hands back,
@@ -10956,6 +11074,13 @@ mod r12_launch_probe {
             ("file_path", dispatch["reply_file"].clone()),
             ("content", Json::from("READY\n")),
         ]);
+        // The reply file's Write waits for no process of the session's to run,
+        // which only the launch's sandbox can say; where the test runs in one,
+        // or on Linux, nothing can. The test mechanism stands in for it, holding what the
+        // census records alive: nothing here.
+        let mut w = w;
+        w.env.set("LEADHAND_TEST_COVERAGE", "covers");
+        let s = w.guarded_session();
         passed(&s.hook("PreToolUse", "Agent", "toolu_02AGT", &agent, &[]));
         let r = s.hook("PreToolUse", "Write", "toolu_02WRT", &reply, &[]);
         refused(&r, "supervisor.write");

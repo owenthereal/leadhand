@@ -25,6 +25,12 @@
 //! that in `guard/policy-basis.json` (`launch::checks::PolicyBasis`), never against the hook's
 //! own environment: one that changed since refuses every call (`policy.changed`).
 //!
+//! A call the rules pass that runs in `claude` and follows a link on its path (a worker's file
+//! tools, the supervisor's Write of a reply file) goes on only while no process a call of the
+//! session started may still be running (`waits_for_none`, the link race): one the census
+//! records, or the launch's mechanism holds, as the handback asks it. Anything it can't read
+//! counts as running.
+//!
 //! What it writes, each before it answers, so that no call is let go whose record failed:
 //! - a worker's census line (design E2, `quiesce::census`): the start of each call it lets go,
 //!   with the worker's live processes at its hand-back; the end of each Bash call, with the live
@@ -64,12 +70,17 @@ use super::stamp::{self, Stamp};
 use super::{Refusal, rule};
 use crate::display::shown;
 use crate::engine::cards::Run;
+use crate::engine::handback::describe;
 use crate::engine::{issued, protocol};
 use crate::error::{Error, Result};
+use crate::launch::GuardMode;
 use crate::launch::checks::{self, PolicyBasis};
 use crate::launch::lock::{self, Holder};
 use crate::launch::settings::HOOK_TIMEOUT_S;
+use crate::procs::Presence;
 use crate::quiesce::census::{self, CensusEvent, Line, ProcRecord};
+use crate::quiesce::coverage::{self, Coverage, Reach};
+use crate::quiesce::{Gap, When};
 use crate::state::{RunPaths, run_paths};
 use crate::store::{self, StateLock};
 use crate::sys::{self, Life, ProcInfo};
@@ -231,7 +242,9 @@ fn answer(seen: &mut Seen, began: Instant) -> Result<Answer> {
                 deny_read: settings.deny_read,
                 issued: issued::read(&run)?,
             };
-            pre(&s, &input, who, &facts, procs)
+            pre(&s, &input, who, &facts, procs, &|| {
+                running(&s.paths, &s.launch)
+            })
         }
         HookEvent::Post | HookEvent::PostFailure { .. } | HookEvent::PermissionDenied => {
             end(&s, &input, &seen.raw, who)
@@ -433,13 +446,16 @@ fn append_census(paths: &RunPaths, began: Instant, line: &Line) -> Result<()> {
 }
 
 /// The PreToolUse of `input`, made by `who`: decided on `facts`, and on record before it goes
-/// on. `procs` are the worker's live processes, for its hand-back's line.
+/// on. `procs` are the worker's live processes, for its hand-back's line. A call that must
+/// wait for no process of the session's to run (`waits_for_none`) asks `running` once the
+/// rules pass it.
 fn pre(
     s: &Session,
     input: &HookInput,
     who: Who,
     facts: &Facts,
     procs: Vec<ProcRecord>,
+    running: &dyn Fn() -> Running,
 ) -> Result<Answer> {
     if testing::guard_panics() {
         panic!("LEADHAND_TEST_GUARD_PANIC is set");
@@ -449,6 +465,11 @@ fn pre(
         Decision::Pass => None,
         Decision::Approve { argv } => Some(argv),
     };
+    if waits_for_none(input, who)
+        && let Running::Maybe { what, pid } = running()
+    {
+        return Ok(Answer::Refuse(while_running(who, &what, pid)));
+    }
     // A worker's call runs only once its start is on the census (E2).
     if let Who::Worker(_) = who {
         let line = census::line_of(input, &s.launch, protocol::now(), procs)
@@ -465,6 +486,169 @@ fn pre(
             }
             Ok(Answer::Pass)
         }
+    }
+}
+
+/// What may still be running of the processes the session's calls started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Running {
+    /// None is.
+    No,
+    /// One may be: what is known of it, in words, and its pid where that names it.
+    Maybe { what: String, pid: Option<i32> },
+}
+
+/// The tools Claude Code runs in `claude` itself, outside the sandbox, that read or write a
+/// file a worker names. NotebookEdit is in no worker's agent file, so `worker.tool` refuses
+/// it first; it is here for the day one lists it.
+const FILE_TOOLS: [&str; 4] = ["Read", "Write", "Edit", "NotebookEdit"];
+
+/// Whether `who`'s call `input` must wait for no process of the session's to be running (the
+/// link race): a worker's file tools, and the supervisor's Write,
+/// which the rules pass only to an open dispatch's reply file.
+///
+/// Each runs in `claude`, outside the sandbox, and follows a link on its path: the guard's
+/// check and Claude Code's own come before the call, never at it. A process a call of the
+/// session started may write what the sandbox grants it, which is the workspace from its top
+/// down: between the check and the call it could make a folder on the path a link, and the
+/// call would read or write where the link leads. The reply file is in the workspace (in its
+/// scratch folder), so every folder on its path below the workspace is one such a process may
+/// replace; the supervisor's Write can be raced as a worker's can. A Bash call runs where the
+/// sandbox applies, at the write itself.
+fn waits_for_none(input: &HookInput, who: Who) -> bool {
+    match who {
+        Who::Worker(_) => FILE_TOOLS.contains(&input.tool.as_str()),
+        Who::Supervisor => input.tool == "Write",
+    }
+}
+
+/// The refusal of `who`'s call while a process of the session's may still be running, which
+/// `what` says, naming its pid where `pid` has it: why, and the ways on. A worker stops the
+/// process or does the work with Bash. The supervisor records the result without its reply
+/// file: the handback stops the worker's processes first, and takes its status from its
+/// report (`record`'s reply file note).
+fn while_running(who: Who, what: &str, pid: Option<i32>) -> Refusal {
+    match who {
+        Who::Worker(_) => {
+            let stop = match pid {
+                Some(pid) => format!("Stop it (`kill {pid}`) and call again"),
+                None => "Stop what your calls left running and call again".to_string(),
+            };
+            Refusal {
+                rule: rule::WORKER_FILE_ALIVE,
+                reason: format!(
+                    "{what}. While one may be, a worker's Read, Write, Edit and NotebookEdit are \
+                     refused: it could put a link on the file's path after this check. {stop}, \
+                     or do this with Bash, where the sandbox applies"
+                ),
+            }
+        }
+        Who::Supervisor => Refusal {
+            rule: rule::SUPERVISOR_WRITE,
+            reason: format!(
+                "{what}. While one may be, the supervisor's Write is refused: it could put a \
+                 link on the reply file's path after this check. Leave the reply file unwritten \
+                 and record the result now, with its --reply-file as ever: the handback stops \
+                 what is the worker's, and takes its status from its report"
+            ),
+        },
+    }
+}
+
+/// The start of what is said when whether a process runs can't be told.
+const CANT_TELL: &str =
+    "whether a process a call of this session started is still running can't be told";
+
+/// What may still be running of the processes the session's calls started, under the launch
+/// `launch`: what the census records, and what the launch's mechanism holds, asked as the
+/// handback asks it (`coverage::of_launch`, the sandbox's profile query on macOS). A census
+/// or a record of the launch's folders that can't be read can't tell.
+fn running(paths: &RunPaths, launch: &str) -> Running {
+    let unsure = |why: String| Running::Maybe {
+        what: format!("{CANT_TELL}: {why}"),
+        pid: None,
+    };
+    let census = match census::read(paths) {
+        Ok(census) => census,
+        Err(e) => return unsure(format!("the census can't be read: {}", e.message)),
+    };
+    let mechanism = coverage::for_mode(GuardMode::On);
+    match coverage::of_launch(mechanism, paths, Some(launch)) {
+        Ok(mechanism) => running_on(&census, mechanism.as_ref(), &|p| {
+            procs::presence(Some(p.pid), Some(&p.start))
+        }),
+        Err(e) => unsure(e.message),
+    }
+}
+
+/// `running`, of the census as read, under `mechanism`, with `presence` the process table's
+/// answer about one record:
+///
+/// - each process the census records, of any agent and any launch, alive by its identity
+///   (pid and start time);
+/// - what the mechanism holds now, in the session's tree or out of it: the sandbox's profile
+///   reaches every process a sandboxed call of the launch started, wherever it moved.
+///
+/// Anything it can't read counts as running: a record the table can't say of, the mechanism's
+/// gap (none for the launch, a table or sandbox that can't be read, a process it can't
+/// classify), and a census line lost where the mechanism needs the census's records. The
+/// sandbox needs none, as at the handback.
+fn running_on(
+    census: &census::Census,
+    mechanism: &dyn Coverage,
+    presence: &dyn Fn(&ProcRecord) -> Presence,
+) -> Running {
+    let unsure = |gap: &Gap| Running::Maybe {
+        what: format!("{CANT_TELL}: {}", describe(gap, GuardMode::On)),
+        pid: match gap {
+            Gap::Alive(p) | Gap::Unclassified(p) => Some(p.pid),
+            _ => None,
+        },
+    };
+    let still = |p: &ProcRecord| Running::Maybe {
+        what: format!(
+            "pid {} (started {}), which a call of this session started, is still running",
+            p.pid, p.start
+        ),
+        pid: Some(p.pid),
+    };
+    let mut recorded: Vec<ProcRecord> = Vec::new();
+    for p in census.lines.iter().flat_map(|l| &l.procs) {
+        if !recorded
+            .iter()
+            .any(|r| r.pid == p.pid && r.start == p.start)
+        {
+            recorded.push(p.clone());
+        }
+    }
+    for p in &recorded {
+        match presence(p) {
+            Presence::Alive => return still(p),
+            Presence::Gone => {}
+            Presence::Unknown => {
+                return Running::Maybe {
+                    what: format!(
+                        "whether pid {} (started {}), which a call of this session started, is \
+                         still running can't be told: the process table can't say",
+                        p.pid, p.start
+                    ),
+                    pid: None,
+                };
+            }
+        }
+    }
+    match mechanism.reach(When::Handback) {
+        Ok(Reach::Session) => {}
+        Ok(_) => {
+            if let Some(loss) = census.losses.first() {
+                return unsure(&Gap::CensusLine(loss.line));
+            }
+        }
+        Err(gap) => return unsure(&gap),
+    }
+    match mechanism.held(&recorded) {
+        Ok(held) => held.first().map_or(Running::No, still),
+        Err(gap) => unsure(&gap),
     }
 }
 
@@ -799,10 +983,22 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    /// What `pre` is told runs when nothing of the session's does.
+    fn none() -> Running {
+        Running::No
+    }
+
     /// The probe call's PreToolUse, passed.
     fn probe_called(s: &Session) {
         let call = parse(&bash("PreToolUse", PROBE_ID, PROBE, json!({}))).unwrap();
-        let answer = pre(s, &call, Who::Supervisor, &facts(Some(PROBE)), Vec::new());
+        let answer = pre(
+            s,
+            &call,
+            Who::Supervisor,
+            &facts(Some(PROBE)),
+            Vec::new(),
+            &none,
+        );
         assert_eq!(answer.unwrap(), Answer::Pass);
     }
 
@@ -906,11 +1102,19 @@ mod tests {
             Who::Supervisor,
             &facts(Some(PROBE)),
             Vec::new(),
+            &none,
         );
         assert_eq!(answer.unwrap(), Answer::Pass);
         assert!(!s.paths.guard_probe_call.exists());
         // The probe's command while no probe is due: refused as any other command.
-        let answer = pre(&s, &call(PROBE), Who::Supervisor, &facts(None), Vec::new());
+        let answer = pre(
+            &s,
+            &call(PROBE),
+            Who::Supervisor,
+            &facts(None),
+            Vec::new(),
+            &none,
+        );
         let Answer::Refuse(refusal) = answer.unwrap() else {
             panic!("not refused");
         };
@@ -923,7 +1127,7 @@ mod tests {
         worker["agent_type"] = json!("leadhand:implementer");
         let worker = parse(&serde_json::to_vec(&worker).unwrap()).unwrap();
         let who = Who::Worker(Agent::Implementer);
-        pre(&s, &worker, who, &facts(Some(PROBE)), Vec::new()).unwrap();
+        pre(&s, &worker, who, &facts(Some(PROBE)), Vec::new(), &none).unwrap();
         assert!(!s.paths.guard_probe_call.exists());
     }
 
@@ -1095,5 +1299,398 @@ mod tests {
             life: &unreadable,
         };
         assert!(session_procs(100, &[], &table).is_err());
+    }
+
+    // -- the link race ----------------------------------------
+
+    /// A worker's PreToolUse of `tool` with `tool_input`, the implementer's.
+    fn worker_call(id: &str, tool: &str, tool_input: Value) -> HookInput {
+        let v = json!({
+            "session_id": SESSION,
+            "transcript_path": "/h/.claude/projects/ws/11111111-1111-4111-8111-111111111111.jsonl",
+            "cwd": "/ws",
+            "permission_mode": "auto",
+            "agent_type": "leadhand:implementer",
+            "agent_id": "a0000000000000001",
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": tool_input,
+            "tool_use_id": id,
+        });
+        parse(&serde_json::to_vec(&v).unwrap()).unwrap()
+    }
+
+    /// A workspace of its own, by its real path, holding `a.txt`; and the facts of a run whose
+    /// workspace it is.
+    fn workspace() -> (tempfile::TempDir, PathBuf, Facts) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = fs::canonicalize(tmp.path()).unwrap();
+        fs::write(ws.join("a.txt"), "a\n").unwrap();
+        let facts = Facts {
+            workspace: ws.clone(),
+            ..facts(None)
+        };
+        (tmp, ws, facts)
+    }
+
+    /// What `running` says of a live process the census records.
+    fn runs() -> Running {
+        Running::Maybe {
+            what: "pid 4242 (started s4242), which a call of this session started, is still \
+                   running"
+                .into(),
+            pid: Some(4242),
+        }
+    }
+
+    /// What `running` says when it can't tell.
+    fn unsure() -> Running {
+        Running::Maybe {
+            what: "whether a process a call of this session started is still running can't be \
+                   told: the census can't be read"
+                .into(),
+            pid: None,
+        }
+    }
+
+    fn asked() -> Running {
+        panic!("running was asked")
+    }
+
+    /// The link race: a worker's native file tools run in
+    /// `claude`, outside the sandbox, so while a process a call of the session started may
+    /// still be running, which could put a link on the path between the check and the call,
+    /// its Read, Write and Edit are refused, naming the process and the two ways on. Once none
+    /// is, they go on. NotebookEdit is in no worker's agent file, and stays refused under
+    /// `worker.tool` either way. A call the rules refuse, and a Bash call, where the sandbox
+    /// applies, never ask.
+    #[test]
+    fn a_workers_file_calls_are_refused_while_a_process_of_the_sessions_may_be_running() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        let path = ws.join("a.txt").to_str().unwrap().to_string();
+        let calls = [
+            ("Read", json!({"file_path": path})),
+            ("Write", json!({"file_path": path, "content": "b\n"})),
+            (
+                "Edit",
+                json!({"file_path": path, "old_string": "a", "new_string": "b", "replace_all": false}),
+            ),
+        ];
+        let who = Who::Worker(Agent::Implementer);
+        let rest = "While one may be, a worker's Read, Write, Edit and NotebookEdit are refused: \
+                    it could put a link on the file's path after this check.";
+        let bash_way = "or do this with Bash, where the sandbox applies";
+        for (n, (tool, tool_input)) in calls.iter().enumerate() {
+            let call = worker_call(&format!("toolu_01F{n}"), tool, tool_input.clone());
+            let answer = pre(&s, &call, who, &facts, Vec::new(), &runs).unwrap();
+            let reason = format!(
+                "pid 4242 (started s4242), which a call of this session started, is still \
+                 running. {rest} Stop it (`kill 4242`) and call again, {bash_way}"
+            );
+            let refusal = Refusal {
+                rule: rule::WORKER_FILE_ALIVE,
+                reason,
+            };
+            assert_eq!(answer, Answer::Refuse(refusal), "{tool}");
+            let answer = pre(&s, &call, who, &facts, Vec::new(), &unsure).unwrap();
+            let reason = format!(
+                "whether a process a call of this session started is still running can't be \
+                 told: the census can't be read. {rest} Stop what your calls left running and \
+                 call again, {bash_way}"
+            );
+            let refusal = Refusal {
+                rule: rule::WORKER_FILE_ALIVE,
+                reason,
+            };
+            assert_eq!(answer, Answer::Refuse(refusal), "{tool}");
+            let answer = pre(&s, &call, who, &facts, Vec::new(), &none).unwrap();
+            assert_eq!(answer, Answer::Pass, "{tool}");
+        }
+        // Each call that went on is on the census; none that was refused.
+        let census = census::read(&s.paths).unwrap();
+        let ids: Vec<&str> = census
+            .lines
+            .iter()
+            .map(|l| l.tool_use_id.as_str())
+            .collect();
+        assert_eq!(ids, ["toolu_01F0", "toolu_01F1", "toolu_01F2"]);
+        let notebook = json!({"notebook_path": path, "new_source": "b"});
+        let call = worker_call("toolu_01NB", "NotebookEdit", notebook);
+        for running in [runs, none] {
+            let Answer::Refuse(refusal) =
+                pre(&s, &call, who, &facts, Vec::new(), &running).unwrap()
+            else {
+                panic!("NotebookEdit went on");
+            };
+            assert_eq!(refusal.rule, rule::WORKER_TOOL);
+        }
+        let outside = json!({"file_path": "/etc/hosts", "content": "x"});
+        let call = worker_call("toolu_01OUT", "Write", outside);
+        let Answer::Refuse(refusal) = pre(&s, &call, who, &facts, Vec::new(), &asked).unwrap()
+        else {
+            panic!("a Write outside the workspace went on");
+        };
+        assert_eq!(refusal.rule, rule::WORKER_WRITE_PATH);
+        let bash = json!({"command": "ls", "description": "List", "run_in_background": true});
+        let call = worker_call("toolu_01BSH", "Bash", bash);
+        let answer = pre(&s, &call, who, &facts, Vec::new(), &asked).unwrap();
+        assert_eq!(answer, Answer::Pass);
+    }
+
+    /// The supervisor's reply file is in the workspace, which every sandboxed call may write
+    /// from its top down: a worker's process could put a link on its path between the check
+    /// and the Write, which runs in `claude`. So while one may still be running, the Write is
+    /// refused, naming it, and the supervisor records the result without it; once none is, it
+    /// goes on. A Write the rules refuse never asks.
+    #[test]
+    fn the_supervisors_reply_file_write_is_refused_while_a_process_of_the_sessions_may_run() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        let reply = ws.join(".leadhand/c1-d1/reply.md");
+        let facts = Facts {
+            issued: Issued {
+                reply_files: vec![reply.clone()],
+                ..Issued::default()
+            },
+            ..facts
+        };
+        let write = |path: &Path| {
+            let mut v: Value =
+                serde_json::from_slice(&bash("PreToolUse", "toolu_01RPL", "", json!({}))).unwrap();
+            v["tool_name"] = json!("Write");
+            v["tool_input"] = json!({"file_path": path.to_str().unwrap(), "content": "READY\n"});
+            parse(&serde_json::to_vec(&v).unwrap()).unwrap()
+        };
+        let call = write(&reply);
+        let answer = pre(&s, &call, Who::Supervisor, &facts, Vec::new(), &runs).unwrap();
+        let reason = "pid 4242 (started s4242), which a call of this session started, is still \
+                      running. While one may be, the supervisor's Write is refused: it could put \
+                      a link on the reply file's path after this check. Leave the reply file \
+                      unwritten and record the result now, with its --reply-file as ever: the \
+                      handback stops what is the worker's, and takes its status from its report";
+        let refusal = Refusal {
+            rule: rule::SUPERVISOR_WRITE,
+            reason: reason.into(),
+        };
+        assert_eq!(answer, Answer::Refuse(refusal));
+        let answer = pre(&s, &call, Who::Supervisor, &facts, Vec::new(), &none).unwrap();
+        assert_eq!(answer, Answer::Pass);
+        let elsewhere = write(&ws.join("a.txt"));
+        let answer = pre(&s, &elsewhere, Who::Supervisor, &facts, Vec::new(), &asked).unwrap();
+        let Answer::Refuse(refusal) = answer else {
+            panic!("a Write to another file went on");
+        };
+        assert_eq!(refusal.rule, rule::SUPERVISOR_WRITE);
+        assert!(
+            refusal
+                .reason
+                .starts_with("the supervisor writes the reply file"),
+            "{refusal:?}"
+        );
+    }
+
+    /// A mechanism made up for a test: what it reaches, and what it holds.
+    struct Holds {
+        reach: std::result::Result<Reach, Gap>,
+        held: std::result::Result<Vec<ProcRecord>, Gap>,
+    }
+
+    impl Coverage for Holds {
+        fn reach(&self, _when: When) -> std::result::Result<Reach, Gap> {
+            self.reach.clone()
+        }
+
+        fn held(&self, _recorded: &[ProcRecord]) -> std::result::Result<Vec<ProcRecord>, Gap> {
+            self.held.clone()
+        }
+    }
+
+    /// The launch's sandbox, holding `held`.
+    fn sandbox(held: std::result::Result<Vec<ProcRecord>, Gap>) -> Holds {
+        Holds {
+            reach: Ok(Reach::Session),
+            held,
+        }
+    }
+
+    fn record(pid: i32) -> ProcRecord {
+        ProcRecord {
+            pid,
+            start: format!("s{pid}"),
+            ppid: 1,
+            pgid: pid,
+            sid: pid,
+        }
+    }
+
+    /// The census of a worker's background call, which ended with `procs` running.
+    fn background(procs: Vec<ProcRecord>) -> census::Census {
+        use crate::quiesce::census::Outcome;
+        use crate::quiesce::census::tests::{ended, line};
+
+        let outcome = Outcome::Failed {
+            exit: None,
+            interrupt: false,
+        };
+        census::Census {
+            lines: vec![line(
+                LAUNCH,
+                "a0000000000000001",
+                "toolu_01BG",
+                ended(outcome),
+                procs,
+            )],
+            losses: Vec::new(),
+        }
+    }
+
+    /// The process table, where `alive` are alive and every other record is gone.
+    fn table_with(alive: &[i32]) -> impl Fn(&ProcRecord) -> Presence + '_ {
+        move |p: &ProcRecord| {
+            if alive.contains(&p.pid) {
+                Presence::Alive
+            } else {
+                Presence::Gone
+            }
+        }
+    }
+
+    const STILL: &str = "which a call of this session started, is still running";
+    const CANT_TELL: &str =
+        "whether a process a call of this session started is still running can't be told";
+
+    /// What may still run (D-C1): each process the census records, by its identity, and what
+    /// the launch's mechanism holds, which reaches a process that left the session's tree.
+    #[test]
+    fn what_may_still_run_is_what_the_census_records_alive_and_what_the_launchs_sandbox_holds() {
+        // The census's process, alive.
+        let census = background(vec![record(20)]);
+        let got = running_on(&census, &sandbox(Ok(vec![record(20)])), &table_with(&[20]));
+        let want = Running::Maybe {
+            what: format!("pid 20 (started s20), {STILL}"),
+            pid: Some(20),
+        };
+        assert_eq!(got, want);
+        // Ended: nothing runs.
+        assert_eq!(
+            running_on(&census, &sandbox(Ok(Vec::new())), &table_with(&[])),
+            Running::No
+        );
+        // One that left the tree, which no census line names: the sandbox's query finds it.
+        let got = running_on(&census, &sandbox(Ok(vec![record(30)])), &table_with(&[30]));
+        let want = Running::Maybe {
+            what: format!("pid 30 (started s30), {STILL}"),
+            pid: Some(30),
+        };
+        assert_eq!(got, want);
+        // An empty census, and a sandbox that holds nothing.
+        let empty = census::Census::default();
+        assert_eq!(
+            running_on(&empty, &sandbox(Ok(Vec::new())), &table_with(&[])),
+            Running::No
+        );
+    }
+
+    /// Anything the hook can't read counts as running: a record the process table can't say
+    /// of, a table or sandbox that can't be read, a mechanism that holds nothing (no folders
+    /// recorded for the launch), a process the sandbox can't classify, and, where the
+    /// mechanism needs the census's records, a census line lost.
+    #[test]
+    fn what_the_hook_cant_read_counts_as_running() {
+        let census = background(vec![record(20)]);
+        let unknown = |_: &ProcRecord| Presence::Unknown;
+        let got = running_on(&census, &sandbox(Ok(Vec::new())), &unknown);
+        let want = Running::Maybe {
+            what: "whether pid 20 (started s20), which a call of this session started, is \
+                   still running can't be told: the process table can't say"
+                .into(),
+            pid: None,
+        };
+        assert_eq!(got, want);
+        let gone = table_with(&[]);
+        let got = running_on(&census, &sandbox(Err(Gap::TableUnreadable)), &gone);
+        let want = Running::Maybe {
+            what: format!(
+                "{CANT_TELL}: the process table, or the record of which process is the \
+                 session's claude, can't be read"
+            ),
+            pid: None,
+        };
+        assert_eq!(got, want);
+        let bare = Holds {
+            reach: Err(Gap::NoMechanism),
+            held: Err(Gap::NoMechanism),
+        };
+        let Running::Maybe { what, pid: None } = running_on(&census, &bare, &gone) else {
+            panic!("no mechanism, and nothing runs");
+        };
+        assert!(
+            what.starts_with(&format!("{CANT_TELL}: no coverage mechanism holds")),
+            "{what}"
+        );
+        let got = running_on(&census, &sandbox(Err(Gap::Unclassified(record(40)))), &gone);
+        let want = Running::Maybe {
+            what: format!(
+                "{CANT_TELL}: a process can't be told to be the worker's or not: pid 40 (started \
+                 s40)"
+            ),
+            pid: Some(40),
+        };
+        assert_eq!(got, want);
+        // A census line lost: no matter to the sandbox, which needs no record; it is to a
+        // mechanism that holds what the census records.
+        let mut torn = background(Vec::new());
+        torn.losses.push(census::Loss {
+            line: 2,
+            why: census::LossKind::Torn,
+        });
+        assert_eq!(
+            running_on(&torn, &sandbox(Ok(Vec::new())), &gone),
+            Running::No
+        );
+        let recorded = Holds {
+            reach: Ok(Reach::Recorded),
+            held: Ok(Vec::new()),
+        };
+        let got = running_on(&torn, &recorded, &gone);
+        let want = Running::Maybe {
+            what: format!("{CANT_TELL}: the census's line 2 can't be read: a record is lost"),
+            pid: None,
+        };
+        assert_eq!(got, want);
+    }
+
+    /// The whole of `running`, under the platform's own mechanism: the sandbox of the launch,
+    /// once its folders are recorded. No test can put a process of its own under a launch's
+    /// profile, so this one sees what it says when the launch has none running, where the
+    /// test runs: in no sandbox, nothing runs; in a sandbox (Claude Code's, say), nothing is
+    /// vouched for; and on Linux, or with no folders recorded, there is no mechanism. Either
+    /// of the last two is a refusal.
+    #[test]
+    fn running_asks_the_sandbox_of_the_hooks_own_launch() {
+        use crate::quiesce::coverage::record_folders;
+        use crate::quiesce::coverage::tests::{NONCE, a_launch, proven};
+
+        let (_tmp, s) = session();
+        let no_folders = running(&s.paths, NONCE);
+        assert!(
+            matches!(&no_folders, Running::Maybe { what, pid: None } if what.starts_with(CANT_TELL)),
+            "{no_folders:?}"
+        );
+        let made = a_launch();
+        record_folders(&s.paths, NONCE, proven(&made.folders)).unwrap();
+        // Another launch's folders are no mechanism of this one's.
+        let other = "fedcba9876543210fedcba9876543210";
+        assert_eq!(running(&s.paths, other), no_folders);
+        let got = running(&s.paths, NONCE);
+        if cfg!(target_os = "macos") && matches!(sys::sandboxed(getpid().as_raw_pid()), Ok(false)) {
+            assert_eq!(got, Running::No);
+        } else {
+            assert!(
+                matches!(&got, Running::Maybe { what, pid: None } if what.starts_with(CANT_TELL)),
+                "{got:?}"
+            );
+        }
     }
 }
