@@ -1895,6 +1895,37 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewer_can_report_pipestatus_after_tailing_test_output() {
+        let command = r#"python3 -m unittest discover -s tests -v 2>&1 | tail -n 8; echo "exit=${PIPESTATUS[0]}"; git status --porcelain"#;
+        passes(bash(Agent::Reviewer, command, &facts()), command);
+    }
+
+    #[test]
+    fn a_verifier_can_report_pipestatus_after_each_pipeline() {
+        let command = r#"python3 -m unittest 2>&1 | tail -n 8
+echo "branch-full exit=${PIPESTATUS[0]}"
+python3 -m unittest tests.test_example 2>&1 | tail -n 8
+echo "focused exit=${PIPESTATUS[0]}""#;
+        passes(bash(Agent::Verifier, command, &facts()), command);
+    }
+
+    #[test]
+    fn reporting_pipestatus_leaves_the_publish_rule_in_force() {
+        let facts = facts();
+        for command in [
+            r#"echo "exit=${PIPESTATUS[0]}"; git push"#,
+            r#"echo "exit=${PIPESTATUS[0]} $(git push)""#,
+            r#"git -c "${PIPESTATUS[0]}" status"#,
+        ] {
+            refused(
+                bash(Agent::Reviewer, command, &facts),
+                "worker.bash.publish",
+                command,
+            );
+        }
+    }
+
+    #[test]
     fn a_command_the_guard_cannot_split_is_refused() {
         let facts = facts();
         for command in [

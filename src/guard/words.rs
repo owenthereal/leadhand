@@ -21,7 +21,8 @@
 //!   otherwise it is read as double quotes are, without their `"`, so what its substitutions
 //!   hold is read as commands. A body with no such line, `<<-` and `<<<` are refused.
 //! - **Assignments.** `NAME=…`, `NAME+=…` and `NAME[…]=…` before the command word.
-//! - **Parameters.** `$` before a name, a digit or a sign, and `${NAME}`.
+//! - **Parameters.** `$` before a name, a digit or a sign, `${NAME}` and, in double quotes,
+//!   `${PIPESTATUS[0]}`.
 //!
 //! A word's value is certain when a shell would hand it on as it is read here: its quoted
 //! parts hold no `$`, backquote or `!` that a shell would act on, and each bare character is
@@ -481,6 +482,9 @@ impl Reader {
 
     /// What stands between double quotes, from after the first to after the second.
     fn double(&mut self, word: &mut Word) -> Result<(), Refusal> {
+        // Workers report the first command's status after piping test output to tail.
+        // Read only this spelling: a general subscript can itself run commands.
+        const STATUS: &str = "${PIPESTATUS[0]}";
         let open = "a `\"` is never closed";
         loop {
             let Some(c) = self.peek() else {
@@ -504,6 +508,16 @@ impl Reader {
                         self.at += 2;
                     }
                 },
+                '$' if self.chars[self.at..]
+                    .iter()
+                    .take(STATUS.len())
+                    .copied()
+                    .eq(STATUS.chars()) =>
+                {
+                    let from = self.at;
+                    self.at += STATUS.len();
+                    self.uncertain(word, from);
+                }
                 '$' => self.dollar(word, true)?,
                 '`' => self.backquotes(word)?,
                 '!' => {
@@ -890,6 +904,29 @@ mod tests {
         reads("cmd '2'>f", &[&["cmd", "2"]], false);
         reads("(a; b) > f", &[&["a"], &["b"]], false);
         reads("(a) 2>&1 | b", &[&["a"], &["b"]], false);
+    }
+
+    #[test]
+    fn the_first_pipestatus_in_double_quotes_is_kept_as_written_and_is_not_plain() {
+        reads(
+            r#"echo "exit=${PIPESTATUS[0]}""#,
+            &[&["echo", "exit=${PIPESTATUS[0]}"]],
+            false,
+        );
+    }
+
+    #[test]
+    fn other_subscripts_and_pipestatus_outside_double_quotes_are_still_refused() {
+        for command in [
+            r#"echo "${OTHER[0]}""#,
+            r#"echo "${PIPESTATUS[1]}""#,
+            r#"echo "${PIPESTATUS[$(cmd)]}""#,
+            r#"echo "${PIPESTATUS[0]:-1}""#,
+            "echo ${PIPESTATUS[0]}",
+            "cat <<EOF\n${PIPESTATUS[0]}\nEOF",
+        ] {
+            refused(command);
+        }
     }
 
     #[test]
