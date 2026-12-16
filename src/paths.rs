@@ -179,6 +179,27 @@ pub(crate) fn shown_absolute(path: &Path) -> Cow<'_, Path> {
     })
 }
 
+/// Child processes open these paths. Keep a macOS system link at the root only when
+/// every byte after it is the checked path's own. A link below it can move before the
+/// runner or Codex opens the file, even when it still resolves to this run at spawn.
+pub(crate) fn worker_argument(wd: &Path) -> Cow<'_, Path> {
+    #[cfg(target_os = "macos")]
+    {
+        let named = shown_absolute(wd);
+        if wd.as_os_str().as_bytes().strip_prefix(b"/private") == Some(named.as_os_str().as_bytes())
+            && [("/tmp", "private/tmp"), ("/var", "private/var")]
+                .into_iter()
+                .any(|(root, target)| {
+                    named.starts_with(root)
+                        && std::fs::read_link(root).is_ok_and(|p| p.as_os_str() == target)
+                })
+        {
+            return named;
+        }
+    }
+    Cow::Borrowed(wd)
+}
+
 /// The run folder itself, as named by the CLI or saved in a request. Other folders must
 /// still pass the ordinary request and session checks, even if they are below the run.
 pub(crate) fn reached(path: &Path) -> Cow<'_, Path> {
