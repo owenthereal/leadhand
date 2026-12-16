@@ -499,7 +499,7 @@ fn pre(
 enum Running {
     /// None is.
     No,
-    /// One may be: what is known of it, in words, and its pid where that names it.
+    /// One may be: what is known of it, and a pid to stop only if it is the session's.
     Maybe { what: String, pid: Option<i32> },
 }
 
@@ -605,7 +605,7 @@ fn running_on(
     let unsure = |gap: &Gap| Running::Maybe {
         what: format!("{CANT_TELL}: {}", describe(gap, GuardMode::On)),
         pid: match gap {
-            Gap::Alive(p) | Gap::Unclassified(p) => Some(p.pid),
+            Gap::Alive(p) => Some(p.pid),
             _ => None,
         },
     };
@@ -1701,7 +1701,7 @@ mod tests {
                 "{CANT_TELL}: a process can't be told to be the worker's or not: pid 40 (started \
                  s40)"
             ),
-            pid: Some(40),
+            pid: None,
         };
         assert_eq!(got, want);
         // A lost census line refuses a native file call even under session coverage.
@@ -1722,6 +1722,36 @@ mod tests {
         };
         assert_eq!(got, want);
         assert_eq!(session, want);
+    }
+
+    #[test]
+    fn an_unclassified_pid_is_reported_without_telling_the_worker_to_stop_it() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        let call = worker_call(
+            "toolu_01READ",
+            "Read",
+            json!({"file_path": ws.join("a.txt")}),
+        );
+        let who = Who::Worker(Agent::Implementer);
+        let running = || {
+            running_on(
+                &background(Vec::new()),
+                &sandbox(Err(Gap::Unclassified(record(40)))),
+                &table_with(&[]),
+            )
+        };
+        let Answer::Refuse(r) = pre(&s, &call, who, &facts, Vec::new(), &running).unwrap() else {
+            panic!("a Read went on beside an unclassified process");
+        };
+        assert_eq!(r.rule, rule::WORKER_FILE_ALIVE);
+        assert!(r.reason.contains("pid 40 (started s40)"), "{r:?}");
+        assert!(!r.reason.contains("kill"), "{r:?}");
+        assert!(
+            r.reason.contains("Stop what your calls left running"),
+            "{r:?}"
+        );
+        assert!(r.reason.contains("do this with Bash"), "{r:?}");
     }
 
     /// The whole of `running`, under the platform's own mechanism: the sandbox of the launch,

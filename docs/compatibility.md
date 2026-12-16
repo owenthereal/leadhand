@@ -301,12 +301,13 @@ From hook inputs saved with Claude Code 2.1.334, 2.1.341 and 2.1.346
   and exited during the query. These tools run in `claude`,
   outside the sandbox, and follow a link on their path; the checks, the hook's and Claude
   Code's own, come before the call, never at it, and a process the worker left running in
-  the background could make a folder on the path a link in between (the link race). The
-  refusal names the process: a worker stops it (`kill <pid>`) and calls again, or does the
-  work with Bash, where the sandbox applies at the write; the supervisor leaves the reply
-  file unwritten and records the result, whose handback stops the worker's processes and
-  takes its status from its report. Known refusal of honest work: a worker that keeps a
-  server or a watcher running reads and edits with Bash meanwhile.
+  the background could make a folder on the path a link in between (the link race).
+  A worker stops what its calls left running and calls again, or does the work with Bash,
+  where the sandbox applies at the write. The refusal suggests `kill <pid>` only for a
+  process the session started. An unclassified pid is shown for diagnosis only.
+  The supervisor leaves the reply file unwritten and records the result. The handback
+  stops the worker's processes and takes its status from its report. A worker that keeps
+  a server or a watcher running reads and edits with Bash meanwhile.
 - The publish rule (`worker.bash.publish`) reads `git` past its global options (`-C`, `-c`,
   `--git-dir`, `--work-tree`, `--namespace`, `--config-env`, `--attr-source`) and a quoted or
   escaped command word, and refuses a `push` subcommand. It refuses an alias given on the
