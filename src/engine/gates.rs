@@ -93,7 +93,7 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
     }
     let mut extra = r.extra.clone();
     if r.kind == "evidence" {
-        let path = base_worktree(run, false)?;
+        let path = base_worktree(run, &[])?;
         *extra.entry(&PyStr::from("base_worktree"), || None) = Some(path_text(&path));
     }
     let cards: Vec<String> = r.cards.iter().map(u32::to_string).collect();
@@ -383,11 +383,10 @@ pub(super) fn base_worktree_at(run: &Run, d: &Dispatch) -> PathBuf {
 
 /// Puts the evidence base worktree back exactly, creating it when missing (`_base_worktree`,
 /// R60): `git::base_worktree::prepare`, with this run's crash window read from its events
-/// and `base_worktree_added` and `base_worktree_ready` recorded when due. With `put_back`
-/// (`violations::restore_base`, for an evidence worker's violation that lists paths under
-/// `copy_differs`), what the reset left that isn't the base's checkout is put back from the
-/// run's copy before it is compared, so the change that violation records isn't recorded again.
-pub(super) fn base_worktree(run: &Run, put_back: bool) -> Result<PathBuf> {
+/// and `base_worktree_added` and `base_worktree_ready` recorded when due. Only the paths
+/// the evidence worker's violation lists under `copy_differs` are put back from the copy
+/// before the comparison, so any new differences are recorded separately.
+pub(super) fn base_worktree(run: &Run, listed: &[PyStr]) -> Result<PathBuf> {
     let path = base_worktree_path(run);
     let shown = path_text(&path);
     let log = Log::read(&run.paths)?;
@@ -422,8 +421,8 @@ pub(super) fn base_worktree(run: &Run, put_back: bool) -> Result<PathBuf> {
     })?;
     // The reset leaves as it is a file Git reads as unchanged, which is what H4 found at the
     // evidence handback: it is put back here, as that violation's restore.
-    if put_back {
-        put_back_from_copy(run, &path, &run.base_sha, true)?;
+    if !listed.is_empty() {
+        put_back_from_copy(run, &path, &run.base_sha, true, Some(listed))?;
     }
     // H4: the reset left the base's checkout, compared whole, ignored files included; a HEAD
     // the reset didn't leave at the base is an error (this is before an evidence worker is

@@ -683,7 +683,7 @@ fn restore_violation(
     let tree_changed = found.r#ref.as_ref().is_some_and(|r| !r.is_empty());
     if tree_changed || given(&found.copy_differs).is_some_and(|p| !p.is_empty()) {
         let expected_head = given(&found.expected_head).cloned().unwrap_or_default();
-        put_back_from_copy(run, &run.ws, &expected_head, false)?;
+        put_back_from_copy(run, &run.ws, &expected_head, false, None)?;
     }
     put_back(&git, refs, &ref_snapshot(&git, &run.branch, id)?, found)?;
     Ok((saved, siblings))
@@ -811,8 +811,15 @@ fn copy_differs(copy: &Copy, tree: &Tree, sha: &str, pristine: bool) -> Result<V
 /// Puts back from the run's copy whatever in the tree at `path` isn't `sha`'s checkout (as
 /// `copy_differs` lists it), then compares again. An error, with nothing put back, unless the
 /// tree's HEAD names `sha`; an error too for a path still differing afterwards, never passed
-/// over.
-pub(super) fn put_back_from_copy(run: &Run, path: &Path, sha: &str, pristine: bool) -> Result<()> {
+/// over. With `only`, restore and verify just those paths, leaving any other differences
+/// for the evidence reset's comparison to record.
+pub(super) fn put_back_from_copy(
+    run: &Run,
+    path: &Path,
+    sha: &str,
+    pristine: bool,
+    only: Option<&[PyStr]>,
+) -> Result<()> {
     let tree = run.tree(path)?;
     let at = ref_sha(&Git::in_tree(&tree)?, os("HEAD"))?;
     if at.as_deref() != Some(sha) {
@@ -824,12 +831,20 @@ pub(super) fn put_back_from_copy(run: &Run, path: &Path, sha: &str, pristine: bo
         )));
     }
     let copy = holding(run, &[sha])?;
-    let differs = copy_differs(&copy, &tree, sha, pristine)?;
+    let listed = only.map(|paths| paths.iter().collect::<HashSet<_>>());
+    let differences = || -> Result<Vec<PyStr>> {
+        let mut paths = copy_differs(&copy, &tree, sha, pristine)?;
+        if let Some(listed) = &listed {
+            paths.retain(|p| listed.contains(p));
+        }
+        Ok(paths)
+    };
+    let differs = differences()?;
     if differs.is_empty() {
         return Ok(());
     }
     copy.restore(sha, &tree, &differs)?;
-    let left = copy_differs(&copy, &tree, sha, pristine)?;
+    let left = differences()?;
     if !left.is_empty() {
         return Err(Error::msg(format!(
             "{} still differs from {sha} in leadhand's copy after it was put back: {}",
@@ -998,7 +1013,7 @@ fn finish_unattributed(run: &Run) -> Result<()> {
             Some(p) => PathBuf::from(p.to_os()?),
             None => run.ws.clone(),
         };
-        put_back_from_copy(run, &path, &sha, base.is_some())?;
+        put_back_from_copy(run, &path, &sha, base.is_some(), None)?;
         append_event(
             &run.paths,
             Event::Violation(events::Violation {
@@ -1149,7 +1164,9 @@ fn restore_base(run: &Run, found: &events::Violation) -> Result<()> {
             "leadhand: keep a base worktree a verifier moved",
         )?;
     }
-    let listed = given(&found.copy_differs).is_some_and(|p| !p.is_empty());
+    let listed = given(&found.copy_differs)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     super::gates::base_worktree(run, listed)?;
     let preserved = given(&found.preserved)
         .cloned()
@@ -1706,6 +1723,74 @@ mod tests {
         std::fs::write(crate::state::run_paths(&root).events, cut).unwrap();
         f.write(&ws, &[("README.md", "hello, left over\n")]);
         (root, ws, base)
+    }
+
+    #[test]
+    fn restoring_an_evidence_finding_records_a_later_difference_separately() {
+        let f = Fixture::new();
+        let (root, _, _) = run_with_leftovers(&f);
+        let mut run = Run::load(&root).unwrap();
+        crate::git::fixture::record_tree(&root, &run.repo).unwrap();
+        run.base_sha = f.commit(
+            &run.repo,
+            &[
+                (".gitattributes", "* text eol=lf\n"),
+                ("other.txt", "other\n"),
+            ],
+            "two files with LF",
+        );
+        Copy::create(&run.repo.join(".git"), run_id(&run).unwrap(), &run.base_sha).unwrap();
+        let base = crate::engine::gates::base_worktree(&run, &[]).unwrap();
+        let id = "run-evidence-1";
+        append_event(
+            &run.paths,
+            Event::DispatchRequested(events::DispatchRequested {
+                dispatch_id: Some(id.into()),
+                dispatch_kind: Some("evidence".into()),
+                ..events::DispatchRequested::default()
+            }),
+        )
+        .unwrap();
+
+        // Git sees the same blobs after staging, but the checkout has different bytes.
+        let change = |name: &str, contents: &str| {
+            f.write(&base, &[(name, contents)]);
+            f.git(&base, &["add", "--", name]);
+            assert_eq!(f.git(&base, &["status", "--porcelain"]), "");
+        };
+        change("README.md", "hello\r\n");
+        let log = Log::read(&run.paths).unwrap();
+        let d = log.dispatch(Some(id)).unwrap();
+        let found = base_violation(&run, &log, &d).unwrap().unwrap();
+        assert_eq!(
+            given(&found.copy_differs).unwrap(),
+            &[PyStr::from("README.md")]
+        );
+        append_event(&run.paths, Event::Violation(found)).unwrap();
+
+        // The restore resumes after a crash, with another difference since the finding.
+        change("other.txt", "other\r\n");
+        void(&run, id, None).unwrap();
+        void(&run, id, None).unwrap();
+        let log = Log::read(&run.paths).unwrap();
+        let records: Vec<_> = log
+            .violations()
+            .map(|v| (by(v), v.stage.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            records,
+            [
+                ("check", "found"),
+                ("unattributed", "found"),
+                ("unattributed", "restored"),
+                ("check", "restored"),
+            ]
+        );
+        for v in log.violations().filter(|v| by(v) == UNATTRIBUTED) {
+            assert_eq!(given(&v.copy_differs).unwrap(), &[PyStr::from("other.txt")]);
+        }
+        assert_eq!(std::fs::read(base.join("README.md")).unwrap(), b"hello\n");
+        assert_eq!(std::fs::read(base.join("other.txt")).unwrap(), b"other\n");
     }
 
     /// The run's leftovers records in order, each as its stage and number.
