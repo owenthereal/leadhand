@@ -3632,6 +3632,33 @@ mod replay {
     }
 
     #[test]
+    fn test_each_crash_before_dispatch_keeps_the_new_edits_and_restores_the_replay() {
+        let mut w = shared();
+        let run_tip = w.branch_tip(RUN);
+        for edit in ["first edit", "second edit"] {
+            crash_next(&mut w, "after_replay_recorded");
+            assert!(ws_text(&w, "src/shared.txt").contains("<<<<<<<"));
+            std::fs::write(w.workspace().join("src/shared.txt"), edit).unwrap();
+        }
+        let integrate = drive_to(&mut w, "integrate", 1);
+        assert_eq!(integrate["dispatch_id"], INTEGRATE);
+        assert_eq!(w.events("replay_written").len(), 3);
+        let kept = found_by(&w, "implementer");
+        assert_eq!(kept.len(), 2);
+        let dispatched = w.events("dispatch_requested").pop().unwrap();
+        for (event, edit) in kept.iter().zip(["first edit", "second edit"]) {
+            let at = text(&event["ref"]);
+            assert_eq!(
+                run_git(&w.repo, &["show", &format!("{at}:src/shared.txt")]),
+                edit
+            );
+            assert!(seq(event) < seq(&dispatched));
+        }
+        assert!(ws_text(&w, "src/shared.txt").contains("<<<<<<<"));
+        assert_untouched(&w, &run_tip);
+    }
+
+    #[test]
     fn test_a_crash_after_an_answers_handback_commits_once() {
         let mut w = shared();
         let run_tip = w.branch_tip(RUN);

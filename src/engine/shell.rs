@@ -99,7 +99,7 @@ fn next_action_steps(run_dir: &Path, approved: Option<&Approved>) -> Result<Acti
     let session = current_session(&run);
     let installed =
         crate::testing::installed_vendors().unwrap_or_else(crate::route::installed_on_path);
-    let base = Observations {
+    let mut base = Observations {
         minute_seconds: crate::testing::minute_seconds(),
         installed,
         session,
@@ -120,7 +120,9 @@ fn next_action_steps(run_dir: &Path, approved: Option<&Approved>) -> Result<Acti
         };
         match step(&st, &mut obs) {
             Ok(Some(action)) => return Ok(action),
-            Ok(None) => {}
+            // A mismatch makes this step rewrite the replay. Carry only the retry
+            // across steps, never the comparison, and neither across calls of `next`.
+            Ok(None) => base.replay_retried |= obs.replays_held.values().any(|&held| !held),
             Err(e) => match copy_failure(&e).filter(|_| st.log.ended().is_none()) {
                 // A commit that can't be taken into the copy whole, or a missing copy, ends
                 // the run failed with that one reason (C32).

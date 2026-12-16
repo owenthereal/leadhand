@@ -132,6 +132,8 @@ pub struct Observations {
     pub ref_shas: HashMap<PyStr, Option<String>>,
     /// Whether a card's checkout is the replay of its open integration as recorded, by card.
     pub replays_held: HashMap<u32, bool>,
+    /// Whether this call of `next` already rewrote a replay after a failed comparison.
+    pub replay_retried: bool,
 }
 
 /// One more thing to observe before deciding.
@@ -822,6 +824,14 @@ fn request(st: &RunState, obs: &Observations, c: &CardState, mut r: Request) -> 
                 return Ok(Decision::WriteReplay { card: c.number });
             }
             Some((_, id)) if !replay_as_recorded(st, obs, c.number, id)? => {
+                if obs.replay_retried {
+                    return fail(format!(
+                        "card {}: the checkout still differs from integration {id}'s replay \
+                         after writing it again. Nothing was dispatched. Check the workspace \
+                         and run next again",
+                        c.number
+                    ));
+                }
                 return Ok(Decision::ReplayAgain { card: c.number });
             }
             Some((integ, id)) if r.kind == "integrate" => {
@@ -856,8 +866,8 @@ fn request(st: &RunState, obs: &Observations, c: &CardState, mut r: Request) -> 
 /// taken as that replay (spec E4's crash safety). Before anything is dispatched after the
 /// replay was written, only when the shell finds it the replay as recorded
 /// (`Need::ReplayHeld`). Once something was dispatched since, that dispatch's handback and
-/// recovery look at the checkout; once it was written again for not being the replay, the
-/// handback classifies what is still left, so it is written again at most once.
+/// recovery look at the checkout. A corrective write is itself a replay to check, even
+/// after a crash.
 fn replay_as_recorded(st: &RunState, obs: &Observations, card: u32, id: &str) -> Step<bool> {
     let dispatched = st.log.events.iter().rev().find_map(|e| match e {
         Event::DispatchRequested(d) if is_card(d.card.as_ref(), card) => Some(e.seq()),
@@ -868,9 +878,8 @@ fn replay_as_recorded(st: &RunState, obs: &Observations, card: u32, id: &str) ->
         .events
         .iter()
         .filter(|e| matches!(e, Event::ReplayWritten(w) if w.id.as_deref() == Some(id)))
-        .filter(|e| dispatched.is_none_or(|at| e.seq() > at))
-        .count();
-    if written != 1 {
+        .any(|e| dispatched.is_none_or(|at| e.seq() > at));
+    if !written {
         return Ok(true);
     }
     match obs.replays_held.get(&card) {
@@ -3322,10 +3331,10 @@ pub(super) mod tests {
     }
 
     // E4's crash safety (B-M1): before anything is dispatched after the replay was written,
-    // the checkout must be the replay as recorded, else the replay is written again; once it
-    // was written again, or once something was dispatched since, it isn't asked again.
+    // each relaunch checks again, even after a corrective write. Once dispatched, the
+    // checkout belongs to the worker.
     #[test]
-    fn decide_checks_the_replay_before_its_first_dispatch_and_writes_it_again_once() {
+    fn decide_checks_the_replay_before_its_first_dispatch_on_each_relaunch() {
         let w = world("");
         let onto = "e".repeat(40);
         let mut owned = implemented();
@@ -3340,7 +3349,7 @@ pub(super) mod tests {
         let [recorded, written] = replayed(&onto);
         owned.push(recorded);
         owned.push(written.clone());
-        let decide_now = |owned: &[(&'static str, String)], held: bool| {
+        let decide_now = |owned: &[(&'static str, String)], held: bool, retried: bool| {
             let st = RunState::new(&w.run, log(&lines(owned)));
             let mut o = obs(&["claude"]);
             let key = (
@@ -3349,12 +3358,16 @@ pub(super) mod tests {
             );
             o.merge_bases.insert(key, "b".repeat(40));
             o.replays_held.insert(1, held);
+            o.replay_retried = retried;
             decide_clean(&st, &mut o)
         };
         let is_request =
             |d: Decision| matches!(d, Decision::Request(r) if r.dispatch_id == "c1-a2-integrate-1");
-        assert!(is_request(decide_now(&owned, true)));
-        assert_eq!(decide_now(&owned, false), Decision::ReplayAgain { card: 1 });
+        assert!(is_request(decide_now(&owned, true, false)));
+        assert_eq!(
+            decide_now(&owned, false, false),
+            Decision::ReplayAgain { card: 1 }
+        );
         // Unobserved, it is asked for.
         let st = RunState::new(&w.run, log(&lines(&owned)));
         let mut o = obs(&["claude"]);
@@ -3365,10 +3378,20 @@ pub(super) mod tests {
         o.merge_bases.insert(key, "b".repeat(40));
         o.guards.insert("c1-a1-implement-1".into(), None);
         assert_eq!(decide(&st, &o), Decision::Need(Need::ReplayHeld(1)));
-        // Written again: the integrate is issued on the checkout as it is.
         let mut again = owned.clone();
         again.push(written);
-        assert!(is_request(decide_now(&again, false)));
+        // Within one call, a second mismatch must stop without dispatching or looping.
+        let Decision::Fail(error) = decide_now(&again, false, true) else {
+            panic!("a second mismatch in the same call did not stop next");
+        };
+        assert!(error.message.contains("integration c1-i1"), "{error}");
+        assert!(is_request(decide_now(&again, true, true)));
+        // A crash after writing again still leaves the checkout to check on relaunch.
+        assert_eq!(
+            decide_now(&again, false, false),
+            Decision::ReplayAgain { card: 1 }
+        );
+        assert!(is_request(decide_now(&again, true, false)));
         // Dispatched since: its handback and recovery look at the checkout.
         let id = "c1-a2-integrate-1";
         let mut dispatched = owned.clone();
@@ -3378,7 +3401,7 @@ pub(super) mod tests {
                 .replace(r#""extra":{}"#, r#""extra":{"integration":"c1-i1"}"#),
         ));
         assert_ne!(
-            decide_now(&dispatched, false),
+            decide_now(&dispatched, false, false),
             Decision::ReplayAgain { card: 1 }
         );
     }

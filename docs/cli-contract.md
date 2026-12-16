@@ -1122,7 +1122,9 @@ no worker rebases. leadhand integrates the card itself, in steps each recorded b
    path the replay wrote, that conflicted or that differs from the run tip holding what the
    replay wrote. If not, whatever the checkout holds is kept and cleared as an implementer's
    leftovers (`violation{by: implementer}`, `leftovers/<n>`), and the replay is written again
-   from the record (another `replay_written`) before the dispatch.
+   from the record (another `replay_written`) before the dispatch. Each call of `next`
+   makes at most one such correction and checks the result. If the checkout still differs,
+   `next` stops without dispatching. A relaunch checks again even after a corrective write.
 3. **The dispatch.** An `integrate` dispatch, always on the role's Claude route. Its brief
    names the run tip, each conflicted path with the scratch file that holds each of its sides
    (section 7), and each of Git's informational records with its number, counted from 1,
