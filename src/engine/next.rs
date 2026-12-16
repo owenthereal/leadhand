@@ -606,7 +606,7 @@ fn parked_open(st: &RunState, obs: &Observations, c: &CardState, id: &str) -> Py
         &shell_quote(obs.cli.as_os_str()),
         OsStr::new(" unpark "),
         &shell_quote(shown_absolute(&st.run.root).as_os_str()),
-        OsStr::new(&format!(" {} --note TEXT", c.number)),
+        OsStr::new(&format!(" --card {} --note TEXT", c.number)),
     ]));
     why
 }
@@ -3677,6 +3677,50 @@ pub(super) mod tests {
             panic!("the unpark was not followed");
         };
         assert_eq!(r.dispatch_id, "c1-a2-integrate-2");
+    }
+
+    // The command a card parked while its integration is open names to resume it is one the
+    // CLI takes as it is printed: `unpark` of the run, the card by `--card`, and the note.
+    #[test]
+    fn the_unpark_a_parked_card_with_an_open_integration_names_parses_as_printed() {
+        let w = world("");
+        let st = RunState::new(
+            &w.run,
+            log(&[("parked", r#""card":1,"reason":"which side""#)]),
+        );
+        let parked = CardState {
+            state: CardStage::Parked,
+            ..CardState::blank(1)
+        };
+        let why = parked_open(&st, &obs(&["claude"]), &parked, "c1-i1");
+        let why = why.lossy();
+        let (_, line) = why
+            .split_once("Resume it with a note for its next worker: ")
+            .unwrap_or_else(|| panic!("{why}"));
+        let words = crate::guard::words::split(line).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        assert!(words.plain, "{line}");
+        let cli = <crate::cli::Cli as clap::Parser>::try_parse_from(&words.commands[0])
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        assert_eq!(
+            line,
+            format!(
+                "/bin/leadhand unpark {} --card 1 --note TEXT",
+                shell_quote(w.run.root.as_os_str()).to_string_lossy()
+            )
+        );
+        match cli.command {
+            crate::cli::Command::Unpark {
+                run_dir: Some(run),
+                card: 1,
+                note,
+                json: false,
+            } => assert_eq!(
+                (std::path::Path::new(&run), note.as_os_str()),
+                (w.run.root.as_path(), OsStr::new("TEXT")),
+                "{line}"
+            ),
+            other => panic!("{line}: {other:?}"),
+        }
     }
 
     // E4: every step of an open integration runs on a Claude route, whose handback leadhand

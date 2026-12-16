@@ -1181,7 +1181,7 @@ nor puts it back, a leftovers clearing does not sweep it, and a parked card whos
 is open ends the run `blocked` (`decision needed`) before any other card is worked on, with the
 reason `card <n> is parked (<reason>) while its integration <id> is open: its resolution so far
 is in the workspace, in no commit, so no other card can use the workspace. Resume it with a
-note for its next worker: <cli> unpark <run dir> <n> --note TEXT`, followed by the
+note for its next worker: <cli> unpark <run dir> --card <n> --note TEXT`, followed by the
 integration's own reasons (below) when it waits on the operator's acknowledgment, which then
 commits it first, the card still parked.
 
