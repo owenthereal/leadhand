@@ -79,7 +79,7 @@ use crate::launch::lock::{self, Holder};
 use crate::launch::settings::HOOK_TIMEOUT_S;
 use crate::procs::Presence;
 use crate::quiesce::census::{self, CensusEvent, Line, ProcRecord};
-use crate::quiesce::coverage::{self, Coverage, Reach};
+use crate::quiesce::coverage::{self, Coverage};
 use crate::quiesce::{Gap, When};
 use crate::state::{RunPaths, run_paths};
 use crate::store::{self, StateLock};
@@ -465,10 +465,15 @@ fn pre(
         Decision::Pass => None,
         Decision::Approve { argv } => Some(argv),
     };
-    if waits_for_none(input, who)
-        && let Running::Maybe { what, pid } = running()
-    {
-        return Ok(Answer::Refuse(while_running(who, &what, pid)));
+    if waits_for_none(input, who) {
+        if let Running::Maybe { what, pid } = running() {
+            return Ok(Answer::Refuse(while_running(who, &what, pid)));
+        }
+        // A writer could have put a link on the path and exited during the query.
+        // Check the path again under the same state lock, now that none runs.
+        if let Decision::Deny(refusal) = rules::decide(input, &who, facts) {
+            return Ok(Answer::Refuse(refusal));
+        }
     }
     // A worker's call runs only once its start is on the census (E2).
     if let Who::Worker(_) = who {
@@ -591,8 +596,7 @@ fn running(paths: &RunPaths, launch: &str) -> Running {
 ///
 /// Anything it can't read counts as running: a record the table can't say of, the mechanism's
 /// gap (none for the launch, a table or sandbox that can't be read, a process it can't
-/// classify), and a census line lost where the mechanism needs the census's records. The
-/// sandbox needs none, as at the handback.
+/// classify), and any lost census line, even under session coverage.
 fn running_on(
     census: &census::Census,
     mechanism: &dyn Coverage,
@@ -637,14 +641,11 @@ fn running_on(
             }
         }
     }
-    match mechanism.reach(When::Handback) {
-        Ok(Reach::Session) => {}
-        Ok(_) => {
-            if let Some(loss) = census.losses.first() {
-                return unsure(&Gap::CensusLine(loss.line));
-            }
-        }
-        Err(gap) => return unsure(&gap),
+    if let Err(gap) = mechanism.reach(When::Handback) {
+        return unsure(&gap);
+    }
+    if let Some(loss) = census.losses.first() {
+        return unsure(&Gap::CensusLine(loss.line));
     }
     match mechanism.held(&recorded) {
         Ok(held) => held.first().map_or(Running::No, still),
@@ -918,6 +919,7 @@ mod tests {
     use super::*;
     use crate::guard::input::{Agent, parse};
     use crate::guard::{Issued, rule};
+    use crate::quiesce::coverage::Reach;
 
     const LAUNCH: &str = "0123456789abcdef0123456789abcdef";
     const SESSION: &str = "11111111-1111-4111-8111-111111111111";
@@ -1438,6 +1440,71 @@ mod tests {
         assert_eq!(answer, Answer::Pass);
     }
 
+    #[test]
+    fn a_workers_file_path_is_checked_again_after_the_last_writer_exits() {
+        let (_tmp, s) = session();
+        let (_ws, ws, mut facts) = workspace();
+        let outside = tempfile::tempdir().unwrap();
+        facts.deny_read.push(outside.path().to_owned());
+        let dir = ws.join("dir");
+        let path = dir.join("a.txt");
+        let who = Who::Worker(Agent::Implementer);
+        for (tool, input, rule) in [
+            ("Read", json!({"file_path": path}), rule::WORKER_READ_DENIED),
+            (
+                "Write",
+                json!({"file_path": path, "content": "b"}),
+                rule::WORKER_WRITE_PATH,
+            ),
+            (
+                "Edit",
+                json!({"file_path": path, "old_string": "a", "new_string": "b"}),
+                rule::WORKER_WRITE_PATH,
+            ),
+        ] {
+            fs::create_dir(&dir).unwrap();
+            let call = worker_call("toolu_01SWAP", tool, input);
+            let exits = || {
+                fs::remove_dir(&dir).unwrap();
+                std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+                Running::No
+            };
+            let answer = pre(&s, &call, who, &facts, Vec::new(), &exits).unwrap();
+            assert!(
+                matches!(&answer, Answer::Refuse(r) if r.rule == rule),
+                "{tool}: {answer:?}"
+            );
+            fs::remove_file(&dir).unwrap();
+        }
+        assert!(census::read(&s.paths).unwrap().lines.is_empty());
+    }
+
+    #[test]
+    fn the_reply_path_is_checked_again_after_the_last_writer_exits() {
+        let (_tmp, s) = session();
+        let (_ws, ws, mut facts) = workspace();
+        let dir = ws.join(".leadhand/c1-d1");
+        fs::create_dir_all(&dir).unwrap();
+        let reply = dir.join("reply.md");
+        facts.issued.reply_files.push(reply.clone());
+        let mut v: Value =
+            serde_json::from_slice(&bash("PreToolUse", "toolu_01RPL", "", json!({}))).unwrap();
+        v["tool_name"] = json!("Write");
+        v["tool_input"] = json!({"file_path": reply, "content": "READY\n"});
+        let call = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let exits = || {
+            fs::remove_dir(&dir).unwrap();
+            std::os::unix::fs::symlink(&ws, &dir).unwrap();
+            Running::No
+        };
+        let answer = pre(&s, &call, Who::Supervisor, &facts, Vec::new(), &exits).unwrap();
+        assert!(
+            matches!(&answer, Answer::Refuse(r) if r.rule == rule::SUPERVISOR_WRITE),
+            "{answer:?}"
+        );
+        assert!(dir.is_symlink());
+    }
+
     /// The supervisor's reply file is in the workspace, which every sandboxed call may write
     /// from its top down: a worker's process could put a link on its path between the check
     /// and the Write, which runs in `claude`. So while one may still be running, the Write is
@@ -1594,8 +1661,7 @@ mod tests {
 
     /// Anything the hook can't read counts as running: a record the process table can't say
     /// of, a table or sandbox that can't be read, a mechanism that holds nothing (no folders
-    /// recorded for the launch), a process the sandbox can't classify, and, where the
-    /// mechanism needs the census's records, a census line lost.
+    /// recorded for the launch), a process the sandbox can't classify, and a census line lost.
     #[test]
     fn what_the_hook_cant_read_counts_as_running() {
         let census = background(vec![record(20)]);
@@ -1638,17 +1704,13 @@ mod tests {
             pid: Some(40),
         };
         assert_eq!(got, want);
-        // A census line lost: no matter to the sandbox, which needs no record; it is to a
-        // mechanism that holds what the census records.
+        // A lost census line refuses a native file call even under session coverage.
         let mut torn = background(Vec::new());
         torn.losses.push(census::Loss {
             line: 2,
             why: census::LossKind::Torn,
         });
-        assert_eq!(
-            running_on(&torn, &sandbox(Ok(Vec::new())), &gone),
-            Running::No
-        );
+        let session = running_on(&torn, &sandbox(Ok(Vec::new())), &gone);
         let recorded = Holds {
             reach: Ok(Reach::Recorded),
             held: Ok(Vec::new()),
@@ -1659,6 +1721,7 @@ mod tests {
             pid: None,
         };
         assert_eq!(got, want);
+        assert_eq!(session, want);
     }
 
     /// The whole of `running`, under the platform's own mechanism: the sandbox of the launch,

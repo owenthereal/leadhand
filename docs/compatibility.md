@@ -296,7 +296,9 @@ From hook inputs saved with Claude Code 2.1.334, 2.1.341 and 2.1.346
   Write of a reply file (`supervisor.write`). The hook looks at each process the census
   records, by its pid and start time, and asks the launch's sandbox which processes are the
   launch's (its profile query, as the handback asks it), which finds one that left the
-  session's tree too; anything it can't read counts as running. These tools run in `claude`,
+  session's tree too. Anything it can't read, even one lost census line, counts as running.
+  Once none is running, the hook checks the path again in case a process put a link there
+  and exited during the query. These tools run in `claude`,
   outside the sandbox, and follow a link on their path; the checks, the hook's and Claude
   Code's own, come before the call, never at it, and a process the worker left running in
   the background could make a folder on the path a link in between (the link race). The
