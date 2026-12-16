@@ -13,7 +13,7 @@ mod version {
     fn test_prints_package_version() {
         let tmp = TempRoot::new("lh cli ");
         let r = cli(&os_args!["version"], &Env::new(&tmp), &tmp).ok();
-        assert_eq!(r.stdout_text(), "leadhand 0.3.0\n", "{r}");
+        assert_eq!(r.stdout_text(), "leadhand 0.4.0\n", "{r}");
     }
 }
 
@@ -125,7 +125,7 @@ mod guard {
         );
         // Every command takes the token the hook adds to a call it approves (spec 1.6).
         let r = cli(&os_args!["version", "--guard-token", "ab12"], &env, &tmp).ok();
-        assert_eq!(r.stdout_text(), "leadhand 0.3.0\n", "{r}");
+        assert_eq!(r.stdout_text(), "leadhand 0.4.0\n", "{r}");
     }
 }
 

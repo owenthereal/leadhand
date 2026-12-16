@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use common::TempRoot;
 use common::plugin::{read, root};
 
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 
 /// Another version, for the cases where a version must disagree with `VERSION`. Plainly
 /// synthetic, so that no bump of `VERSION` can turn a mismatch case into a match.
@@ -630,7 +630,7 @@ fn check_accepts_a_dist_checkout_with_its_git_folder() {
 #[test]
 fn assemble_refuses_pre_release_versions() {
     let tmp = TempRoot::new("leadhand dist");
-    for (n, version) in ["0.3.0-rc1", "1.02.3", "1.2", "1.2.3.4", "01.2.3"]
+    for (n, version) in ["0.4.0-rc1", "1.02.3", "1.2", "1.2.3.4", "01.2.3"]
         .into_iter()
         .enumerate()
     {
