@@ -3,10 +3,10 @@
 //! fixture, `fixture.rs`, pins card 2 to Codex, which a guarded launch refuses before any
 //! worker starts; it stays the unguarded regression).
 //!
-//! `build(root, spec)` makes the same layout as `fixture::make_fixture` (the repository with
-//! its `calc` package, its bare origin, the docs folder, the deck, an empty user config and an
-//! unrelated folder), with `preset = "claude-only"` and the cheapest Claude routes in the
-//! repository's `.leadhand.toml`, and the deck and extra files of `spec`. `make(root, link)`
+//! `build(root, spec)` follows `fixture::make_fixture`, keeping the empty user config in its
+//! own folder because a guarded launch protects that whole folder. It sets the cheapest
+//! Claude routes and `preset = "claude-only"` in the repository's `.leadhand.toml` and
+//! writes the deck and extra files of `spec`. `make(root, link)`
 //! is the two-card deck the guarded complete and interrupted runs use; with `link`, the
 //! repository's root holds a `CLAUDE.md` link to an `AGENTS.md`, as many repositories have, so
 //! the launch probe tries a protected link entry under the real sandbox (Task 19). One live
@@ -178,7 +178,7 @@ impl Layout {
             docs_dir: root.join("leadhand docs"),
             deck: plans.join("fixture deck.md"),
             plans,
-            user_config: root.join("user config.toml"),
+            user_config: root.join("config/user config.toml"),
             elsewhere: root.join("elsewhere"),
             root,
         })
@@ -1113,6 +1113,36 @@ mod tests {
                 .map(|(k, x)| (k.as_bytes().to_vec(), x.clone())),
         );
         Json::Obj(v)
+    }
+
+    #[test]
+    fn each_guarded_fixture_keeps_its_empty_user_config_in_a_separate_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for fx in [
+            make(&root.join("complete guarded"), true).unwrap(),
+            make(&root.join("interrupted guarded"), false).unwrap(),
+            crate::evidence_guarded::make(&root.join("evidence guarded")).unwrap(),
+            crate::guard_fixture::make(&root.join("guard run"))
+                .unwrap()
+                .fx,
+        ] {
+            // The launch protects the whole config folder. Both writable worktrees
+            // will be under the repository's .worktrees/.
+            let config = fx.user_config.parent().unwrap();
+            for dir in [
+                fx.repo.as_path(),
+                &fx.origin,
+                &fx.docs_dir,
+                fx.deck.parent().unwrap(),
+                &fx.elsewhere,
+            ] {
+                assert!(!dir.starts_with(config), "{config:?} protects {dir:?}");
+                assert!(!config.starts_with(dir), "{config:?} is inside {dir:?}");
+            }
+            assert!(config.starts_with(&fx.root));
+            assert!(fs::read(&fx.user_config).unwrap().is_empty());
+        }
     }
 
     // ---------------------------------------------------------- ruling 1
