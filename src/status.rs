@@ -26,6 +26,7 @@ use crate::error::{Error, Failure, Result};
 use crate::git::cards::{changed_paths, outside_refs};
 use crate::git::{Copy as RunCopy, Git, Tree};
 use crate::launch::history::{self, GuardMode};
+use crate::paths::{shown, shown_absolute};
 use crate::pytext::{pure_path, py_fixed};
 use crate::runsel;
 use crate::state::events::{self, given};
@@ -314,7 +315,7 @@ pub fn load(run_dir: &Path) -> Snapshot {
             numbers.sort_unstable();
             numbers.dedup();
             problems.push(cat("deck is missing or unreadable: ", &failure.text));
-            let name = PyStr::from_os(root.file_name().unwrap_or_default());
+            let name = PyStr::from_os(shown(&root).file_name().unwrap_or_default());
             (name, numbers, BTreeMap::new())
         }
     };
@@ -1030,7 +1031,7 @@ pub fn build_status(
         let root = std::path::absolute(&snap.root).map_err(|e| Failure::io(&snap.root, e))?;
         let root = pure_path(root.as_os_str());
         let cli = human::shell_quote(testing::self_path().as_os_str());
-        let dir = human::shell_quote(root.as_os_str());
+        let dir = human::shell_quote(shown_absolute(&root).as_os_str());
         for n in &parked {
             let mut line = park_line(&cards[n]);
             line.push(&PyStr::from_os_parts(&[
@@ -1326,7 +1327,7 @@ fn checked_run_dir(root: &Path) -> Result<()> {
     if !paths.run_json.is_file() && !paths.events.is_file() {
         return Err(Error::msg(format!(
             "not a run directory: {}",
-            pure_path(root.as_os_str()).display()
+            pure_path(shown(root).as_os_str()).display()
         )));
     }
     Ok(())

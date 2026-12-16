@@ -863,8 +863,9 @@ impl Stop<'_> {
     /// as the runner's does; and a process whose environment can't be read is the mechanism's
     /// to hold, not the sweep's.
     fn sweep(&mut self, claude: Option<&ProcId>, below: &[ProcInfo]) -> Option<Vec<ProcInfo>> {
-        let root = self.paths.root.as_os_str().as_bytes();
-        let entry = [b"LEADHAND_RUN_DIR=", root].concat();
+        // The variable as the run's processes carry it: the run as the call named it.
+        let root = crate::paths::shown_absolute(&self.paths.root);
+        let entry = [b"LEADHAND_RUN_DIR=", root.as_os_str().as_bytes()].concat();
         let found = match (self.table.tagged)(&entry) {
             Ok((found, _)) => found,
             Err(NoSweep::Environments) => Vec::new(),
@@ -1059,7 +1060,7 @@ fn look_again_with(paths: &RunPaths, d: &Dispatch, mechanism: &MechanismOf) -> R
     let read = census::read(paths).map_err(|e| {
         crate::error::Error::msg(format!(
             "the census {} can't be read, so what it records for dispatch {} is not known: {}",
-            paths.guard_census.display(),
+            crate::paths::shown_absolute(&paths.guard_census).display(),
             d.id(),
             e.message
         ))
@@ -1085,7 +1086,7 @@ fn look_again_with(paths: &RunPaths, d: &Dispatch, mechanism: &MechanismOf) -> R
     }
     let floor = given(&d.req.issuer_start).filter(|floor| orders(floor));
     let alive = look_on(
-        &paths.root,
+        &crate::paths::shown_absolute(&paths.root),
         &recorded,
         &held,
         floor.map(String::as_str),
@@ -1156,7 +1157,8 @@ fn unreadable_table() -> crate::error::Error {
 }
 
 /// `look_again`'s look at the table, for the processes `recorded` for the dispatch, those the
-/// mechanism `held`, and the run folder `root`'s tag: the live ones that may be its writers.
+/// mechanism `held`, and the run folder `root`'s tag (the run as its processes carry it, as the
+/// call named it): the live ones that may be its writers.
 fn look_on(
     root: &Path,
     recorded: &[ProcRecord],

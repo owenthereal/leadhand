@@ -378,9 +378,11 @@ pub fn prepare_worktree(
 
 /// Records `run_dir` in the admin folder of the worktree at `ws` (`<common>/worktrees/<name>`),
 /// beside Git's own files: its path's bytes and a newline (spec, "Which repository and run a
-/// directory belongs to"). A file of its own: the evidence base worktree's ownership marker,
-/// `leadhand-run`, is never written or read here.
+/// directory belongs to"), the run as the call named it (`paths::shown_absolute`). A file of
+/// its own: the evidence base worktree's ownership marker, `leadhand-run`, is never written or
+/// read here.
 pub(super) fn write_run_record(tree: &Tree, run_dir: &Path) -> Result<()> {
+    let run_dir = crate::paths::shown_absolute(run_dir);
     let mut data = run_dir.as_os_str().as_bytes().to_vec();
     data.push(b'\n');
     write_file_atomic_mode(&tree.git_dir.join(RUN_RECORD), &data, 0o644)

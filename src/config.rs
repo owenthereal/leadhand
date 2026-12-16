@@ -762,7 +762,7 @@ fn read_file(path: &Path) -> Result<Table> {
 /// `<path>: <what>`, the path's bytes kept.
 pub(crate) fn in_file(path: &Path, what: &str) -> Failure {
     let tail = format!(": {what}");
-    Failure::of(&[path.as_os_str(), OsStr::new(&tail)])
+    Failure::of(&[crate::paths::shown(path).as_os_str(), OsStr::new(&tail)])
 }
 
 /// A TOML document as an ordered table; the error as one line, with its position.

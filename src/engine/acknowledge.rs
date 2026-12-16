@@ -77,6 +77,7 @@ use crate::cli::human::shell_quote;
 use crate::dispatch::COMMIT_KINDS;
 use crate::error::{EXIT_REFUSED, Error, Result};
 use crate::launch::lock::RunLock;
+use crate::paths::shown_absolute;
 use crate::quiesce::look_again;
 use crate::runsel;
 use crate::state::events::{self, Outcome, given};
@@ -499,7 +500,7 @@ pub fn integration_reasons(
 pub fn integration_command_line(cli: &Path, root: &Path, id: &str, tree: &str) -> OsString {
     let mut out = shell_quote(cli.as_os_str());
     out.push(" acknowledge ");
-    out.push(shell_quote(root.as_os_str()));
+    out.push(shell_quote(shown_absolute(root).as_os_str()));
     out.push(" --integration ");
     out.push(shell_quote(OsStr::new(id)));
     out.push(" --tree ");
@@ -548,7 +549,7 @@ fn acknowledged_integration(
             OsStr::new(" — next: "),
             &shell_quote(crate::testing::self_path().as_os_str()),
             OsStr::new(" run "),
-            &shell_quote(root.as_os_str()),
+            &shell_quote(shown_absolute(root).as_os_str()),
         ]));
     } else {
         line.push_str(&format!(
@@ -635,7 +636,7 @@ fn acknowledged_reason(events: &[Event], ended: &Outcome, root: &Path, id: &str)
             OsStr::new(" — next: "),
             &shell_quote(crate::testing::self_path().as_os_str()),
             OsStr::new(" run "),
-            &shell_quote(root.as_os_str()),
+            &shell_quote(shown_absolute(root).as_os_str()),
         ]));
     } else {
         line.push_str(&format!(
@@ -678,7 +679,7 @@ fn acknowledged_reason(events: &[Event], ended: &Outcome, root: &Path, id: &str)
 pub fn command_line(root: &Path, id: &str) -> OsString {
     let mut out = shell_quote(crate::testing::self_path().as_os_str());
     out.push(" acknowledge ");
-    out.push(shell_quote(root.as_os_str()));
+    out.push(shell_quote(shown_absolute(root).as_os_str()));
     out.push(" --dispatch ");
     out.push(shell_quote(OsStr::new(id)));
     out
@@ -763,7 +764,7 @@ pub fn command(
                     ));
                     message.push(shell_quote(crate::testing::self_path().as_os_str()));
                     message.push(" run ");
-                    message.push(shell_quote(root.as_os_str()));
+                    message.push(shell_quote(shown_absolute(&root).as_os_str()));
                 }
             }
             return print_done(message, &done.uncovered);
@@ -816,7 +817,7 @@ pub fn command(
             message.push("the same step is issued again. Go on with: ");
             message.push(shell_quote(crate::testing::self_path().as_os_str()));
             message.push(" run ");
-            message.push(shell_quote(root.as_os_str()));
+            message.push(shell_quote(shown_absolute(&root).as_os_str()));
         }
     }
     print_done(message, &done.uncovered)

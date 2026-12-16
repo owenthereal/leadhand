@@ -186,6 +186,10 @@ impl PartialEq for Json {
 /// `_write_request`: writes `request.json` unless it is there; an error naming the fields
 /// that differ when the one there is another request.
 fn write_request(wd: &Path, req: &DispatchRequest) -> Result<()> {
+    // Only the record names the run as given. Keep the real folder on the live request.
+    let mut record = req.clone();
+    record.run_dir = crate::paths::shown_absolute(&req.run_dir).into_owned();
+    let req = &record;
     let path = wd.join(REQUEST);
     let Some(existing) = read_json_object(&path)? else {
         return write_json_atomic(&path, req);
@@ -263,7 +267,7 @@ pub fn dispatch(req: &DispatchRequest, wait: Duration) -> Result<DispatchResult>
     let exited = || {
         Error::msg(format!(
             "the runner exited without a result; see {}",
-            wd.join(RUNNER_ERR).display()
+            crate::paths::shown_absolute(&wd.join(RUNNER_ERR)).display()
         ))
     };
     loop {
@@ -496,7 +500,7 @@ fn request_from_args(args: &DispatchArgs, caller: &Result<Caller>) -> Result<Dis
         kind,
         branch: args.branch.as_deref().map(PyStr::from_os),
     };
-    let req = request_for(run, dispatch_id, worker)?;
+    let req = request_for(&anchor.real, dispatch_id, worker)?;
     check_request(&req, &anchor)?;
     Ok(req)
 }
@@ -525,7 +529,10 @@ pub fn stop_command(
         Some(result) => result,
         None => {
             if req.is_none() {
-                return Err(Error::msg(format!("no request.json in {}", wd.display())));
+                return Err(Error::msg(format!(
+                    "no request.json in {}",
+                    crate::paths::shown_absolute(&wd).display()
+                )));
             }
             cancel(&wd, CANCEL_TIMEOUT)?
         }

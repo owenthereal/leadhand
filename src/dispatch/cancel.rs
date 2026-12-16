@@ -66,8 +66,10 @@ pub(crate) fn cancel_locked(
     if let Some(done) = load_result(wd)? {
         return Ok(done);
     }
-    let req = read_request(wd)?
-        .ok_or_else(|| Error::msg(format!("no request.json in {}", wd.display())))?;
+    let req = read_request(wd)?.ok_or_else(|| {
+        let wd = crate::paths::shown_absolute(wd);
+        Error::msg(format!("no request.json in {}", wd.display()))
+    })?;
     if token.is_some() || !wd.join(CANCEL).exists() {
         let request = CancelRequest {
             requested_at: utc_now(),

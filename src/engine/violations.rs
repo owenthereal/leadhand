@@ -394,7 +394,7 @@ fn shared_ref_moves(run: &Run, d: &Dispatch) -> Result<PyMap<RefMove>> {
         Error::msg(format!(
             "{}: the snapshot of the refs outside the run taken when {} was issued {why}, so \
              nothing shows which of them its worker moved; start a new run of the deck with:",
-            path.display(),
+            crate::paths::shown_absolute(&path).display(),
             d.id()
         ))
         .with_fix(fix.to_string_lossy().into_owned())

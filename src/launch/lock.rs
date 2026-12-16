@@ -72,7 +72,7 @@ fn read_holder_for_acquire(paths: &RunPaths) -> Result<Holder> {
     serde_json::from_slice(&bytes).map_err(|_| {
         Error::refused(format!(
             "cannot determine run ownership: {} is not a valid JSON object",
-            paths.holder.display()
+            crate::paths::shown(&paths.holder).display()
         ))
     })
 }

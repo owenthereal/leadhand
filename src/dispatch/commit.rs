@@ -238,7 +238,7 @@ fn sparse_removed_record(record: &Path) -> Result<Option<Vec<PyStr>>> {
         Error::msg(format!(
             "{}: can't be read as the record of what the worker's sparse checkout removed: \
              {why}",
-            record.display()
+            crate::paths::shown_absolute(record).display()
         ))
     };
     let text = String::from_utf8(bytes).map_err(|_| damaged("not UTF-8"))?;
@@ -478,8 +478,12 @@ fn untracked_record(wd: &Path) -> Result<Option<Option<Vec<PyStr>>>> {
 fn paths_field(map: &PyMap<Box<RawValue>>, file: &Path) -> Result<Option<Vec<PyStr>>> {
     match map.get(&PyStr::from("paths")) {
         None => Ok(None),
-        Some(raw) => serde_json::from_str::<Option<Vec<PyStr>>>(raw.get())
-            .map_err(|e| Error::msg(format!("{}: paths: {e}", file.display()))),
+        Some(raw) => serde_json::from_str::<Option<Vec<PyStr>>>(raw.get()).map_err(|e| {
+            Error::msg(format!(
+                "{}: paths: {e}",
+                crate::paths::shown_absolute(file).display()
+            ))
+        }),
     }
 }
 

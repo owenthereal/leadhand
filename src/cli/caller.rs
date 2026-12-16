@@ -3,7 +3,10 @@
 //! sandbox and the run guard's hook, are wrong.
 //!
 //! The run the check judges is the run the command acts on: `cli::run` finds it once, as the
-//! command finds it, and hands it to both (`check`'s `run`). A folder named as a run is the
+//! command finds it, and hands it to both (`check`'s `run`). Where it resolved that folder to
+//! its real path (`paths::resolve`), the check reaches the run there, as the command does, so
+//! a link swapped between the two moves neither onto another run; what it says of the run
+//! spells it as named (`paths::shown`). A folder named as a run is the
 //! run its `run.json` says it is: a call is refused, naming both folders, when a run found at
 //! another folder has the run ID that `run.json` holds, or records the workspace it names
 //! while the folder is none of the runs of that workspace's repository (`decoy`).
@@ -56,6 +59,7 @@ use super::Caller;
 use crate::error::{Error, Result};
 use crate::guard::stamp::{self, Stamp};
 use crate::launch::history::{self, GuardMode};
+use crate::paths::shown;
 use crate::procs::{self, Presence, ProcId};
 use crate::state::{RunPaths, run_paths};
 use crate::wire::{PyMap, PyStr};
@@ -191,7 +195,7 @@ fn below(chain: &mut Chain, run: &RunPaths) -> std::result::Result<bool, String>
                 return Err(format!(
                     "the process table can't tell whether pid {pid}, which {} names, is still \
                      running",
-                    file.display()
+                    shown(&file).display()
                 ));
             }
             // An ancestor whose record has no start time can't be told from another process
@@ -199,7 +203,7 @@ fn below(chain: &mut Chain, run: &RunPaths) -> std::result::Result<bool, String>
             (Presence::Gone, None) => {
                 return Err(format!(
                     "{} names pid {pid}, one of this call's ancestors, with no start time",
-                    file.display()
+                    shown(&file).display()
                 ));
             }
             (Presence::Gone, Some(_)) => {}
@@ -251,7 +255,7 @@ fn recorded(run: &RunPaths) -> std::result::Result<Vec<Recorded>, String> {
 
 /// Why a record can't be told: `path` can't be read.
 fn unreadable(path: &Path) -> String {
-    format!("{} can't be read", path.display())
+    format!("{} can't be read", shown(path).display())
 }
 
 /// `json_record`, with why when the record can't be read.
@@ -317,12 +321,20 @@ pub fn check(
     if matches!(kind, Kind::Anywhere | Kind::NoRun) {
         return Ok(Pass::AsBefore);
     }
-    let session = caller.as_ref().ok().and_then(|c| c.run_dir.as_deref());
+    // The run, at the folder `cli::run` resolved it to once (D-I1), which the command acts
+    // on too: what is said of it spells it as named (`shown`).
+    let reached = run.map(crate::paths::reached);
+    let run = reached.as_deref();
+    let session = caller
+        .as_ref()
+        .ok()
+        .and_then(|c| c.run_dir.as_deref())
+        .map(crate::paths::reached);
     let meta = match run {
         Some(run) => meta_of(run)?,
         None => None,
     };
-    let runs = found_runs(kind, run, meta.as_ref(), session)?;
+    let runs = found_runs(kind, run, meta.as_ref(), session.as_deref())?;
     if let (Some(run), Some(meta)) = (run, &meta) {
         decoy(run, meta, &runs)?;
     }
@@ -375,7 +387,7 @@ pub fn check(
 fn counted(dir: &Path, why: &str) -> Error {
     Error::msg(format!(
         "refused: this call was counted inside the run {} because {why}",
-        dir.display()
+        shown(dir).display()
     ))
 }
 
@@ -385,13 +397,13 @@ fn another_run(dir: &Path, run: Option<&Path>) -> Error {
     Error::msg(match run {
         Some(run) => format!(
             "refused: this call is inside the guarded run {} and acts on another run, {}",
-            dir.display(),
-            run.display()
+            shown(dir).display(),
+            shown(run).display()
         ),
         None => format!(
             "refused: this call is inside the guarded run {} and acts on no run that can be \
              found",
-            dir.display()
+            shown(dir).display()
         ),
     })
 }
@@ -578,8 +590,8 @@ fn decoy(run: &Path, meta: &Meta, runs: &Runs) -> Result<()> {
     {
         return Err(Error::msg(format!(
             "refused: {} is not the run at {}, but its run.json has that run's ID, {id}",
-            run.display(),
-            found.dir.display()
+            shown(run).display(),
+            shown(&found.dir).display()
         )));
     }
     let at_home = me.is_some_and(|me| runs.home.contains(&me));
@@ -592,8 +604,8 @@ fn decoy(run: &Path, meta: &Meta, runs: &Runs) -> Result<()> {
     {
         return Err(Error::msg(format!(
             "refused: {} is not the run at {}, but its run.json names that run's workspace, {}",
-            run.display(),
-            found.dir.display(),
+            shown(run).display(),
+            shown(&found.dir).display(),
             ws.display()
         )));
     }
@@ -614,7 +626,10 @@ fn judge(
     // A cleared run anchor is refused as 0.3.0 refused it, but by a runner, whose own check
     // refuses it in its own words.
     let session = match caller {
-        Ok(caller) => caller.run_dir.clone(),
+        Ok(caller) => caller
+            .run_dir
+            .as_deref()
+            .map(|dir| crate::paths::reached(dir).into_owned()),
         Err(_) if matches!(kind, Kind::Runner(_)) => None,
         Err(e) => return Err(e.clone()),
     };
@@ -696,8 +711,8 @@ fn guarded(session: Option<&Path>, run: Option<&Path>) -> Result<Option<(PathBuf
             if mode(run)? == GuardMode::On || mode(session)? == GuardMode::On {
                 return Err(Error::msg(format!(
                     "refused: {} is not this session's run ($LEADHAND_RUN_DIR is {})",
-                    run.display(),
-                    session.display()
+                    shown(run).display(),
+                    shown(session).display()
                 )));
             }
             return Ok(Some((run.to_path_buf(), GuardMode::Off)));
@@ -757,7 +772,7 @@ fn spawn_proof(worker_dir: &Path) -> Result<()> {
             return Err(Error::msg(format!(
                 "refused: no dispatch started this runner: {} doesn't name it (pid {}, started \
                  {}) after {} s",
-                file.display(),
+                shown(&file).display(),
                 me.pid,
                 me.start,
                 SPAWN_PROOF_WAIT.as_secs()

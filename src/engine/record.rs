@@ -33,6 +33,7 @@ use crate::git::cards::{branch_ref, card_branch_name};
 use crate::git::workspace::{head, resolves_in_place};
 use crate::launch::GuardMode;
 use crate::launch::history::run_mode;
+use crate::paths::shown_absolute;
 use crate::pytext::{abspath, path_text, pure_path};
 use crate::quiesce::Gap;
 use crate::state::events;
@@ -468,12 +469,16 @@ pub(crate) fn store_result(
     for (name, src) in [("brief", &req.brief), ("report", &req.report)] {
         let dest = folder.join(format!("{name}.md"));
         if copy_if_missing(d, src.as_ref(), &dest, None, &mut skipped)? {
-            files.0.push((name.into(), path_text(&dest)));
+            files
+                .0
+                .push((name.into(), path_text(&shown_absolute(&dest))));
         }
     }
     let reply_copy = folder.join("reply.md");
     copy_if_missing(d, None, &reply_copy, Some(reply), &mut skipped)?;
-    files.0.push(("reply".into(), path_text(&reply_copy)));
+    files
+        .0
+        .push(("reply".into(), path_text(&shown_absolute(&reply_copy))));
     let codex_vendor = d.vendor() == "codex";
     let codex = if codex_vendor {
         load_result(&run.root.join("workers").join(did))?

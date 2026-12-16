@@ -34,6 +34,7 @@ use crate::git::cards::{is_ancestor, ref_sha};
 use crate::git::workspace::head;
 use crate::git::{Copy, OBJECTS_CHANGED};
 use crate::launch::history;
+use crate::paths::shown_absolute;
 use crate::pytext::{path_text, pure_path, py_fixed, py_isspace, py_split, py_splitlines};
 use crate::state::events::{self, Outcome};
 use crate::state::outcome::decide_failed;
@@ -260,7 +261,7 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
         append_event(
             &run.paths,
             Event::ReportWritten(events::ReportWritten {
-                report: Some(path_text(&path)),
+                report: Some(path_text(&shown_absolute(&path))),
                 outcome: ended.outcome.clone(),
                 outcome_seq: Some(i64::try_from(ended.seq).unwrap_or(i64::MAX)),
                 ..events::ReportWritten::default()
@@ -274,7 +275,7 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
         .paths
         .report
         .is_file()
-        .then(|| path_text(&run.paths.report));
+        .then(|| path_text(&shown_absolute(&run.paths.report)));
     Ok(Action::Done(DoneAction {
         outcome: ended.outcome.clone(),
         qualifier: ended.qualifier.clone().unwrap_or_default(),
@@ -330,7 +331,7 @@ fn write_handoff(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
     let last = log.dispatches().max_by_key(|d| d.seq());
     let qualifier = ended.qualifier.clone().unwrap_or_default();
     let cli = PyStr::from_os(&shell_quote(crate::testing::self_path().as_os_str()));
-    let root = PyStr::from_os(&shell_quote(run.root.as_os_str()));
+    let root = PyStr::from_os(&shell_quote(shown_absolute(&run.root).as_os_str()));
     let head_text = match ended.head.clone().filter(|h| !h.is_empty()) {
         Some(h) => h,
         None => head(&run.git()?, &run.run_ref().to_os()?)?,
@@ -392,7 +393,7 @@ fn write_handoff(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
         PyStr::default(),
         join(&[
             &"1. Read the report: ".into(),
-            &path_text(&run.paths.report),
+            &path_text(&shown_absolute(&run.paths.report)),
         ]),
         join(&[
             &"2. Settle what the reasons above name: a decision (record it in the decisions file \
@@ -478,7 +479,7 @@ fn record_run_line(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
         outcome += ", unguarded";
     }
     // The file is UTF-8, as the Python writes it: a run directory whose name is not fails here.
-    let root = path_text(&run.root);
+    let root = path_text(&shown_absolute(&run.root));
     let run_cell = format!(
         "| {} |",
         md_cell(&crate::display::shown(root.encode_utf8()?))

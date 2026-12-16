@@ -276,7 +276,8 @@ pub fn launch_line(run_dir: &Path, plugin_dir: Option<&Path>, mode: GuardMode) -
         Some(dir) => Some(dir.to_path_buf()),
         None => recorded_plugin_dir(&paths)?,
     };
-    let mut argv = vec![typed_cli(), "run".into(), root.join("deck.md").into()];
+    let shown = crate::paths::shown_absolute(&root);
+    let mut argv = vec![typed_cli(), "run".into(), shown.join("deck.md").into()];
     if let Some(dir) = plugin {
         argv.push("--plugin-dir".into());
         argv.push(abspath(&dir).map_err(|e| Error::io(&dir, e))?.into());

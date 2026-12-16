@@ -277,7 +277,7 @@ pub(crate) fn folders_of(
         Some(root) => Ok(Some(SandboxFolders { root })),
         None => Err(Error::msg(format!(
             "{} is no record of a launch's folders",
-            record.display()
+            crate::paths::shown_absolute(&record).display()
         ))),
     }
 }

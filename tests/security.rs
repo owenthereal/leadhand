@@ -10371,6 +10371,230 @@ mod m6_worker_cli_calls {
         assert!(!stamp_file(&run, &token).exists());
     }
 
+    /// D-I1: the run the caller check judges is the run the command acts on. A call that names
+    /// its run through a link, swapped to another run's folder between the check and the
+    /// command (as a worker's background process could race the supervisor's call), acts on
+    /// the run it was judged for: `next`, `pause` and `cancel` each change the session's run,
+    /// and nothing of the other's.
+    #[test]
+    fn test_a_link_swapped_after_the_caller_check_moves_no_call_onto_another_run() {
+        let (w, s) = guarded();
+        let mut w2 = FakeSupervisor::new(&[card(1)]);
+        w2.start();
+        let (run, run2) = (run_dir(&w), run_dir(&w2));
+        let link = w.tmp.join("run link");
+        let swap = w.tmp.join("swap-link.sh");
+        write_script(
+            &swap,
+            &format!(
+                "#!/bin/sh\nrm -f '{l}' && exec ln -s '{t}' '{l}'\n",
+                l = link.display(),
+                t = run2.display()
+            ),
+        );
+        let before = log_of(&run2);
+        for command in ["next", "pause", "cancel"] {
+            let _ = fs::remove_file(&link);
+            symlink(&run, &link);
+            let log = log_of(&run);
+            let args = os_args![command, link];
+            let token = s.stamp(&args);
+            let mut call = args.to_vec();
+            call.extend([OsStr::new("--guard-token"), OsStr::new(&token)]);
+            let env = s
+                .call_env()
+                .with("LEADHAND_TEST_RUN_AT", "after_the_caller_check")
+                .with("LEADHAND_TEST_RUN_PROGRAM", &swap);
+            let r = cli(&call, &env, &w.tmp);
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                run2,
+                "{command}: no swap\n{r}"
+            );
+            assert_eq!(
+                log_of(&run2),
+                before,
+                "{command}: acted on the other run\n{r}"
+            );
+            assert!(!w2.paths().pause_flag.exists(), "{command}\n{r}");
+            assert!(!w2.paths().cancel_flag.exists(), "{command}\n{r}");
+            assert_eq!(r.code, 0, "{command}: {r}");
+            match command {
+                "next" => assert_ne!(log_of(&run), log, "{r}"),
+                "pause" => assert!(w.paths().pause_flag.exists(), "{r}"),
+                _ => assert!(w.paths().cancel_flag.exists(), "{r}"),
+            }
+        }
+    }
+
+    /// D-I1: a call shows its run as it named it, while it acts on the run's real folder,
+    /// resolved once before the check. A guarded `pause` that names its run through a link in
+    /// the world's folder (spelled under `/tmp`, which macOS keeps at `/private/tmp`), swapped
+    /// to another run's folder after the check, writes its flag in the real folder it was
+    /// judged for and nothing in the other run's, and the command it prints names the run by
+    /// the link, as given, not by that real folder.
+    #[test]
+    fn test_a_call_shows_its_run_as_named_while_it_acts_on_the_real_folder() {
+        let (w, s) = guarded();
+        let mut w2 = FakeSupervisor::new(&[card(1)]);
+        w2.start();
+        let (run, run2) = (run_dir(&w), run_dir(&w2));
+        let link = w.tmp.join("run link");
+        symlink(&run, &link);
+        let swap = w.tmp.join("swap-link.sh");
+        write_script(
+            &swap,
+            &format!(
+                "#!/bin/sh\nrm -f '{l}' && exec ln -s '{t}' '{l}'\n",
+                l = link.display(),
+                t = run2.display()
+            ),
+        );
+        let args = os_args!["pause", link];
+        let token = s.stamp(&args);
+        let mut call = args.to_vec();
+        call.extend([OsStr::new("--guard-token"), OsStr::new(&token)]);
+        let env = s
+            .call_env()
+            .with("LEADHAND_TEST_RUN_AT", "after_the_caller_check")
+            .with("LEADHAND_TEST_RUN_PROGRAM", &swap);
+        let r = cli(&call, &env, &w.tmp);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(fs::read_link(&link).unwrap(), run2, "no swap\n{r}");
+        let real = resolve(&run);
+        assert!(real.join("pause").is_file(), "{r}");
+        assert!(!w2.paths().pause_flag.exists(), "{r}");
+        let head = "pause requested: running workers finish, nothing new starts, and the run \
+                    ends blocked (paused) with a handoff. Continue it later with: ";
+        let after = format!(" run {}", shlex_quote(path_str(&link)));
+        let stdout = r.stdout_text();
+        assert!(
+            is_bin_command(stdout.trim_end_matches('\n'), head, &after),
+            "{r}"
+        );
+        assert!(!stdout.contains(path_str(&real)), "{r}");
+    }
+
+    /// A missing component cannot be cancelled by a following `..`: there was no run at
+    /// that path to judge. The caller check must not even consume the approval.
+    #[test]
+    fn test_a_run_that_cannot_be_resolved_does_not_reach_the_caller_check() {
+        let (w, s) = guarded();
+        let run = run_dir(&w);
+        let missing = run.join("missing/..");
+        let args = os_args!["pause", missing];
+        let token = s.stamp(&args);
+        let r = s.with_token(&args, &token);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().contains(path_str(&missing)), "{r}");
+        assert!(stamp_file(&run, &token).exists(), "{r}");
+        assert!(!w.paths().pause_flag.exists(), "{r}");
+    }
+
+    /// A relative run link can move between the caller check and a dispatch's own anchor
+    /// check. Both dispatch commands read the result already in the judged run. The request
+    /// records the link as the command spelled it, made absolute from its working folder.
+    #[test]
+    fn test_dispatch_and_stop_use_the_run_checked_before_a_relative_link_moves() {
+        let (w, s) = guarded();
+        let run = run_dir(&w);
+        let ws = w.workspace();
+        let wd = run.join("workers/d1");
+        mkdir_new(&wd);
+        write_text(
+            &wd.join("result.json"),
+            r#"{"status":"READY","exit_reason":"completed","reply":"first run"}"#,
+        );
+        let other = w.tmp.join("another run");
+        mkdir_new(&other);
+        let link = w.tmp.join("run link");
+        let swap = w.tmp.join("swap-link.sh");
+        write_script(
+            &swap,
+            "#!/bin/sh\nrm 'run link' && exec ln -s 'another run' 'run link'\n",
+        );
+        let env = s
+            .call_env()
+            .with("LEADHAND_TEST_RUN_AT", "after_the_caller_check")
+            .with("LEADHAND_TEST_RUN_PROGRAM", &swap);
+        let brief = ws.join(".leadhand/1/d1/brief.md");
+        let report = ws.join(".leadhand/1/d1/report.md");
+        let dispatch = os_args![
+            "dispatch",
+            "--run",
+            "run link",
+            "--dispatch-id",
+            "d1",
+            "--attempt",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "gpt-6-luna",
+            "--effort",
+            "low",
+            "--brief",
+            brief,
+            "--report",
+            report,
+            "--cwd",
+            ws
+        ];
+        let stop = os_args!["stop-dispatch", "run link", "--dispatch", "d1"];
+        for args in [&dispatch[..], &stop[..]] {
+            symlink(&run, &link);
+            let token = s.stamp(args);
+            let mut call = args.to_vec();
+            call.extend([OsStr::new("--guard-token"), OsStr::new(&token)]);
+            let r = cli(&call, &env, &w.tmp);
+            assert_eq!(resolve(&link), resolve(&other), "no swap\n{r}");
+            assert!(!other.join("workers").exists(), "{r}");
+            assert_eq!(r.code, 0, "{r}");
+            assert_eq!(r.stdout_text(), "first run\nsession: none\n", "{r}");
+            let req = read_json(&wd.join("request.json"));
+            assert_eq!(
+                text(&req["run_dir"]),
+                path_str(&resolve(&w.tmp).join("run link"))
+            );
+            fs::remove_file(&link).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_a_runner_stays_in_the_checked_run_when_the_run_link_moves() {
+        let s = Anchored::in_session();
+        let wd = s.run_dir.join("workers/d1");
+        mkdir_new(&wd);
+        write_text(
+            &wd.join("request.json"),
+            json::dumps(&s.w.request_json("d1")),
+        );
+        write_text(
+            &wd.join("result.json"),
+            r#"{"status":"READY","exit_reason":"completed"}"#,
+        );
+        let link = s.tmp.join("run link");
+        symlink(&s.run_dir, &link);
+        let swap = s.tmp.join("swap-link.sh");
+        write_script(
+            &swap,
+            &format!(
+                "#!/bin/sh\nrm 'run link' && exec ln -s {} 'run link'\n",
+                shlex_quote(path_str(&s.victim))
+            ),
+        );
+        let env = s
+            .env(Session::Set)
+            .with("LEADHAND_TEST_RUN_AT", "after_the_caller_check")
+            .with("LEADHAND_TEST_RUN_PROGRAM", &swap);
+        let worker = link.join("workers/d1");
+        let r = cli(&os_args!["dispatch-runner", worker], &env, &s.tmp);
+        assert_eq!(resolve(&link), resolve(&s.victim), "no swap\n{r}");
+        assert_eq!(r.code, 0, "{r}");
+        assert!(!s.victim.join("workers").exists());
+        assert_nothing_ran!(s);
+    }
+
     /// A call inside a run by its variables alone, with no `$LEADHAND_RUN_DIR` (as a Codex
     /// shell carries `LEADHAND_RUN_ID` and its dispatch's tag), that acts on no run of its own
     /// (a `start` of another deck): its run is the one with its ID among those found from where

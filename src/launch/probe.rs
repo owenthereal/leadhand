@@ -123,9 +123,12 @@ pub fn read_basis(paths: &RunPaths) -> Result<Option<ProbeBasis>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::io(file, e)),
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|e| Error::msg(format!("{} can't be read: {e}", shown(file))))
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+        Error::msg(format!(
+            "{} can't be read: {e}",
+            shown(&crate::paths::shown_absolute(file))
+        ))
+    })
 }
 
 fn shown(path: &Path) -> String {

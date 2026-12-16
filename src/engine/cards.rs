@@ -77,7 +77,7 @@ impl Run {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(Error::msg(format!(
                     "not a run directory (no run.json): {}",
-                    root.display()
+                    crate::paths::shown_absolute(&root).display()
                 )));
             }
             Err(e) => return Err(Error::io(&paths.run_json, e)),

@@ -492,7 +492,7 @@ fn render_context(c: &Context) -> PyStr {
         "".into(),
     ];
     let mut deck_line = PyStr::from("- Deck: ");
-    deck_line.push(&path_text(&c.deck.path));
+    deck_line.push(&path_text(&crate::paths::shown_absolute(&c.deck.path)));
     lines.push(deck_line);
     if !c.deck.source.is_empty() {
         lines.push(format!("- Plan: {}", c.deck.source).into());

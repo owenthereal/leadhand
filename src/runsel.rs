@@ -195,6 +195,15 @@ impl Selection {
         self.run.as_deref().ok()
     }
 
+    /// The selection with the run found taken to the real folder `cli::run` resolved it to
+    /// once (`paths::resolve`, `paths::reached`): the folder the command acts on.
+    pub fn reached(self) -> Selection {
+        Selection {
+            run: self.run.map(|dir| crate::paths::reached(&dir).into_owned()),
+            ..self
+        }
+    }
+
     /// The run, or why none was found; a run record that was ignored is said first, on
     /// standard error.
     pub fn take(self) -> Result<PathBuf> {

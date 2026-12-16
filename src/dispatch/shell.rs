@@ -123,7 +123,7 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
     let Some(lock) = take_runner_lock(wd)? else {
         eprintln!(
             "leadhand: another runner owns {}",
-            crate::display::shown(&wd.display().to_string())
+            crate::display::shown(&crate::paths::shown_absolute(wd).display().to_string())
         );
         return Ok(3);
     };
@@ -132,8 +132,12 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
     if load_result(wd)?.is_some() {
         return Ok(0);
     }
-    let req = read_request(wd)?
-        .ok_or_else(|| Error::msg(format!("no request.json in {}", wd.display())))?;
+    let req = read_request(wd)?.ok_or_else(|| {
+        Error::msg(format!(
+            "no request.json in {}",
+            crate::paths::shown_absolute(wd).display()
+        ))
+    })?;
     let started_at = utc_now();
     let generation = generation_of(wd)?;
     let run_id = run_id_of(&req.run_dir)?;

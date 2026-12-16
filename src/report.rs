@@ -522,10 +522,11 @@ pub fn command(run: runsel::Selection, json: bool) -> Result<ExitCode> {
     if !run_paths(&root).run_json.is_file() {
         return Err(Error::msg(format!(
             "not a run directory (no run.json): {}",
-            root.display()
+            crate::paths::shown(&root).display()
         )));
     }
     let path = write_report(&root, &usage::default_sessions_dir())?;
+    let path = crate::paths::shown(&path);
     let mut out = std::io::stdout().lock();
     if json {
         let written = Written {

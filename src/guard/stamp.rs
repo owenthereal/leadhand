@@ -166,7 +166,7 @@ fn plain_folder(dir: &Path) -> Result<()> {
         Ok(m) if m.file_type().is_dir() => Ok(()),
         Ok(_) => Err(Error::msg(format!(
             "{} is not a plain folder",
-            crate::display::shown(&dir.to_string_lossy())
+            crate::display::shown(&crate::paths::shown(dir).to_string_lossy())
         ))),
         Err(e) => Err(Error::io(dir, e)),
     }

@@ -54,6 +54,7 @@ use crate::config::Route;
 use crate::dispatch::DispatchResult;
 use crate::error::Error;
 use crate::git::cards::is_test_or_doc_path;
+use crate::paths::shown_absolute;
 use crate::pytext::path_text;
 use crate::route::{RouteError, RouteRequest, resolve};
 use crate::state::events::{self, given};
@@ -604,7 +605,7 @@ fn parked_open(st: &RunState, obs: &Observations, c: &CardState, id: &str) -> Py
     why.push(&PyStr::from_os_parts(&[
         &shell_quote(obs.cli.as_os_str()),
         OsStr::new(" unpark "),
-        &shell_quote(st.run.root.as_os_str()),
+        &shell_quote(shown_absolute(&st.run.root).as_os_str()),
         OsStr::new(&format!(" {} --note TEXT", c.number)),
     ]));
     why
@@ -1196,7 +1197,7 @@ fn codex_command(st: &RunState, obs: &Observations, d: &Dispatch) -> Step<Vec<Os
         obs.cli.clone().into_os_string(),
         os("dispatch"),
         os("--run"),
-        st.run.root.clone().into_os_string(),
+        shown_absolute(&st.run.root).into_owned().into_os_string(),
         os("--dispatch-id"),
         os(d.id()),
     ];

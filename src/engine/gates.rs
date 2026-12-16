@@ -361,7 +361,8 @@ pub(super) fn accept_fix(
 /// The run's evidence base worktree, `<repo>/.worktrees/<workspace name>--base`
 /// (`_base_worktree_path`).
 pub(crate) fn base_worktree_path(run: &Run) -> PathBuf {
-    let name = run.root.file_name().unwrap_or_default();
+    let root = crate::paths::shown_absolute(&run.root);
+    let name = root.file_name().unwrap_or_default();
     crate::git::workspace::base_worktree_path(&run.repo, &run.ws, name)
 }
 

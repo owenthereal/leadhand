@@ -45,6 +45,7 @@ use crate::git::cards::{
 use crate::git::workspace::head;
 use crate::git::{Copy, Git, untracked_files};
 use crate::launch::probe::{self as launch_probe, ProbeBasis, read_basis};
+use crate::paths::shown_absolute;
 use crate::procs;
 use crate::pytext::path_text;
 use crate::state::events::{self, Opt, given};
@@ -188,7 +189,29 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
             obs.changed.insert((a, b), paths);
         }
         Need::Text(path) => {
-            let text = read_text(&path)?;
+            // The name recorded by a previous call can now be a link to another run.
+            // Open only our dispatch's copy, keeping the recorded spelling in the action.
+            let text = if path.is_empty() {
+                None
+            } else {
+                let d = st
+                    .log
+                    .dispatches()
+                    .find(|d| super::cards::report_copy(d) == path)
+                    .ok_or_else(|| Error::msg("no dispatch recorded that report"))?;
+                let file = if d
+                    .result
+                    .and_then(|r| r.files.as_ref())
+                    .and_then(|f| f.get(&PyStr::from("report")))
+                    == Some(&path)
+                {
+                    "report.md"
+                } else {
+                    "reply.md"
+                };
+                let copy = run.card_dir(d.req.card.as_ref(), d.id()).join(file);
+                read_text(&path_text(&copy))?
+            };
             obs.texts.insert(path, text);
         }
         Need::Guard(id) => {
@@ -477,7 +500,7 @@ fn basis_of(st: &RunState, launch: &str) -> std::result::Result<ProbeBasis, Stri
         )),
         Ok(None) => Err(format!(
             "the launch probe: this launch recorded none ({} is missing)",
-            st.run.paths.guard_probe_basis.display()
+            shown_absolute(&st.run.paths.guard_probe_basis).display()
         )),
         Err(e) => Err(format!(
             "the launch probe: its record can't be read: {}",
@@ -534,7 +557,7 @@ fn judge_probe(st: &RunState, obs: &Observations, launch: &str) -> Result<()> {
         Err(e) => {
             unreadable.push(format!(
                 "the launch probe: {} can't be read: {e}",
-                path.display()
+                shown_absolute(path).display()
             ));
             None
         }
@@ -1065,7 +1088,7 @@ fn write_diff_check(st: &RunState, check: &DiffCheck) -> Result<Action> {
         action: tag::CheckDiff,
         card: check.card,
         dispatch_id: check.dispatch_id.clone(),
-        diff: path_text(&diff),
+        diff: path_text(&shown_absolute(&diff)),
         findings: check.findings.clone(),
         paths: check.changed.clone(),
     }))
@@ -1167,6 +1190,38 @@ mod tests {
 
     use super::*;
     use crate::git::fixture::Fixture;
+
+    #[test]
+    fn a_recorded_report_is_read_in_this_run_even_if_its_original_link_has_moved() {
+        use super::super::next::tests::{log, world};
+
+        let w = world("");
+        let link = w.run.repo.join("old name");
+        std::os::unix::fs::symlink(&w.run.root, &link).unwrap();
+        let recorded = path_text(&link.join("cards/1/d1/report.md"));
+        let result = format!(
+            r#""dispatch_id":"d1","card":1,"files":{{"report":{}}}"#,
+            crate::wire::ascii_json(&recorded)
+        );
+        let st = RunState::new(
+            &w.run,
+            log(&[
+                ("dispatch_requested", r#""dispatch_id":"d1","card":1"#),
+                ("result_recorded", &result),
+            ]),
+        );
+        std::fs::remove_file(&link).unwrap();
+        let other = w.run.repo.join("other");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        for (root, text) in [(&w.run.root, "own question"), (&other, "another question")] {
+            let folder = root.join("cards/1/d1");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("report.md"), text).unwrap();
+        }
+        let mut obs = Observations::default();
+        gather(&st, &mut obs, Need::Text(recorded.clone())).unwrap();
+        assert_eq!(obs.texts[&recorded].as_deref(), Some("own question"));
+    }
 
     const DECK: &str = "# Deck: Demo deck\nSource: docs/plan.md\nBase: main @ BASE\n\
         Branch: leadhand/demo\nBuild: true\nTest: true\n\n\

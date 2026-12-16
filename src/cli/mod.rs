@@ -442,11 +442,14 @@ pub fn main(argv: Vec<OsString>) -> ExitCode {
         guard_token,
     } = cli;
     let caller = resolve_caller();
-    let gate: &Gate =
-        &|kind, run| match caller::check(kind, run, &argv, guard_token.as_deref(), &caller)? {
+    let gate: &Gate = &|kind, run| {
+        let pass = match caller::check(kind, run, &argv, guard_token.as_deref(), &caller)? {
             caller::Pass::AsBefore => recorded_caller(kind, &caller).map(|()| None),
             caller::Pass::Approved(approved) => Ok(Some(approved)),
-        };
+        }?;
+        crate::testing::run_point("after_the_caller_check");
+        Ok(pass)
+    };
     match run(command, &caller, gate) {
         Ok(code) => code,
         Err(e) => report(&e, &mut std::io::stdout(), &mut std::io::stderr().lock()),
@@ -467,7 +470,8 @@ fn recorded_caller(kind: caller::Kind, caller: &Result<Caller>) -> Result<()> {
     let caller = caller.as_ref().map_err(Clone::clone)?;
     if let Some(dir) = &caller.run_dir {
         let me = rustix::process::getpid().as_raw_pid();
-        crate::launch::lock::recorded_session(&crate::state::run_paths(dir), me)?;
+        let dir = crate::paths::reached(dir);
+        crate::launch::lock::recorded_session(&crate::state::run_paths(&dir), me)?;
     }
     Ok(())
 }
@@ -500,15 +504,36 @@ type Gate<'a> = dyn Fn(caller::Kind<'_>, Option<&Path>) -> Result<Option<caller:
 /// that selects its run (`runsel::selection`, `launch::Target`) is handed the run the check
 /// judged; one that names its run by a path is checked against the folder its own first step
 /// makes of that path, by the same function: `py_absolute` for `next`, `record` and `timer`,
-/// `dispatch::caller::anchor_dir` for `dispatch` and `stop-dispatch`,
+/// the real folder for `dispatch` and `stop-dispatch`,
 /// `dispatch::caller::worker_run` for `dispatch-runner`; and `start` against the run of its
 /// deck it would resume or replace, with the repository it starts its run in
 /// (`engine::start::start_target`). A working folder that can't be read, when the run is
 /// found from it, ends the call before the check, with the error the command gives.
+///
+/// For stamped calls, runners and `acknowledge`, resolve the run folder before the check (D-I1).
+/// Both the check and the command act on that folder, even if the original name is a link
+/// that now points elsewhere. Keep that name for messages and records (`paths::shown`).
 fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCode> {
     use crate::engine::cards::py_absolute;
     use crate::runsel::selection;
     use caller::Kind;
+    // Failure to resolve is final. Keep the command's own missing-directory diagnostic.
+    let missing: fn(&Path, &Path) -> String = match command {
+        Command::Status { .. } => |name, _| format!("not a run directory: {}", name.display()),
+        Command::Report { .. } => {
+            |name, _| format!("not a run directory (no run.json): {}", name.display())
+        }
+        Command::Dispatch(_) | Command::StopDispatch { .. } | Command::DispatchRunner { .. } => {
+            |name, _| {
+                format!(
+                    "refused: {} is not a run directory (no run.json with a run_id)",
+                    name.display()
+                )
+            }
+        }
+        _ => |_, abs| format!("not a run directory (no run.json): {}", abs.display()),
+    };
+    let resolve = |name: &Path| crate::paths::resolve(name, |abs| Error::msg(missing(name, abs)));
     let cwd = || std::env::current_dir().map_err(|e| Error::io(Path::new("."), e));
     match command {
         Command::Version => {
@@ -543,13 +568,15 @@ fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCod
         Command::Status { run_dir, json } => {
             let arg = run_dir.as_deref().filter(|d| !d.is_empty());
             let run = selection("status", &[], arg, &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
             gate(Kind::Stamped, run.dir())?;
-            crate::status::command(run, json)
+            crate::status::command(run.reached(), json)
         }
         Command::Report { run_dir, json } => {
             let run = selection("report", &[], run_dir.as_deref(), &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
             gate(Kind::Stamped, run.dir())?;
-            crate::report::command(run, json)
+            crate::report::command(run.reached(), json)
         }
         Command::Start {
             deck,
@@ -563,24 +590,31 @@ fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCod
             crate::engine::start::command(&deck, &repo, new, json)
         }
         Command::Next { run_dir } => {
-            let approved = gate(Kind::Stamped, Some(&py_absolute(Path::new(&run_dir))?))?;
-            crate::engine::shell::command(&run_dir, approved.as_ref())
+            let named = py_absolute(Path::new(&run_dir))?;
+            let (run, _resolved) = resolve(&named)?;
+            let approved = gate(Kind::Stamped, Some(&named))?;
+            crate::engine::shell::command(run.as_os_str(), approved.as_ref())
         }
-        Command::Record(args) => {
-            gate(Kind::Stamped, Some(&py_absolute(Path::new(&args.run_dir))?))?;
+        Command::Record(mut args) => {
+            let named = py_absolute(Path::new(&args.run_dir))?;
+            let (run, _resolved) = resolve(&named)?;
+            gate(Kind::Stamped, Some(&named))?;
+            args.run_dir = run.into_os_string();
             crate::engine::record::command(args)
         }
         Command::Timer { run_dir, dispatch } => {
-            gate(Kind::Stamped, Some(&py_absolute(Path::new(&run_dir))?))?;
-            crate::engine::timer::command(&run_dir, &dispatch)
+            let named = py_absolute(Path::new(&run_dir))?;
+            let (run, _resolved) = resolve(&named)?;
+            gate(Kind::Stamped, Some(&named))?;
+            crate::engine::timer::command(run.as_os_str(), &dispatch)
         }
         Command::Dispatch(args) => {
-            let run = crate::dispatch::caller::anchor_dir(Path::new(&args.run));
+            let (run, _resolved) = resolve(&crate::pytext::pure_path(&args.run))?;
             gate(Kind::Stamped, Some(&run))?;
             crate::dispatch::cmd::dispatch_command(&args, caller)
         }
         Command::StopDispatch { run_dir, dispatch } => {
-            let run = crate::dispatch::caller::anchor_dir(Path::new(&run_dir));
+            let (run, _resolved) = resolve(&crate::pytext::pure_path(&run_dir))?;
             gate(Kind::Stamped, Some(&run))?;
             crate::dispatch::cmd::stop_command(&run_dir, &dispatch, caller)
         }
@@ -588,10 +622,11 @@ fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCod
             // A folder that isn't a worker folder is refused by the runner, in its own words.
             let found = crate::dispatch::caller::worker_run(Path::new(&worker_dir)).ok();
             let (worker, run) = found.as_ref().map(|(wd, run)| (wd, run)).unzip();
-            gate(
-                Kind::Runner(worker.map(PathBuf::as_path)),
-                run.map(PathBuf::as_path),
-            )?;
+            let resolved = run.map(|dir| resolve(dir)).transpose()?;
+            let worker = worker
+                .zip(resolved.as_ref())
+                .map(|(wd, (real, _))| real.join("workers").join(crate::paths::py_name(wd)));
+            gate(Kind::Runner(worker.as_deref()), run.map(PathBuf::as_path))?;
             crate::dispatch::cmd::runner_command(&worker_dir, caller)
         }
         Command::Run {
@@ -626,13 +661,15 @@ fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCod
         }
         Command::Pause { run_dir, json } => {
             let run = selection("pause", &[], run_dir.as_deref(), &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
             gate(Kind::Stamped, run.dir())?;
-            crate::engine::control::pause_command(run, json)
+            crate::engine::control::pause_command(run.reached(), json)
         }
         Command::Cancel { run_dir, json } => {
             let run = selection("cancel", &[], run_dir.as_deref(), &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
             gate(Kind::Stamped, run.dir())?;
-            crate::engine::control::cancel_command(run, json)
+            crate::engine::control::cancel_command(run.reached(), json)
         }
         Command::Unpark {
             run_dir,
@@ -642,8 +679,9 @@ fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCod
         } => {
             let after = crate::engine::control::unpark_after(card, &note);
             let run = selection("unpark", &after, run_dir.as_deref(), &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
             gate(Kind::Stamped, run.dir())?;
-            crate::engine::control::unpark_command(run, card, &note, json)
+            crate::engine::control::unpark_command(run.reached(), card, &note, json)
         }
         Command::Acknowledge {
             run_dir,
@@ -666,8 +704,9 @@ fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCod
             };
             let after = target.after(note.as_deref());
             let run = selection("acknowledge", &after, Some(&run_dir), &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
             gate(Kind::Operator, run.dir())?;
-            command(run, target, note.as_deref())
+            command(run.reached(), target, note.as_deref())
         }
         Command::Guard => {
             gate(Kind::Anywhere, None)?;
