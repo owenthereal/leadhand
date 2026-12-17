@@ -1153,10 +1153,21 @@ fn issued_dispatch(input: &Map<String, Value>, issued: &[IssuedDispatch]) -> Res
     }
 }
 
-/// The supervisor's SendMessage call is a resume the engine issued (spec 1.5): its worker
-/// and its message, as they stand. Claude Code gives the hook both a second time, as
-/// `recipient` and `content`, beside a `type` and a `recipient_kind`: where one of the four
-/// is there, it says what the recorded calls say.
+// Claude Code 2.1.351 showed the first 49 characters of a long message and an
+// ellipsis in `content`. Only the ASCII prefix is unambiguous across encodings.
+fn is_resume_preview(content: &str, message: &str) -> bool {
+    let Some(prefix) = content.strip_suffix('…') else {
+        return false;
+    };
+    prefix.len() == 49
+        && prefix.is_ascii()
+        && message.starts_with(prefix)
+        && message.chars().nth(50).is_some()
+}
+
+/// The supervisor's SendMessage call must match the worker and full message the
+/// engine issued (spec 1.5). Claude Code can also give the hook `recipient`,
+/// `content` (a copy or a preview), `type` and `recipient_kind`. Check each present field.
 fn issued_resume(input: &Map<String, Value>, issued: &[IssuedResume]) -> Result<(), String> {
     let keys = [
         "to",
@@ -1179,6 +1190,7 @@ fn issued_resume(input: &Map<String, Value>, issued: &[IssuedResume]) -> Result<
     ] {
         match text_if_there(input, key)? {
             Some(found) if found == want => {}
+            Some(found) if key == "content" && is_resume_preview(found, message) => {}
             None => {}
             Some(_) => return Err(format!("`{key}` isn't what the guard knows it to hold")),
         }
@@ -4008,6 +4020,78 @@ echo "focused exit=${PIPESTATUS[0]}""#;
             "supervisor.send",
             "nothing issued",
         );
+    }
+
+    #[test]
+    fn resume_accepts_claudes_exact_preview_only_for_the_issued_worker_and_message() {
+        let mut facts = facts();
+        let worker = "a0000000000000003";
+        let prefix = "a".repeat(49);
+        let message = format!("{prefix}bc");
+        facts.issued.resumes = vec![IssuedResume {
+            worker: worker.to_string(),
+            message: message.clone(),
+        }];
+        let input = json!({
+            "to": worker, "message": message, "summary": "Resume the worker",
+            "recipient": worker, "type": "message", "recipient_kind": "agent",
+            "content": format!("{prefix}…"),
+        });
+        passes(send(input.clone(), &facts), "Claude's 50-character preview");
+        let mut exact = input.clone();
+        exact["content"] = json!(message);
+        passes(send(exact, &facts), "full content also matches");
+
+        for (key, value) in [
+            ("message", json!(format!("{prefix}de"))),
+            ("recipient", json!("a0000000000000004")),
+            ("content", json!(format!("{}…", "a".repeat(48)))),
+            ("content", json!(format!("{prefix}b…"))),
+            ("content", json!(format!("{prefix}..."))),
+            ("content", json!(format!("{prefix}…x"))),
+            ("content", json!(format!("{}…", "z".repeat(49)))),
+            ("content", json!(prefix)),
+        ] {
+            let mut changed = input.clone();
+            changed[key] = value;
+            refused(
+                send(changed, &facts),
+                "supervisor.send",
+                "invalid preview or identity",
+            );
+        }
+        let mut other = input;
+        other["to"] = json!("a0000000000000004");
+        other["recipient"] = other["to"].clone();
+        refused(
+            send(other, &facts),
+            "supervisor.send",
+            "worker was not issued",
+        );
+    }
+
+    #[test]
+    fn resume_preview_requires_a_long_message_and_an_ascii_prefix() {
+        let mut facts = facts();
+        let worker = "a0000000000000003";
+        for (prefix, tail) in [
+            ("a".repeat(49), "b"),
+            ("a".repeat(49), "é"),
+            (format!("é{}", "a".repeat(48)), "bc"),
+            (format!("é{}", "a".repeat(47)), "bcd"),
+        ] {
+            let message = format!("{prefix}{tail}");
+            facts.issued.resumes = vec![IssuedResume {
+                worker: worker.to_string(),
+                message: message.clone(),
+            }];
+            let input = json!({"to": worker, "message": message, "content": format!("{prefix}…")});
+            refused(
+                send(input, &facts),
+                "supervisor.send",
+                "no unambiguous preview",
+            );
+        }
     }
 
     /// What the supervisor is told for a Write of `path`.
