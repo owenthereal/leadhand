@@ -636,11 +636,14 @@ pub fn unacknowledged_blocks(events: &[Json]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for e in events {
         let did = py_text(e.get("dispatch_id"));
-        match kind(e) {
-            "recovery_blocked" => out.push(did),
-            "result_recorded" if py_text(e.get("source")) == "unaccounted" => out.push(did),
-            "acknowledged" => out.retain(|d| *d != did),
-            _ => {}
+        // Recovery can record both events for the same outstanding block.
+        let event = kind(e);
+        let blocked = event == "recovery_blocked"
+            || (event == "result_recorded" && py_text(e.get("source")) == "unaccounted");
+        if blocked && !out.contains(&did) {
+            out.push(did);
+        } else if event == "acknowledged" {
+            out.retain(|d| *d != did);
         }
     }
     out
@@ -1350,6 +1353,44 @@ mod tests {
             ev(6, "acknowledged", &[("integration_id", s("c1-i1"))]),
         ];
         assert_eq!(unacknowledged_blocks(&events), vec!["d2", "d4"]);
+    }
+
+    #[test]
+    fn unacknowledged_blocks_counts_a_dispatch_once_until_acknowledged() {
+        let s = |v: &str| Json::from(v);
+        let events = [
+            ev(40, "recovery_blocked", &[("dispatch_id", s("d1"))]),
+            ev(
+                41,
+                "result_recorded",
+                &[("dispatch_id", s("d1")), ("source", s("unaccounted"))],
+            ),
+            ev(45, "acknowledged", &[("dispatch_id", s("d1"))]),
+            ev(46, "recovery_blocked", &[("dispatch_id", s("d1"))]),
+        ];
+        assert_eq!(unacknowledged_blocks(&events[..2]), vec!["d1"]);
+        assert!(unacknowledged_blocks(&events[..3]).is_empty());
+        assert_eq!(unacknowledged_blocks(&events), vec!["d1"]);
+    }
+
+    #[test]
+    fn unacknowledged_blocks_preserves_first_seen_order_across_dispatches() {
+        let s = |v: &str| Json::from(v);
+        let events = [
+            ev(
+                1,
+                "result_recorded",
+                &[("dispatch_id", s("d2")), ("source", s("unaccounted"))],
+            ),
+            ev(2, "recovery_blocked", &[("dispatch_id", s("d1"))]),
+            ev(3, "recovery_blocked", &[("dispatch_id", s("d2"))]),
+            ev(4, "acknowledged", &[("dispatch_id", s("d2"))]),
+            ev(5, "recovery_blocked", &[("dispatch_id", s("d2"))]),
+        ];
+        assert_eq!(unacknowledged_blocks(&events[..2]), vec!["d2", "d1"]);
+        assert_eq!(unacknowledged_blocks(&events[..3]), vec!["d2", "d1"]);
+        assert_eq!(unacknowledged_blocks(&events[..4]), vec!["d1"]);
+        assert_eq!(unacknowledged_blocks(&events), vec!["d1", "d2"]);
     }
 
     // ---------------------------------------------------------- the watch, fed (I1)
