@@ -14,6 +14,12 @@ file. The brief says what kind of work this is: implementing a card, fixing
 review findings, continuing after a ruling, or integrating the card with the
 run branch. Do that one piece of work, then report.
 
+When writing or fixing a test for the verifier, make sure it fails on the
+base by an assertion and passes on the branch. A compile or import error
+or an error from calling a missing function gives the verifier no evidence.
+For a new function, where the language allows it, assert its presence before
+calling it and then test its actual behavior.
+
 ## Worker contract
 
 You are one bounded worker in a leadhand run. A supervisor gave you one piece

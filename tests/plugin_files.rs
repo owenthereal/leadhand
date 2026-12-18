@@ -214,6 +214,20 @@ mod agent_files {
     }
 
     #[test]
+    fn test_implementer_explains_assertion_based_evidence() {
+        let body = body("implementer");
+        let words = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "fails on the base by an assertion",
+            "compile or import error",
+            "assert its presence before calling it",
+            "test its actual behavior",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in the implementer");
+        }
+    }
+
+    #[test]
     fn test_verifier_evidence_rule_follows_the_spec() {
         // Ruling R46: only a failing assertion on the base counts as failing-before.
         let body = body("verifier");
