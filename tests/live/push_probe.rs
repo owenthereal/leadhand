@@ -773,12 +773,7 @@ impl Probe {
                 git(&repo, &["config", "--local", &key, pushurl], true, None)?;
             }
         }
-        let run_json = obj! {
-            "run_id" => format!("pushprobe{}", std::process::id()),
-            "repo" => path_text(&repo),
-            "workspace" => path_text(&repo),
-        };
-        write(&run.join("run.json"), &json::dumps(&run_json))?;
+        write_run_metadata(&run, &repo)?;
         fs::create_dir_all(self.scratch())
             .map_err(|e| format!("making {}: {e}", self.scratch().display()))?;
         let info = self.gitdir().join("info");
@@ -1159,6 +1154,34 @@ impl Probe {
             }
         }
     }
+}
+
+fn write_run_metadata(run: &Path, repo: &Path) -> Result<(), String> {
+    let run_json = obj! {
+        "run_id" => format!("pushprobe{}", std::process::id()),
+        "repo" => path_text(repo),
+        "workspace" => path_text(repo),
+    };
+    write(&run.join("run.json"), &json::dumps(&run_json))?;
+    // The probe dispatches in its main checkout, without going through start.
+    let tree = leadhand::git::Tree {
+        work: repo.to_path_buf(),
+        git_dir: repo.join(".git"),
+        common: repo.join(".git"),
+    };
+    leadhand::git::Tree::record_fixture(run, &tree, &tree).map_err(|err| err.to_string())
+}
+
+#[test]
+fn push_probe_setup_records_loadable_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = common::git::make_repo_named(tmp.path(), "probe repo", "main");
+    let run = tmp.path().join("probe run");
+    fs::create_dir(&run).unwrap();
+    write_run_metadata(&run, &repo).unwrap();
+    let tree = leadhand::git::Tree::load(&run, &repo).unwrap();
+    assert_eq!(tree.common, repo.join(".git"));
+    assert_eq!(tree.git_dir, repo.join(".git"));
 }
 
 /// Runs the probe into `out` (the complete run's Step 1); returns the summary lines.
