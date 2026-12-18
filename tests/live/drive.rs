@@ -3587,6 +3587,85 @@ pub fn checks_markdown(checks: &[Check]) -> Vec<String> {
 // --------------------------------------------------------------------------
 // The driver
 
+/// An unguarded launch uses the operator's sandbox. Give the verifier somewhere
+/// to copy the new tests, just for this temporary project, before the first launch.
+fn configure_mixed_sandbox(flavor: Flavor, repo: &Path, workspace: &Path) -> Result<(), String> {
+    if flavor != Flavor::Mixed {
+        return Ok(());
+    }
+    let repo = repo.canonicalize().map_err(|e| e.to_string())?;
+    let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
+    if workspace.parent() != Some(repo.join(".worktrees").as_path())
+        || !workspace.join(".git").is_file()
+    {
+        return Err(format!(
+            "unexpected mixed workspace {}",
+            workspace.display()
+        ));
+    }
+    let base = leadhand::git::workspace::base_worktree_path(
+        &repo,
+        &workspace,
+        workspace.file_name().unwrap(),
+    );
+    let settings = serde_json::json!({
+        "sandbox": {"filesystem": {"allowWrite": [base.join("tests")]}}
+    });
+    let dir = workspace.join(".claude");
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let mut file = File::create_new(dir.join("settings.local.json")).map_err(|e| e.to_string())?;
+    writeln!(file, "{settings}").map_err(|e| e.to_string())?;
+    leadhand::git::workspace::ensure_excluded(&repo.join(".git"), "/.claude/settings.local.json")
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn mixed_sandbox_allows_only_disposable_base_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = common::git::make_repo_named(tmp.path(), "fixture repo", "main");
+    let canonical_repo = repo.canonicalize().unwrap();
+    let workspace = canonical_repo.join(".worktrees/mixed");
+    common::git::run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            workspace.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let settings = workspace.join(".claude/settings.local.json");
+    let exclude = repo.join(".git/info/exclude");
+    fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    fs::write(&exclude, "# keep this").unwrap();
+
+    for flavor in [Flavor::Guard, Flavor::ClaudeOnly, Flavor::Evidence] {
+        configure_mixed_sandbox(flavor, &repo, &workspace).unwrap();
+        assert!(!workspace.join(".claude").exists());
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), "# keep this");
+    }
+    configure_mixed_sandbox(Flavor::Mixed, &repo, &workspace).unwrap();
+    assert!(settings.is_file(), "missing mixed workspace settings");
+    let base = canonical_repo.join(".worktrees/mixed--base");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&settings).unwrap()).unwrap(),
+        serde_json::json!({
+            "sandbox": {"filesystem": {"allowWrite": [base.join("tests")]}}
+        })
+    );
+    assert!(!base.exists());
+    assert!(!repo.join(".claude").exists());
+    assert_eq!(
+        fs::read_to_string(&exclude).unwrap(),
+        "# keep this\n/.claude/settings.local.json\n"
+    );
+    assert!(common::git::run_git(&workspace, &["status", "--porcelain"]).is_empty());
+    assert!(configure_mixed_sandbox(Flavor::Mixed, &repo, &workspace).is_err());
+    assert!(configure_mixed_sandbox(Flavor::Mixed, &repo, tmp.path()).is_err());
+    assert!(!tmp.path().join(".claude").exists());
+}
+
 /// One command the driver ran: its argv, exit (or a note) and folder.
 struct CommandRecord {
     argv: String,
@@ -4120,6 +4199,8 @@ impl Driver {
         };
         let run_dir = PathBuf::from(run);
         let meta = read_json(&run_dir.join("run.json"));
+        let workspace = PathBuf::from(py_text(meta.get("workspace")));
+        configure_mixed_sandbox(self.opts.flavor, &self.fx().repo, &workspace)?;
         self.facts.set("run dir", run_dir.display().to_string());
         self.facts
             .set("run branch", member(&meta, "branch").clone());

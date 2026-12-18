@@ -65,6 +65,19 @@ Tested with Claude Code 2.1.322 and tmux 3.8 on macOS.
 - With Claude Code's sandbox on, its Bash tool refused foreground `sleep N` and `ps` was not
   permitted; supervisor and worker instructions must not depend on either.
 
+### Evidence in attended, unguarded runs (0.4.0)
+
+When Claude verifies evidence, it must be able to copy new tests into the base worktree
+with Bash. An unguarded launch keeps the operator's sandbox settings. With Claude Code
+2.1.352 on macOS, both attempts to copy a test into the sibling checkout failed with
+`Operation not permitted` and the run ended incomplete.
+
+The two mixed live runs give the temporary project's session one extra writable folder,
+the base checkout's `tests/`. The driver puts that path in `sandbox.filesystem.allowWrite`
+in the workspace's `.claude/settings.local.json` and excludes the file from Git in the
+fixture repository. Every sandboxed command in that session gets the grant. The driver
+leaves user settings and guarded runs alone.
+
 ## Hook identity
 
 Tested with Claude Code 2.1.322, print mode and interactive (`--permission-mode auto`).
