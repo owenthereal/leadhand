@@ -1130,11 +1130,24 @@ fn text_if_there<'a>(input: &'a Map<String, Value>, key: &str) -> Result<Option<
 
 /// The supervisor's Agent call is a dispatch the engine issued (spec 1.5): its agent type,
 /// its model and its effort, each left out where the engine gave none, and its message,
-/// compared without the whitespace round it. It has the keys the run skill passes and no
-/// other.
+/// compared without the whitespace round it. Claude Code runs the agent in the
+/// background by default. The supervisor may also request that explicitly.
 fn issued_dispatch(input: &Map<String, Value>, issued: &[IssuedDispatch]) -> Result<(), String> {
-    let keys = ["subagent_type", "model", "effort", "description", "prompt"];
+    let keys = [
+        "subagent_type",
+        "model",
+        "effort",
+        "description",
+        "prompt",
+        "run_in_background",
+    ];
     known_keys(input, &keys)?;
+    if !matches!(
+        input.get("run_in_background"),
+        None | Some(Value::Bool(true))
+    ) {
+        return Err("run_in_background must be true when supplied".to_string());
+    }
     let agent_type = text_at(input, "subagent_type")?;
     let model = text_if_there(input, "model")?;
     let effort = text_if_there(input, "effort")?;
@@ -3926,6 +3939,47 @@ echo "focused exit=${PIPESTATUS[0]}""#;
         facts.issued.dispatches = Vec::new();
         refused(agent(whole, &facts), "supervisor.agent", "nothing issued");
         refused(agent(proxy, &facts), "supervisor.agent", "nothing issued");
+    }
+
+    #[test]
+    fn supervisor_can_dispatch_an_issued_agent_in_the_background() {
+        let mut facts = facts();
+        facts.issued.dispatches = dispatches();
+        let input = json!({
+            "subagent_type": "leadhand:implementer",
+            "model": "sonnet",
+            "effort": "medium",
+            "description": "card 1 implement (attempt 1)",
+            "prompt": facts.issued.dispatches[0].message,
+            "run_in_background": true,
+        });
+        passes(
+            agent(input.clone(), &facts),
+            "the issued background dispatch",
+        );
+
+        for (key, value) in [
+            ("run_in_background", json!(false)),
+            ("run_in_background", json!("true")),
+            ("run_in_background", json!(1)),
+            ("run_in_background", Value::Null),
+            ("other", json!(true)),
+            ("subagent_type", json!("leadhand:other")),
+            ("model", json!("other")),
+            ("effort", json!("other")),
+            ("prompt", json!("other")),
+            ("description", json!(true)),
+        ] {
+            let mut changed = input.clone();
+            changed[key] = value;
+            refused(agent(changed, &facts), "supervisor.agent", key);
+        }
+        facts.issued.dispatches.clear();
+        refused(
+            agent(input, &facts),
+            "supervisor.agent",
+            "no issued dispatch",
+        );
     }
 
     fn send(input: Value, facts: &Facts) -> Decision {
