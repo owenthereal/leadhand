@@ -42,7 +42,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1157,19 +1157,38 @@ impl Probe {
 }
 
 fn write_run_metadata(run: &Path, repo: &Path) -> Result<(), String> {
-    let run_json = obj! {
-        "run_id" => format!("pushprobe{}", std::process::id()),
-        "repo" => path_text(repo),
-        "workspace" => path_text(repo),
+    // The probe skips start and has one ordinary checkout, with no linked trees.
+    let directory = |path: &Path| {
+        let stat = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !stat.is_dir() {
+            return Err(format!("expected directory at {}", path.display()));
+        }
+        Ok(serde_json::json!({
+            "device": stat.dev(), "inode": stat.ino(), "directory": true, "contents": null
+        }))
     };
-    write(&run.join("run.json"), &json::dumps(&run_json))?;
-    // The probe dispatches in its main checkout, without going through start.
-    let tree = leadhand::git::Tree {
-        work: repo.to_path_buf(),
-        git_dir: repo.join(".git"),
-        common: repo.join(".git"),
-    };
-    leadhand::git::Tree::record_fixture(run, &tree, &tree).map_err(|err| err.to_string())
+    let work = repo.canonicalize().map_err(|e| e.to_string())?;
+    let git = work.join(".git");
+    for path in [git.join("commondir"), git.join("gitdir")] {
+        if !fs::symlink_metadata(&path).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            return Err(format!("expected {} to be absent", path.display()));
+        }
+    }
+    let entries = serde_json::json!({
+        (path_text(&work)): directory(repo)?,
+        (path_text(&git)): directory(&git)?,
+        (path_text(&git.join("commondir"))): null,
+        (path_text(&git.join("gitdir"))): null,
+    });
+    let run_json = serde_json::json!({
+        "run_id": format!("pushprobe{}", std::process::id()),
+        "repo": repo,
+        "workspace": repo,
+        "git_common": repo.join(".git"),
+        "git_dirs": {},
+        "git_identities": {(path_text(&work)): {"entries": entries}},
+    });
+    write(&run.join("run.json"), &run_json.to_string())
 }
 
 #[test]
@@ -1179,9 +1198,36 @@ fn push_probe_setup_records_loadable_tree() {
     let run = tmp.path().join("probe run");
     fs::create_dir(&run).unwrap();
     write_run_metadata(&run, &repo).unwrap();
-    let tree = leadhand::git::Tree::load(&run, &repo).unwrap();
-    assert_eq!(tree.common, repo.join(".git"));
-    assert_eq!(tree.git_dir, repo.join(".git"));
+    let path = run.join("run.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(meta["run_id"], format!("pushprobe{}", std::process::id()));
+    assert_eq!(meta["repo"], path_text(&repo));
+    assert_eq!(meta["workspace"], path_text(&repo));
+    assert_eq!(meta["git_common"], path_text(&repo.join(".git")));
+    assert_eq!(meta["git_dirs"], serde_json::json!({}));
+    let work = repo.canonicalize().unwrap();
+    let entries = &meta["git_identities"][path_text(&work)]["entries"];
+    for dir in [&work, &work.join(".git")] {
+        let stat = fs::metadata(dir).unwrap();
+        let entry = &entries[path_text(dir)];
+        assert_eq!(entry["device"], stat.dev());
+        assert_eq!(entry["inode"], stat.ino());
+        assert_eq!(entry["directory"], true);
+    }
+
+    // An empty starting snapshot makes status enumerate refs through the recorded tree.
+    meta["branch"] = BRANCH.into();
+    fs::write(path, meta.to_string()).unwrap();
+    fs::write(run.join("refs-at-start.json"), r#"{"refs":{}}"#).unwrap();
+    let env = common::Env::new(tmp.path());
+    let status = common::cli(&os_args!["status", run], &env, tmp.path()).ok();
+    let head = common::git::run_git(&repo, &["rev-parse", "HEAD"]);
+    assert!(
+        status
+            .stdout_text()
+            .contains(&format!("refs/heads/main: appeared at {}", &head[..12])),
+        "{status}"
+    );
 }
 
 /// Runs the probe into `out` (the complete run's Step 1); returns the summary lines.

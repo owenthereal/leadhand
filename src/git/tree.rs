@@ -170,9 +170,8 @@ impl Tree {
         write_json_atomic(&run_paths(run_dir).run_json, &meta)
     }
 
-    /// Register a test fixture's real Git identities without starting a run.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn record_fixture(run_dir: &Path, main: &Tree, tree: &Tree) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn record_fixture(run_dir: &Path, main: &Tree, tree: &Tree) -> Result<()> {
         std::fs::create_dir_all(run_dir).map_err(|e| Error::io(run_dir, e))?;
         let _lock = state_lock(run_dir)?;
         let path = run_paths(run_dir).run_json;

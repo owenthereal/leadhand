@@ -63,6 +63,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -3589,34 +3590,53 @@ pub fn checks_markdown(checks: &[Check]) -> Vec<String> {
 
 /// An unguarded launch uses the operator's sandbox. Give the verifier somewhere
 /// to copy the new tests, just for this temporary project, before the first launch.
-fn configure_mixed_sandbox(flavor: Flavor, repo: &Path, workspace: &Path) -> Result<(), String> {
+fn configure_mixed_sandbox(flavor: Flavor, repo: &Path, workspace: &Path) -> std::io::Result<()> {
     if flavor != Flavor::Mixed {
         return Ok(());
     }
-    let repo = repo.canonicalize().map_err(|e| e.to_string())?;
-    let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
+    let repo = repo.canonicalize()?;
+    let workspace = workspace.canonicalize()?;
     if workspace.parent() != Some(repo.join(".worktrees").as_path())
         || !workspace.join(".git").is_file()
     {
-        return Err(format!(
+        return Err(std::io::Error::other(format!(
             "unexpected mixed workspace {}",
             workspace.display()
-        ));
+        )));
     }
-    let base = leadhand::git::workspace::base_worktree_path(
-        &repo,
-        &workspace,
-        workspace.file_name().unwrap(),
-    );
+    let mut name = workspace.file_name().unwrap().to_os_string();
+    name.push("--base");
+    let base = workspace.with_file_name(name);
     let settings = serde_json::json!({
         "sandbox": {"filesystem": {"allowWrite": [base.join("tests")]}}
     });
     let dir = workspace.join(".claude");
-    fs::create_dir(&dir).map_err(|e| e.to_string())?;
-    let mut file = File::create_new(dir.join("settings.local.json")).map_err(|e| e.to_string())?;
-    writeln!(file, "{settings}").map_err(|e| e.to_string())?;
-    leadhand::git::workspace::ensure_excluded(&repo.join(".git"), "/.claude/settings.local.json")
-        .map_err(|e| e.to_string())
+    fs::create_dir(&dir)?;
+    let mut file = File::create_new(dir.join("settings.local.json"))?;
+    writeln!(file, "{settings}")?;
+
+    let info = repo.join(".git/info");
+    fs::create_dir_all(&info)?;
+    let exclude = info.join("exclude");
+    let pattern = "/.claude/settings.local.json";
+    let (mut text, mode) = match fs::read_to_string(&exclude) {
+        Ok(text) => (text, fs::metadata(&exclude)?.permissions().mode() & 0o777),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), 0o644),
+        Err(e) => return Err(e),
+    };
+    if text.lines().any(|line| line.trim() == pattern) {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let mut replacement = tempfile::NamedTempFile::new_in(info)?;
+    writeln!(replacement, "{text}{pattern}")?;
+    replacement
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    replacement.persist(exclude)?;
+    Ok(())
 }
 
 #[test]
@@ -4200,7 +4220,8 @@ impl Driver {
         let run_dir = PathBuf::from(run);
         let meta = read_json(&run_dir.join("run.json"));
         let workspace = PathBuf::from(py_text(meta.get("workspace")));
-        configure_mixed_sandbox(self.opts.flavor, &self.fx().repo, &workspace)?;
+        configure_mixed_sandbox(self.opts.flavor, &self.fx().repo, &workspace)
+            .map_err(|e| e.to_string())?;
         self.facts.set("run dir", run_dir.display().to_string());
         self.facts
             .set("run branch", member(&meta, "branch").clone());
