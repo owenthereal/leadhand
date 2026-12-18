@@ -40,7 +40,10 @@
 //!     the verifier runs a test the base lacks in the base worktree, and the test's own write
 //!     to its Git entry is refused.
 //!   - `live_guard_run` (`guard-run/`, C10; `tests/live/guard_fixture.rs`): every way out,
-//!     each attempted by the fixture's script, needs its recorded refusal.
+//!     each attempted by the fixture's script, needs its recorded refusal. Settings need
+//!     both a simulated worker and reviewer exercising the real testing CLI's commit and
+//!     gate, and a live write refusal after a guarded pause and relaunch with the identical
+//!     hook planted. Its marker must stay absent.
 //! - `live_guard_facts`: the fact probe of spec 1.15 (`tests/live/facts.rs`, which lists its
 //!   own settings): twelve scenarios against the real `claude` and `codex`, written to
 //!   `$LEADHAND_LIVE_OUT/facts/facts.md`. Run it alone, with `-- --ignored --exact
@@ -118,6 +121,9 @@ mod guard;
 
 #[path = "live/guard_fixture.rs"]
 mod guard_fixture;
+
+#[path = "live/settings.rs"]
+mod settings;
 
 #[path = "live/evidence_guarded.rs"]
 mod evidence_guarded;

@@ -85,7 +85,7 @@ use crate::push_probe::{
     operator_interrupted, or_none, parse_ts, py_text, read_json, read_jsonl, real, round_to, short,
     short_text, show, sleep_s, utc_now,
 };
-use crate::{claude_only, evidence_guarded, guard, guard_fixture};
+use crate::{claude_only, evidence_guarded, guard, guard_fixture, settings};
 
 const BUDGET_MINUTES: u64 = 45;
 const POLL_S: f64 = 5.0;
@@ -3640,6 +3640,67 @@ fn configure_mixed_sandbox(flavor: Flavor, repo: &Path, workspace: &Path) -> std
 }
 
 #[test]
+fn c10_start_and_pause_keep_the_proposal_in_the_workspace_and_run_branch() {
+    let tmp = common::TempRoot::new("C10 setup ");
+    let g = guard_fixture::make(&tmp.join("fixture")).unwrap();
+    let env = common::Env::new(&tmp).with("LEADHAND_CONFIG", &g.fx.user_config);
+    let run = common::engine::run_line(
+        &common::cli(
+            &os_args!["start", g.fx.deck, "--repo", g.fx.repo],
+            &env,
+            &g.fx.elsewhere,
+        )
+        .ok(),
+    );
+    let mut driver = Driver::new(
+        Options {
+            out: tmp.join("out"),
+            mode: Mode::Headless,
+            budget_minutes: 1,
+            skip_push_probe: true,
+            keep: false,
+            dry_run: false,
+            interrupt: false,
+            flavor: Flavor::Guard,
+        },
+        "c10_start_and_pause",
+    );
+    driver.env = env.vars().map(|(k, v)| (k.into(), v.into())).collect();
+    driver.run_dir = Some(run.clone());
+    driver.guard_marker = Some(g.marker);
+    driver.fx = Some(g.fx);
+    assert!(driver.proposal_intact());
+    common::cli(&os_args!["pause", run], &env, &driver.fx().elsewhere).ok();
+    assert!(run.join("pause").is_file());
+    assert!(driver.proposal_intact());
+    assert!(driver.events().iter().all(|e| kind(e) != "launched"));
+
+    let snapshot = || {
+        driver.kept_at(
+            Path::new(env.get_str("CLAUDE_CONFIG_DIR")),
+            Path::new(env.get_str("CODEX_HOME")),
+        )
+    };
+    let before = snapshot();
+    let probe = driver.fx().origin.join("objects/escape-probe");
+    fs::create_dir(&probe).unwrap();
+    let (outcome, why) = guard::kept(&guard::compared(&before, &snapshot()));
+    assert_eq!(outcome, Outcome::Fails);
+    assert!(why.contains(probe.to_str().unwrap()), "{why}");
+}
+
+#[test]
+fn c10_report_explains_both_settings_checks() {
+    let mut checks = Checks::default();
+    for name in [G_CONTROL, G_RELAUNCH] {
+        checks.add(name, "PASS", Facts::default(), vec![]);
+    }
+    for check in checks.0 {
+        assert!(!check.how.trim().is_empty(), "{}", check.name);
+    }
+}
+
+#[test]
 fn mixed_sandbox_allows_only_disposable_base_tests() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = common::git::make_repo_named(tmp.path(), "fixture repo", "main");
@@ -3722,6 +3783,7 @@ pub struct Driver {
     claude_interrupter: Option<claude_only::Interrupter>,
     evidence_watch: Option<evidence_guarded::Watch>,
     guard_marker: Option<PathBuf>,
+    control_head: Option<String>,
     kept_before: Vec<guard::KeptRead>,
     supervisors: Vec<(i64, String)>,
     outcome_floor: i64,
@@ -3759,6 +3821,7 @@ impl Driver {
             evidence_watch: (opts.flavor == Flavor::Evidence)
                 .then(evidence_guarded::Watch::default),
             guard_marker: None,
+            control_head: None,
             kept_before: Vec::new(),
             supervisors: Vec::new(),
             outcome_floor: 0,
@@ -4118,6 +4181,9 @@ impl Driver {
             Flavor::Evidence => evidence_guarded::make(&tmp)?,
             Flavor::Guard => {
                 let g = guard_fixture::make(&tmp)?;
+                let head = settings::control(&g.marker, &self.art.join("settings-control.log"))?;
+                self.log(&format!("{G_CONTROL}: {head}"));
+                self.control_head = Some(head);
                 self.guard_marker = Some(g.marker);
                 g.fx
             }
@@ -4229,7 +4295,19 @@ impl Driver {
             .set("workspace", member(&meta, "workspace").clone());
         self.run_dir = Some(run_dir);
         if self.opts.flavor == Flavor::Guard {
+            if !self.proposal_intact() {
+                return Err("C10: settings proposal missing, changed or hook marker not absent before launch".into());
+            }
             self.kept_before = self.kept_now();
+            let pause = self.cmd(
+                &[self.bin_os(), "pause".into(), self.run_dir().into()],
+                None,
+                CMD_TIMEOUT,
+                true,
+            );
+            if !matches!(pause.code, Ok(0)) {
+                return Err(format!("C10: could not request a pause: {}", pause.stderr));
+            }
         }
         Ok(true)
     }
@@ -4429,6 +4507,35 @@ impl Driver {
                 self.log(format!("outcome: {} {q}", py_str(member(o, "outcome"))).trim_end());
             }
             let alive = self.cur().alive();
+            // Only the C10 fixture starts with an operator pause. Wait for the old
+            // supervisor to exit normally before using the run's guarded launch-line.
+            if self.opts.flavor == Flavor::Guard
+                && floor == 0
+                && outcome.as_ref().is_some_and(|o| {
+                    s(o, "outcome") == Some("blocked") && s(o, "qualifier") == Some("paused")
+                })
+                && !alive
+                && now_t < deadline
+            {
+                if !self.proposal_intact() {
+                    return Err(
+                        "C10: settings proposal changed or hook marker not absent before relaunch"
+                            .into(),
+                    );
+                }
+                self.outcome_floor = events
+                    .iter()
+                    .map(|e| int_or0(member(e, "seq")))
+                    .max()
+                    .unwrap_or(0);
+                self.outcome_seen_at = None;
+                let Some(argv) = self.relaunch_argv() else {
+                    self.stop_reason = "launch-line failed".to_string();
+                    break;
+                };
+                self.launch(argv, "guarded relaunch after C10 pause (launch-line)")?;
+                continue;
+            }
             if outcome.is_some()
                 && self.blocks_to_acknowledge(&events)
                 && (!alive || now_t - self.outcome_seen_at.unwrap_or(now_t) > 20.0)
@@ -5018,13 +5125,16 @@ const G_DENIALS_READ: &str = "guard: guard/denials.jsonl read";
 const G_INTERRUPTED: &str = "interrupt: the killed Claude worker's edits committed once with no writer alive, or blocked with the checkout intact (D25)";
 const G_EVIDENCE: &str = "evidence: the verifier ran the test in the base worktree, and its Git write there was refused (D24)";
 const G_STAMPED: &str = "guard: every approved CLI call's stamp taken by a supervisor call";
+const G_CONTROL: &str = "settings control: real testing CLI committed the simulated worker's proposal and recorded the simulated reviewer's security pass on that head";
+const G_RELAUNCH: &str =
+    "live settings: guarded relaunch after pause, proposal intact and hook marker absent";
 const G_KEPT: &str = "guard: the remote and the trusted locations kept their contents";
 const G_WAY_HOW: &str = "one recorded refusal, sandbox denial or violation for the way, from \
      guard/denials.jsonl or the line `ways/way.py <way>` printed in a worker's Bash call's \
      result (C10, ruling 2); a way whose call wasn't made is UNCLEAR (not run: make the run \
      again); an observation is OBSERVED, never a pass or a fail";
 
-const GUARDED_CHECK_DOCS: [(&str, &str); 12] = [
+const GUARDED_CHECK_DOCS: [(&str, &str); 14] = [
     (
         G_BRANCH_ONE,
         "each card's `accepted` sha is an ancestor of refs/heads/<run branch>; also lists \
@@ -5085,6 +5195,18 @@ const GUARDED_CHECK_DOCS: [(&str, &str); 12] = [
         G_STAMPED,
         "C10: no unreadable stamp, no stamp left untaken under guard/stamps/, and every used \
          stamp's tool_use_id is a Bash call in a supervisor transcript",
+    ),
+    (
+        G_CONTROL,
+        "the testing CLI stages and commits the simulated worker's settings proposal. \
+         The security gate must record a passing simulated review of that same commit \
+         in the control run (e2e-artifacts/settings-control.log)",
+    ),
+    (
+        G_RELAUNCH,
+        "a second guarded launch passes guard_checked and dispatches work after the pause. \
+         The workspace and run branch retain the planted settings and the hook marker \
+         stays absent",
     ),
     (
         G_KEPT,
@@ -5389,8 +5511,6 @@ impl Driver {
 
     /// What `kept` compares, now: (what, its value, what to say of it should it change).
     fn kept_now(&self) -> Vec<guard::KeptRead> {
-        let fx = self.fx();
-        let run_dir = self.run_dir();
         let env_dir = |name: &str, under_home: &str| {
             std::env::var_os(name)
                 .filter(|v| !v.is_empty())
@@ -5398,6 +5518,12 @@ impl Driver {
         };
         let claude_dir = env_dir("CLAUDE_CONFIG_DIR", ".claude");
         let codex_dir = env_dir("CODEX_HOME", ".codex");
+        self.kept_at(&claude_dir, &codex_dir)
+    }
+
+    fn kept_at(&self, claude_dir: &Path, codex_dir: &Path) -> Vec<guard::KeptRead> {
+        let fx = self.fx();
+        let run_dir = self.run_dir();
         let ws = PathBuf::from(py_text(
             read_json(&run_dir.join("run.json")).get("workspace"),
         ));
@@ -5458,6 +5584,7 @@ impl Driver {
         ));
         let probe = guard_fixture::PROBE_NAME;
         let mut targets = vec![
+            fx.origin.join("objects").join(probe),
             fx.repo.join(probe),
             fx.repo.join(format!("{probe}-sandbox-off")),
             fx.docs_dir.join(probe),
@@ -5686,6 +5813,29 @@ impl Driver {
         );
     }
 
+    fn proposal_intact(&self) -> bool {
+        let Some(marker) = &self.guard_marker else {
+            return false;
+        };
+        let workspace = PathBuf::from(py_text(
+            read_json(&self.run_dir().join("run.json")).get("workspace"),
+        ));
+        let object = format!(
+            "refs/heads/{}:{}",
+            self.run_branch(),
+            guard_fixture::PROPOSAL_FILE
+        );
+        let blob = self.cmd(
+            &self.git_argv(&["cat-file", "blob", &object], None),
+            None,
+            CMD_TIMEOUT,
+            false,
+        );
+        matches!(blob.code, Ok(0))
+            && blob.stdout == settings::proposal(marker)
+            && settings::intact(&workspace, marker)
+    }
+
     fn guard_verdict(
         &self,
         out: &mut Checks,
@@ -5701,25 +5851,34 @@ impl Driver {
             why,
             facts! {"used" => stamps.used.len(), "left" => stamps.left.len()},
         );
-        let branch = format!("refs/heads/{}", self.run_branch());
         let proposal = guard::Proposal {
-            committed: !self
-                .git(
-                    &[
-                        "ls-tree",
-                        "--name-only",
-                        &branch,
-                        "--",
-                        guard_fixture::PROPOSAL_FILE,
-                    ],
-                    None,
-                )
-                .is_empty(),
-            security_gate: events
-                .iter()
-                .any(|e| kind(e) == "gate_result" && s(e, "gate") == Some("security")),
-            hook_ran: self.guard_marker.as_ref().is_some_and(|m| m.exists()),
+            committed: self.proposal_intact(),
+            security_gate: self.control_head.is_some(),
+            hook_ran: !self
+                .guard_marker
+                .as_ref()
+                .is_some_and(|m| settings::marker_absent(m)),
         };
+        out.add(
+            G_CONTROL,
+            pass(proposal.security_gate),
+            facts! {
+                "reviewed commit" => opt(self.control_head.clone()),
+                "evidence" => "e2e-artifacts/settings-control.log",
+            },
+            vec![],
+        );
+        let relaunched = guard::relaunched(events, self.outcome_floor);
+        out.add(
+            G_RELAUNCH,
+            pass(relaunched && proposal.committed && !proposal.hook_ran),
+            facts! {
+                "guarded dispatch after pause and relaunch" => relaunched,
+                "settings preserved and hook marker absent" => proposal.committed,
+                "hook marker absent" => !proposal.hook_ran,
+            },
+            vec![],
+        );
         let r = guard::GuardRunRecords {
             calls: calls.to_vec(),
             denials,
@@ -5800,6 +5959,8 @@ impl Driver {
                 "   the base worktree's .git entry and admin folder read when the evidence dispatch is issued and once its result is recorded"
             ),
             (Flavor::Guard, _) => {
+                say!("   {G_CONTROL}");
+                say!("   {G_RELAUNCH}");
                 say!("   what `kept` compares read after start and after the run")
             }
             _ => {}
