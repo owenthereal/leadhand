@@ -968,7 +968,7 @@ pub struct SecondLook {
     pub alive: Vec<ProcRecord>,
     /// What it could not cover of the evidence recorded before the crash, which the operator's
     /// word covers: a census line lost (`Gap::CensusLine`), a mechanism that answers nothing or
-    /// can't be vouched for (its gap), a process recorded or held that can't be looked for
+    /// can't be vouched for (its gap), a recorded process that can't be looked for
     /// (`Gap::Unclassified`).
     pub uncovered: Vec<Gap>,
 }
@@ -994,13 +994,14 @@ pub struct SecondLook {
 ///
 /// It needs no `holder.json` and no live supervisor. What is lost of the evidence (a census
 /// line that can't be read, a mechanism that answers nothing or that nothing vouches for, its
-/// sandbox's folders not as they were made, say, and a process recorded or held with no start
+/// sandbox's folders not as they were made, say, and a process recorded with no start
 /// time or a pid no process can have, which can't be looked for) is a gap in it, which the
 /// operator's word covers: it looks at the rest, and names the gaps (`SecondLook::uncovered`).
 /// Evidence that is there and can't be read now is another matter: a census file or a record
 /// of the launch's sandbox folders that can't be read, or a process table, is the error, never
 /// a look that found nothing. So is a look that can't be made now: a leadhand that runs in a
-/// sandbox itself is no judge of the launch's (`coverage::Sandbox`).
+/// sandbox itself is no judge of the launch's (`coverage::Sandbox`). Where a mechanism is
+/// available, only a complete scan holding no writers can clear the dispatch.
 pub fn look_again(run: &Run, d: &Dispatch) -> Result<SecondLook> {
     look_again_with(&run.paths, d, &|mode, launch| {
         coverage::of_launch(coverage::for_mode(mode), &run.paths, launch)
@@ -1079,7 +1080,7 @@ fn look_again_with(paths: &RunPaths, d: &Dispatch, mechanism: &MechanismOf) -> R
     let mechanism = mechanism(mode, launch.as_deref())?;
     let held = held_now(mechanism.as_ref(), &recorded, &mut uncovered)?;
     // A record that names no process that can be told from another can't be looked for.
-    for p in recorded.iter().chain(&held).filter(|p| malformed(p)) {
+    for p in recorded.iter().filter(|p| malformed(p)) {
         if !uncovered.iter().any(|gap| names(gap, p)) {
             uncovered.push(Gap::Unclassified(p.clone()));
         }
@@ -1097,21 +1098,25 @@ fn look_again_with(paths: &RunPaths, d: &Dispatch, mechanism: &MechanismOf) -> R
 
 /// What the mechanism holds now, for the second look: a mechanism that answers nothing, or
 /// that nothing vouches for (`Coverage::vouched`, which says why), is a gap in what the look
-/// covers (`uncovered`). A table it can't read, and a mechanism that can't be asked now
-/// (`Gap::Error`: leadhand itself in a sandbox), are the error.
+/// covers (`uncovered`). A scan that can't classify even one running process is an error.
+/// It returns no list, even if it already found other writers.
 fn held_now(
     mechanism: &dyn Coverage,
     recorded: &[ProcRecord],
     uncovered: &mut Vec<Gap>,
 ) -> Result<Vec<ProcRecord>> {
     match mechanism.vouched().and_then(|()| mechanism.held(recorded)) {
-        Ok(held) => Ok(held),
-        Err(Gap::TableUnreadable) => Err(unreadable_table()),
-        Err(Gap::Error(why)) => Err(crate::error::Error::msg(why)),
-        Err(gap) => {
+        Ok(held) if !held.iter().any(malformed) => Ok(held),
+        Err(gap @ (Gap::NoMechanism | Gap::LauncherGone | Gap::Unvouched(_))) => {
             uncovered.push(gap);
             Ok(Vec::new())
         }
+        Err(Gap::Unclassified(p)) => Err(crate::error::Error::msg(format!(
+            "the current scan can't tell whether pid {} (started {}) is a writer of the dispatch",
+            p.pid, p.start
+        ))),
+        Err(Gap::Error(why)) => Err(crate::error::Error::msg(why)),
+        _ => Err(unreadable_table()),
     }
 }
 
@@ -1183,6 +1188,15 @@ fn look_on(
     for p in recorded.iter().chain(held).filter(|p| !malformed(p)) {
         match (table.presence)(p) {
             Presence::Alive => seen(p.clone(), &mut alive),
+            // A writer seen on this scan may have started a child before exiting. Its
+            // disappearance clears only its own identity, never the launch's profile.
+            Presence::Gone if held.iter().any(|h| same(h, p)) => {
+                return Err(crate::error::Error::msg(format!(
+                    "pid {} (started {}) exited during the scan and may have left a writer, \
+                     so try the acknowledgment again",
+                    p.pid, p.start
+                )));
+            }
             Presence::Gone => {}
             Presence::Unknown => return Err(unreadable_table()),
         }
@@ -3741,6 +3755,96 @@ mod tests {
         fn held(&self, _recorded: &[ProcRecord]) -> std::result::Result<Vec<ProcRecord>, Gap> {
             self.held.clone()
         }
+    }
+
+    fn scanned(pid: i32) -> ProcRecord {
+        ProcRecord {
+            pid,
+            start: "1.000000".into(),
+            ppid: 1,
+            pgid: pid,
+            sid: pid,
+        }
+    }
+
+    #[test]
+    fn the_second_look_refuses_a_current_scan_that_cant_classify_a_running_process() {
+        let mechanism = Says {
+            vouched: Ok(()),
+            held: Err(Gap::Unclassified(scanned(900_001))),
+        };
+        let mut uncovered = Vec::new();
+        let error = held_now(&mechanism, &[], &mut uncovered).unwrap_err();
+        assert!(error.message.contains("pid 900001"), "{error:?}");
+        assert!(uncovered.is_empty());
+    }
+
+    #[test]
+    fn the_second_look_refuses_a_current_scan_with_a_missing_start_time() {
+        let mut p = scanned(900_001);
+        p.start.clear();
+        let mechanism = Says {
+            vouched: Ok(()),
+            held: Ok(vec![p]),
+        };
+        let mut uncovered = Vec::new();
+        assert!(held_now(&mechanism, &[], &mut uncovered).is_err());
+        assert!(uncovered.is_empty());
+    }
+
+    /// A writer outside every recorded group and session can start another after the scan.
+    /// By the time the parent is checked it is gone. Only the next scan sees its child.
+    #[test]
+    fn the_second_look_refuses_a_current_scan_whose_writer_has_since_exited() {
+        let first = Cell::new(true);
+        let mechanism = Double {
+            reach: Ok(Reach::Session),
+            held: Box::new(move |_| {
+                let pid = if first.replace(false) {
+                    900_001
+                } else {
+                    900_002
+                };
+                Ok(vec![scanned(pid)])
+            }),
+        };
+        let child = scanned(900_002);
+        let table = LookTable {
+            presence: &|p| match (p.pid, p.start.as_str()) {
+                (900_002, "1.000000") => Presence::Alive,
+                _ => Presence::Gone,
+            },
+            all: &|| {
+                Some(vec![ProcInfo {
+                    pid: child.pid,
+                    start: child.start.clone(),
+                    ppid: child.ppid,
+                    pgid: child.pgid,
+                    zombie: false,
+                    uid: 0,
+                }])
+            },
+            session: &|_| Some(Vec::new()),
+            tagged: &|_| Ok((Vec::new(), Vec::new())),
+            chain: &|| Some(Vec::new()),
+        };
+        let look = || {
+            let held = held_now(&mechanism, &[], &mut Vec::new())?;
+            look_on(Path::new("/r"), &[], &held, None, &table)
+        };
+        let error = look().unwrap_err();
+        assert!(error.message.contains("pid 900001"), "{error:?}");
+        assert_eq!(look().unwrap().as_slice(), std::slice::from_ref(&child));
+
+        // With only a historical record, a different process under that pid is no writer.
+        let mut reused = child.clone();
+        reused.start = "0.000001".into();
+        let mut uncovered = Vec::new();
+        let recorded = [reused];
+        let held = held_now(&Mechanism::None, &recorded, &mut uncovered).unwrap();
+        let alive = look_on(Path::new("/r"), &recorded, &held, None, &table).unwrap();
+        assert!(alive.is_empty());
+        assert_eq!(uncovered, [Gap::NoMechanism]);
     }
 
     /// Round 2, C: a mechanism that can't vouch for what it says (its launch's sandbox

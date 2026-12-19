@@ -991,10 +991,15 @@ the evidence recorded before the crash** (a census line lost, a call with no res
 mechanism that answers nothing, an unguarded run), never a writer leadhand can see; what of
 those the second look could not cover, its output names. Among them: a mechanism nothing
 vouches for though the process table could be read (`nothing vouches for what the launch's
-sandbox says: <why>`, its folders gone or not as they were made), and a process recorded or
-held that can't be looked for, with no start time or a pid no process can have (`a process
-can't be told to be the worker's or not: pid <pid> (started <start>)`). A look that can't be
-made now is an error that changes nothing, never such a gap: for a dispatch whose launch's
+sandbox says: <why>`, its folders gone or not as they were made), and a recorded process
+that can't be looked for, with no start time or a pid no process can have (`a process
+can't be told to be the worker's or not: pid <pid> (started <start>)`).
+
+Where the launch's mechanism is available, both acknowledgment actions require a complete
+scan that finds no writers. Leadhand refuses the acknowledgment if it can't classify a
+running process. If a writer exits between the scan and the identity check, the operator
+must try again because the writer could have left a child. A look that can't be made now
+is an error that changes nothing. For a dispatch whose launch's
 mechanism is its sandbox, with the sandbox folders recorded (a guarded launch on macOS that
 proved them), an `acknowledge` that runs in a sandbox itself, the launch's or another, is no
 judge of the launch's (`error: leadhand runs in a sandbox itself, so it is no judge of the
