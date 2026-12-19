@@ -328,13 +328,13 @@ pub(crate) trait Coverage {
     ///   of `claude` that are no tool call's shell (`caffeinate`, say): only the mechanism
     ///   knows what it sees. It need not tell one dispatch's processes from another's, nor
     ///   the supervisor's own calls from a worker's.
-    /// - `account` does the rest. Of what `held` returns it stops what the census attributes
-    ///   to the dispatch, and what started no earlier than the dispatch was issued (the time
-    ///   floor), each by its recorded identity. One that started before the floor is
-    ///   another's and is left alone. One whose start can't be read or ordered against the
-    ///   floor, and any at all when the dispatch has no floor, is `Gap::Unclassified` and
-    ///   never signalled. One of the dispatch's that `held` still returns after the stop is
-    ///   `Gap::Alive`.
+    /// - `account` does the rest. It stops what started no earlier than the dispatch
+    ///   was issued (the time floor), each by its recorded identity. An earlier process
+    ///   is left alone. A live census record that contradicts the floor or a session
+    ///   profile blocks the stop. A session profile requires a floor even for recorded
+    ///   identities. Only `Reach::Recorded` can itself place a recorded process in a
+    ///   dispatch without a floor. One of the dispatch's that `held` still returns after
+    ///   the stop is `Gap::Alive`.
     /// - One on the never-list is never signalled, and when it started no earlier than the
     ///   floor it is a gap all the same: `Gap::Alive`; or, when it runs leadhand's binary
     ///   itself, nothing in an unguarded run and `Gap::Unclassified` in a guarded one. So a

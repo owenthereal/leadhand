@@ -567,9 +567,11 @@ hook"):
   `procs`. `event` is `{"kind":"start"}`; `{"kind":"ended","outcome":{"kind":"succeeded"}}`,
   or an `outcome` of `{"kind":"failed","exit":<n or null>,"interrupt":<true or false>}`;
   `{"kind":"refused"}`, the hook's refusal; or `{"kind":"permission_denied"}`, Claude Code's.
-  `procs` lists the worker's live processes when the hook ran, each `{pid, start, ppid, pgid,
-  sid}`, on the line of a Bash call's end and of the start of its hand-back; it is empty on
-  every other.
+  `procs` lists live sandboxed processes below the supervisor, excluding the hook and its
+  ancestors, each `{pid, start, ppid, pgid, sid}`, at the end of Bash and the start of a
+  hand-back. It is empty on every other line. This snapshot can include earlier calls
+  and other sandboxes. The launch profile and dispatch start determine ownership before
+  leadhand signals a process or suggests a targeted stop.
 - **`probe-call.json`**, mode 0600: the launch probe's call (D8), `launch`, `session_id`,
   `tool_use_id` and `command`, written at its PreToolUse once any `probe.json` is removed.
 - **`probe.json`**, mode 0600: the probe's output, written at the PostToolUse of the call that

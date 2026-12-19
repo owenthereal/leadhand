@@ -323,8 +323,9 @@ From hook inputs saved with Claude Code 2.1.334, 2.1.341 and 2.1.346
   Code's own, come before the call, never at it, and a process the worker left running in
   the background could make a folder on the path a link in between (the link race).
   A worker stops what its calls left running and calls again, or does the work with Bash,
-  where the sandbox applies at the write. The refusal suggests `kill <pid>` only for a
-  process the session started. An unclassified pid is shown for diagnosis only.
+  where the sandbox applies at the write. The refusal suggests `kill <pid>` only when
+  the launch's profile confirms the process by pid and start time and it started no
+  earlier than the open dispatch. An unclassified pid is shown for diagnosis only.
   The supervisor leaves the reply file unwritten and records the result. The handback
   stops the worker's processes and takes its status from its report. A worker that keeps
   a server or a watcher running reads and edits with Bash meanwhile.
@@ -751,11 +752,13 @@ Decisions (`quiesce::coverage`):
 - Never a pass. The handback is blocked, and nothing is signalled, when the launch's folders
   are not as they were made, when leadhand itself runs in a sandbox (it can then vouch for
   nothing the sandbox says), when the table can't be read, and when no listing held still. It
-  is blocked naming the process when a running process gets no answer from two listings
-  running, and when the census records a running process that the sandbox puts outside the
-  launch.
+  also withholds all signals and blocks when two successive listings cannot classify a
+  running process or when the profile cannot confirm a live census entry. A signal to a
+  different group leader could otherwise reach the disputed process.
 - What the mechanism holds, leadhand stops when it started no earlier than the dispatch was
-  issued, and leaves alone when it started before. A Bash call of the supervisor's that runs
+  issued, and leaves alone when it started before. A live census entry that predates the
+  dispatch, or whose start cannot be compared with it under session coverage, blocks the
+  handback before any signals. A Bash call of the supervisor's that runs
   in the sandbox has the launch's profile as a worker's has, and is held alike; its plain
   leadhand CLI calls are not.
 

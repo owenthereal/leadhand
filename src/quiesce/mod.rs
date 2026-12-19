@@ -18,7 +18,7 @@
 //! `account` stops what is the dispatch's, whatever the answer turns out to be:
 //!
 //! - what the census attributes to it: each recorded process still alive under its recorded
-//!   identity, and its live descendants;
+//!   identity, and its live descendants, subject to the floor and the launch's profile;
 //! - what the mechanism holds (`Coverage::held`) that started no earlier than the dispatch was
 //!   issued;
 //! - what carries the run's variable (`LEADHAND_RUN_DIR`) outside the session's tree and
@@ -27,8 +27,9 @@
 //!
 //! A dispatch was issued when the `next` call that requested it started (`issuer_start` in
 //! its `dispatch_requested`): the time floor. A request without one, as a leadhand before
-//! 0.4.0 wrote it, has no floor; then only what the census attributes is signalled, and each
-//! process the mechanism holds or the sweep finds is a gap.
+//! 0.4.0 wrote it, has no floor. A mechanism that covers recorded calls can still attribute
+//! their processes. A session-wide profile cannot place a process in the dispatch without
+//! the floor, even when a census line names it.
 //!
 //! It never signals (D4) this process or an ancestor of it (the command making the handback,
 //! the supervisor's shell, `claude`); the session's `claude`, as `holder.json` names it; a
@@ -277,6 +278,22 @@ fn ran_under<'a>(
     launches(events).filter(|l| l.seq < began).last()
 }
 
+/// The only open worker's floor for the guard's stop advice. A session profile alone
+/// cannot distinguish the worker from an earlier call of the same launch.
+pub(crate) fn open_floor(paths: &RunPaths, launch: &str) -> Result<Option<String>> {
+    let log = Log::read(paths)?;
+    let mut open = log.dispatches().filter(|d| d.result.is_none());
+    let Some(d) = open.next() else {
+        return Ok(None);
+    };
+    if open.next().is_some()
+        || ran_under(&log.events, &d).and_then(|l| l.launch.as_deref()) != Some(launch)
+    {
+        return Ok(None);
+    }
+    Ok(given(&d.req.issuer_start).cloned())
+}
+
 /// Whether `s` is the start recovery made up for a dispatch whose own start was never recorded
 /// (`<id>:unrecorded`, `reconciled`), in the launch that recovered it.
 fn made_up(s: &crate::state::events::WorkerStarted) -> bool {
@@ -413,10 +430,10 @@ fn account_on(
     }
 
     // Stop what is the dispatch's, whatever the answer will be.
-    let held = matches!(reach, Some(Reach::Recorded | Reach::Session));
     let mut stop = Stop {
         paths,
-        mechanism: held.then_some(coverage),
+        coverage,
+        reach,
         mode,
         floor: floor.filter(|floor| orders(floor)),
         table,
@@ -457,7 +474,7 @@ fn orders(floor: &str) -> bool {
 }
 
 /// Whether two records name one process.
-fn same(a: &ProcRecord, b: &ProcRecord) -> bool {
+pub(crate) fn same(a: &ProcRecord, b: &ProcRecord) -> bool {
     a.pid == b.pid && a.start == b.start
 }
 
@@ -469,7 +486,7 @@ fn names(gap: &Gap, p: &ProcRecord) -> bool {
 
 /// Whether a record names no process that can be told from another: it has no start time, or
 /// a pid no process can have.
-fn malformed(p: &ProcRecord) -> bool {
+pub(crate) fn malformed(p: &ProcRecord) -> bool {
     p.start.is_empty() || p.pid <= 0
 }
 
@@ -649,8 +666,9 @@ enum Held {
 /// One accounting's stop.
 struct Stop<'a> {
     paths: &'a RunPaths,
-    /// The mechanism, when it covers anything.
-    mechanism: Option<&'a dyn Coverage>,
+    coverage: &'a dyn Coverage,
+    /// Which evidence the mechanism can vouch for, if any.
+    reach: Option<Reach>,
     mode: GuardMode,
     /// The start of the process that issued the dispatch, when its request records one.
     floor: Option<&'a str>,
@@ -704,7 +722,7 @@ impl Stop<'_> {
         }
     }
 
-    /// What `p`, which the mechanism holds and the census doesn't attribute, is to the
+    /// What `p`, from a census line or held by the mechanism, is to the
     /// dispatch: the time floor decides, strictly. The mechanism's finds are new with the
     /// guard, so one whose start can't be ordered is never signalled; the tag sweep keeps the
     /// rule it was merged with (`sweep`). The never-list has no say here: one of the
@@ -723,24 +741,38 @@ impl Stop<'_> {
         }
     }
 
-    /// Every process to signal; `None` when a read couldn't say. Each one it must not signal
-    /// or can't classify is added to the gaps.
+    /// The mechanism when it can be asked for live processes.
+    fn mechanism(&self) -> Option<&dyn Coverage> {
+        matches!(self.reach, Some(Reach::Recorded | Reach::Session)).then_some(self.coverage)
+    }
+
+    /// Every process to signal; `None` when a read couldn't say or the evidence disagrees.
     fn collect(&mut self) -> Option<Vec<ProcRecord>> {
         let mut never = self.read(never_list())?;
         let claude = self.read(session_claude(self.paths))?;
         if let Some(claude) = &claude {
             self.read(never.add(claude.pid))?;
         }
+        self.collect_on(never, claude)
+    }
+
+    /// Decide the whole batch before signalling: even a signal to another process's group
+    /// can reach a process whose attribution is in doubt.
+    fn collect_on(&mut self, mut never: Never, claude: Option<ProcId>) -> Option<Vec<ProcRecord>> {
         let mut candidates: Vec<(ProcRecord, Proof)> = Vec::new();
+
+        // A malformed record is never evidence of exit. Without its identity we can't
+        // even rule out hitting it through the sweep or another process's group.
+        for p in self.recorded.iter().filter(|p| malformed(p)) {
+            self.unclassified(p.clone());
+        }
+        if !self.gaps.is_empty() {
+            return None;
+        }
 
         // What the census attributes: each recorded process still alive under its recorded
         // identity, and its live descendants.
         for p in self.recorded {
-            // A malformed record is never a process that is gone.
-            if malformed(p) {
-                self.unclassified(p.clone());
-                continue;
-            }
             // Gone, or its pid is another process's now: nothing of this record's to stop.
             if !self.alive(p)? {
                 continue;
@@ -748,6 +780,14 @@ impl Stop<'_> {
             if never.pids.contains(&p.pid) {
                 self.gaps.push(Gap::Alive(p.clone()));
                 continue;
+            }
+            // A session snapshot can include earlier processes. Only call-specific
+            // coverage and the legacy best-effort handback can rely on a line alone.
+            let line_alone = self.floor.is_none()
+                && matches!(self.reach, Some(Reach::Recorded | Reach::Attributed));
+            if !line_alone && !matches!(self.judge(p), Held::Mine) {
+                self.unclassified(p.clone());
+                return None;
             }
             let below = self.read((self.table.descendants)(p.pid))?;
             // The tree below the pid is this record's only while the pid still is.
@@ -761,31 +801,42 @@ impl Stop<'_> {
         }
 
         // What the mechanism holds besides.
-        if let Some(mechanism) = self.mechanism {
-            match mechanism.held(self.recorded) {
-                Ok(held) => {
-                    for h in held {
-                        let known = |p: &ProcRecord| same(p, &h);
-                        if self.recorded.iter().any(known) || candidates.iter().any(|c| known(&c.0))
-                        {
-                            continue;
-                        }
-                        match self.judge(&h) {
-                            Held::Mine => {
-                                if self.alive(&h)? {
-                                    add(&mut candidates, h, Proof::Later);
-                                }
-                            }
-                            Held::Anothers => {}
-                            Held::Unknown => self.unclassified(h),
-                        }
-                    }
-                }
+        if let Some(mechanism) = self.mechanism() {
+            let held = match mechanism.held(self.recorded) {
+                Ok(held) => held,
                 Err(Gap::TableUnreadable) => return self.read(None),
-                // It can't say what it holds, and isn't asked again.
+                // A profile contradiction or failed query leaves us without the whole
+                // classification. Neither a census line nor a tag can overrule it.
                 Err(gap) => {
                     self.gaps.push(gap);
-                    self.mechanism = None;
+                    self.reach = None;
+                    return None;
+                }
+            };
+            if self.reach == Some(Reach::Session) {
+                for (p, proof) in &candidates {
+                    if *proof == Proof::Recorded
+                        && !held.iter().any(|h| same(h, p))
+                        && self.alive(p)?
+                    {
+                        self.unclassified(p.clone());
+                        return None;
+                    }
+                }
+            }
+            for h in held {
+                let known = |p: &ProcRecord| same(p, &h);
+                if self.recorded.iter().any(known) || candidates.iter().any(|c| known(&c.0)) {
+                    continue;
+                }
+                match self.judge(&h) {
+                    Held::Mine => {
+                        if self.alive(&h)? {
+                            add(&mut candidates, h, Proof::Later);
+                        }
+                    }
+                    Held::Anothers => {}
+                    Held::Unknown => self.unclassified(h),
                 }
             }
         }
@@ -909,7 +960,7 @@ impl Stop<'_> {
     /// What the mechanism still holds, after the stop. One of the dispatch's is alive,
     /// whatever the stop made of it; nothing is signalled now.
     fn look_again(&mut self) {
-        let Some(mechanism) = self.mechanism else {
+        let Some(mechanism) = self.mechanism() else {
             return;
         };
         let held = match mechanism.held(self.recorded) {
@@ -3765,6 +3816,194 @@ mod tests {
             pgid: pid,
             sid: pid,
         }
+    }
+
+    fn census_member() -> ProcRecord {
+        ProcRecord {
+            pgid: 900_001,
+            ..scanned(900_002)
+        }
+    }
+
+    // A census member with its own child, also found by the sweep. The group leader is
+    // independently recorded: even if it can be stopped, its group must not be signalled.
+    fn proposed_stops(
+        member: &ProcRecord,
+        floor: Option<&str>,
+        coverage: &dyn Coverage,
+    ) -> (Vec<i32>, Option<i32>, Vec<Gap>) {
+        let tmp = run_dir();
+        let paths = run_paths(tmp.path());
+        let leader = ProcRecord {
+            start: "3.000000".into(),
+            ..scanned(member.pgid)
+        };
+        let child = ProcInfo {
+            pid: 900_003,
+            ppid: member.pid,
+            pgid: 900_003,
+            start: "4.000000".into(),
+            zombie: false,
+            uid: 1,
+        };
+        let descendants = |pid| {
+            Some(if pid == member.pid {
+                vec![child.clone()]
+            } else {
+                vec![]
+            })
+        };
+        let swept = |_: &[u8]| {
+            Ok((
+                vec![ProcInfo {
+                    pid: member.pid,
+                    ppid: member.ppid,
+                    pgid: member.pgid,
+                    start: member.start.clone(),
+                    zombie: false,
+                    uid: 1,
+                }],
+                vec![],
+            ))
+        };
+        let table = Table {
+            presence: &|_| Presence::Alive,
+            descendants: &descendants,
+            runs_leadhand: &|_| Some(false),
+            tagged: &swept,
+        };
+        let mut stop = Stop {
+            paths: &paths,
+            coverage,
+            reach: coverage.reach(When::Handback).ok(),
+            mode: GuardMode::On,
+            floor,
+            table: &table,
+            recorded: &[leader, member.clone()],
+            calls: Some(vec![]),
+            never: None,
+            targets: vec![],
+            gaps: vec![],
+            unreadable: false,
+        };
+        let never = Never {
+            pids: vec![],
+            groups: vec![],
+        };
+        let targets = stop.collect_on(never, None).unwrap_or_default();
+        let group = stop.never.as_ref().and_then(|n| n.group(member.pgid));
+        if stop.unreadable {
+            stop.gaps.push(Gap::TableUnreadable);
+        }
+        (targets.iter().map(|p| p.pid).collect(), group, stop.gaps)
+    }
+
+    #[test]
+    fn census_ownership_a_recorded_member_before_the_floor_cannot_authorize_a_stop() {
+        let member = census_member();
+        let profile = Double {
+            reach: Ok(Reach::Session),
+            held: Box::new(|records| Ok(records.to_vec())),
+        };
+        let (targets, group, gaps) = proposed_stops(&member, Some("2.000000"), &profile);
+        assert!(
+            !targets.contains(&member.pid) && !targets.contains(&900_003),
+            "{targets:?}"
+        );
+        assert_eq!(group, None);
+        assert!(gaps.iter().any(|g| names(g, &member)), "{gaps:?}");
+    }
+
+    #[test]
+    fn census_ownership_a_contrary_profile_prevents_signals_even_through_the_group_or_sweep() {
+        let member = census_member();
+        let profile = Says {
+            vouched: Ok(()),
+            held: Err(Gap::Unclassified(member.clone())),
+        };
+        let (targets, group, gaps) = proposed_stops(&member, Some("1.000000"), &profile);
+        assert!(
+            !targets.contains(&member.pid) && !targets.contains(&900_003),
+            "{targets:?}"
+        );
+        assert_eq!(group, None);
+        assert_eq!(gaps, vec![Gap::Unclassified(member)]);
+    }
+
+    #[test]
+    fn census_ownership_a_session_scan_without_a_floor_is_no_dispatch_proof() {
+        let member = census_member();
+        for reach in [Reach::Recorded, Reach::Session] {
+            let profile = Double {
+                reach: Ok(reach),
+                held: Box::new(|records| Ok(records.to_vec())),
+            };
+            let (targets, group, gaps) = proposed_stops(&member, None, &profile);
+            if reach == Reach::Recorded {
+                assert_eq!(targets, [900_001, 900_002, 900_003]);
+                assert_eq!(group, Some(900_001));
+                assert!(gaps.is_empty());
+            } else {
+                assert!(targets.is_empty(), "{targets:?}");
+                assert_eq!(group, None);
+                assert!(!gaps.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn census_ownership_a_malformed_record_cannot_be_signalled_by_group_or_sweep() {
+        let mut member = census_member();
+        member.start.clear();
+        let (targets, group, gaps) = proposed_stops(&member, Some("1.000000"), &holds_nothing());
+        assert!(!targets.contains(&member.pid), "{targets:?}");
+        assert_eq!(group, None);
+        assert_eq!(gaps, [Gap::Unclassified(member)]);
+    }
+
+    #[test]
+    fn census_ownership_a_live_process_absent_from_the_profile_stays_unclassified() {
+        let member = census_member();
+        let profile = Double {
+            reach: Ok(Reach::Session),
+            held: Box::new(|records| Ok(vec![records[0].clone()])),
+        };
+        let (targets, group, gaps) = proposed_stops(&member, Some("1.000000"), &profile);
+        assert!(
+            !targets.contains(&member.pid) && !targets.contains(&900_003),
+            "{targets:?}"
+        );
+        assert_eq!(group, None);
+        assert_eq!(gaps, [Gap::Unclassified(member)]);
+    }
+
+    #[test]
+    fn census_ownership_the_floor_still_applies_without_launch_proof() {
+        let member = census_member();
+        let missing = Mechanism::SandboxProfile;
+        let (targets, group, gaps) = proposed_stops(&member, Some("2.000000"), &missing);
+        assert!(targets.is_empty() && group.is_none());
+        assert_eq!(gaps, [Gap::Unclassified(member.clone())]);
+        let (targets, _, _) = proposed_stops(&member, Some("1.000000"), &missing);
+        assert_eq!(targets, [900_001, 900_002, 900_003]);
+        let unreadable = Says {
+            vouched: Ok(()),
+            held: Err(Gap::TableUnreadable),
+        };
+        let (targets, group, gaps) = proposed_stops(&member, Some("1.000000"), &unreadable);
+        assert!(targets.is_empty() && group.is_none());
+        assert_eq!(gaps, [Gap::TableUnreadable]);
+    }
+
+    #[test]
+    fn census_ownership_missing_launch_proof_and_no_floor_cannot_place_a_session_snapshot() {
+        let member = census_member();
+        let (targets, _, _) = proposed_stops(&member, None, &Mechanism::None);
+        assert_eq!(targets, [900_001, 900_002, 900_003]);
+        let (targets, group, gaps) = proposed_stops(&member, None, &Mechanism::SandboxProfile);
+        assert!(targets.is_empty(), "{targets:?}");
+        assert_eq!(group, None);
+        assert!(!gaps.is_empty());
     }
 
     #[test]

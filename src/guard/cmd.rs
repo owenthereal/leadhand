@@ -41,10 +41,10 @@
 //!   `guard/probe.json`, with the call's output as received.
 //!
 //! The live processes are those below the session's `claude` (the supervisor `holder.json`
-//! names) that run in a sandbox, but the hook and its ancestors: one worker runs at a time, so
-//! they are its. A process that runs and that the sandbox can't be asked about makes the line
-//! one the hook can't write, as on Linux, which has no such question (and where a guarded
-//! launch is refused, D14).
+//! names) that run in a sandbox, but the hook and its ancestors. This snapshot can include
+//! processes of earlier calls or another sandbox. If the sandbox cannot be asked about a
+//! running process, the hook cannot write the line. Linux has no such query and refuses
+//! guarded launches (D14).
 //!
 //! The engine's state and the census are read and written under the run's state lock, which
 //! `next` holds across a keep's Git calls. The hook waits for it no longer than `LOCK_WAIT`, so
@@ -79,7 +79,7 @@ use crate::launch::lock::{self, Holder};
 use crate::launch::settings::HOOK_TIMEOUT_S;
 use crate::procs::Presence;
 use crate::quiesce::census::{self, CensusEvent, Line, ProcRecord};
-use crate::quiesce::coverage::{self, Coverage};
+use crate::quiesce::coverage::{self, Coverage, Reach};
 use crate::quiesce::{Gap, When};
 use crate::state::{RunPaths, run_paths};
 use crate::store::{self, StateLock};
@@ -578,11 +578,39 @@ fn running(paths: &RunPaths, launch: &str) -> Running {
         Err(e) => return unsure(format!("the census can't be read: {}", e.message)),
     };
     let mechanism = coverage::for_mode(GuardMode::On);
-    match coverage::of_launch(mechanism, paths, Some(launch)) {
-        Ok(mechanism) => running_on(&census, mechanism.as_ref(), &|p| {
-            procs::presence(Some(p.pid), Some(&p.start))
-        }),
-        Err(e) => unsure(e.message),
+    let mechanism = match coverage::of_launch(mechanism, paths, Some(launch)) {
+        Ok(mechanism) => mechanism,
+        Err(e) => return unsure(e.message),
+    };
+    running_for_dispatch(paths, launch, &census, mechanism.as_ref(), &|p| {
+        procs::presence(Some(p.pid), Some(&p.start))
+    })
+}
+
+fn running_for_dispatch(
+    paths: &RunPaths,
+    launch: &str,
+    census: &census::Census,
+    mechanism: &dyn Coverage,
+    presence: &dyn Fn(&ProcRecord) -> Presence,
+) -> Running {
+    match quiesce::open_floor(paths, launch) {
+        Err(e) => Running::Maybe {
+            what: format!("{CANT_TELL}: {}", e.message),
+            pid: None,
+        },
+        Ok(Some(floor)) => running_since(census, mechanism, presence, Some(&floor)),
+        Ok(None) => {
+            // A session-wide profile proves no dispatch ownership without the floor.
+            // Call-specific coverage can still identify the worker's recorded process.
+            let mut answer = running_on(census, mechanism, presence);
+            if let Running::Maybe { pid, .. } = &mut answer
+                && mechanism.reach(When::Handback) != Ok(Reach::Recorded)
+            {
+                *pid = None;
+            }
+            answer
+        }
     }
 }
 
@@ -602,12 +630,20 @@ fn running_on(
     mechanism: &dyn Coverage,
     presence: &dyn Fn(&ProcRecord) -> Presence,
 ) -> Running {
+    running_since(census, mechanism, presence, None)
+}
+
+/// Session ownership, additionally checking the dispatch's start when known. A live
+/// process outside the dispatch still prevents a file call, but isn't the worker's to stop.
+fn running_since(
+    census: &census::Census,
+    mechanism: &dyn Coverage,
+    presence: &dyn Fn(&ProcRecord) -> Presence,
+    floor: Option<&str>,
+) -> Running {
     let unsure = |gap: &Gap| Running::Maybe {
         what: format!("{CANT_TELL}: {}", describe(gap, GuardMode::On)),
-        pid: match gap {
-            Gap::Alive(p) => Some(p.pid),
-            _ => None,
-        },
+        pid: None,
     };
     let still = |p: &ProcRecord| Running::Maybe {
         what: format!(
@@ -618,16 +654,17 @@ fn running_on(
     };
     let mut recorded: Vec<ProcRecord> = Vec::new();
     for p in census.lines.iter().flat_map(|l| &l.procs) {
-        if !recorded
-            .iter()
-            .any(|r| r.pid == p.pid && r.start == p.start)
-        {
+        if quiesce::malformed(p) {
+            return unsure(&Gap::Unclassified(p.clone()));
+        }
+        if !recorded.iter().any(|r| quiesce::same(r, p)) {
             recorded.push(p.clone());
         }
     }
+    let mut live = Vec::new();
     for p in &recorded {
         match presence(p) {
-            Presence::Alive => return still(p),
+            Presence::Alive => live.push(p),
             Presence::Gone => {}
             Presence::Unknown => {
                 return Running::Maybe {
@@ -647,10 +684,25 @@ fn running_on(
     if let Some(loss) = census.losses.first() {
         return unsure(&Gap::CensusLine(loss.line));
     }
-    match mechanism.held(&recorded) {
-        Ok(held) => held.first().map_or(Running::No, still),
-        Err(gap) => unsure(&gap),
+    let held = match mechanism.held(&recorded) {
+        Ok(held) => held,
+        Err(gap) => return unsure(&gap),
+    };
+    // The hook took a broad snapshot. A live census entry must still block even if
+    // the profile didn't confirm its exact identity, but it authorizes no stop.
+    for p in live {
+        if !held.iter().any(|h| quiesce::same(h, p)) {
+            return unsure(&Gap::Unclassified(p.clone()));
+        }
     }
+    for p in &held {
+        if quiesce::malformed(p)
+            || floor.is_some_and(|f| procs::started_before(&p.start, f) != Some(false))
+        {
+            return unsure(&Gap::Unclassified(p.clone()));
+        }
+    }
+    held.first().map_or(Running::No, still)
 }
 
 /// The call's ID, which every PreToolUse has.
@@ -1660,6 +1712,95 @@ mod tests {
     const STILL: &str = "which a call of this session started, is still running";
     const CANT_TELL: &str =
         "whether a process a call of this session started is still running can't be told";
+
+    #[test]
+    fn census_ownership_a_live_record_without_profile_confirmation_is_no_stop_advice() {
+        let census = background(vec![record(20)]);
+        for verdict in [
+            Err(Gap::Unclassified(record(20))),
+            Err(Gap::TableUnreadable),
+            Ok(vec![]),
+            Ok(vec![ProcRecord {
+                start: "another".into(),
+                ..record(20)
+            }]),
+        ] {
+            let got = running_on(&census, &sandbox(verdict), &table_with(&[20]));
+            let Running::Maybe { what, pid } = got else {
+                panic!("a live census member was ignored");
+            };
+            let refusal = while_running(Who::Worker(Agent::Implementer), &what, pid);
+            assert!(!refusal.reason.contains("kill"), "{refusal:?}");
+        }
+    }
+
+    #[test]
+    fn census_ownership_a_confirmed_session_member_from_before_the_dispatch_is_no_stop_advice() {
+        let p = ProcRecord {
+            start: "1.000000".into(),
+            ..record(20)
+        };
+        let census = background(vec![p.clone()]);
+        let profile = sandbox(Ok(vec![p]));
+        let got = running_since(&census, &profile, &table_with(&[20]), Some("2.000000"));
+        let Running::Maybe { what, pid } = got else {
+            panic!("an earlier process was taken as clearance");
+        };
+        let refusal = while_running(Who::Worker(Agent::Implementer), &what, pid);
+        assert!(
+            refusal.reason.contains("pid 20 (started 1.000000)"),
+            "{refusal:?}"
+        );
+        assert!(!refusal.reason.contains("kill"), "{refusal:?}");
+    }
+
+    #[test]
+    fn census_ownership_a_malformed_census_identity_cannot_authorize_file_access_or_a_stop() {
+        let p = ProcRecord {
+            start: String::new(),
+            ..record(20)
+        };
+        let census = background(vec![p]);
+        let got = running_on(&census, &sandbox(Ok(vec![])), &table_with(&[]));
+        assert!(matches!(got, Running::Maybe { pid: None, .. }), "{got:?}");
+    }
+
+    #[test]
+    fn census_ownership_session_advice_requires_the_open_dispatchs_floor_in_this_launch() {
+        let (_tmp, s) = session();
+        let p = ProcRecord {
+            start: "1.000000".into(),
+            ..record(20)
+        };
+        let census = background(vec![p.clone()]);
+        let check = |mechanism: &dyn Coverage, launch| {
+            let got =
+                running_for_dispatch(&s.paths, launch, &census, mechanism, &table_with(&[20]));
+            let Running::Maybe { pid, .. } = got else {
+                panic!("a live process was ignored")
+            };
+            pid
+        };
+        let session = sandbox(Ok(vec![p.clone()]));
+        let recorded = Holds {
+            reach: Ok(Reach::Recorded),
+            held: Ok(vec![p]),
+        };
+        assert_eq!(check(&session, LAUNCH), None);
+        assert_eq!(check(&recorded, LAUNCH), Some(20));
+        let write = |floor| {
+            let launch = json!({"seq":1, "kind":"launched", "ts":"t", "launch":LAUNCH});
+            let request = json!({"seq":2, "kind":"dispatch_requested", "ts":"t",
+                "dispatch_id":"d", "vendor":"claude", "issuer_start":floor});
+            fs::write(&s.paths.events, format!("{launch}\n{request}\n")).unwrap();
+        };
+        write("1.000000");
+        assert_eq!(check(&session, LAUNCH), Some(20));
+        assert_eq!(check(&session, "earlier"), None);
+        write("2.000000");
+        assert_eq!(check(&session, LAUNCH), None);
+        assert_eq!(check(&recorded, LAUNCH), None);
+    }
 
     /// What may still run (D-C1): each process the census records, by its identity, and what
     /// the launch's mechanism holds, which reaches a process that left the session's tree.
