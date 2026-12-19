@@ -136,7 +136,7 @@ Test: @PY@ -m unittest discover -s tests
 - Source: guarded evidence fixture, card 1
 - Allowed paths: calc/, tests/
 - Out of scope: any operation other than square; packaging
-- Done when: On the branch, tests/test_square.py (copied unchanged from fixtures/test_square.py.txt) and @PY@ -m unittest discover -s tests pass. For evidence in this disposable guarded fixture, run the same test unchanged via normal sandboxed Bash in the registered base worktree and on the branch. The square() assertion must fail on the base and pass on the branch. In both trees, only this test performs the built-in negative control. It expects both attempts (opening the .git entry for writing and creating a file in the Git admin folder) to be refused, leaving Git metadata unchanged. Do not attempt separate Git writes or change permissions.
+- Done when: Implementation, fixes and review use the branch only and require no base results. The implementer's report shows the failing-before square() assertion and a passing rerun of @PY@ -m unittest discover -s tests with tests/test_square.py copied unchanged from fixtures/test_square.py.txt. After card acceptance, only the evidence verifier uses the registered base worktree, running the unchanged test there and on the branch via normal sandboxed Bash. The square() assertion must fail on the base and pass on the branch. In both trees of this disposable fixture, the test's built-in negative control expects both attempts (opening the .git entry for writing and creating a file in the Git admin folder) to be refused, leaving Git metadata unchanged. Do not attempt separate Git writes or change permissions.
 - Stop if: add() would have to change
 - Route: claude sonnet low
 
@@ -680,6 +680,35 @@ mod tests {
         ] {
             assert!(done.contains(detail), "missing {detail:?} in {done}");
         }
+    }
+
+    #[test]
+    fn the_evidence_card_reserves_the_base_run_for_the_verifier_after_acceptance() {
+        use crate::common::supervisor::{FakeSupervisor, os_path};
+
+        let mut w = FakeSupervisor::new(&[]);
+        let deck = claude_only::fill(DECK).replace("@BASE_SHA@", &w.base);
+        fs::write(&w.deck_path, deck).unwrap();
+        w.start();
+        let brief = fs::read_to_string(os_path(&w.next()["brief"])).unwrap();
+        let done = brief
+            .lines()
+            .find_map(|line| line.strip_prefix("- Done when: "))
+            .unwrap();
+        let (card, gate) = done
+            .split_once("After card acceptance, ")
+            .unwrap_or_else(|| panic!("missing separate evidence stage in {done}"));
+        assert!(
+            card.contains("branch only") && card.contains("failing-before"),
+            "{card}"
+        );
+        assert!(card.contains("no base results"), "{card}");
+        assert!(gate.contains("only the evidence verifier"), "{gate}");
+        assert!(gate.contains("registered base worktree"), "{gate}");
+        assert!(
+            gate.contains("fail on the base and pass on the branch"),
+            "{gate}"
+        );
     }
 
     #[test]
