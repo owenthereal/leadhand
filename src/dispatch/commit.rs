@@ -28,6 +28,7 @@ use crate::engine::cards::{Dispatch, Log, Run, work_branch};
 use crate::error::{Error, Result};
 use crate::git::cards::{branch_ref, refuse_symbolic};
 use crate::git::preserve::{hide_again, sparse_removed_entries};
+use crate::git::stage::{Scratch, refuse_tracked_scratch};
 use crate::git::{
     Git, Tree, stage_exactly, stage_work, status_entries, top_and_prefix, unhide_index_entries,
     unstage_exactly, workspace,
@@ -729,6 +730,7 @@ fn commit_steps(
             return Ok(out);
         }
     }
+    refuse_tracked_scratch(&calls.at()?)?;
     let earlier: Vec<PyStr> = snap.clone().flatten().unwrap_or_default();
     // A path the worker's sparse checkout took out of the worktree is no deletion of its: the
     // commit leaves it out, it is marked skip-worktree again once staged (Git stages nothing
@@ -897,7 +899,7 @@ fn commit_steps(
 }
 
 /// `untracked_to_take`: of the workspace's untracked `paths` (named from the checkout's top),
-/// the ones leadhand may sweep or commit: never a nested repository, a file the workspace had
+/// the ones leadhand may sweep or commit: never scratch, a nested repository, a file the workspace had
 /// when the run started, anything under the run directory or its docs folder when they lie
 /// inside the checkout (R48'), or anything outside the workspace when it is a subdirectory of
 /// its checkout. An error when the checkout's top cannot be found (`timeout` bounds the call).
@@ -910,6 +912,7 @@ pub fn untracked_to_take(
     let at_start = read_json_object(&run_dir.join(UNTRACKED_AT_START))?.unwrap_or_default();
     let start = paths_field(&at_start, &run_dir.join(UNTRACKED_AT_START))?.unwrap_or_default();
     let (root, prefix) = top_and_prefix(&git.with_deadline(timeout))?;
+    let scratch = Scratch::at(git.cwd())?;
     let top = real_path(&root);
     let mut fenced: Vec<PyStr> = Vec::new();
     // <docs_dir>/runs/<run>
@@ -930,8 +933,7 @@ pub fn untracked_to_take(
         .iter()
         .filter(|p| {
             let b = p.as_wtf8();
-            !b.ends_with(b"/")
-                && b.starts_with(prefix.as_wtf8())
+            scratch.workspace_file(p, &prefix)
                 && !start.contains(p)
                 && !fenced.iter().any(|f| b.starts_with(f.as_wtf8()))
         })
@@ -2024,6 +2026,25 @@ mod tests {
         assert_eq!(
             card_title("x\n## Card 12: \n## Card 7: seven\r\n"),
             Some("seven\r")
+        );
+    }
+
+    #[test]
+    fn visible_scratch_is_never_a_worker_edit() {
+        let w = World::new();
+        let sub = w.ws.join("src");
+        fs::create_dir(&sub).unwrap();
+        let git = crate::git::fixture::git_at(&sub).unwrap();
+        let name = PyStr::from_os(OsStr::from_bytes(b"src/.leadhand\xff"));
+        let paths = [
+            PyStr::from("src/.leadhand"),
+            PyStr::from("src/.leadhand/1/d1/reply.md"),
+            PyStr::from("src/pkg/.leadhand/other"),
+            name.clone(),
+        ];
+        assert_eq!(
+            untracked_to_take(&w.run_dir, &git, &paths, COMMIT_TIMEOUT).unwrap(),
+            [PyStr::from("src/pkg/.leadhand/other"), name]
         );
     }
 

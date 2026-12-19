@@ -198,6 +198,7 @@ pub(super) fn own_changes(
         violations::void(run, d.id(), Some(found.clone()))?;
         return Ok(Some(found));
     }
+    crate::git::stage::refuse_tracked_scratch(git)?;
     keep_own_commits(run, log, d, git, branch, tip, &at)?;
     Ok(None)
 }

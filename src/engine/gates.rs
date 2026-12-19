@@ -65,6 +65,7 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
         holding(run, &checked_commits(&r.extra))?;
     }
     check_out(st, None, &branch)?;
+    crate::git::stage::refuse_tracked_scratch(&run.git()?)?;
     let mut guard = Guard::default();
     if check {
         let why = PyStr::from(format!("before {} {}", r.kind, r.dispatch_id));

@@ -481,6 +481,21 @@ fn record_path(paths: &RunPaths, id: &str) -> Result<PathBuf> {
     Ok(paths.integration(id))
 }
 
+/// A recorded replay path is part of the card. Refuse a collision instead of silently
+/// dropping it or treating a dispatch's private files as the resolution.
+fn refuse_scratch<'a>(work: &Path, paths: impl Iterator<Item = &'a PyStr>) -> Result<()> {
+    let scratch = super::stage::Scratch::at(work)?;
+    for path in paths {
+        if scratch.contains(path.as_wtf8()) {
+            return Err(Error::msg(format!(
+                "refused: integration path {} conflicts with the workspace's scratch folder",
+                path.shown()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Writes `record`'s replay set into the checkout at `work` (design E4, "The replay"): every
 /// path where the merge's tree differs from the run tip, as `git checkout-index --force` writes
 /// it from that tree. A deleted path is removed first (a folder with everything in it, never
@@ -492,6 +507,7 @@ fn record_path(paths: &RunPaths, id: &str) -> Result<PathBuf> {
 /// checkout is touched, its index and its branch included. Repeat-safe: writing it again gives
 /// the same files.
 pub fn write_tree(copy: &Copy, record: &IntegrationRecord, work: &Path) -> Result<()> {
+    refuse_scratch(work, record.replay.iter().map(|e| &e.path))?;
     let root =
         rustix::fs::open(work, DIR_FLAGS, Mode::empty()).map_err(|e| Error::io(work, e.into()))?;
     let mut written = Vec::new();
@@ -1256,6 +1272,7 @@ pub fn candidate_tree(
     let look = Checkout::open(copy, checkout)?;
     let git = copy.git();
     let staged: BTreeSet<PyStr> = classification.admitted().into_iter().collect();
+    refuse_scratch(checkout, staged.iter())?;
     let zero = "0".repeat(run_tip.len());
     // Removals first, then additions: a folder that a file replaces is gone before it lands.
     let (mut removals, mut additions) = (Vec::new(), Vec::new());
@@ -1576,6 +1593,29 @@ mod tests {
     }
 
     // --- The replay on disk ---
+
+    #[test]
+    fn scratch_cannot_be_overwritten_by_replay_or_enter_its_candidate_tree() {
+        let w = World::new(&[]);
+        let card = w.commit(&w.base, &[(b".leadhand/brief.md", Put::File(b"card\n"))]);
+        let r = w.integration(&w.base, &card);
+        let dir = w.replayed(&w.tree(&w.base));
+        w.f.write(&dir, &[(".leadhand/brief.md", "private\n")]);
+        let c = Classification {
+            replayed: vec![ps(".leadhand/brief.md")],
+            ..Classification::default()
+        };
+        let candidate = candidate_tree(&w.copy, &w.base, &c, &dir);
+        let replay = write_tree(&w.copy, &r, &dir);
+        assert!(
+            candidate.is_err() && replay.is_err(),
+            "{candidate:?} {replay:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(".leadhand/brief.md")).unwrap(),
+            b"private\n"
+        );
+    }
 
     /// Ruling 8: the replay writes each path of the replay set as `git checkout-index` would,
     /// a gitlink the card added as a folder, with each blob's own bytes whatever the tree's

@@ -603,6 +603,7 @@ fn partial_steps(
     if current_branch(&git)?.as_ref() != Some(branch) || operation(&git)?.is_some() {
         return Ok(Partial::default());
     }
+    crate::git::stage::refuse_tracked_scratch(&git)?;
     // What the worker's sparse checkout took out of the worktree is no deletion of its: left
     // out, as the shared commit leaves it (`dispatch::commit`), and kept first beside the
     // dispatch's records, for a retry after a crash before it is marked again.
@@ -761,6 +762,86 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn visible_scratch(partial: bool) {
+        let f = Fixture::new();
+        let (root, ws, base) = cut_run_with(&f, |repo| {
+            std::fs::write(repo.join(".git/info/exclude"), ".leadhand/\n").unwrap();
+            f.root().join("work space")
+        });
+        let folder = ws.join(".leadhand/1").join(ID);
+        f.write(
+            &ws,
+            &[
+                (".gitignore", "!.leadhand/\n"),
+                ("README.md", "changed\n"),
+                (".leadhand.toml", "setting = true\n"),
+                ("src/new.txt", "added\n"),
+            ],
+        );
+        f.write(
+            &folder,
+            &[("brief.md", "private\n"), ("report.md", "private\n")],
+        );
+        assert!(
+            f.git(&ws, &["ls-files", "--others", "--exclude-standard"])
+                .contains("brief.md")
+        );
+        let run = Run::load(&root).unwrap();
+        let log = Log::read(&run.paths).unwrap();
+        let d = log.dispatch(Some(ID)).unwrap();
+        let req = events::DispatchRequested {
+            brief: Some(crate::pytext::path_text(&folder.join("brief.md"))),
+            report: Some(crate::pytext::path_text(&folder.join("report.md"))),
+            ..d.req.clone()
+        };
+        let d = Dispatch { req: &req, ..d };
+        if partial {
+            assert!(commit_partial(&run, &d).unwrap().commit.is_some());
+        } else {
+            crate::engine::handback::accounted(&run, &d).unwrap();
+        }
+        assert_eq!(f.git(&ws, &["rev-parse", "HEAD^"]), base);
+        assert_eq!(
+            f.git(&ws, &["ls-tree", "-r", "--name-only", "HEAD"]),
+            ".gitignore\n.leadhand.toml\nREADME.md\nsrc/new.txt"
+        );
+        assert_eq!(f.git(&ws, &["show", "HEAD:README.md"]), "changed");
+        assert_eq!(
+            std::fs::read(folder.join("brief.md")).unwrap(),
+            b"private\n"
+        );
+    }
+
+    #[test]
+    fn claude_handback_excludes_visible_scratch() {
+        visible_scratch(false);
+    }
+
+    #[test]
+    fn partial_recovery_excludes_visible_scratch() {
+        visible_scratch(true);
+    }
+
+    #[test]
+    fn staged_scratch_is_refused_before_keep_or_commit() {
+        let f = Fixture::new();
+        let (root, ws, _) = cut_run(&f);
+        f.write(
+            &ws,
+            &[(".leadhand/report.md", "private\n"), ("README.md", "new\n")],
+        );
+        f.git(&ws, &["add", "-f", ".leadhand/report.md"]);
+        let before = f.checkout_state(&ws);
+        let run = Run::load(&root).unwrap();
+        let log = Log::read(&run.paths).unwrap();
+        let d = log.dispatch(Some(ID)).unwrap();
+        let err = crate::engine::handback::accounted(&run, &d).unwrap_err();
+        assert!(err.message.contains(".leadhand"), "{err:?}");
+        assert_eq!(f.checkout_state(&ws), before);
+        assert!(commit_partial(&run, &d).unwrap().error.is_some());
+        assert_eq!(f.checkout_state(&ws), before);
     }
 
     // R42: what a stopped worker left is committed on its branch, an edit hidden behind an index

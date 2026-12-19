@@ -825,9 +825,13 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
         *full.entry(k, || None) = v.clone();
     }
     let mut guard = Guard::default();
-    if let Some(branch) = c.branch.as_ref().filter(|b| !b.is_empty()) {
+    let branch = c.branch.as_ref().filter(|b| !b.is_empty());
+    if let Some(branch) = branch {
         check_out(st, Some(r.card), branch)?;
-        let git = run.git()?;
+    }
+    let git = run.git()?;
+    crate::git::stage::refuse_tracked_scratch(&git)?;
+    if let Some(branch) = branch {
         let card_ref = branch_ref(branch)?;
         if CHECK_KINDS.contains(&r.kind.as_str()) {
             // Implementer leftovers are preserved and cleared first (R30), so they are not
@@ -867,7 +871,7 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
         if IMPLEMENTER_KINDS.contains(&r.kind.as_str()) {
             guard.start_tip = Some(Some(head(&git, &card_ref)?));
             // What is untracked already is not this dispatch's (I3).
-            guard.untracked = Some(Some(untracked_files(&run.git()?).map_err(Error::from)?));
+            guard.untracked = Some(Some(untracked_files(&git).map_err(Error::from)?));
         }
     }
     if let Some(continues) = &r.continues {
@@ -1278,6 +1282,81 @@ mod tests {
         std::fs::write(root.join("run.json"), meta.to_string()).unwrap();
         crate::git::fixture::record_tree(&root, &ws).unwrap();
         (root, repo, ws)
+    }
+
+    #[test]
+    fn tracked_scratch_refuses_dispatch_before_the_brief_is_written() {
+        let f = Fixture::new();
+        let (root, _, ws) = run_dir(&f, false);
+        let run = Run::load(&root).unwrap();
+        let state = || RunState::new(&run, Log::read(&run.paths).unwrap());
+        cut_card(&state(), 1).unwrap();
+        let id = "c1-a1-implement-1";
+        let brief = format!(".leadhand/1/{id}/brief.md");
+        f.commit(&ws, &[(&brief, "tracked\n")], "collision");
+        let request = Request {
+            card: 1,
+            dispatch_id: id.into(),
+            kind: "implement".into(),
+            attempt: 1,
+            role: "implementer".into(),
+            route: Route {
+                vendor: "claude".into(),
+                model: "sonnet".into(),
+                effort: "medium".into(),
+            },
+            extra: PyMap::default(),
+            base: run.base_sha.clone(),
+            resume: None,
+            notes: PyStr::default(),
+            continues: None,
+        };
+        let err = request_dispatch(&state(), &request).unwrap_err();
+        assert!(err.message.contains(".leadhand"), "{err:?}");
+        assert_eq!(std::fs::read(ws.join(&brief)).unwrap(), b"tracked\n");
+        assert!(state().log.dispatch(Some(id)).is_none());
+    }
+
+    #[test]
+    fn tracked_scratch_case_alias_in_head_is_checked_even_after_removing_the_folder() {
+        let f = Fixture::new();
+        let (root, _, ws) = run_dir(&f, false);
+        let run = Run::load(&root).unwrap();
+        let state = || RunState::new(&run, Log::read(&run.paths).unwrap());
+        cut_card(&state(), 1).unwrap();
+        let id = "c1-a1-implement-1";
+        let tracked = format!(".LEADHAND/1/{id}/brief.md");
+        let brief = ws.join(format!(".leadhand/1/{id}/brief.md"));
+        f.commit(&ws, &[(&tracked, "tracked\n")], "collision");
+        let alias = brief.exists();
+        f.git(&ws, &["rm", "--", &tracked]);
+        assert!(!ws.join(".LEADHAND").exists());
+        let request = Request {
+            card: 1,
+            dispatch_id: id.into(),
+            kind: "implement".into(),
+            attempt: 1,
+            role: "implementer".into(),
+            route: Route {
+                vendor: "claude".into(),
+                model: "sonnet".into(),
+                effort: "medium".into(),
+            },
+            extra: PyMap::default(),
+            base: run.base_sha.clone(),
+            resume: None,
+            notes: PyStr::default(),
+            continues: None,
+        };
+        let result = request_dispatch(&state(), &request);
+        assert_eq!(brief.exists(), !alias);
+        assert_eq!(state().log.dispatch(Some(id)).is_some(), !alias);
+        if alias {
+            let err = result.unwrap_err();
+            assert!(err.message.contains(".leadhand"), "{err:?}");
+        } else {
+            result.unwrap();
+        }
     }
 
     // S2-R44: `next` refuses an in-place run as `run` does (S2-R41), with the same text, before

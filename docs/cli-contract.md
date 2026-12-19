@@ -844,8 +844,12 @@ run ends again (a resumed blocked run):
   in parts), stop `next` the same way, naming the ref, or the folder it is under; the same read of
   `refs/replace/` stops `start` too.
 - **The scratch folder** is `<ws>/.leadhand/<card or run>/<dispatch id>/`. It holds
-  `brief.md`, `report.md` and `reply.txt`. It is never reached through a symlink (L2). An
-  integrate dispatch's also holds, for the `k`-th conflicted path of its integration, the bytes
+  `brief.md`, `report.md` and `reply.txt`. It is never reached through a symlink (L2).
+  Leadhand reserves `<ws>/.leadhand` regardless of Git ignore rules and never stages
+  scratch files. If the index or `HEAD` names that path or anything under it, leadhand
+  refuses before writing a brief or staging work. On case-insensitive filesystems this
+  includes other capitalizations, even after the folder has been removed.
+  An integrate dispatch's folder also holds, for the `k`-th conflicted path, the bytes
   of each side that is there: `side-<k>-base` (the merge base), `side-<k>-run` (the run tip)
   and `side-<k>-card` (the card). They are for the worker to read; leadhand never reads them
   back.

@@ -10,10 +10,12 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{GIT_TIMEOUT, Git, split_nul};
+use crate::briefs::SCRATCH;
 use crate::error::{Error, Failure, Result};
 use crate::wire::PyStr;
 
@@ -23,6 +25,95 @@ fn os(s: &str) -> &OsStr {
 
 fn text(bytes: &[u8]) -> PyStr {
     PyStr::from_os(OsStr::from_bytes(bytes))
+}
+
+/// Git can report a different spelling of the workspace's scratch directory on a
+/// case-insensitive volume. Ignore rules and core.ignoreCase are both overridable.
+pub(crate) struct Scratch {
+    fold_case: bool,
+}
+
+impl Scratch {
+    pub(crate) fn at(ws: &Path) -> Result<Self> {
+        let identity = |name: &OsStr| {
+            let path = ws.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) => Ok(Some((m.dev(), m.ino()))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(Error::io(&path, e)),
+            }
+        };
+        // A deletion can leave a tracked spelling in the index or HEAD with no
+        // scratch folder to inspect. Test another name in the same directory.
+        for name in [os(SCRATCH), os(".git")] {
+            if let Some(id) = identity(name)? {
+                return Ok(Self {
+                    fold_case: identity(&name.to_ascii_uppercase())? == Some(id),
+                });
+            }
+        }
+        // A workspace below the checkout's top has no .git of its own.
+        for entry in std::fs::read_dir(ws).map_err(|e| Error::io(ws, e))? {
+            let name = entry.map_err(|e| Error::io(ws, e))?.file_name();
+            if !name.as_bytes().is_ascii() {
+                continue;
+            }
+            let other = if name.as_bytes().iter().any(u8::is_ascii_lowercase) {
+                name.to_ascii_uppercase()
+            } else {
+                name.to_ascii_lowercase()
+            };
+            if other != name
+                && let Some(id) = identity(&name)?
+            {
+                return Ok(Self {
+                    fold_case: identity(&other)? == Some(id),
+                });
+            }
+        }
+        // Without a witness, refuse a possible collision.
+        Ok(Self { fold_case: true })
+    }
+
+    pub(super) fn contains(&self, relative: &[u8]) -> bool {
+        let first = relative.split(|&b| b == b'/').next().unwrap_or_default();
+        first == SCRATCH.as_bytes()
+            || self.fold_case && first.eq_ignore_ascii_case(SCRATCH.as_bytes())
+    }
+
+    /// Git names files from the checkout's top and nested repositories with a trailing slash.
+    pub(crate) fn workspace_file(&self, path: &PyStr, prefix: &PyStr) -> bool {
+        let bytes = path.as_wtf8();
+        !bytes.ends_with(b"/")
+            && bytes
+                .strip_prefix(prefix.as_wtf8())
+                .is_some_and(|relative| !self.contains(relative))
+    }
+}
+
+/// Refuse before writing a brief or staging work. A path already in the index can enter a
+/// commit without being added, and a staged deletion can hide a collision in HEAD.
+pub(crate) fn refuse_tracked_scratch(ws: &Git) -> Result<Scratch> {
+    let scratch = Scratch::at(ws.cwd())?;
+    let paths = ws.run(&[
+        os(if scratch.fold_case {
+            "--icase-pathspecs"
+        } else {
+            "--literal-pathspecs"
+        }),
+        os("ls-files"),
+        os("-z"),
+        os("--cached"),
+        os("--with-tree=HEAD"),
+        os("--"),
+        os(SCRATCH),
+    ])?;
+    if !paths.is_empty() {
+        return Err(Error::msg(format!(
+            "refused: the workspace's reserved scratch path {SCRATCH} is tracked or staged"
+        )));
+    }
+    Ok(scratch)
 }
 
 /// Git's output without its trailing newlines (`gitops.git`'s `rstrip("\n")`).
@@ -124,12 +215,13 @@ pub fn stage_work(
 ) -> Result<(bool, Vec<PyStr>)> {
     let at = |git: &Git| -> Result<Git> { Ok(git.with_deadline(call_deadline(deadline)?)) };
     // `new_paths` and the gitlinks below are named from the top; only the workspace's are taken.
+    let scratch = refuse_tracked_scratch(&at(ws)?)?;
     let (top, prefix) = top_and_prefix(&at(ws)?)?;
     let top = ws.in_dir(&top)?.with_deadline(GIT_TIMEOUT);
     at(&top)?.run(&[os("add"), os("-u"), os("--"), os(":/")])?;
     let files: Vec<PyStr> = new_paths
         .iter()
-        .filter(|p| !p.as_wtf8().ends_with(b"/") && p.as_wtf8().starts_with(prefix.as_wtf8()))
+        .filter(|p| scratch.workspace_file(p, &prefix))
         .cloned()
         .collect();
     if !files.is_empty() {
@@ -187,11 +279,12 @@ fn stage_exactly_in(
     env: &[(&str, &OsStr)],
 ) -> Result<(bool, Vec<PyStr>)> {
     let at = |git: &Git| -> Result<Git> { Ok(git.with_deadline(call_deadline(deadline)?)) };
+    let scratch = refuse_tracked_scratch(&at(ws)?)?;
     let (root, prefix) = top_and_prefix(&at(ws)?)?;
     let top = ws.in_dir(&root)?.with_deadline(GIT_TIMEOUT);
     let named: Vec<PyStr> = paths
         .iter()
-        .filter(|p| !p.as_wtf8().ends_with(b"/") && p.as_wtf8().starts_with(prefix.as_wtf8()))
+        .filter(|p| scratch.workspace_file(p, &prefix))
         .cloned()
         .collect();
     let files = to_stage(&root, &top, &at, env, named)?;
@@ -259,11 +352,12 @@ fn to_stage(
 /// Git call.
 pub fn unstage_exactly(ws: &Git, paths: &[PyStr], deadline: Option<Instant>) -> Result<()> {
     let at = |git: &Git| -> Result<Git> { Ok(git.with_deadline(call_deadline(deadline)?)) };
+    let scratch = Scratch::at(ws.cwd())?;
     let (root, prefix) = top_and_prefix(&at(ws)?)?;
     let top = ws.in_dir(&root)?;
     let named: Vec<PyStr> = paths
         .iter()
-        .filter(|p| !p.as_wtf8().ends_with(b"/") && p.as_wtf8().starts_with(prefix.as_wtf8()))
+        .filter(|p| scratch.workspace_file(p, &prefix))
         .cloned()
         .collect();
     if !named.is_empty() {
@@ -475,6 +569,87 @@ mod tests {
             f.git(&repo, &["diff", "--cached", "--name-only"]),
             "src/new.py"
         );
+    }
+
+    #[test]
+    fn only_workspace_scratch_is_excluded_from_eligible_and_exact_staging() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let paths = [
+            "ws/.leadhand/private",
+            "ws/.leadhand.toml",
+            "ws/pkg/.leadhand/file",
+            "ws/edit",
+        ];
+        for path in paths {
+            f.write(&repo, &[(path, "content\n")]);
+        }
+        let git = git_at(&repo.join("ws")).unwrap();
+        let paths = texts(&paths);
+        let candidate = tree_of_exactly(&git, &paths).unwrap();
+        assert_eq!(
+            f.git(&repo, &["ls-tree", "-r", "--name-only", &candidate]),
+            "README.md\nws/.leadhand.toml\nws/edit\nws/pkg/.leadhand/file"
+        );
+        stage_exactly(&git, &paths, None).unwrap();
+        assert_eq!(f.git(&repo, &["write-tree"]), candidate);
+        f.git(&repo, &["reset", "--quiet"]);
+        stage_work(&git, &paths, &[], None).unwrap();
+        assert_eq!(f.git(&repo, &["write-tree"]), candidate);
+    }
+
+    #[test]
+    fn a_case_variant_is_scratch_only_when_it_names_the_same_folder() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        f.write(&repo, &[(".LEADHAND/private", "private\n")]);
+        let alias = repo.join(".leadhand/private").exists();
+        let git = git_at(&repo).unwrap();
+        let paths = texts(&[".LEADHAND/private"]);
+        let (staged, _) = stage_work(&git, &paths, &[], None).unwrap();
+        assert_eq!(staged, !alias);
+        f.git(&repo, &["add", "-f", ".LEADHAND/private"]);
+        assert_eq!(stage_exactly(&git, &[], None).is_err(), alias);
+    }
+
+    #[test]
+    fn a_removed_case_alias_in_a_subdirectory_is_still_checked_in_the_index() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let ws = repo.join("src");
+        f.write(
+            &ws,
+            &[(".LeadHand/private", "private\n"), ("work", "edit\n")],
+        );
+        let alias = ws.join(".leadhand/private").exists();
+        f.git(&ws, &["add", "-f", ".LeadHand/private"]);
+        std::fs::remove_dir_all(ws.join(".LeadHand")).unwrap();
+        let git = git_at(&ws).unwrap();
+        assert_eq!(refuse_tracked_scratch(&git).is_err(), alias);
+    }
+
+    #[test]
+    fn scratch_collisions_in_head_or_index_refuse_staging_without_changing_the_index() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let git = git_at(&repo).unwrap();
+        let paths = texts(&["new.txt"]);
+        let check = || {
+            let before = f.checkout_state(&repo);
+            assert!(tree_of_exactly(&git, &paths).is_err());
+            assert!(stage_exactly(&git, &paths, None).is_err());
+            assert!(stage_work(&git, &paths, &[], None).is_err());
+            assert_eq!(f.checkout_state(&repo), before);
+        };
+        f.write(
+            &repo,
+            &[(".leadhand/brief", "private\n"), ("new.txt", "edit\n")],
+        );
+        f.git(&repo, &["add", "-f", ".leadhand/brief"]);
+        check();
+        f.git(&repo, &["commit", "-qm", "collision"]);
+        f.git(&repo, &["rm", "--cached", ".leadhand/brief"]);
+        check();
     }
 
     #[test]
