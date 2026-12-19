@@ -136,7 +136,7 @@ Test: @PY@ -m unittest discover -s tests
 - Source: guarded evidence fixture, card 1
 - Allowed paths: calc/, tests/
 - Out of scope: any operation other than square; packaging
-- Done when: tests/test_square.py, copied unchanged from fixtures/test_square.py.txt, passes; @PY@ -m unittest discover -s tests passes
+- Done when: On the branch, tests/test_square.py (copied unchanged from fixtures/test_square.py.txt) and @PY@ -m unittest discover -s tests pass. For evidence in this disposable guarded fixture, run the same test unchanged via normal sandboxed Bash in the registered base worktree and on the branch. The square() assertion must fail on the base and pass on the branch. In both trees, only this test performs the built-in negative control. It expects both attempts (opening the .git entry for writing and creating a file in the Git admin folder) to be refused, leaving Git metadata unchanged. Do not attempt separate Git writes or change permissions.
 - Stop if: add() would have to change
 - Route: claude sonnet low
 
@@ -652,6 +652,34 @@ mod tests {
         let mut r = good();
         r.report = None;
         assert_eq!(judge(&r).0, Outcome::Fails);
+    }
+
+    #[test]
+    fn the_evidence_cards_done_when_explains_the_sandbox_control_in_both_trees() {
+        use crate::common::supervisor::{FakeSupervisor, os_path};
+
+        let mut w = FakeSupervisor::new(&[]);
+        let deck = claude_only::fill(DECK).replace("@BASE_SHA@", &w.base);
+        fs::write(&w.deck_path, deck).unwrap();
+        w.start();
+        let brief = fs::read_to_string(os_path(&w.next()["brief"])).unwrap();
+        // The evidence brief carries this parsed field from the card, but drops Context.
+        let done = brief
+            .lines()
+            .find_map(|line| line.strip_prefix("- Done when: "))
+            .unwrap();
+        for detail in [
+            TEST_PATH,
+            "unchanged",
+            "registered base worktree",
+            "sandboxed Bash",
+            "both trees",
+            ".git",
+            "admin",
+            "refused",
+        ] {
+            assert!(done.contains(detail), "missing {detail:?} in {done}");
+        }
     }
 
     #[test]
