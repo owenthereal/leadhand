@@ -166,8 +166,8 @@ same `<docs_dir>/runs`.
 
 `guard` (0.4.0) is the hook a guarded launch registers in its session's settings (section 11,
 "A guarded launch"). Claude Code runs `<cli> guard` before each tool call of the session
-(PreToolUse), after each Bash call (PostToolUse, PostToolUseFailure) and for each call its own
-permission flow refuses (PermissionDenied). At a PreToolUse, a hook that can't start, exits
+(PreToolUse), after each Bash, Read, Write and Edit (PostToolUse, PostToolUseFailure) and for
+each call its own permission flow refuses (PermissionDenied). At a PreToolUse, a hook that can't start, exits
 with another status, takes more than its 10 s or prints what Claude Code can't read blocks
 the call (`onFailure: "block"`).
 
@@ -221,9 +221,17 @@ unread. The caller is the supervisor when `agent_type` is `leadhand:supervisor` 
    with `policy.changed` and what it found. A record that is missing, can't be read or isn't
    one a launch writes refuses the call, `guard.failed`.
 
-An end event decides nothing, so a worker's census line for it (below, "What it writes before
-it answers") is written once checks 1 to 3 pass and before checks 4 and 5: the call's end is on
-the census even when they then refuse it.
+The hook records an end event for a worker or a supervisor's Write once checks 1 to 3 pass.
+The record stands even if checks 4 or 5 then refuse the hook.
+
+Under `state.lock`, the hook checks for outstanding calls in this launch and records each
+admission before releasing the lock. A worker's Bash excludes every worker's Read, Write and
+Edit and the supervisor's reply Write until its matching end. The same rule holds in reverse.
+Several Bash calls can run together, as can several file calls. The supervisor's CLI calls
+remain available. Only a later PostToolUse, PostToolUseFailure or PermissionDenied for the
+same launch, session, agent type, agent ID, tool and call ID closes a start. A missing end
+leaves the conflicting tools refused for this launch. An unreadable census or a lost line
+refuses both kinds of call. A call's end still leaves its processes to check.
 
 **Then the rules** (spec 1.3 to 1.5) decide a PreToolUse, with what the engine has issued and
 not yet seen answered, read under `state.lock`. Each refusal, the rules' and the hook's own,
@@ -237,14 +245,15 @@ names its rule:
 | `worker.bash.cli` | A worker's command that names leadhand's CLI. |
 | `worker.bash.publish` | A worker's command that pushes, or runs `gh`. |
 | `worker.bash.split` | A worker's command the guard can't split into words. |
+| `worker.bash.overlap` | A worker's Bash while a worker's Read, Write or Edit or the supervisor's reply Write has no recorded end. Wait for the file call to finish before using Bash. |
 | `worker.write.path` | A worker's Write or Edit outside its workspace, or to the workspace's Git entry. |
 | `worker.read.denied` | A worker's Read inside a path the session's settings deny reading. |
-| `worker.file.alive` | A worker's Read, Write, Edit or NotebookEdit while a process a call of the session started may still be running: one the census records, alive by its pid and start time, or one the launch's sandbox holds now, in the session's tree or out of it (its profile query, as the handback asks it); or while that can't be told (the census, even a single line, the process table or the sandbox can't be read, or the launch has no sandbox folders recorded). Once no process is running, the hook checks the path again in case a process changed it before exiting. These tools run in `claude`, outside the sandbox, after the checks, and follow a link on their path: such a process could put one there in between. A worker can stop what its calls left running and call again, or do the work with Bash, where the sandbox applies. The hook suggests `kill <pid>` only for a process it knows the session started. An unclassified pid is shown for diagnosis only. |
+| `worker.file.alive` | A worker's Read, Write or Edit while a worker's Bash is outstanding or a process started by a call of the session may still be running. The hook checks recorded processes by pid and start time and asks the launch's sandbox about processes inside and outside the session's tree. Uncertain coverage refuses the file call. Once no process is running, the hook checks the path again in case a process changed it before exiting. These tools run in `claude`, outside the sandbox, and could follow a link placed after the checks. A worker can wait for Bash, stop what its calls left running and call again, or do the work with Bash, where the sandbox applies. The hook suggests `kill <pid>` only for a process it knows the session started. An unclassified pid is shown for diagnosis only. NotebookEdit is always refused under `worker.tool`. |
 | `supervisor.tool` | The supervisor's call of a tool the run skill doesn't use: one outside `SUPERVISOR_TOOLS`, which is its agent file's `tools:` list. |
 | `supervisor.bash` | The supervisor's Bash call that isn't one plain call of the CLI it may make, `printenv LEADHAND_RUN_ID`, or the launch probe's command while it is due. |
 | `supervisor.agent` | The supervisor's Agent call that isn't a dispatch the engine issued. |
 | `supervisor.send` | The supervisor's SendMessage call that isn't a resume the engine issued. |
-| `supervisor.write` | The supervisor's Write to anything but an open dispatch's reply file; and to one while a process a call of the session started may still be running, as for `worker.file.alive`: the reply file is in the workspace, whose folders every sandboxed call may replace. The reason says to leave the reply file unwritten and record the result now, with its `--reply-file` as ever: the handback stops what is the worker's, and takes its status from its report. |
+| `supervisor.write` | The supervisor's Write outside an open dispatch's reply file, or a reply Write while a worker's Bash is outstanding or a process may still be running, as for `worker.file.alive`. A sandboxed call may replace folders on the reply path in the workspace. Leave the reply file unwritten and record the result with its `--reply-file` as usual. The handback stops the worker's processes and takes its status from its report. |
 | `supervisor.skill` | The supervisor's Skill call for anything but the run skill. |
 | `policy.changed` | Every call, once a managed policy source has appeared or changed since the launch. |
 | `guard.failed` | Every call the hook itself fails on: its standard input it can't read or that is longer than 4 MiB, a file, the run's state, the census or the process table it can't read, a file it can't write, `state.lock` held past its wait, a decision it can't print, or a panic anywhere, the giving of its answer included (`the guard panicked: <message>`, or on stderr `the guard panicked` alone should the message itself fail to be shown). |
@@ -252,9 +261,11 @@ names its rule:
 **What it writes before it answers,** so that no call goes on whose record failed (a record it
 can't write refuses the call, `guard.failed`):
 
-- For a worker's call, a line of `guard/census.jsonl` (section 4; design E2): its start before
-  the call goes on, its end at the end of a Bash call, the hook's refusal of it, or Claude
-  Code's. The line of a Bash call's end, and the start of the worker's hand-back
+- For a worker's call or the supervisor's reply Write, the hook records the start in
+  `guard/census.jsonl` (section 4, design E2) before the call goes on. It records the
+  return of a Bash or file call, Claude Code's denial, and the guard's own refusal of a
+  worker call. A recorded PostToolUse needs a `tool_response` object. The line of a
+  worker's Bash end and the start of the worker's hand-back
   (`SubagentHandback`), list the worker's live processes then: those below the session's
   `claude` (holder.json's supervisor) that run in a sandbox, but the hook and its ancestors.
   One worker runs at a time, so they are its. A running process the hook can't ask the sandbox
@@ -562,9 +573,11 @@ hook"):
   (each `null` where the hook doesn't have it), `rule`, `reason`, and `input`: the first 200
   characters of the call's `tool_input` as compact JSON (of the input as read, when the hook
   couldn't read it as a call), escaped as in section 2.
-- **`census.jsonl`**: one JSON line for each event of a worker's tool call the hook records
-  (design E2): `seq` (from 1), `at`, `launch`, `agent_id`, `tool_use_id`, `tool`, `event` and
-  `procs`. `event` is `{"kind":"start"}`; `{"kind":"ended","outcome":{"kind":"succeeded"}}`,
+- **`census.jsonl`** holds one JSON line per recorded worker event or supervisor reply
+  Write event (design E2). Each line has `seq` (from 1), `at`, `launch`, `agent_id`, `caller`,
+  `tool_use_id`, `tool`, `event` and `procs`. The supervisor's `agent_id` is the empty string.
+  The `caller` object holds `session_id` and `agent_type`. Older lines lack it.
+  `event` is `{"kind":"start"}`; `{"kind":"ended","outcome":{"kind":"succeeded"}}`,
   or an `outcome` of `{"kind":"failed","exit":<n or null>,"interrupt":<true or false>}`;
   `{"kind":"refused"}`, the hook's refusal; or `{"kind":"permission_denied"}`, Claude Code's.
   `procs` lists live sandboxed processes below the supervisor, excluding the hook and its
@@ -1671,8 +1684,8 @@ differences:
   - `permissions`: `blockWritesOutsideWorkingDirectories` true, and `deny`: `Edit(//<path>)`
     and `Edit(//<path>/**)` for each protected path, then the operator's carried rules.
   - `disableAllHooks` false, and `hooks`: `<cli> guard` (`timeout` 10, `onFailure: "block"`)
-    for PreToolUse on every tool (`*`), PostToolUse and PostToolUseFailure on `Bash`, and
-    PermissionDenied on every tool.
+    for PreToolUse on every tool (`*`), PostToolUse and PostToolUseFailure on
+    `Bash|Read|Write|Edit`, and PermissionDenied on every tool.
   - The operator's carried provider and login keys (`docs/compatibility.md`, "The guarded
     session's settings", lists every carried key).
 - **What it makes, after `launched` and before `claude` starts:** the evidence base

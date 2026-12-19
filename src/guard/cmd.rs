@@ -1,7 +1,7 @@
 //! The `guard` command (spec 1.3): the hook Claude Code runs for the tool calls of a guarded
 //! session, with the call as JSON on standard input. A guarded launch registers it
 //! (`launch::settings`) as PreToolUse for every tool, as PostToolUse and PostToolUseFailure for
-//! Bash, and as PermissionDenied for every tool, with a 10-second timeout and `onFailure:
+//! Bash, Read, Write and Edit, and as PermissionDenied for every tool, with a 10-second timeout and `onFailure:
 //! "block"`.
 //!
 //! It answers by its exit code. 0 with nothing printed lets the call go on to Claude Code's own
@@ -17,7 +17,7 @@
 //! Before it decides, it checks the session: both of the run's variables (R20), `holder.json`
 //! naming a live supervisor among the hook's own ancestors (`launch::lock::recorded_holder`),
 //! and `run.json` naming the run the session's `LEADHAND_RUN_ID` names. An end event decides
-//! nothing, so a worker's goes on the census next, before the checks that follow. The CLI's path
+//! nothing, so it goes on the census next where applicable, before the checks that follow. The CLI's path
 //! and the paths a worker's Read may not reach come from `guard/settings.json`, so the session's
 //! policy has one statement (spec 1.2); a carried `denyRead` pattern, which can't be applied to
 //! a path, is left to the sandbox, which applies it to Bash. The managed policy is read again at
@@ -29,12 +29,12 @@
 //! tools, the supervisor's Write of a reply file) goes on only while no process a call of the
 //! session started may still be running (`waits_for_none`, the link race): one the census
 //! records, or the launch's mechanism holds, as the handback asks it. Anything it can't read
-//! counts as running.
+//! counts as running. An allowed Bash call may not yet have started a process. Its start
+//! blocks file calls until its own end, and a file call's start likewise blocks worker Bash.
 //!
 //! What it writes, each before it answers, so that no call is let go whose record failed:
-//! - a worker's census line (design E2, `quiesce::census`): the start of each call it lets go,
-//!   with the worker's live processes at its hand-back; the end of each Bash call, with the live
-//!   processes then; a refusal of the guard's, and a denial of Claude Code's;
+//! - a census line (design E2, `quiesce::census`) for each worker call and the supervisor's
+//!   reply Write. Only a worker's Bash end and its hand-back list live processes.
 //! - the stamp of each CLI call it approves (`stamp`);
 //! - the launch probe's call (D8): at its PreToolUse `guard/probe-call.json`, after taking away
 //!   any `guard/probe.json`; at the PostToolUse of that same call, and no other,
@@ -52,6 +52,7 @@
 //! designed no worker runs while `next` does.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -212,13 +213,10 @@ fn answer(seen: &mut Seen, began: Instant) -> Result<Answer> {
             Ok(Vec::new())
         }
     };
-    // An end event decides nothing, so a worker's goes on the census first: the call's end is
+    // An end event decides nothing, so it goes on the census first: the call's end is
     // recorded even when the checks below refuse it.
-    if !matches!(input.event, HookEvent::Pre)
-        && matches!(who, Who::Worker(_))
-        && let Some(line) = census::line_of(&input, &s.launch, protocol::now(), procs()?)
-    {
-        append_census(&s.paths, s.began, &line)?;
+    if !matches!(input.event, HookEvent::Pre) {
+        record_end(&s, &input, procs()?)?;
     }
     let settings = read_settings(&s.paths)?;
     // Against what the launch verified it against, never the hook's own environment, which
@@ -362,7 +360,7 @@ fn read_settings(paths: &RunPaths) -> Result<Settings> {
 /// Bash call, and at the worker's hand-back.
 fn takes_procs(input: &HookInput, who: Who) -> bool {
     let at_an_end = match input.event {
-        HookEvent::Post | HookEvent::PostFailure { .. } => true,
+        HookEvent::Post | HookEvent::PostFailure { .. } => input.tool == "Bash",
         HookEvent::Pre => input.tool == HANDBACK,
         HookEvent::PermissionDenied => false,
     };
@@ -445,6 +443,26 @@ fn append_census(paths: &RunPaths, began: Instant, line: &Line) -> Result<()> {
     census::append(paths, line)
 }
 
+/// Keep a missing or unreadable terminal event from releasing an admission.
+/// Failure and denial inputs have already been checked by the hook parser.
+fn record_end(s: &Session, input: &HookInput, procs: Vec<ProcRecord>) -> Result<()> {
+    if let Some(line) = census::line_of(input, &s.launch, protocol::now(), procs) {
+        if input.event == HookEvent::Post
+            && !input.response.as_ref().is_some_and(|response| {
+                response.is_object()
+                    && response.get("interrupted").is_none_or(Value::is_boolean)
+                    && response
+                        .get("backgroundTaskId")
+                        .is_none_or(|id| id.as_str().is_some_and(|text| !text.is_empty()))
+            })
+        {
+            return Err(Error::msg("the tool's return has no usable tool_response"));
+        }
+        append_census(&s.paths, s.began, &line)?;
+    }
+    Ok(())
+}
+
 /// The PreToolUse of `input`, made by `who`: decided on `facts`, and on record before it goes
 /// on. `procs` are the worker's live processes, for its hand-back's line. A call that must
 /// wait for no process of the session's to run (`waits_for_none`) asks `running` once the
@@ -465,7 +483,13 @@ fn pre(
         Decision::Pass => None,
         Decision::Approve { argv } => Some(argv),
     };
-    if waits_for_none(input, who) {
+    let file = waits_for_none(input, who);
+    if (file || matches!(who, Who::Worker(_)) && input.tool == "Bash")
+        && let Some(refusal) = overlap(s, input, who)?
+    {
+        return Ok(Answer::Refuse(refusal));
+    }
+    if file {
         if let Running::Maybe { what, pid } = running() {
             return Ok(Answer::Refuse(while_running(who, &what, pid)));
         }
@@ -475,10 +499,11 @@ fn pre(
             return Ok(Answer::Refuse(refusal));
         }
     }
-    // A worker's call runs only once its start is on the census (E2).
-    if let Who::Worker(_) = who {
+    // Keep the same lock from the check through the durable start. A reply
+    // Write has no worker but holds off worker Bash just like a worker Write.
+    if matches!(who, Who::Worker(_)) || file {
         let line = census::line_of(input, &s.launch, protocol::now(), procs)
-            .ok_or_else(|| Error::msg("the census can't record a call with no agent or call ID"))?;
+            .ok_or_else(|| Error::msg("the census can't identify the call"))?;
         append_census(&s.paths, s.began, &line)?;
     }
     match approved {
@@ -492,6 +517,74 @@ fn pre(
             Ok(Answer::Pass)
         }
     }
+}
+
+/// The state lock orders admissions and terminal events, including calls by other
+/// workers. Only this launch can still start a shell or perform a native operation.
+/// Processes left by earlier launches remain subject to the separate live check.
+fn overlap(s: &Session, input: &HookInput, who: Who) -> Result<Option<Refusal>> {
+    let census = census::read(&s.paths)?;
+    if let Some(loss) = census.losses.first() {
+        return Err(Error::msg(describe(
+            &Gap::CensusLine(loss.line),
+            GuardMode::On,
+        )));
+    }
+    let id = call_id(input)?;
+    let agent = input.agent_id.as_deref().unwrap_or_default();
+    // Retain closed IDs too. A repeated start could otherwise borrow an
+    // earlier return if a hook were delivered twice.
+    let mut starts = HashMap::new();
+    for line in &census.lines {
+        if !lock::is_launch_nonce(&line.launch) {
+            return Err(Error::msg("the census cannot identify a call's launch"));
+        }
+        if line.launch != s.launch {
+            continue;
+        }
+        let key = (line.agent_id.as_str(), line.tool_use_id.as_str());
+        if key == (agent, id) {
+            return Err(Error::msg("the census already names this call"));
+        }
+        if line.event == CensusEvent::Start {
+            if line.tool_use_id.is_empty()
+                || line.tool.is_empty()
+                || line.caller.as_ref().is_none_or(|c| {
+                    c.session_id.is_empty()
+                        || c.agent_type.is_empty()
+                        || line.agent_id.is_empty() != (c.agent_type == input::SUPERVISOR)
+                })
+            {
+                return Err(Error::msg("the census cannot identify an admitted call"));
+            }
+            if starts.insert(key, Some(line)).is_some() {
+                return Err(Error::msg("the census has conflicting starts for one call"));
+            }
+        } else if let Some(start) = starts.get_mut(&key)
+            && start.is_some_and(|call| line.closes(call))
+        {
+            *start = None;
+        }
+    }
+    let mut open = starts.into_values().flatten();
+    if input.tool == "Bash" {
+        if open.any(|l| FILE_TOOLS.contains(&l.tool.as_str())) {
+            return Ok(Some(Refusal {
+                rule: rule::WORKER_BASH_OVERLAP,
+                reason: "a native file call of this session has no recorded end. Wait for it \
+                         to finish before using Bash, which could put a link on its path"
+                    .into(),
+            }));
+        }
+    } else if open.any(|l| l.tool == "Bash") {
+        return Ok(Some(while_running(
+            who,
+            "a worker's Bash call has no recorded end, so its \
+            process may still start or be running",
+            None,
+        )));
+    }
+    Ok(None)
 }
 
 /// What may still be running of the processes the session's calls started.
@@ -1445,6 +1538,368 @@ mod tests {
         panic!("running was asked")
     }
 
+    // Admissions below run the real rules and census, with no shell and no live
+    // process query. An empty process table is possible until a shell starts.
+    fn admit(s: &Session, facts: &Facts, call: &HookInput) -> Answer {
+        let _lock = state_lock(&s.paths, s.began).unwrap();
+        pre(s, call, input::who(call).unwrap(), facts, vec![], &none)
+            .unwrap_or_else(|e| Answer::Refuse(failed(&e.message)))
+    }
+
+    fn command(id: &str) -> HookInput {
+        worker_call(id, "Bash", json!({"command": "ls"}))
+    }
+
+    fn files(ws: &Path) -> [HookInput; 3] {
+        let path = ws.join("a.txt");
+        [
+            worker_call("read", "Read", json!({"file_path": path})),
+            worker_call("write", "Write", json!({"file_path": path, "content": "b"})),
+            worker_call(
+                "edit",
+                "Edit",
+                json!({"file_path": path, "old_string":"a", "new_string":"b"}),
+            ),
+        ]
+    }
+
+    fn post(call: &HookInput) -> HookInput {
+        HookInput {
+            event: HookEvent::Post,
+            response: Some(json!({"interrupted": false})),
+            ..call.clone()
+        }
+    }
+
+    fn finish_call(s: &Session, event: &HookInput) {
+        record_end(s, event, vec![]).unwrap();
+    }
+
+    #[test]
+    fn overlap_no_visible_shell_does_not_clear_an_admitted_bash_for_any_worker() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        let first = command("first");
+        let mut later = command("later");
+        later.agent_id = Some("another-worker".into());
+        assert_eq!(admit(&s, &facts, &first), Answer::Pass);
+        assert_eq!(admit(&s, &facts, &later), Answer::Pass);
+        let files = files(&ws);
+        for call in &files {
+            let answer = admit(&s, &facts, call);
+            assert!(
+                matches!(&answer, Answer::Refuse(r) if r.rule == "worker.file.alive"),
+                "{answer:?}"
+            );
+        }
+        finish_call(&s, &post(&first));
+        assert!(matches!(admit(&s, &facts, &files[0]), Answer::Refuse(_)));
+        finish_call(&s, &post(&later));
+        for call in &files {
+            assert_eq!(admit(&s, &facts, call), Answer::Pass);
+        }
+    }
+
+    #[test]
+    fn overlap_a_worker_bash_waits_for_every_native_call_in_the_launch() {
+        let (_ws, ws, facts) = workspace();
+        for file in files(&ws) {
+            let (_tmp, s) = session();
+            let mut bash = command("bash");
+            bash.agent_id = Some("another-worker".into());
+            assert_eq!(admit(&s, &facts, &file), Answer::Pass);
+            let answer = admit(&s, &facts, &bash);
+            assert!(
+                matches!(&answer, Answer::Refuse(r) if r.rule == "worker.bash.overlap"),
+                "{answer:?} during {}",
+                file.tool
+            );
+            finish_call(&s, &post(&file));
+            assert_eq!(admit(&s, &facts, &bash), Answer::Pass);
+        }
+    }
+
+    #[test]
+    fn overlap_a_reply_and_worker_bash_exclude_each_other_but_the_cli_still_runs() {
+        let (_tmp, s) = session();
+        let (_ws, ws, mut facts) = workspace();
+        let path = ws.join(".leadhand/c1-d1/reply.md");
+        facts.issued.reply_files.push(path.clone());
+        let mut reply = worker_call(
+            "write",
+            "Write",
+            json!({"file_path":path,"content":"READY\n"}),
+        );
+        reply.agent_type = Some(input::SUPERVISOR.into());
+        reply.agent_id = None;
+        let first = command("before");
+        assert_eq!(admit(&s, &facts, &first), Answer::Pass);
+        let answer = admit(&s, &facts, &reply);
+        assert!(
+            matches!(&answer, Answer::Refuse(r) if r.rule == "supervisor.write"),
+            "{answer:?}"
+        );
+        finish_call(&s, &post(&first));
+        assert_eq!(admit(&s, &facts, &reply), Answer::Pass);
+        let cli = parse(&bash(
+            "PreToolUse",
+            "status",
+            &format!("{CLI} status /r"),
+            json!({}),
+        ))
+        .unwrap();
+        assert!(matches!(admit(&s, &facts, &cli), Answer::Allow(_)));
+        // The same tool and ID, from a worker, cannot finish a supervisor's reply.
+        let write = &files(&ws)[1];
+        assert_eq!(admit(&s, &facts, write), Answer::Pass);
+        finish_call(&s, &post(write));
+        let later = command("after");
+        assert!(matches!(admit(&s, &facts, &later), Answer::Refuse(_)));
+        finish_call(&s, &post(&reply));
+        assert_eq!(admit(&s, &facts, &later), Answer::Pass);
+    }
+
+    #[test]
+    fn overlap_the_supervisor_reserves_a_reply_even_without_any_worker_line() {
+        let (_tmp, s) = session();
+        let (_ws, ws, mut facts) = workspace();
+        let path = ws.join(".leadhand/c1-d1/reply.md");
+        facts.issued.reply_files.push(path.clone());
+        let mut reply = worker_call(
+            "reply",
+            "Write",
+            json!({"file_path":path,"content":"READY\n"}),
+        );
+        reply.agent_type = Some(input::SUPERVISOR.into());
+        reply.agent_id = None;
+        assert_eq!(admit(&s, &facts, &reply), Answer::Pass);
+        assert!(matches!(
+            admit(&s, &facts, &command("a")),
+            Answer::Refuse(_)
+        ));
+        reply.event = HookEvent::PermissionDenied;
+        finish_call(&s, &reply);
+        assert_eq!(admit(&s, &facts, &command("b")), Answer::Pass);
+    }
+
+    #[test]
+    fn overlap_only_a_matching_terminal_event_releases_a_start() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        let file = &files(&ws)[0];
+        assert_eq!(admit(&s, &facts, file), Answer::Pass);
+        let ended = post(file);
+        let mut wrong_launch = census::line_of(&ended, &"a".repeat(32), 1.0, vec![]).unwrap();
+        append_census(&s.paths, s.began, &wrong_launch).unwrap();
+        wrong_launch.launch = s.launch.clone();
+        wrong_launch.event = CensusEvent::Refused;
+        append_census(&s.paths, s.began, &wrong_launch).unwrap();
+        for wrong in [
+            HookInput {
+                tool: "Edit".into(),
+                ..ended.clone()
+            },
+            HookInput {
+                agent_id: Some("other".into()),
+                ..ended.clone()
+            },
+            HookInput {
+                agent_type: Some("leadhand:reviewer".into()),
+                ..ended.clone()
+            },
+            HookInput {
+                session_id: "other".into(),
+                ..ended.clone()
+            },
+            HookInput {
+                tool_use_id: None,
+                ..ended.clone()
+            },
+            HookInput {
+                tool_use_id: Some("other".into()),
+                ..ended.clone()
+            },
+        ] {
+            finish_call(&s, &wrong);
+        }
+        let missing = HookInput {
+            response: None,
+            ..ended
+        };
+        assert!(record_end(&s, &missing, vec![]).is_err());
+        assert!(matches!(
+            admit(&s, &facts, &command("a")),
+            Answer::Refuse(_)
+        ));
+        let failure = HookInput {
+            event: HookEvent::PostFailure {
+                error: "File unavailable".into(),
+                is_interrupt: None,
+                duration_ms: None,
+            },
+            ..file.clone()
+        };
+        finish_call(&s, &failure);
+        assert_eq!(admit(&s, &facts, &command("b")), Answer::Pass);
+    }
+
+    #[test]
+    fn overlap_a_partial_census_cannot_clear_either_kind_of_call() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        fs::write(&s.paths.guard_census, br#"{"seq":1"#).unwrap();
+        for call in [command("a"), files(&ws)[0].clone()] {
+            assert!(
+                matches!(admit(&s, &facts, &call), Answer::Refuse(_)),
+                "{}",
+                call.tool
+            );
+        }
+    }
+
+    #[test]
+    fn overlap_a_duplicate_admission_cannot_borrow_an_earlier_end() {
+        let (_tmp, s) = session();
+        let (_ws, _ws_path, facts) = workspace();
+        let old = command("repeated");
+        assert_eq!(admit(&s, &facts, &old), Answer::Pass);
+        finish_call(&s, &post(&old));
+        assert!(matches!(admit(&s, &facts, &old), Answer::Refuse(_)));
+    }
+
+    #[test]
+    fn overlap_a_later_refusal_cannot_complete_a_torn_end() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        let file = &files(&ws)[0];
+        assert_eq!(admit(&s, &facts, file), Answer::Pass);
+        finish_call(&s, &post(file));
+        let path = &s.paths.guard_census;
+        let mut bytes = fs::read(path).unwrap();
+        assert_eq!(bytes.pop(), Some(b'\n'));
+        fs::write(path, bytes).unwrap();
+        let seen = Seen {
+            paths: Some(s.paths.clone()),
+            input: Some(command("denied")),
+            who: Some(Who::Worker(Agent::Implementer)),
+            launch: Some(s.launch.clone()),
+            ..Seen::default()
+        };
+        record_refusal(&failed("no admission"), &seen, s.began);
+        assert!(matches!(
+            admit(&s, &facts, &command("later")),
+            Answer::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn overlap_only_worker_shell_completions_need_process_snapshots() {
+        let worker = Who::Worker(Agent::Implementer);
+        let call = command("a");
+        assert!(takes_procs(&post(&call), worker));
+        assert!(!takes_procs(&post(&call), Who::Supervisor));
+        for file in files(Path::new("/ws")) {
+            assert!(!takes_procs(&post(&file), worker));
+        }
+    }
+
+    #[test]
+    fn overlap_the_launch_must_be_known_before_disregarding_an_old_start() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        let file = &files(&ws)[0];
+        let old = census::line_of(file, &"a".repeat(32), 1.0, vec![]).unwrap();
+        append_census(&s.paths, s.began, &old).unwrap();
+        assert_eq!(admit(&s, &facts, &command("here")), Answer::Pass);
+        let incomplete = census::line_of(file, "", 2.0, vec![]).unwrap();
+        append_census(&s.paths, s.began, &incomplete).unwrap();
+        assert!(matches!(
+            admit(&s, &facts, &command("later")),
+            Answer::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn overlap_a_malformed_post_does_not_complete_a_bash_call() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        let shell = command("shell");
+        assert_eq!(admit(&s, &facts, &shell), Answer::Pass);
+        for response in [
+            json!({"interrupted":"no"}),
+            json!({"backgroundTaskId":null}),
+        ] {
+            let event = HookInput {
+                response: Some(response),
+                ..post(&shell)
+            };
+            assert!(record_end(&s, &event, vec![]).is_err());
+        }
+        assert!(matches!(
+            admit(&s, &facts, &files(&ws)[0]),
+            Answer::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn overlap_a_delayed_end_never_releases_the_call_before_its_write() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        let file = &files(&ws)[1];
+        assert_eq!(admit(&s, &facts, file), Answer::Pass);
+        let locked = state_lock(&s.paths, s.began).unwrap();
+        let expired = Session {
+            paths: s.paths.clone(),
+            run_id: s.run_id.clone(),
+            launch: s.launch.clone(),
+            began: Instant::now() - LOCK_WAIT,
+        };
+        std::thread::scope(|scope| {
+            let result = scope
+                .spawn(|| record_end(&expired, &post(file), vec![]))
+                .join()
+                .unwrap();
+            assert!(result.unwrap_err().message.contains("state lock"));
+        });
+        drop(locked);
+        assert!(matches!(
+            admit(&s, &facts, &command("first")),
+            Answer::Refuse(_)
+        ));
+        finish_call(&s, &post(file));
+        assert_eq!(admit(&s, &facts, &command("retry")), Answer::Pass);
+    }
+
+    #[test]
+    fn overlap_a_matched_shell_end_still_needs_the_surviving_process_check() {
+        let (_tmp, s) = session();
+        let (_ws, ws, facts) = workspace();
+        let shell = command("shell");
+        assert_eq!(admit(&s, &facts, &shell), Answer::Pass);
+        let event = HookInput {
+            response: Some(json!({"backgroundTaskId":"task"})),
+            ..post(&shell)
+        };
+        record_end(&s, &event, vec![record(42)]).unwrap();
+        let file = &files(&ws)[0];
+        let census = census::read(&s.paths).unwrap();
+        let survivor = || running_on(&census, &sandbox(Ok(vec![record(42)])), &table_with(&[42]));
+        let answer = pre(
+            &s,
+            file,
+            input::who(file).unwrap(),
+            &facts,
+            vec![],
+            &survivor,
+        )
+        .unwrap();
+        assert!(
+            matches!(&answer, Answer::Refuse(r) if r.reason.contains("pid 42")),
+            "{answer:?}"
+        );
+        assert_eq!(admit(&s, &facts, file), Answer::Pass);
+    }
+
     /// The link race: a worker's native file tools run in
     /// `claude`, outside the sandbox, so while a process a call of the session started may
     /// still be running, which could put a link on the path between the check and the call,
@@ -1522,6 +1977,10 @@ mod tests {
         assert_eq!(refusal.rule, rule::WORKER_WRITE_PATH);
         let bash = json!({"command": "ls", "description": "List", "run_in_background": true});
         let call = worker_call("toolu_01BSH", "Bash", bash);
+        for (n, (tool, input)) in calls.iter().enumerate() {
+            let file = worker_call(&format!("toolu_01F{n}"), tool, input.clone());
+            finish_call(&s, &post(&file));
+        }
         let answer = pre(&s, &call, who, &facts, Vec::new(), &asked).unwrap();
         assert_eq!(answer, Answer::Pass);
     }

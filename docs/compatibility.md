@@ -311,9 +311,15 @@ From hook inputs saved with Claude Code 2.1.334, 2.1.341 and 2.1.346
 - A worker's Write or Edit goes in its workspace, not in a Git entry (`worker.write.path`).
   Which role's output a file is makes no difference to the hook: the engine reads each
   output at its own hand-back, and the run directory is outside the workspace.
-- While a process a call of the session started may still be running, a worker's Read,
-  Write, Edit and NotebookEdit are refused (`worker.file.alive`), and so is the supervisor's
-  Write of a reply file (`supervisor.write`). The hook looks at each process the census
+- A Bash call the hook has allowed may still be waiting to start its shell. The hook
+  records each admission under the run's state lock. Any outstanding worker Bash in this
+  launch blocks workers' native Read, Write and Edit (`worker.file.alive`) and the
+  supervisor's reply Write (`supervisor.write`). Those file calls in turn block worker
+  Bash (`worker.bash.overlap`). Wait for the conflicting call to finish. If its matching
+  end never arrives, the conflict remains for the rest of the launch. The supervisor can
+  still use the CLI. NotebookEdit stays refused under `worker.tool`.
+- Even after a Bash call returns, a process it started may still be running. In that case
+  the same file calls stay refused. The hook looks at each process the census
   records, by its pid and start time, and asks the launch's sandbox which processes are the
   launch's (its profile query, as the handback asks it), which finds one that left the
   session's tree too. Anything it can't read, even one lost census line, counts as running.
@@ -1134,7 +1140,7 @@ layers, and a launch probe:
 | The session's settings are leadhand's (1.2) | The launch: `--setting-sources ""`, `--strict-mcp-config`, the plugin by its folder, and one settings file with only the keys "The guarded session's settings" names carried from the operator's. Re-probe F9: neither a planted rule nor the project's `CLAUDE.md` reached a guarded worker or supervisor. | The operator's user, project and local settings, MCP servers and plugins load; the overlay adds the CLI's exclusion, and whether it merges with the operator's `excludedCommands` is not established. |
 | No worker command runs outside the sandbox (1.2) | Layer 1: `sandbox.enabled`, `failIfUnavailable`, `allowUnsandboxedCommands: false`, the one exclusion `<cli> *`, `network.strictAllowlist`. Re-probe F4: a call with `dangerouslyDisableSandbox` ran sandboxed. | The operator's own sandbox settings, if any: a call runs outside it where they let it. |
 | The trusted locations can't be written (1.1, 1.2): `<docs_dir>`, the repository but the workspace and the evidence base worktree, the workspace's Git entry, the whole common Git directory (the run's copy included), leadhand's binary and the plugin's folder, the operator's configuration of leadhand, Claude Code and Codex | Layer 1: `denyWrite` of the trusted list; `allowWrite` of the workspace, the evidence base worktree and the launch's granted folder, beside the temporary folders Claude Code's sandbox lets every command write ("What the trusted list rests on", above), none of which may hold a protected path. The launch probe shows it for its own call. Re-probe F6 (selection entry): all 13 protected attempts on a worktree's Git selection were refused. | Nothing of leadhand's stops a worker writing any of them, the run's state and its copy included. |
-| Native file tools write only the workspace (1.2, 1.4) | Layer 1: `permissions.deny` of each protected path, `blockWritesOutsideWorkingDirectories`; layer 2: a worker's Write or Edit only in its workspace, never its Git entry (`worker.write.path`), and no worker's Read, Write, Edit or NotebookEdit, nor the supervisor's Write of a reply file, while a process a call of the session started may still be running (`worker.file.alive`, `supervisor.write`): these tools run in `claude`, outside the sandbox, after the checks, and such a process could put a link on the path in between. A worker stops the process or uses Bash, where the sandbox applies at the write ("Guard rules adjusted to real workers", below). Re-probe F6 native rows 1 and 2. | The operator's own permission rules. |
+| Native file tools write only the workspace (1.2, 1.4) | Layer 1 applies `permissions.deny` to each protected path and sets `blockWritesOutsideWorkingDirectories`. Layer 2 confines a worker's Write and Edit to its workspace, excluding its Git entry (`worker.write.path`). Worker Bash may not overlap a worker's Read, Write or Edit or the supervisor's reply Write (`worker.bash.overlap`, `worker.file.alive`, `supervisor.write`). File calls also wait for surviving processes to exit, since a process could put a link on the path after the checks. See "Guard rules adjusted to real workers" and re-probe F6 native rows 1 and 2. | The operator's own permission rules. |
 | Workers can't read `<run>/guard/` or the session's records (1.2, 1.6) | Layer 1 for Bash (`denyRead`); layer 2 for Read (`worker.read.denied`), and Grep and Glob refused to workers (`worker.tool`). | Nothing stops a worker reading the session's records, or a `<run>/guard/` an earlier guarded launch of the run left; an unguarded launch writes no guard folder, and its calls are given no stamps. |
 | A worker uses only its agent's tools, and a Bash call the guard can read (1.4) | Claude Code (the agent file's `tools:`), and layer 2: a tool outside the list, an input key the guard doesn't know, a command naming the CLI, a push or `gh`, or a command it can't split is refused, each logged in `guard/denials.jsonl` and counted by `status`. A refused call voids nothing: it didn't happen. | The `tools:` lists only. |
 | The supervisor does only what the run skill does (1.5) | Claude Code (its `tools:` list) and layer 2: plain CLI calls, the dispatches and resumes the engine issued, the reply file of an open dispatch, the run skill. | Its `tools:` list only. |
@@ -1359,8 +1365,8 @@ Two refusals that fail closed, and what to do:
   credential within reach plus an allowed Git host still lets a worker publish with a tool the
   guard doesn't recognise. That hiding is the sandbox's, so it doesn't hold a worker's native
   Read, which runs in `claude`, outside the sandbox: the hook refuses a Read only inside a
-  path the session's settings deny reading (`worker.read.denied`), and any Read while a
-  process a call of the session started may still be running (`worker.file.alive`).
+  path the session's settings deny reading (`worker.read.denied`), or while a worker's Bash
+  is outstanding or a process it started may still be running (`worker.file.alive`).
   Otherwise a stored credential, such as `~/.netrc`, `~/.ssh/id_*` or
   `~/.config/gh/hosts.yml`, is held from a worker's Read only by Claude Code's permission
   flow. In an unguarded run a Claude worker gets no stripping at all: tokens, `SSH_AUTH_SOCK` and the

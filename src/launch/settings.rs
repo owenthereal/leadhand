@@ -348,8 +348,8 @@ pub fn compose(t: &Trusted, carried: &Carried) -> Result<Value> {
         "disableAllHooks": false,
         "hooks": {
             "PreToolUse": on("*"),
-            "PostToolUse": on("Bash"),
-            "PostToolUseFailure": on("Bash"),
+            "PostToolUse": on("Bash|Read|Write|Edit"),
+            "PostToolUseFailure": on("Bash|Read|Write|Edit"),
             "PermissionDenied": on("*"),
         },
     });
@@ -934,8 +934,8 @@ mod tests {
             v["hooks"],
             json!({
                 "PreToolUse": [{"matcher": "*", "hooks": guard}],
-                "PostToolUse": [{"matcher": "Bash", "hooks": guard}],
-                "PostToolUseFailure": [{"matcher": "Bash", "hooks": guard}],
+                "PostToolUse": [{"matcher": "Bash|Read|Write|Edit", "hooks": guard}],
+                "PostToolUseFailure": [{"matcher": "Bash|Read|Write|Edit", "hooks": guard}],
                 "PermissionDenied": [{"matcher": "*", "hooks": guard}],
             })
         );

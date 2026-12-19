@@ -1918,8 +1918,8 @@ mod launch_history {
         );
         for (event, matcher) in [
             ("PreToolUse", "*"),
-            ("PostToolUse", "Bash"),
-            ("PostToolUseFailure", "Bash"),
+            ("PostToolUse", "Bash|Read|Write|Edit"),
+            ("PostToolUseFailure", "Bash|Read|Write|Edit"),
             ("PermissionDenied", "*"),
         ] {
             let entry = &settings["hooks"][event][0];

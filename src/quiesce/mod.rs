@@ -506,13 +506,27 @@ pub(crate) fn record_of(info: ProcInfo) -> ProcRecord {
 /// Whether the census's lines of a call that has a result are whole: its start and its end;
 /// or a refusal, the guard's or Claude Code's, of a call that never ran.
 fn whole(mine: &[&Line], tool_use_id: &str) -> bool {
-    let events = || {
-        let lines = mine.iter().filter(|l| l.tool_use_id == tool_use_id);
-        lines.map(|l| &l.event)
-    };
-    events().any(|e| matches!(e, CensusEvent::Refused | CensusEvent::PermissionDenied))
-        || events().any(|e| *e == CensusEvent::Start)
-            && events().any(|e| matches!(e, CensusEvent::Ended { .. }))
+    let mut start = None;
+    let mut denied = false;
+    let mut ended = false;
+    for line in mine
+        .iter()
+        .filter(|l| l.tool == "Bash" && l.tool_use_id == tool_use_id)
+    {
+        if line.event == CensusEvent::Start {
+            if start.replace(*line).is_some() {
+                return false;
+            }
+        } else if let Some(open) = start {
+            ended |= line.closes(open);
+        } else {
+            denied |= matches!(
+                line.event,
+                CensusEvent::Refused | CensusEvent::PermissionDenied
+            );
+        }
+    }
+    ended || start.is_none() && denied
 }
 
 /// What is never signalled (D4): this process and its ancestors (the command making the
@@ -1434,6 +1448,34 @@ mod tests {
 
     fn call(n: u32) -> String {
         format!("toolu_fixture_{n}")
+    }
+
+    #[test]
+    fn overlap_a_file_tool_cannot_complete_a_bash_record_for_handback_or_recovery() {
+        let id = call(3);
+        let start = line(LAUNCH, AGENT, &id, CensusEvent::Start, vec![]);
+        let end = line(LAUNCH, AGENT, &id, ended(Outcome::Succeeded), vec![]);
+        let read = Line {
+            tool: "Read".into(),
+            ..end.clone()
+        };
+        assert!(!whole(&[&start, &read], &id));
+        assert!(whole(&[&start, &end], &id));
+    }
+
+    #[test]
+    fn overlap_bash_accounting_requires_one_start_before_its_own_end() {
+        let id = call(3);
+        let start = line(LAUNCH, AGENT, &id, CensusEvent::Start, vec![]);
+        let end = line(LAUNCH, AGENT, &id, ended(Outcome::Succeeded), vec![]);
+        let wrong = Line {
+            agent_id: "another".into(),
+            ..end.clone()
+        };
+        assert!(!whole(&[&start, &wrong], &id));
+        assert!(!whole(&[&end, &start], &id));
+        assert!(!whole(&[&start, &end, &start], &id));
+        assert!(!whole(&[&start, &start, &end], &id));
     }
 
     impl World {

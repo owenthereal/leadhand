@@ -9565,6 +9565,11 @@ mod guard_hook {
         );
         sleep.kill().unwrap();
         sleep.wait().unwrap();
+        // The earlier process is gone, but the new Bash call may not even have
+        // started its shell yet. Its own end is needed before the file calls.
+        let read = worker("PreToolUse", "toolu_01R3", "Read", calls[0].1.clone());
+        refused(&h.call(&read), "worker.file.alive");
+        passed(&h.call(&worker_post("toolu_01B", "ls")));
         for (n, (tool, input)) in calls.iter().enumerate() {
             let call = worker("PreToolUse", &format!("toolu_01P{n}"), tool, input.clone());
             passed(&h.call(&call));
@@ -9590,6 +9595,11 @@ mod guard_hook {
             ("toolu_01R2", &refused_line),
             ("toolu_01NB", &refused_line),
             ("toolu_01B", &start_line),
+            ("toolu_01R3", &refused_line),
+            (
+                "toolu_01B",
+                &json!({"kind":"ended", "outcome":{"kind":"succeeded"}}),
+            ),
             ("toolu_01P0", &start_line),
             ("toolu_01P1", &start_line),
             ("toolu_01P2", &start_line),

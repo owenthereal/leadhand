@@ -1,7 +1,7 @@
 //! The census (design E2; D19, D26): `<run>/guard/census.jsonl`, one line for each event of a
-//! worker's tool call, which the guard's hook appends: the call's start before it is allowed,
-//! its end with the processes it had then, a refusal of the guard's own, and a denial of
-//! Claude Code's.
+//! worker's tool call and the supervisor's reply Write. The guard records a start before
+//! allowing the call, the return of a Bash or native file call, a refusal of the guard's
+//! own and a denial of Claude Code's.
 //!
 //! A line says what a hook saw, never that anything stopped: an end is the tool call's return,
 //! and a background command's shell is still running when its call returns
@@ -11,8 +11,7 @@
 //! Lines are numbered `seq` from 1 with no gap, each append under the run's state lock, so a
 //! line that went missing shows. Nothing is repaired or dropped: a write cut short stays in
 //! the file, and a reader gets it as a `Loss`, as it gets a line that isn't a census line and
-//! a break in `seq`. (A write that lacked only its newline is a whole record once the next
-//! append ends it, and reads as one.)
+//! a break in `seq`. A later append must never complete a torn end event.
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -22,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::guard::{HookEvent, HookInput};
+use crate::guard::{HookEvent, HookInput, input::SUPERVISOR};
 use crate::state::RunPaths;
 use crate::store::{fsync, fsync_dir, parent, state_lock};
 use crate::wire;
@@ -66,6 +65,14 @@ pub enum CensusEvent {
     PermissionDenied,
 }
 
+/// The caller's other identifying fields, absent on older lines.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Caller {
+    pub session_id: String,
+    pub agent_type: String,
+}
+
 /// One line of the census.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,13 +83,31 @@ pub struct Line {
     pub at: f64,
     /// The nonce of the launch the call was made under (`holder.json`'s `launch`).
     pub launch: String,
+    /// Empty only for the supervisor. The hook rejects an empty worker ID.
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<Caller>,
     pub tool_use_id: String,
     /// The tool's name.
     pub tool: String,
     pub event: CensusEvent,
     /// The call's live processes when the hook ran.
     pub procs: Vec<ProcRecord>,
+}
+
+impl Line {
+    /// Only the same call's return or permission denial can finish an admitted
+    /// call. A guard refusal is the decision on a different PreToolUse.
+    pub(crate) fn closes(&self, start: &Line) -> bool {
+        matches!(
+            self.event,
+            CensusEvent::Ended { .. } | CensusEvent::PermissionDenied
+        ) && self.launch == start.launch
+            && self.agent_id == start.agent_id
+            && self.caller == start.caller
+            && self.tool_use_id == start.tool_use_id
+            && self.tool == start.tool
+    }
 }
 
 /// The census as read: its lines in file order, and what was lost.
@@ -112,8 +137,8 @@ pub enum LossKind {
 }
 
 /// Appends `line` to the run's census as one whole line, numbered after the last (the `seq`
-/// given is not used), under the run's state lock, and makes it durable. A final line with no
-/// newline is ended and left, never dropped or rewritten, and its number is not given again.
+/// given is not used), under the run's state lock, and makes it durable. A torn final
+/// line stays a loss and its number is not given again.
 pub fn append(paths: &RunPaths, line: &Line) -> Result<()> {
     let _lock = state_lock(&paths.root)?;
     let path = &paths.guard_census;
@@ -129,6 +154,17 @@ pub fn append(paths: &RunPaths, line: &Line) -> Result<()> {
         Err(e) => return Err(Error::io(path, e)),
     };
     let torn = had.last().is_some_and(|&b| b != b'\n');
+    if torn
+        && let Some(last) = had.rsplit(|&b| b == b'\n').next()
+        && serde_json::from_slice::<Line>(last).is_ok()
+    {
+        // Supplying the missing newline here would turn a failed write into a
+        // valid terminal record and could release an outstanding call.
+        return Err(Error::msg(format!(
+            "{} ends in an unfinished line",
+            path.display()
+        )));
+    }
     let numbered = Line {
         seq: scan(&had).next,
         ..line.clone()
@@ -218,12 +254,14 @@ fn scan(bytes: &[u8]) -> Scan {
     Scan { census, next }
 }
 
-/// The census line for a worker's hook input under the launch `launch`, seen at `at` with the
-/// call's live processes `procs`; `None` when the input names no call or no worker, and so
-/// records nothing. A PostToolUse records a clean end only with the response of a command that
-/// ran to its end.
+/// The census line for a worker's call or the supervisor's reply Write. An end
+/// without a call ID records nothing.
 pub fn line_of(input: &HookInput, launch: &str, at: f64, procs: Vec<ProcRecord>) -> Option<Line> {
-    let agent_id = input.agent_id.as_deref().filter(|id| !id.is_empty())?;
+    let agent_id = match input.agent_id.as_deref() {
+        Some(id) if !id.is_empty() => id,
+        None if input.agent_type.as_deref() == Some(SUPERVISOR) && input.tool == "Write" => "",
+        _ => return None,
+    };
     let tool_use_id = input.tool_use_id.as_deref().filter(|id| !id.is_empty())?;
     let event = match &input.event {
         HookEvent::Pre => CensusEvent::Start,
@@ -247,6 +285,10 @@ pub fn line_of(input: &HookInput, launch: &str, at: f64, procs: Vec<ProcRecord>)
         at,
         launch: launch.to_string(),
         agent_id: agent_id.to_string(),
+        caller: input.agent_type.as_ref().map(|agent_type| Caller {
+            session_id: input.session_id.clone(),
+            agent_type: agent_type.clone(),
+        }),
         tool_use_id: tool_use_id.to_string(),
         tool: input.tool.clone(),
         event,
@@ -310,6 +352,7 @@ pub(crate) mod tests {
             at: 1_797_038_463.25,
             launch: launch.to_string(),
             agent_id: agent.to_string(),
+            caller: None,
             tool_use_id: id.to_string(),
             tool: "Bash".to_string(),
             event,
@@ -676,6 +719,10 @@ pub(crate) mod tests {
             at: 12.5,
             launch: "n1".to_string(),
             agent_id: "a0000000000000001".to_string(),
+            caller: Some(Caller {
+                session_id: "33333333-3333-4333-8333-333333333333".into(),
+                agent_type: "lhfacts:worker".into(),
+            }),
             tool_use_id: id.clone(),
             tool: "Bash".to_string(),
             event: CensusEvent::Start,

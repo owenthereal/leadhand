@@ -54,6 +54,8 @@ pub mod rule {
     pub const WORKER_BASH_PUBLISH: &str = "worker.bash.publish";
     /// A worker's command that the guard can't split into words.
     pub const WORKER_BASH_SPLIT: &str = "worker.bash.split";
+    /// A worker's Bash call while a native file call is outstanding.
+    pub const WORKER_BASH_OVERLAP: &str = "worker.bash.overlap";
     /// A worker's Write or Edit outside its workspace, or to the workspace's Git entry.
     pub const WORKER_WRITE_PATH: &str = "worker.write.path";
     /// A worker's Read inside a path the session's settings deny reading.
