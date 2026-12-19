@@ -147,12 +147,7 @@ fn commit_kind(run: &Run, log: &Log, d: &Dispatch) -> Result<Handback> {
 
 /// The dispatch's own commit, when an earlier try made it: the branch's tip carries the
 /// dispatch's trailer and its parent is the HEAD the intent recorded.
-pub(super) fn committed_before(
-    run: &Run,
-    d: &Dispatch,
-    git: &Git,
-    branch: &PyStr,
-) -> Result<Option<String>> {
+fn committed_before(run: &Run, d: &Dispatch, git: &Git, branch: &PyStr) -> Result<Option<String>> {
     let Some(intent) = crate::dispatch::read_json_object(&run.paths.dispatch_commit(d.id()))?
     else {
         return Ok(None);

@@ -26,6 +26,7 @@ use super::{DispatchRequest, UNTRACKED, field, read_json_object};
 use crate::briefs::{SCRATCH, scratch_dir};
 use crate::engine::cards::{Dispatch, Log, Run, work_branch};
 use crate::error::{Error, Result};
+use crate::git::cards::{branch_ref, refuse_symbolic};
 use crate::git::preserve::{hide_again, sparse_removed_entries};
 use crate::git::{
     Git, Tree, stage_exactly, stage_work, status_entries, top_and_prefix, unhide_index_entries,
@@ -92,20 +93,26 @@ pub fn commit_dispatch(run: &Run, d: &Dispatch, staging: Staging) -> CommitOutco
     commit_dispatch_checked(run, d, staging, None)
 }
 
-/// `commit_dispatch` of exactly `paths`, made only when what is then staged is the tree
-/// `tree`: an integration's commit, of the tree leadhand compared before it, or the one the
+/// `commit_dispatch` of exactly `paths`, made only on the replay's `run_tip` and with
+/// `tree` staged: an integration's commit, of the tree leadhand compared before it, or the one the
 /// operator acknowledged (design E4, D27). When another is staged, the paths are unstaged
 /// again, nothing is committed, and `CommitOutcome::staged_tree` names the tree that was.
-pub fn commit_dispatch_at(run: &Run, d: &Dispatch, paths: Vec<PyStr>, tree: &str) -> CommitOutcome {
-    commit_dispatch_checked(run, d, Staging::Exactly(paths), Some(tree))
+pub fn commit_dispatch_at(
+    run: &Run,
+    d: &Dispatch,
+    paths: Vec<PyStr>,
+    run_tip: &str,
+    tree: &str,
+) -> CommitOutcome {
+    commit_dispatch_checked(run, d, Staging::Exactly(paths), Some((run_tip, tree)))
 }
 
-/// `commit_dispatch`, and with `tree`, `commit_dispatch_at`.
+/// `commit_dispatch`, and with the replay's (parent, tree), `commit_dispatch_at`.
 fn commit_dispatch_checked(
     run: &Run,
     d: &Dispatch,
     staging: Staging,
-    tree: Option<&str>,
+    integration: Option<(&str, &str)>,
 ) -> CommitOutcome {
     let failed = |e: Error| CommitOutcome {
         changes: true,
@@ -134,7 +141,7 @@ fn commit_dispatch_checked(
         &staging,
         None,
         &|git, args| git.output_or_timeout(args),
-        tree,
+        integration,
     )
 }
 
@@ -266,12 +273,128 @@ pub(crate) fn sparse_removed_done(record: &Path) -> Result<()> {
     }
 }
 
-/// `commit.json`: the intent, in the Python's key order.
-#[derive(Serialize)]
-struct Intent<'a> {
+/// `commit.json`: the intent, in the Python's key order. Only integrations pin a tree.
+#[derive(Serialize, serde::Deserialize)]
+struct Intent {
     at: String,
-    branch: &'a Option<PyStr>,
-    head_before: &'a str,
+    branch: Option<PyStr>,
+    head_before: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tree: Option<String>,
+}
+
+/// Unlike an ordinary worker commit, an integration with an intent and a moved tip
+/// must either match the intent or stop. It must never reach the worker's keep and undo.
+/// Check the same object after committing and on restart, before touching the index.
+pub(crate) fn exact_commit(
+    git: &Git,
+    path: &Path,
+    branch: &PyStr,
+    dispatch: &str,
+    parent: &str,
+    candidate: Option<&str>,
+) -> Result<Option<String>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io(path, e)),
+    };
+    let damaged = || {
+        Error::msg(format!(
+            "dispatch {dispatch}: {} does not identify the integration's branch, run tip and tree",
+            path.display()
+        ))
+    };
+    let intent: Intent = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
+    let tree = intent.tree.filter(|t| !t.is_empty()).ok_or_else(damaged)?;
+    if intent.branch.as_ref() != Some(branch)
+        || intent.head_before.is_empty()
+        || parent != intent.head_before
+    {
+        return Err(damaged());
+    }
+    let tip = integration_tip(git, branch)?;
+    if tip == intent.head_before {
+        // Nothing committed yet. A fresh comparison can admit a new candidate.
+        return Ok(None);
+    }
+    // Read the object itself: a history walk can hide parents. Leadhand writes the
+    // dispatch trailer as its own final paragraph, never a line in the body.
+    let raw = git.run(&[
+        OsStr::new("cat-file"),
+        OsStr::new("commit"),
+        OsStr::new(&tip),
+    ])?;
+    let raw = String::from_utf8_lossy(&raw);
+    let (headers, message) = raw.split_once("\n\n").unwrap_or_default();
+    let mut parents = headers
+        .lines()
+        .filter_map(|line| line.strip_prefix("parent "));
+    if candidate.is_some_and(|c| c != tree)
+        || headers
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("tree "))
+            != Some(&tree)
+        || parents.next() != Some(&intent.head_before)
+        || parents.next().is_some()
+        || !message.ends_with(&format!("\n\n{TRAILER}: {dispatch}\n"))
+    {
+        return Err(Error::msg(format!(
+            "dispatch {dispatch}: {} at {tip} is not the integration commit with sole parent {}, \
+             tree {} and trailer {TRAILER}: {dispatch}",
+            branch.shown(),
+            intent.head_before,
+            candidate.unwrap_or(&tree)
+        )));
+    }
+    Ok(Some(tip))
+}
+
+fn integration_tip(git: &Git, branch: &PyStr) -> Result<String> {
+    let name = branch_ref(branch)?;
+    let on = git.run(&[
+        OsStr::new("symbolic-ref"),
+        OsStr::new("--no-recurse"),
+        OsStr::new("HEAD"),
+    ])?;
+    if on.trim_ascii() != name.as_bytes() {
+        return Err(Error::msg(format!(
+            "the integration's branch {} is not checked out",
+            branch.shown()
+        )));
+    }
+    refuse_symbolic(git, &name)?;
+    workspace::head(git, &name)
+}
+
+fn require_integration_parent(git: &Git, branch: &PyStr, parent: &str) -> Result<()> {
+    let tip = integration_tip(git, branch)?;
+    if tip != parent {
+        return Err(Error::msg(format!(
+            "the integration's branch {} moved from {parent} to {tip}",
+            branch.shown()
+        )));
+    }
+    Ok(())
+}
+
+/// When the resolution kept the run side everywhere, no new commit or trailer
+/// is due. Only the original tip at the compared tree can settle the integration.
+fn unchanged_integration(git: &Git, branch: &PyStr, before: &str, tree: &str) -> Result<()> {
+    let tip = integration_tip(git, branch)?;
+    let actual = git.run(&[
+        OsStr::new("rev-parse"),
+        OsStr::new("--verify"),
+        OsStr::new(&format!("{tip}^{{tree}}")),
+    ])?;
+    if tip != before || stripped(&actual) != tree {
+        return Err(Error::msg(format!(
+            "the integration made no commit but {} is not at {before} with tree {tree}",
+            branch.shown()
+        )));
+    }
+    Ok(())
 }
 
 /// How the commit runs its own Git calls (`dispatch._git`): the command's output whatever its
@@ -314,15 +437,14 @@ fn commit_with(
     commit_checked(req, records, staging, deadline, git, None)
 }
 
-/// `commit_with`, made only when what is then staged is `tree`, when it is given with
-/// `Staging::Exactly` (`commit_dispatch_at`).
+/// `commit_with`, with the integration's expected (parent, tree) for `commit_dispatch_at`.
 fn commit_checked(
     req: &DispatchRequest,
     records: &Records<'_>,
     staging: &Staging,
     deadline: Option<Instant>,
     git: RunGit<'_>,
-    tree: Option<&str>,
+    integration: Option<(&str, &str)>,
 ) -> CommitOutcome {
     // Never commit outside the run's own workspace, whatever request.json says (M1). Changes
     // unknown: reported as uncommitted work, so the result cannot pass for finished.
@@ -349,7 +471,7 @@ fn commit_checked(
         deadline,
         git,
     };
-    match commit_steps(req, records, staging, &calls, &mut changes, tree) {
+    match commit_steps(req, records, staging, &calls, &mut changes, integration) {
         Ok(outcome) => outcome,
         Err(e) => CommitOutcome {
             changes,
@@ -532,7 +654,7 @@ fn commit_steps(
     staging: &Staging,
     calls: &Calls<'_>,
     changes: &mut bool,
-    tree: Option<&str>,
+    integration: Option<(&str, &str)>,
 ) -> Result<CommitOutcome> {
     // Tracked changes, and the untracked files that were not there when the worker launched.
     let snap = (records.untracked)()?;
@@ -540,6 +662,23 @@ fn commit_steps(
     // validation fails, the edits are unknown and must not pass for committed work.
     *changes = true;
     let branch = req.branch.clone().unwrap_or_default();
+    if let Some((parent, tree)) = integration {
+        if let Some(sha) = exact_commit(
+            &calls.at()?,
+            &records.intent,
+            &branch,
+            &req.dispatch_id,
+            parent,
+            Some(tree),
+        )? {
+            return Ok(CommitOutcome {
+                committed: Some(sha),
+                changes: true,
+                ..CommitOutcome::default()
+            });
+        }
+        require_integration_parent(&calls.at()?, &branch, parent)?;
+    }
     let r = calls.run(&["symbolic-ref", "--quiet", "--short", "HEAD"], false)?;
     let current = r.status.success().then(|| PyStr::from(stripped(&r.stdout)));
     if current.as_ref() != Some(&branch) {
@@ -550,6 +689,9 @@ fn commit_steps(
         }
         why.push_str(", not ");
         why.push(&branch);
+        if integration.is_some() {
+            return Err(Error::msg(why.lossy().into_owned()));
+        }
         let out = skipped_without_mutation(req, calls, &snap, why)?;
         *changes = out.changes;
         return Ok(out);
@@ -572,6 +714,11 @@ fn commit_steps(
             .git_dir
             .join(name);
         if crate::git::cards::operation_marker_present(&registered, Path::new(&at))? {
+            if integration.is_some() {
+                return Err(Error::msg(format!(
+                    "a Git operation is in progress ({name})"
+                )));
+            }
             let out = skipped_without_mutation(
                 req,
                 calls,
@@ -617,8 +764,15 @@ fn commit_steps(
         // whether anything changed.
         Staging::Exactly(paths) => !paths.is_empty(),
     };
-    let head_now = stripped(&calls.run(&["rev-parse", "--verify", "HEAD"], false)?.stdout);
-    let intent = read_json_object(&records.intent)?;
+    let (head_now, intent) = if let Some((parent, _)) = integration {
+        // The exact intent was checked before any index change. Only an unmoved
+        // branch can get here, with a newly compared candidate to record.
+        require_integration_parent(&calls.at()?, &branch, parent)?;
+        (parent.to_owned(), None)
+    } else {
+        let head = stripped(&calls.run(&["rev-parse", "--verify", "HEAD"], false)?.stdout);
+        (head, read_json_object(&records.intent)?)
+    };
     if let Some(intent) = &intent {
         let before = field::<PyStr>(intent, "head_before");
         if !head_now.is_empty() && before != Some(PyStr::from(head_now.as_str())) {
@@ -638,13 +792,19 @@ fn commit_steps(
         }
     }
     if !*changes {
+        if let Some((parent, tree)) = integration {
+            hide_again(&calls.at()?, &removed)?;
+            sparse_removed_done(&records.sparse_removed)?;
+            unchanged_integration(&calls.at()?, &branch, parent, tree)?;
+        }
         return Ok(skipped(false, "no changes"));
     }
     if intent.is_none() {
         let record = Intent {
             at: utc_now(),
-            branch: &req.branch,
-            head_before: &head_now,
+            branch: req.branch.clone(),
+            head_before: head_now,
+            tree: integration.map(|(_, tree)| tree.to_owned()),
         };
         write_json_atomic(&records.intent, &record)?;
     }
@@ -654,7 +814,7 @@ fn commit_steps(
     };
     hide_again(&calls.at()?, &removed)?;
     sparse_removed_done(&records.sparse_removed)?;
-    if let (Some(tree), Staging::Exactly(paths)) = (tree, staging) {
+    if let (Some((parent, tree)), Staging::Exactly(paths)) = (integration, staging) {
         // The tree committed is the tree the caller compared: what is staged now is read
         // back, and another is unstaged again, with nothing committed.
         let now = stripped(&calls.run(&["write-tree"], true)?.stdout);
@@ -669,9 +829,13 @@ fn commit_steps(
                 ..CommitOutcome::default()
             });
         }
+        require_integration_parent(&calls.at()?, &branch, parent)?;
     }
     let gitlinks_skipped = (!gitlinks.is_empty()).then(|| gitlinks.clone());
     if !staged {
+        if let Some((parent, tree)) = integration {
+            unchanged_integration(&calls.at()?, &branch, parent, tree)?;
+        }
         let why = if gitlinks.is_empty() {
             PyStr::from("no changes")
         } else {
@@ -711,7 +875,19 @@ fn commit_steps(
         ],
         true,
     )?;
-    let committed = stripped(&calls.run(&["rev-parse", "--verify", "HEAD"], true)?.stdout);
+    let committed = if let Some((parent, tree)) = integration {
+        exact_commit(
+            &calls.at()?,
+            &records.intent,
+            &branch,
+            &req.dispatch_id,
+            parent,
+            Some(tree),
+        )?
+        .ok_or_else(|| Error::msg("cannot verify the integration's commit against its intent"))?
+    } else {
+        stripped(&calls.run(&["rev-parse", "--verify", "HEAD"], true)?.stdout)
+    };
     Ok(CommitOutcome {
         committed: Some(committed),
         changes: true,
@@ -1075,6 +1251,185 @@ mod tests {
         );
     }
 
+    #[test]
+    fn exact_integration_checks_the_commit_it_returns_and_finds_on_retry() {
+        let w = World::new();
+        let req = w.request();
+        w.f.write(&w.ws, &[("README.md", "approved\n")]);
+        let records = Records {
+            untracked: &|| Ok(Some(Some(Vec::new()))),
+            intent: w.wd().join(COMMIT_INTENT),
+            sparse_removed: w.wd().join(SPARSE_REMOVED),
+        };
+        let paths = vec!["README.md".into()];
+        let tree =
+            crate::git::tree_of_exactly(&crate::git::fixture::git_at(&w.ws).unwrap(), &paths)
+                .unwrap();
+        let staging = Staging::Exactly(paths);
+        // The ref changes between Git's successful commit and leadhand's read of HEAD.
+        let change = |git: &Git, args: &[&OsStr]| {
+            let out = git.output_or_timeout(args)?;
+            if args.contains(&OsStr::new("commit")) {
+                w.f.write(&w.ws, &[("README.md", "different\n")]);
+                w.f.git(&w.ws, &["commit", "-qa", "--amend", "--no-edit"]);
+            }
+            Ok(out)
+        };
+        let out = commit_checked(
+            &req,
+            &records,
+            &staging,
+            None,
+            &change,
+            Some((&w.base, &tree)),
+        );
+        assert_ne!(w.f.git(&w.ws, &["rev-parse", "HEAD^{tree}"]), tree);
+        assert!(
+            out.commit_error.is_some() && out.committed.is_none(),
+            "{out:?}"
+        );
+        let before = w.f.checkout_state(&w.ws);
+        let retry = commit_checked(
+            &req,
+            &records,
+            &staging,
+            None,
+            &change,
+            Some((&w.base, &tree)),
+        );
+        assert!(
+            retry.commit_error.is_some() && retry.committed.is_none(),
+            "{retry:?}"
+        );
+        assert_eq!(w.f.checkout_state(&w.ws), before);
+    }
+
+    #[test]
+    fn exact_integration_rejects_another_parent_on_the_first_commit() {
+        another_parent_on_first_attempt(true);
+    }
+
+    #[test]
+    fn exact_integration_rejects_another_parent_on_the_first_unchanged_resolution() {
+        another_parent_on_first_attempt(false);
+    }
+
+    fn another_parent_on_first_attempt(changed: bool) {
+        let w = World::new();
+        let req = w.request();
+        let records = Records {
+            untracked: &|| Ok(Some(Some(Vec::new()))),
+            intent: w.wd().join(COMMIT_INTENT),
+            sparse_removed: w.wd().join(SPARSE_REMOVED),
+        };
+        let mut paths = Vec::new();
+        if changed {
+            w.f.write(&w.ws, &[("README.md", "approved\n")]);
+            paths.push("README.md".into());
+        }
+        let tree =
+            crate::git::tree_of_exactly(&crate::git::fixture::git_at(&w.ws).unwrap(), &paths)
+                .unwrap();
+        // The branch moves after the engine checked the replay tip, before dispatch starts.
+        let other =
+            w.f.git(&w.ws, &["commit-tree", "-m", "other", "HEAD^{tree}"]);
+        w.f.git(&w.ws, &["update-ref", "HEAD", &other, &w.base]);
+        let before = w.f.checkout_state(&w.ws);
+        let out = commit_checked(
+            &req,
+            &records,
+            &Staging::Exactly(paths),
+            None,
+            &|git, args| git.output_or_timeout(args),
+            Some((&w.base, &tree)),
+        );
+        assert!(
+            out.commit_error.is_some() && out.committed.is_none(),
+            "{out:?}"
+        );
+        assert!(!records.intent.exists());
+        assert_eq!(w.f.checkout_state(&w.ws), before);
+    }
+
+    #[test]
+    fn exact_integration_does_not_replace_the_parent_if_the_branch_moves_during_a_retry() {
+        let w = World::new();
+        let req = w.request();
+        w.f.write(&w.ws, &[("README.md", "approved\n")]);
+        let records = Records {
+            untracked: &|| Ok(Some(Some(Vec::new()))),
+            intent: w.wd().join(COMMIT_INTENT),
+            sparse_removed: w.wd().join(SPARSE_REMOVED),
+        };
+        let staging = Staging::Exactly(vec!["README.md".into()]);
+        let other =
+            w.f.git(&w.ws, &["commit-tree", "-m", "other", "HEAD^{tree}"]);
+        let before = w.f.git(&w.ws, &["rev-parse", "HEAD^{tree}"]);
+        let first = commit_checked(
+            &req,
+            &records,
+            &staging,
+            None,
+            &|git, args| git.output_or_timeout(args),
+            Some((&w.base, &before)),
+        );
+        let tree = first.staged_tree.unwrap();
+        let intent = fs::read(&records.intent).unwrap();
+        let change = |git: &Git, args: &[&OsStr]| {
+            if args.contains(&OsStr::new("MERGE_HEAD")) {
+                w.f.git(&w.ws, &["update-ref", "HEAD", &other]);
+            }
+            git.output_or_timeout(args)
+        };
+        let out = commit_checked(
+            &req,
+            &records,
+            &staging,
+            None,
+            &change,
+            Some((&w.base, &tree)),
+        );
+        assert!(
+            out.commit_error.is_some() && out.committed.is_none(),
+            "{out:?}"
+        );
+        assert_eq!(w.head(), other);
+        assert_eq!(fs::read(&records.intent).unwrap(), intent);
+        assert_eq!(w.f.git(&w.ws, &["diff", "--cached", "--name-only"]), "");
+    }
+
+    #[test]
+    fn exact_integration_without_paths_requires_the_run_tips_tree() {
+        let w = World::new();
+        let req = w.request();
+        let records = Records {
+            untracked: &|| Ok(Some(Some(Vec::new()))),
+            intent: w.wd().join(COMMIT_INTENT),
+            sparse_removed: w.wd().join(SPARSE_REMOVED),
+        };
+        let at = |tree: &str| {
+            commit_checked(
+                &req,
+                &records,
+                &Staging::Exactly(Vec::new()),
+                None,
+                &|git, args| git.output_or_timeout(args),
+                Some((&w.base, tree)),
+            )
+        };
+        let tree = w.f.git(&w.ws, &["rev-parse", "HEAD^{tree}"]);
+        let matching = at(&tree);
+        assert!(
+            !matching.changes && matching.committed.is_none() && matching.commit_error.is_none()
+        );
+        let wrong = at(&"0".repeat(tree.len()));
+        assert!(
+            wrong.commit_error.is_some() || wrong.staged_tree.is_some(),
+            "{wrong:?}"
+        );
+        assert_eq!(w.head(), w.base);
+    }
+
     /// M1: a commit of exactly the paths named, to be made at a tree, is made only when what
     /// is then staged is that tree; otherwise the paths are unstaged again, nothing is
     /// committed, and the tree that was staged is named.
@@ -1098,7 +1453,7 @@ mod tests {
                 &staging,
                 None,
                 &|git, args| git.output_or_timeout(args),
-                Some(tree),
+                Some((&w.base, tree)),
             )
         };
         let out = commit_at(&other);

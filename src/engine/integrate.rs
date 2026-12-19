@@ -58,14 +58,14 @@ use std::os::unix::ffi::OsStrExt;
 use serde::Deserialize;
 
 use super::cards::{Dispatch, Log, Run, card_branch, is_card, os, work_branch};
-use super::handback::{Handback, committed_before, own_changes};
+use super::handback::{Handback, own_changes};
 use super::next::RunState;
 use super::report_text::read_text;
 use super::shell::{check_out, holding};
 use super::violations::{self, ensure_clean, run_id};
 use crate::briefs_write::write_scratch_bytes;
 use crate::dispatch::commit::{
-    commit_dispatch_at, sparse_removed_done, sparse_removed_kept, untracked_to_take,
+    commit_dispatch_at, exact_commit, sparse_removed_done, sparse_removed_kept, untracked_to_take,
 };
 use crate::error::{Error, Result};
 use crate::git::cards::{
@@ -815,12 +815,14 @@ fn commit(
     id: &str,
     d: &Dispatch,
     branch: &PyStr,
+    run_tip: &str,
     paths: Vec<PyStr>,
     tree: &str,
 ) -> Result<Handback> {
     // A test's way to change the checkout between the comparison and the staging.
     crate::testing::run_point("before_integration_staged");
-    let out = commit_dispatch_at(run, d, paths, tree);
+    at_tip(git, card, branch, run_tip)?;
+    let out = commit_dispatch_at(run, d, paths, run_tip, tree);
     if let Some(why) = out.commit_error.filter(|e| !e.is_empty()) {
         return Err(Error::msg(why.lossy().into_owned()));
     }
@@ -845,10 +847,10 @@ fn commit(
         }
     };
     let at = match &made {
-        Handback::Committed(sha, _) => sha.clone(),
-        _ => head(git, &branch_ref(branch)?)?,
+        Handback::Committed(sha, _) => sha.as_str(),
+        _ => run_tip,
     };
-    resolved(run, card, id, d, &at)?;
+    resolved(run, card, id, d, at)?;
     Ok(made)
 }
 
@@ -912,11 +914,18 @@ pub(super) fn handback(
             _ => Handback::NoChange,
         });
     }
-    if let Some(sha) = committed_before(run, d, &git, &branch)? {
+    let record = replay::read_record(&run.paths, id)?;
+    if let Some(sha) = exact_commit(
+        &git,
+        &run.paths.dispatch_commit(d.id()),
+        &branch,
+        d.id(),
+        &record.run_tip,
+        None,
+    )? {
         resolved(run, card, id, d, &sha)?;
         return Ok(Handback::Committed(sha, Vec::new()));
     }
-    let record = replay::read_record(&run.paths, id)?;
     if let Some(found) = own_changes(run, log, d, &git, &branch, &record.run_tip)? {
         return Ok(Handback::Void(Box::new(found)));
     }
@@ -931,7 +940,17 @@ pub(super) fn handback(
         && unverifiable.is_empty()
     {
         // The commit marks what it leaves out again itself.
-        return commit(run, &git, card, id, d, &branch, paths.clone(), tree);
+        return commit(
+            run,
+            &git,
+            card,
+            id,
+            d,
+            &branch,
+            &record.run_tip,
+            paths.clone(),
+            tree,
+        );
     }
     hidden.restore(&git)?;
     match settled {
@@ -1053,15 +1072,35 @@ pub(super) fn commit_acknowledged(run: &Run, card: u32) -> Result<()> {
         .ok_or_else(|| Error::msg(format!("integration {id}: its handback's dispatch is gone")))?;
     let git = run.git()?;
     let branch = work_branch(run, &log.cards(&run.numbers()), &d)?;
-    if let Some(sha) = committed_before(run, &d, &git, &branch)? {
+    let record = replay::read_record(&run.paths, id)?;
+    let acknowledged = given(&ack.tree)
+        .ok_or_else(|| Error::msg(format!("integration {id}: acknowledgment names no tree")))?;
+    if let Some(sha) = exact_commit(
+        &git,
+        &run.paths.dispatch_commit(d.id()),
+        &branch,
+        d.id(),
+        &record.run_tip,
+        Some(acknowledged),
+    )? {
         return resolved(run, card, id, &d, &sha);
     }
-    let record = replay::read_record(&run.paths, id)?;
     let (hidden, settled) = look_for_acknowledgment(run, &git, card, &record, &d, &branch)?;
     if let Settled::Admitted { paths, tree, .. } = &settled
-        && given(&ack.tree) == Some(tree)
+        && acknowledged == tree
     {
-        return commit(run, &git, card, id, &d, &branch, paths.clone(), tree).map(|_| ());
+        return commit(
+            run,
+            &git,
+            card,
+            id,
+            &d,
+            &branch,
+            &record.run_tip,
+            paths.clone(),
+            tree,
+        )
+        .map(|_| ());
     }
     hidden.restore(&git)?;
     left_open(run, card, id, &d, |open| match settled {

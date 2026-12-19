@@ -1725,6 +1725,213 @@ mod tests {
         (root, ws, base)
     }
 
+    mod exact_integration {
+        use super::*;
+        use crate::dispatch::commit::commit_dispatch_at;
+        use crate::engine::{handback, integrate};
+        use crate::state::CardRef;
+
+        const ID: &str = "c1-i1";
+
+        // Stop after the dispatch's real commit, before integration_resolved.
+        fn interrupted(f: &Fixture, acknowledged: bool) -> (Run, String) {
+            let (root, ws, base) = run_with_leftovers(f);
+            let run = Run::load(&root).unwrap();
+            let tip = f.commit(&ws, &[("README.md", "card\n")], "card");
+            let onto = f.commit(&run.repo, &[("README.md", "run\n")], "run");
+            Copy::create(&run.repo.join(".git"), run_id(&run).unwrap(), &base).unwrap();
+            let append = |event| append_event(&run.paths, event).unwrap();
+            append(Event::IntegrationStarted(events::IntegrationStarted {
+                card: Some(CardRef::Number(1)),
+                tip: Some(tip),
+                onto: Some(onto),
+                ..events::IntegrationStarted::default()
+            }));
+            let state = || RunState::new(&run, Log::read(&run.paths).unwrap());
+            integrate::record_integration(&state(), 1).unwrap();
+            integrate::write_replay(&state(), 1).unwrap();
+            append(Event::DispatchRequested(events::DispatchRequested {
+                dispatch_id: Some("resolve".into()),
+                dispatch_kind: Some("integrate".into()),
+                card: Some(CardRef::Number(1)),
+                brief: Some(path_text(&ws.join(".leadhand/1/resolve/brief.md"))),
+                report: Some(path_text(&ws.join(".leadhand/1/resolve/report.md"))),
+                ..events::DispatchRequested::default()
+            }));
+            f.write(&ws, &[("README.md", "resolution\n")]);
+            let paths = vec!["README.md".into()];
+            let tree = crate::git::tree_of_exactly(&run.git().unwrap(), &paths).unwrap();
+            if acknowledged {
+                append(Event::IntegrationOpen(events::IntegrationOpen {
+                    card: Some(CardRef::Number(1)),
+                    id: Some(ID.into()),
+                    dispatch_id: Some("resolve".into()),
+                    tree: Some(tree.clone()),
+                    unverifiable: Some(vec![events::UnverifiableRecord::default()]),
+                    ..events::IntegrationOpen::default()
+                }));
+                append(Event::Acknowledged(events::Acknowledged {
+                    integration_id: Some(Some(ID.into())),
+                    tree: Some(Some(tree.clone())),
+                    ..events::Acknowledged::default()
+                }));
+            }
+            let log = Log::read(&run.paths).unwrap();
+            let d = log.dispatch(Some("resolve")).unwrap();
+            let record = crate::git::replay::read_record(&run.paths, ID).unwrap();
+            let out = commit_dispatch_at(&run, &d, paths, &record.run_tip, &tree);
+            assert!(out.committed.is_some(), "{out:?}");
+            (run, out.committed.unwrap())
+        }
+
+        fn resume(run: &Run, acknowledged: bool) -> Result<()> {
+            if acknowledged {
+                integrate::commit_acknowledged(run, 1)
+            } else {
+                let log = Log::read(&run.paths)?;
+                let d = log.dispatch(Some("resolve")).unwrap();
+                handback::accounted(run, &d).map(|_| ())
+            }
+        }
+
+        fn refuses_without_changes(f: &Fixture, run: &Run, acknowledged: bool) {
+            let before = f.checkout_state(&run.ws);
+            let events = Log::read(&run.paths).unwrap().events;
+            resume(run, acknowledged).unwrap_err();
+            assert_eq!(f.checkout_state(&run.ws), before);
+            assert_eq!(Log::read(&run.paths).unwrap().events, events);
+        }
+
+        fn amended_tree(acknowledged: bool) {
+            let f = Fixture::new();
+            let (run, good) = interrupted(&f, acknowledged);
+            f.write(&run.ws, &[("README.md", "different bytes\n")]);
+            f.git(&run.ws, &["commit", "-qa", "--amend", "--no-edit"]);
+            refuses_without_changes(&f, &run, acknowledged);
+
+            // Only the matching resolution can be reconciled, once.
+            f.git(&run.ws, &["reset", "--hard", &good]);
+            resume(&run, acknowledged).unwrap();
+            resume(&run, acknowledged).unwrap();
+            let log = Log::read(&run.paths).unwrap();
+            let resolutions: Vec<_> = log
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::IntegrationResolved(r) => r.commit.as_ref(),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(resolutions, [&good]);
+            assert_eq!(f.git(&run.ws, &["rev-parse", "HEAD"]), good);
+        }
+
+        #[test]
+        fn acknowledged_commit_rejects_an_amended_tree_after_a_crash() {
+            amended_tree(true);
+        }
+
+        #[test]
+        fn automatic_commit_rejects_an_amended_tree_after_a_crash() {
+            amended_tree(false);
+        }
+
+        #[test]
+        fn an_extra_parent_is_not_the_dispatch_commit() {
+            let f = Fixture::new();
+            let (run, _) = interrupted(&f, true);
+            let merge = f.git(
+                &run.ws,
+                &[
+                    "commit-tree",
+                    "HEAD^{tree}",
+                    "-p",
+                    "HEAD^",
+                    "-p",
+                    "HEAD",
+                    "-m",
+                    "merge",
+                    "-m",
+                    "Leadhand-Dispatch: resolve",
+                ],
+            );
+            f.git(&run.ws, &["update-ref", "HEAD", &merge]);
+            refuses_without_changes(&f, &run, true);
+        }
+
+        #[test]
+        fn another_branch_at_the_same_tip_is_not_the_dispatch_branch() {
+            let f = Fixture::new();
+            let (run, _) = interrupted(&f, true);
+            f.git(&run.ws, &["checkout", "-qb", "elsewhere"]);
+            refuses_without_changes(&f, &run, true);
+        }
+
+        #[test]
+        fn a_branch_redirect_is_not_the_dispatch_branch() {
+            let f = Fixture::new();
+            let (run, _) = interrupted(&f, true);
+            f.git(
+                &run.ws,
+                &[
+                    "symbolic-ref",
+                    "refs/heads/other",
+                    &format!("refs/heads/{CARD}"),
+                ],
+            );
+            f.git(&run.ws, &["symbolic-ref", "HEAD", "refs/heads/other"]);
+            refuses_without_changes(&f, &run, true);
+        }
+
+        #[test]
+        fn a_message_line_in_the_body_is_not_a_trailer() {
+            let f = Fixture::new();
+            let (run, _) = interrupted(&f, false);
+            f.git(
+                &run.ws,
+                &[
+                    "commit",
+                    "-q",
+                    "--amend",
+                    "-m",
+                    "subject\n\nLeadhand-Dispatch: resolve\n\nstill writing",
+                ],
+            );
+            refuses_without_changes(&f, &run, false);
+        }
+
+        #[test]
+        fn the_intent_alone_cannot_change_the_acknowledged_tree() {
+            let f = Fixture::new();
+            let (run, _) = interrupted(&f, true);
+            f.write(&run.ws, &[("README.md", "different bytes\n")]);
+            f.git(&run.ws, &["commit", "-qa", "--amend", "--no-edit"]);
+            let path = run.paths.dispatch_commit("resolve");
+            let mut intent: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            intent["tree"] = f.git(&run.ws, &["rev-parse", "HEAD^{tree}"]).into();
+            write_json_atomic(&path, &intent).unwrap();
+            refuses_without_changes(&f, &run, true);
+        }
+
+        #[test]
+        fn recovery_requires_a_complete_matching_intent() {
+            let f = Fixture::new();
+            let (run, _) = interrupted(&f, false);
+            let path = run.paths.dispatch_commit("resolve");
+            let original: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            for key in ["tree", "branch", "head_before"] {
+                let mut intent = original.clone();
+                intent.as_object_mut().unwrap().remove(key);
+                write_json_atomic(&path, &intent).unwrap();
+                refuses_without_changes(&f, &run, false);
+            }
+            std::fs::write(&path, b"{").unwrap();
+            refuses_without_changes(&f, &run, false);
+        }
+    }
+
     mod reset_safety {
         use super::*;
         use crate::engine::{handback, integrate};
