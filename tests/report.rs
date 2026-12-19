@@ -652,6 +652,28 @@ mod guard {
     }
 
     #[test]
+    fn git_assignment_refusal_keeps_the_first_reason_but_not_the_old_payload() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on", &[]));
+        let why = "it gives git an alias through its environment, which may be a push";
+        let old = format!(
+            "{why}: \"GIT_CONFIG_PARAMETERS='http.extraHeader=helper-marker' 'alias.p=push'\""
+        );
+        denials(
+            &w.root,
+            &[
+                ("worker.bash.publish", &old),
+                ("worker.bash.publish", "git push publishes work"),
+            ],
+        );
+        let text = report(&w);
+        assert!(text.contains(&format!(
+            "2 calls under worker.bash.publish; the first: {why}"
+        )));
+        assert!(!text.contains("helper-marker"), "{text}");
+    }
+
+    #[test]
     fn test_a_guarded_runs_report_says_nothing_of_the_guard() {
         let w = RunDir::with_cards(1);
         w.ev("launched", launch('a', "on", &[]));

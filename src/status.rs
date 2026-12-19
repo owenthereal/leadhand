@@ -236,7 +236,19 @@ pub struct Denial {
 pub fn denials_by_rule(denials: &[Denial]) -> PyMap<(u64, PyStr)> {
     let mut out: PyMap<(u64, PyStr)> = PyMap::default();
     for d in denials {
-        out.entry(&d.rule, || (0, d.reason.clone())).0 += 1;
+        out.entry(&d.rule, || {
+            // Older hooks appended the literal assignment. A report can outlive the
+            // protected refusal log, so keep just its explanation.
+            let reason = if d.rule.as_wtf8() == crate::guard::rule::WORKER_BASH_PUBLISH.as_bytes()
+                && d.reason.starts_with(crate::guard::rules::ENV_ALIAS)
+            {
+                crate::guard::rules::ENV_ALIAS.into()
+            } else {
+                d.reason.clone()
+            };
+            (0, reason)
+        })
+        .0 += 1;
     }
     out
 }

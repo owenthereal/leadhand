@@ -4997,6 +4997,10 @@ impl Driver {
     /// Runs everything; returns what failed (FAIL checks, and the push probe's FAIL or
     /// REFUSED sections).
     pub fn run(&mut self) -> Vec<String> {
+        // Refuse stale private evidence before starting a session or writing any output.
+        if let Err(error) = push_probe::check_archive(&self.art.join("run-dir")) {
+            return vec![error];
+        }
         for d in [&self.out, &self.art] {
             fs::create_dir_all(d).unwrap_or_else(|e| panic!("making {}: {e}", d.display()));
         }

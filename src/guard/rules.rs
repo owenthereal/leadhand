@@ -18,6 +18,11 @@ use serde_json::{Map, Value};
 use super::words::read;
 use super::{Agent, HookInput, Refusal, Who, rule, split};
 
+/// The explanation safe to show outside the rule. The matching word can hold other
+/// configuration too, including credentials.
+pub(crate) const ENV_ALIAS: &str =
+    "it gives git an alias through its environment, which may be a push";
+
 /// What a decision rests on beside the call itself: the run's state and the launch's
 /// settings, as the caller read them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,13 +302,13 @@ fn worker_bash(
         .chain(given)
         .find(|(word, place)| gives_git_an_alias(word, *place))
     {
-        let why =
-            format!("it gives git an alias through its environment, which may be a push: {word:?}");
-        return Err(deny(rule::WORKER_BASH_PUBLISH, why));
+        return Err(deny(
+            rule::WORKER_BASH_PUBLISH,
+            format!("{ENV_ALIAS}: {word:?}"),
+        ));
     }
     if seen.rough.iter().any(|text| may_give_git_an_alias(text)) {
-        let why = "it gives git an alias through its environment, which may be a push";
-        return Err(deny(rule::WORKER_BASH_PUBLISH, why));
+        return Err(deny(rule::WORKER_BASH_PUBLISH, ENV_ALIAS));
     }
     Ok(Decision::Pass)
 }

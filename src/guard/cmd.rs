@@ -812,7 +812,7 @@ fn give(answer: Answer) -> Option<(Refusal, String)> {
     if testing::guard_panics_in_finish() {
         panic!("LEADHAND_TEST_GUARD_PANIC is finish");
     }
-    let refusal = match answer {
+    let mut refusal = match answer {
         Answer::Pass => return None,
         Answer::Allow(decision) => match print(&decision) {
             Ok(()) => return None,
@@ -820,6 +820,10 @@ fn give(answer: Answer) -> Option<(Refusal, String)> {
         },
         Answer::Refuse(refusal) => refusal,
     };
+    // Keep the assignment out of both the hook's answer and the recorded reason.
+    if refusal.rule == rule::WORKER_BASH_PUBLISH && refusal.reason.starts_with(rules::ENV_ALIAS) {
+        refusal.reason.truncate(rules::ENV_ALIAS.len());
+    }
     let line = said(&refusal);
     Some((refusal, line))
 }
@@ -988,6 +992,36 @@ mod tests {
     /// What `pre` is told runs when nothing of the session's does.
     fn none() -> Running {
         Running::No
+    }
+
+    #[test]
+    fn git_assignment_refusal_keeps_configuration_out_of_the_reason() {
+        let (_tmp, s) = session();
+        let command =
+            "GIT_CONFIG_PARAMETERS=\"'http.extraHeader=helper-marker' 'alias.p=push'\" git p";
+        let raw = bash(
+            "PreToolUse",
+            PROBE_ID,
+            command,
+            json!({"agent_type": "leadhand:implementer", "agent_id": "a0000000000000001"}),
+        );
+        let input = parse(&raw).unwrap();
+        let who = Who::Worker(Agent::Implementer);
+        let answer = pre(&s, &input, who, &facts(None), Vec::new(), &none).unwrap();
+        let (refusal, line) = give(answer).unwrap();
+        assert_eq!(refusal.rule, rule::WORKER_BASH_PUBLISH);
+        let seen = Seen {
+            paths: Some(s.paths.clone()),
+            input: Some(input),
+            who: Some(who),
+            ..Seen::default()
+        };
+        record_refusal(&refusal, &seen, s.began);
+        let logged = read(&s.paths.guard_denials);
+        for reason in [&line[..], logged["reason"].as_str().unwrap()] {
+            assert!(reason.contains("alias through its environment"));
+            assert!(!reason.contains("helper-marker"), "{reason}");
+        }
     }
 
     /// The probe call's PreToolUse, passed.
