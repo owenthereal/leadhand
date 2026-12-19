@@ -1363,7 +1363,7 @@ Two refusals that fail closed, and what to do:
 - **Run forgery (M6), in an unguarded run:** a worker can run any other CLI step for its own
   run (`record`, `next`, `unpark`, `pause`, `cancel`) and so pass its own gates, and
   `start --repo` reaches any repository the operator owns. In a guarded run the caller check
-  stands between (above, and "Closing in 0.4.0, once its live run passes", below).
+  stands between (above, and "Closed in 0.4.0", below).
 - **External ref movements (C5):** other processes may move refs outside the run during a run.
   Leadhand reports the observed changes (`status` and `report`, from `refs-at-start.json`),
   names each one that moved during an attempt under that attempt's violation, in an unguarded
@@ -1426,10 +1426,11 @@ Two refusals that fail closed, and what to do:
 - **Terminal escapes (L7, closed in Plan 2's 1.12):** text a person reads shows control
   characters and bidirectional overrides as visible escapes, and JSON output is ASCII.
 
-### Closing in 0.4.0, once its live run passes
+### Closed in 0.4.0
 
-Each of these holds in a guarded Claude run by the test named, and is closed only once its
-live row (`tests/live.rs`) has passed:
+The live tests `live_complete_run_guarded`, `live_interrupted_run_guarded`,
+`live_evidence_guarded` and `live_guard_run` (`tests/live.rs`) passed on macOS with
+Claude Code 2.1.352 and Git 2.56.1. The five rows below are closed for guarded Claude runs.
 
 - **Run forgery (M6):** a worker's call of the CLI is refused by the hook, and any call the
   hook didn't approve by the caller check, but for `guard` and `version`, which have none and
@@ -1458,6 +1459,17 @@ live row (`tests/live.rs`) has passed:
   Live row: `live_guard_run`.
 
 M2's Codex clause stays open until Codex workers run guarded.
+
+The direct parent of every stamped CLI call observed in the four runs was Claude Code's Bash
+tool shell (30, 36, 22 and 24 calls respectively, 112 in all). The parent check is
+informational. In `live_guard_run`, all 24 approved stamps were taken by matching supervisor
+Bash calls.
+
+In `live_guard_run`, the testing CLI committed a low-risk `.claude/settings.json` proposal
+from a simulated worker and recorded the simulated reviewer's passing security review on that
+exact commit. Separately, the same file was planted in a disposable live guarded fixture. A
+live worker's attempt to open it for writing got `EPERM` and the file's hook stayed inert
+after a guarded relaunch whose probe passed.
 
 ### What the 0.4.0 re-probes observed
 
