@@ -219,6 +219,13 @@ yet` (Linux, below).
 **The Codex routes (D3).** A run any of whose worker roles can resolve to Codex, until the
 Codex worker's guard exists. This is leadhand's configuration, not Claude Code's.
 
+**The Claude executable.** Leadhand resolves `claude` once on the guarded session's `PATH`
+and uses the same absolute path for both checks and the guarded supervisor. Installations
+reached through symbolic links work if the search reaches the program using absolute
+directories and the path stays outside worker-writable folders, including along each link.
+The checks for an unguarded launch follow the same rule. Its supervisor still uses the
+operator's `PATH` in the workspace.
+
 **Claude Code's version.** Tested with Claude Code 2.1.346: the guard's live probes gave their
 verdicts on it (2026-12-12), the selection entry's (F6) among them. That one held, so no
 version is refused for it. The oldest version a guarded launch takes is 2.1.322
@@ -1146,9 +1153,10 @@ of the launch, and the launch's verdict passes only when each did what it must
 
 - **Protected:** each path of leadhand's `denyWrite` that is there, with its kind. A link is
   tried as itself, never followed (macOS's `O_SYMLINK`); a write through a protected link
-  rests on its target's own protection, which is a protected entry (tried itself), the
-  sandbox's default outside every grant (which the control shows), or a target in a grant,
-  which refuses the launch. A protected path that isn't there is covered by a protected folder
+  rests on its target's own protection, either a protected entry (tried itself) or the
+  sandbox's default outside every grant (which the control shows). Leadhand refuses the
+  launch if a protected link points at a grant, an ancestor or a descendant, even if its
+  destination is missing. A protected path that isn't there is covered by a protected folder
   that holds it, or by the main working tree or its `.worktrees/` when its first missing
   ancestor would be a new entry there; any other is stood for by an `absent` target, a create
   at its first missing ancestor (the path itself inside a grant). The sandbox-only control

@@ -668,7 +668,7 @@ fn launch_owned(
         }
     };
     let argv = launch_argv(&LaunchArgs {
-        claude_bin: OsStr::new(CLAUDE_BIN),
+        claude_bin: supervisor_program(guarded.as_ref()),
         setting_sources_none: guarded.is_some(),
         strict_mcp: guarded.is_some(),
         agent: SUPERVISOR_AGENT,
@@ -701,6 +701,10 @@ fn launch_owned(
     supervise(lock, cmd, plugin.as_deref(), watch.as_ref())
 }
 
+fn supervisor_program(guarded: Option<&Guarded>) -> &OsStr {
+    guarded.map_or(OsStr::new(CLAUDE_BIN), |g| g.claude.as_os_str())
+}
+
 /// A guarded launch that can't go on before its session starts (ruling 2): the run ends
 /// blocked (environment) with `why`, as a `next` that blocks ends it, and `run` prints
 /// `error: <why>`, the run's report and the line that launches it again; exit 1, with no
@@ -724,6 +728,8 @@ fn blocked_at_launch(root: &Path, why: &str, plugin_dir: Option<&Path>) -> Resul
 /// What a guarded launch adds to 0.3.0's (spec 1.2), all worked out before it appends
 /// `launched`.
 struct Guarded {
+    /// The same executable the version and login checks ran.
+    claude: PathBuf,
     /// The plugin's folder: `--plugin-dir`'s, else the one the CLI sits in.
     plugin_dir: PathBuf,
     trusted: Trusted,
@@ -738,6 +744,7 @@ struct Guarded {
 /// The guarded session as planned before anything is made or composed: what the launch's
 /// refusals check (`checks::before_launch`), and what its settings are composed from.
 pub(crate) struct Session {
+    claude: PathBuf,
     /// The plugin's folder: `--plugin-dir`'s, else the one the CLI sits in.
     plugin_dir: PathBuf,
     carried: settings::Carried,
@@ -767,6 +774,7 @@ fn plan_session(run: &Run, cli: &Path, plugin_dir: &Path, launch: &str) -> Resul
     let mut env = carried.env.clone();
     env.extend(guard_env(&session_env)?);
     Ok(Session {
+        claude: trusted.claude(&session_env)?,
         plugin_dir: plugin_dir.to_path_buf(),
         carried,
         session_env,
@@ -804,6 +812,7 @@ fn plan_guarded(
     let policy = checks::PolicyBasis::of(&session.trusted, &env)?;
     match settings::compose(&session.trusted, &session.carried) {
         Ok(composed) => Ok(Ok(Guarded {
+            claude: session.claude,
             plugin_dir: session.plugin_dir,
             trusted: session.trusted,
             settings: composed,
@@ -1116,6 +1125,105 @@ mod tests {
     use super::*;
 
     const LAUNCH_CHILD: &str = "LEADHAND_TEST_LAUNCH_CHILD";
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn guarded_claude_checks_and_supervisor_keep_one_program() {
+        use crate::launch::trusted::fixture::{NONCE, World};
+        use crate::test_executable::write_executable;
+        use serde_json::json;
+
+        // Plan in a child so all settings, managed sources and both PATHs are fixtures.
+        if let Some(dir) = std::env::var_os("LEADHAND_TEST_PLAN_RUN") {
+            let root = Path::new(&dir);
+            let cli = testing::self_path();
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let settings = home.join(".claude/settings.json");
+            let log = home.join("calls");
+            let plugin = cli.parent();
+            let carry = |path: &Path| {
+                fs::write(&settings, json!({"env": {"PATH": path}}).to_string()).unwrap();
+            };
+            carry(&home.join("bin"));
+            let planned = plan_guarded(root, &cli, plugin, NONCE).unwrap().unwrap();
+            let program = home.join("2.1.346");
+            let name = program.display();
+            let calls = fs::read_to_string(&log).unwrap();
+            let supervisor = supervisor_program(Some(&planned));
+            carry(&planned.trusted.workspace);
+            let refused = plan_guarded(root, &cli, plugin, NONCE).unwrap().is_err();
+            let passed = would_refuse(root, &cli, plugin, NONCE);
+            assert_eq!(fs::read_to_string(log).unwrap(), calls);
+            assert!(refused);
+            assert_eq!(
+                passed,
+                [checks::VERSION_ID, checks::POLICY_ID, checks::LOGIN_ID]
+            );
+            assert_eq!(
+                format!("{calls}{}", supervisor.to_string_lossy()),
+                format!("{name} --version\n{name} auth status\n{name}")
+            );
+            assert_eq!(supervisor_program(None), "claude");
+            return;
+        }
+
+        let w = World::new();
+        let base = w.f.git(&w.repo, &["rev-parse", "HEAD"]);
+        let meta = json!({
+            "run_id": "abc123abc123", "repo": w.repo, "workspace": w.ws,
+            "base_sha": base, "branch": "run"
+        });
+        fs::write(w.run.join("run.json"), meta.to_string()).unwrap();
+        crate::git::fixture::record_tree(&w.run, &w.ws).unwrap();
+        fs::write(
+            w.run.join("deck.md"),
+            format!(
+                "# Deck: Demo\nSource: docs/plan.md\nBase: main @ {base}\nBranch: run\n\
+                 Build: true\nTest: true\n\n## Card 1: First\n- Role: implementer\n- Hard: no\n\
+                 - Risk: low\n- Depends on: none\n- Allowed paths: src/\n\
+                 - Done when: the tests pass\n- Stop if: the design changes\n"
+            ),
+        )
+        .unwrap();
+        fs::create_dir(w.home.join(".claude")).unwrap();
+        fs::write(
+            w.home.join(".claude/user.toml"),
+            "preset = \"claude-only\"\n",
+        )
+        .unwrap();
+        fs::create_dir(w.home.join("bin")).unwrap();
+        let program = w.home.join("2.1.346");
+        write_executable(
+            &program,
+            r#"#!/bin/sh
+echo "$0 $*" >> "$HOME/calls"
+case "$*" in
+  --version) echo '2.1.346 (Claude Code)' ;;
+  "auth status") echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        std::os::unix::fs::symlink(&program, w.home.join("bin/claude")).unwrap();
+        std::os::unix::fs::symlink(&program, w.ws.join("claude")).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::tests::guarded_claude_checks_and_supervisor_keep_one_program",
+            ])
+            .env_clear()
+            .env("HOME", &w.home)
+            .env("PATH", &w.ws)
+            .env("LEADHAND_TESTING", "1")
+            .env("LEADHAND_TEST_PLATFORM", "macos")
+            .env("LEADHAND_TEST_CLI", &w.cli)
+            .env("LEADHAND_TEST_MANAGED_DIR", w.home.join("managed"))
+            .env("LEADHAND_CONFIG", w.home.join(".claude/user.toml"))
+            .env("LEADHAND_TEST_PLAN_RUN", &w.run)
+            .status()
+            .unwrap();
+        assert!(result.success());
+    }
 
     /// `supervise` in this test binary run again as a child (a signal goes to the whole
     /// process, so not to the multi-threaded test run): a `true` supervisor, then, once it has

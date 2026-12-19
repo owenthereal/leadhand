@@ -1599,7 +1599,8 @@ claude [--plugin-dir <abs dir>] --settings <overlay> --agent leadhand:supervisor
 - **The environment** is the launcher's, plus `LEADHAND_RUN_ID`, `LEADHAND_RUN_DIR` and
   `LEADHAND_CLI`. No descriptor the launcher holds or inherited reaches `claude`, the run
   lock's included.
-- **`claude`** is found on `PATH`. Its absence is `error: claude not found on PATH`.
+- **`claude`** must be on the launcher's `PATH`. Its absence is `error: claude not found on PATH`.
+  An unguarded supervisor uses that search path in the workspace.
 - **Refusals.** A run that has ended (other than blocked) is refused with exit 1. So is a CLI
   or `--plugin-dir` inside the workspace (L6), a sparse checkout, or a repository with
   `extensions.worktreeConfig` enabled. These, a run started before 0.3.0, a workspace that
@@ -1645,6 +1646,12 @@ claude --setting-sources "" --strict-mcp-config --plugin-dir <abs dir> --setting
 `--setting-sources` is followed by an empty argument. The rest is as above, with these
 differences:
 
+- **The Claude executable** is the first executable `claude` on the guarded session's `PATH`,
+  including any override from the operator's settings. The version check, login check and
+  supervisor all use its resolved absolute path. An empty or relative entry encountered
+  during the search, a missing executable or a path through a worker-writable folder
+  prevents planning the session. This also prevents an unguarded launch from running
+  those checks through an unsafe path.
 - **The plugin folder** is `--plugin-dir`'s, else the nearest folder above the CLI that holds
   `.claude-plugin/plugin.json`. A CLI in none fails with `error: cannot find the leadhand
   plugin folder; pass --plugin-dir` (exit 1), before `launched`. holder.json's `plugin_dir`
@@ -1726,7 +1733,8 @@ guard's own refusal, offering `--unguarded` and `start --new`:
 - the events hold `requires_leadhand_0_4` (none: a run 0.3.0 started, `no_mark`);
 - every `launched` event says `guard: "on"` (`unguarded_launch`: its events, its copy and its
   workspace were within an unguarded worker's reach);
-- holder.json is absent, or names a `launch` nonce that a `launched` event carries
+- every `launched` event carries a `launch` nonce of 32 lowercase hexadecimal digits.
+  If holder.json exists, it must name one of those nonces. An empty object fails this check
   (`unrecorded_launch`);
 - no event a supervisor's session writes comes before the first `launched`
   (`work_before_launch`); `start`'s events, the launcher's, and those an operator's command

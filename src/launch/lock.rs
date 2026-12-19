@@ -64,12 +64,23 @@ pub fn read_holder(paths: &RunPaths) -> Result<Holder> {
 /// allowed; an existing file that is not a UTF-8 JSON object is a refusal, never absence.
 /// Descriptive callers retain `read_holder`'s historical fallback.
 fn read_holder_for_acquire(paths: &RunPaths) -> Result<Holder> {
+    Ok(existing_holder(paths)?.unwrap_or_default())
+}
+
+fn existing_holder(paths: &RunPaths) -> Result<Option<Holder>> {
     let bytes = match std::fs::read(&paths.holder) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Holder::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling link is an existing record we cannot read.
+            return match std::fs::symlink_metadata(&paths.holder) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(Error::io(&paths.holder, e)),
+                Ok(_) => Err(Error::io(&paths.holder, e)),
+            };
+        }
         Err(e) => return Err(Error::io(&paths.holder, e)),
     };
-    serde_json::from_slice(&bytes).map_err(|_| {
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| {
         Error::refused(format!(
             "cannot determine run ownership: {} is not a valid JSON object",
             crate::paths::shown(&paths.holder).display()
@@ -78,15 +89,13 @@ fn read_holder_for_acquire(paths: &RunPaths) -> Result<Holder> {
 }
 
 /// The launch nonce `holder.json` names, for the launch history's check (D20): `None` when
-/// there is no `holder.json` or it names nothing, and the empty nonce, which no launch carries,
-/// when it has entries but no string `launch`. One that isn't a JSON object is refused, as at
-/// acquisition, never read as absent.
+/// there is no `holder.json` and an invalid empty nonce for any object without a string
+/// `launch`, including an empty object. Other malformed records fail as at acquisition.
 pub fn holder_launch(paths: &RunPaths) -> Result<Option<String>> {
-    let holder = read_holder_for_acquire(paths)?;
-    if holder.0.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(field::<String>(&holder, "launch").unwrap_or_default()))
+    Ok(
+        existing_holder(paths)?
+            .map(|holder| field::<String>(&holder, "launch").unwrap_or_default()),
+    )
 }
 
 /// `holder`'s `supervisor_pid`, an integer (not a boolean) that is a pid.

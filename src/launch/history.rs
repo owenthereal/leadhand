@@ -10,6 +10,7 @@
 //! it stays unguarded (`run_mode`, D17).
 
 use super::LaunchRefusal;
+use super::lock::is_launch_nonce;
 use crate::state::Event;
 use crate::state::events::Launched;
 
@@ -37,6 +38,8 @@ pub enum HistoryRefusal {
     NoMark,
     /// The `launched` event `seq` is not guarded.
     UnguardedLaunch { seq: u64 },
+    /// The event cannot identify its launch.
+    InvalidLaunchNonce { seq: u64 },
     /// `holder.json` names the launch `nonce`, which no `launched` event carries.
     UnrecordedLaunch { nonce: String },
     /// The event `seq`, a supervisor session's, comes before the run's first launch.
@@ -51,7 +54,9 @@ impl HistoryRefusal {
         match self {
             HistoryRefusal::NoMark => "no_mark",
             HistoryRefusal::UnguardedLaunch { .. } => "unguarded_launch",
-            HistoryRefusal::UnrecordedLaunch { .. } => "unrecorded_launch",
+            HistoryRefusal::InvalidLaunchNonce { .. } | HistoryRefusal::UnrecordedLaunch { .. } => {
+                "unrecorded_launch"
+            }
             HistoryRefusal::WorkBeforeLaunch { .. } => "work_before_launch",
             HistoryRefusal::ResumedWithoutLaunch { .. } => "resumed_without_launch",
         }
@@ -71,6 +76,15 @@ impl HistoryRefusal {
                  workspace were within an unguarded worker's reach, and a guarded launch can't \
                  vouch for them"
             ),
+            HistoryRefusal::InvalidLaunchNonce { seq } => format!(
+                "the launched event {seq} has no valid launch nonce, so a guarded launch \
+                 can't vouch for this run"
+            ),
+            HistoryRefusal::UnrecordedLaunch { nonce } if !is_launch_nonce(nonce) => {
+                "holder.json has no valid launch nonce, so a guarded launch can't vouch for \
+                 this run"
+                    .into()
+            }
             HistoryRefusal::UnrecordedLaunch { nonce } => format!(
                 "holder.json names a launch ({nonce}) that no launched event of this run \
                  records, so nothing shows how it ran; a guarded launch can't vouch for it"
@@ -153,7 +167,7 @@ pub fn marked(events: &[Event]) -> bool {
 }
 
 /// Whether a guarded launch may take the run with `events`, when `holder.json` names the
-/// launch `holder_nonce` (`None` when there is no `holder.json`, or it names nothing).
+/// launch `holder_nonce` (`None` only when there is no `holder.json`).
 pub fn admit_guarded(events: &[Event], holder_nonce: Option<&str>) -> Result<(), HistoryRefusal> {
     if !marked(events) {
         return Err(HistoryRefusal::NoMark);
@@ -161,11 +175,15 @@ pub fn admit_guarded(events: &[Event], holder_nonce: Option<&str>) -> Result<(),
     if let Some(l) = unguarded_launches(events).first() {
         return Err(HistoryRefusal::UnguardedLaunch { seq: l.seq });
     }
+    if let Some(l) = launches(events).find(|l| !l.launch.as_deref().is_some_and(is_launch_nonce)) {
+        return Err(HistoryRefusal::InvalidLaunchNonce { seq: l.seq });
+    }
     // The second line, for a launcher that doesn't decode the log before it starts a
     // supervisor: the launch holder.json names is one the log records, and nothing a
     // supervisor's session writes comes before the first launch.
     if let Some(nonce) = holder_nonce
-        && (nonce.is_empty() || !launches(events).any(|l| l.launch.as_deref() == Some(nonce)))
+        && (!is_launch_nonce(nonce)
+            || !launches(events).any(|l| l.launch.as_deref() == Some(nonce)))
     {
         return Err(HistoryRefusal::UnrecordedLaunch {
             nonce: nonce.to_string(),
@@ -228,6 +246,65 @@ mod tests {
     fn a_marked_run_never_launched_is_admitted_without_a_holder() {
         let events = log(&[("run_started", ""), ("requires_leadhand_0_4", "")]);
         assert_eq!(admit_guarded(&events, None), Ok(()));
+    }
+
+    #[test]
+    fn guarded_admission_requires_a_nonce_even_on_an_earlier_launch() {
+        let events = log(&[
+            ("run_started", ""),
+            ("requires_leadhand_0_4", ""),
+            ("launched", r#""guard":"on""#),
+            ("launched", &on(NONCE)),
+        ]);
+        assert_eq!(shown_mode(&events), Some(GuardMode::On));
+        for holder in [None, Some(NONCE)] {
+            assert!(admit_guarded(&events, holder).is_err(), "{holder:?}");
+        }
+    }
+
+    #[test]
+    fn guarded_admission_refuses_a_malformed_nonce_even_when_the_holder_agrees() {
+        for nonce in ["short", "0123456789ABCDEF0123456789ABCDEF", ""] {
+            let events = log(&[
+                ("run_started", ""),
+                ("requires_leadhand_0_4", ""),
+                ("launched", &on(nonce)),
+            ]);
+            assert_eq!(shown_mode(&events), Some(GuardMode::On));
+            for holder in [Some(nonce), None] {
+                assert!(
+                    admit_guarded(&events, holder).is_err(),
+                    "{nonce:?}, {holder:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_admission_treats_an_empty_holder_as_a_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::state::run_paths(dir.path());
+        let events = log(&[
+            ("run_started", ""),
+            ("requires_leadhand_0_4", ""),
+            ("launched", &on(NONCE)),
+        ]);
+        let admit = || {
+            let holder = crate::launch::lock::holder_launch(&paths).unwrap();
+            admit_guarded(&events, holder.as_deref())
+        };
+        assert_eq!(admit(), Ok(()));
+        std::fs::write(&paths.holder, "{}").unwrap();
+        assert!(admit().is_err());
+        assert_eq!(std::fs::read(&paths.holder).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn guarded_admission_never_treats_a_dangling_holder_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::state::run_paths(dir.path());
+        std::os::unix::fs::symlink("missing", &paths.holder).unwrap();
+        assert!(crate::launch::lock::holder_launch(&paths).is_err());
     }
 
     #[test]

@@ -36,7 +36,7 @@
 //! - `<repo>`, or a folder a grant sits in, inside a folder the session can write, whose new
 //!   entries only the absence of a grant protects;
 //! - a symlink where a grant is, at the workspace's `.git`, or among the listed entries
-//!   pointing at a grant or above one;
+//!   pointing at a grant, into one or above one;
 //! - the run folder outside every denial or inside a grant;
 //! - the launch's sandbox folders inside or around a denial, or inside a folder the session
 //!   can write.
@@ -45,7 +45,8 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 use crate::engine::cards::Run;
 use crate::error::{Error, Result};
@@ -179,6 +180,8 @@ pub struct Trusted {
     /// The launch's sandbox folders' root, `<state>/leadhand/sandbox/<run id>/<nonce>`, not
     /// made yet; `None` where the platform has no such folders.
     pub sandbox_root: Option<PathBuf>,
+    /// Folders Claude Code's sandbox lets every command write by default.
+    ambient: Vec<PathBuf>,
     home: PathBuf,
     denied: Vec<Denied>,
     absent_in_grant: Vec<PathBuf>,
@@ -349,8 +352,11 @@ impl Trusted {
             denied.named(dir.clone(), Folder);
         }
         for link in &denied.links {
-            let target = real(link);
-            if let Some(g) = writable.iter().find(|g| g.starts_with(&target)) {
+            let target = outside_writable(link, writable.iter())?;
+            for g in &writable {
+                if !holds_grant(&target, g)? {
+                    continue;
+                }
                 return Err(Error::msg(format!(
                     "{} is a symlink to {}, which holds {}, a folder the run's workers must \
                      write: its denial could deny that too",
@@ -416,19 +422,19 @@ impl Trusted {
             admin,
             base_worktree: base,
             sandbox_root,
+            ambient,
             home,
             denied: denied.list,
             absent_in_grant,
             deny_read,
         };
-        t.check(&ambient)?;
+        t.check()?;
         Ok(t)
     }
 
     /// Refuses a list the settings can't state, or whose effect the sandbox can't be relied
-    /// on for (the module's "What refuses the launch"); `ambient` are the folders the
-    /// sandbox lets every command write.
-    fn check(&self, ambient: &[PathBuf]) -> Result<()> {
+    /// on for (the module's "What refuses the launch").
+    fn check(&self) -> Result<()> {
         for p in self
             .denied
             .iter()
@@ -439,7 +445,7 @@ impl Trusted {
         {
             nameable(p)?;
         }
-        let writes: Vec<&PathBuf> = self.writable.iter().chain(ambient).collect();
+        let writes: Vec<&PathBuf> = self.writable.iter().chain(&self.ambient).collect();
         for d in &self.denied {
             if let Some(g) = self.writable.iter().find(|g| g.starts_with(&d.path)) {
                 return Err(Error::msg(format!(
@@ -555,6 +561,166 @@ impl Trusted {
     pub fn home(&self) -> &Path {
         &self.home
     }
+
+    /// Resolve once, before either check runs. The checks and the supervisor run in
+    /// different folders, so a PATH entry relative to the current folder is ambiguous.
+    pub(super) fn claude(&self, env: &SessionEnv) -> Result<PathBuf> {
+        let missing = || Error::msg("claude not found on the guarded session's PATH");
+        for dir in std::env::split_paths(env.get("PATH").ok_or_else(missing)?) {
+            if !dir.is_absolute() {
+                return Err(Error::msg(
+                    "the guarded session's PATH has an empty or relative entry before claude",
+                ));
+            }
+            let path = dir.join(super::CLAUDE_BIN);
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    continue;
+                }
+                Err(e) => return Err(Error::io(&path, e)),
+            }
+            if rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_err() {
+                continue;
+            }
+            let granted = self.granted();
+            let roots = self.writable.iter().chain(&self.ambient).chain(&granted);
+            let program = outside_writable(&path, roots)?;
+            if !program.is_file() {
+                return Err(missing());
+            }
+            return Ok(program);
+        }
+        Err(missing())
+    }
+}
+
+fn identity(path: &Path) -> Result<Option<(u64, u64)>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some((m.dev(), m.ino()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io(path, e)),
+    }
+}
+
+/// Check another entry in this very folder without making a probe file. With no
+/// witness to distinct spellings, a possible alias must be refused.
+fn case_sensitive(dir: &Path) -> Result<bool> {
+    for path in entries(dir)? {
+        let name = path.file_name().unwrap();
+        for other in [name.to_ascii_lowercase(), name.to_ascii_uppercase()] {
+            if other != name
+                && let Some(id) = identity(&path)?
+            {
+                return Ok(identity(&path.with_file_name(other))? != Some(id));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Both paths have already had their links resolved. Before the launcher makes
+/// the evidence base, compare the missing suffixes at the same existing parent.
+fn same_location(mut a: &Path, mut b: &Path) -> Result<bool> {
+    let mut needs_fold = false;
+    loop {
+        match (identity(a)?, identity(b)?) {
+            (Some(x), Some(y)) => return Ok(x == y && (!needs_fold || !case_sensitive(a)?)),
+            (None, None) => {}
+            _ => return Ok(false),
+        }
+        let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else {
+            return Ok(false);
+        };
+        if x != y {
+            let (x, y) = (x.as_bytes(), y.as_bytes());
+            // A non-ASCII spelling may also be an alias under the volume's folding rules.
+            if x.is_ascii() && y.is_ascii() && !x.eq_ignore_ascii_case(y) {
+                return Ok(false);
+            }
+            needs_fold = true;
+        }
+        a = a.parent().unwrap();
+        b = b.parent().unwrap();
+    }
+}
+
+fn holds_grant(target: &Path, grant: &Path) -> Result<bool> {
+    for ancestor in grant.ancestors().skip(1) {
+        if same_location(target, ancestor)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Follow every component, including the directories traversed by a link whose final
+/// target lies outside the grants. Compare identities so an alias on a case-insensitive
+/// volume cannot hide a writable folder. A protected link or a grant may name a
+/// missing path, so also check names as we walk.
+fn outside_writable<'a>(path: &Path, roots: impl Iterator<Item = &'a PathBuf>) -> Result<PathBuf> {
+    let mut names = Vec::new();
+    let mut identities = Vec::new();
+    let mut missing = Vec::new();
+    for root in roots {
+        names.push(root.as_path());
+        match std::fs::metadata(root) {
+            Ok(m) => identities.push((m.dev(), m.ino())),
+            Err(e) if e.kind() == ErrorKind::NotFound => missing.push(root),
+            Err(e) => return Err(Error::io(root, e)),
+        }
+    }
+    let mut target = path.to_path_buf();
+    'follow: for _ in 0..=32 {
+        let mut resolved = PathBuf::new();
+        let mut parts = target.components();
+        while let Some(part) = parts.next() {
+            if part == Component::ParentDir {
+                resolved.pop();
+                continue;
+            }
+            resolved.push(part);
+            let writable = || {
+                Error::msg(format!(
+                    "{} is reached through {}, which workers can write",
+                    shown(path),
+                    shown(&resolved)
+                ))
+            };
+            if names.contains(&resolved.as_path()) {
+                return Err(writable());
+            }
+            let m = match std::fs::symlink_metadata(&resolved) {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    for root in &missing {
+                        if same_location(&resolved, root)? {
+                            return Err(writable());
+                        }
+                    }
+                    continue;
+                }
+                Err(e) => return Err(Error::io(&resolved, e)),
+            };
+            if identities.contains(&(m.dev(), m.ino())) {
+                return Err(writable());
+            }
+            if m.is_symlink() {
+                let link = std::fs::read_link(&resolved).map_err(|e| Error::io(&resolved, e))?;
+                resolved.pop();
+                resolved.push(link);
+                resolved.push(parts.as_path());
+                target = resolved;
+                continue 'follow;
+            }
+        }
+        return Ok(resolved);
+    }
+    Err(Error::msg(format!(
+        "too many links on the path to {}",
+        shown(path)
+    )))
 }
 
 impl Host {
@@ -1230,6 +1396,176 @@ mod tests {
         std::os::unix::fs::symlink(&w.ws, &link).unwrap();
         let err = w.refused(&w.layout());
         assert!(err.contains(link.to_str().unwrap()), "{err}");
+    }
+
+    #[test]
+    fn guarded_admission_refuses_protected_links_into_either_grant() {
+        let w = World::new();
+        let link = w.repo.join("protected");
+        use std::os::unix::fs::symlink;
+        symlink(w.common.join("HEAD"), &link).unwrap();
+        w.trusted().unwrap();
+        for root in [&w.ws, &w.base] {
+            let target = root.join("nested/file");
+            fs::remove_file(&link).unwrap();
+            symlink(&target, &link).unwrap();
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            for exists in [false, true] {
+                if exists {
+                    fs::write(&target, "protected").unwrap();
+                }
+                let err = w.trusted().expect_err("writable link destination");
+                assert!(err.message.contains(link.to_str().unwrap()), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_admission_checks_aliases_before_creating_the_base() {
+        let w = World::new();
+        let link = w.repo.join("protected");
+        let folds_case = w.ws.with_file_name("WS").is_dir();
+        for target in [
+            ".worktrees/WS--BASE/file",
+            ".WORKTREES/ws--base/file",
+            ".worktrees/WS--BASE/../other-1",
+        ] {
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let result = w.trusted();
+            assert!(!w.base.exists());
+            if folds_case {
+                let err = result.expect_err(target);
+                assert!(err.message.contains(link.to_str().unwrap()), "{err}");
+            } else {
+                result.unwrap();
+            }
+            fs::remove_file(&link).unwrap();
+        }
+    }
+
+    #[test]
+    fn guarded_admission_checks_aliases_of_grant_ancestors() {
+        let w = World::new();
+        let link = w.repo.join("protected");
+        let ancestor = w.repo.join(".WORKTREES");
+        std::os::unix::fs::symlink(&ancestor, &link).unwrap();
+        if ancestor.is_dir() {
+            let err = w
+                .trusted()
+                .expect_err("accepted a link above the workspace");
+            assert!(err.message.contains(link.to_str().unwrap()), "{err}");
+        } else {
+            w.trusted().unwrap();
+        }
+    }
+
+    #[test]
+    fn guarded_admission_refuses_a_protected_link_via_a_writable_link() {
+        let w = World::new();
+        let intermediate = w.ws.join("through");
+        let protected = w.repo.join("protected");
+        std::os::unix::fs::symlink(w.common.join("HEAD"), &intermediate).unwrap();
+        std::os::unix::fs::symlink(&intermediate, &protected).unwrap();
+        assert!(w.trusted().is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "testing")]
+    fn guarded_claude_refuses_when_a_writable_folder_cannot_be_resolved() {
+        let w = World::new();
+        let t = w.trusted().unwrap();
+        let bin = w.home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        crate::test_executable::write_executable(&bin.join("claude"), "#!/bin/sh\nexit 1\n");
+        let env = SessionEnv::new([("PATH".into(), bin.into())], &[]);
+        let folder = w.tmp.join(format!("claude-{UID}"));
+        std::os::unix::fs::symlink(&folder, &folder).unwrap();
+        assert!(t.claude(&env).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "testing")]
+    fn guarded_claude_refuses_writable_programs_and_aliases() {
+        use crate::test_executable::write_executable;
+        use std::os::unix::fs::symlink;
+
+        let w = World::new();
+        let t = w.trusted().unwrap();
+        let trusted = w.home.join("bin");
+        fs::create_dir_all(&trusted).unwrap();
+        write_executable(&trusted.join("claude"), "#!/bin/sh\nexit 1\n");
+        let launcher = [("PATH".into(), trusted.clone().into_os_string())];
+        let refuses = |dir: &Path| {
+            let path = std::env::join_paths([dir, &trusted]).unwrap();
+            let env = SessionEnv::new(launcher.clone(), &[("PATH".into(), path)]);
+            assert!(t.claude(&env).is_err(), "accepted {}", dir.display());
+        };
+        let alias = w.home.join("alias");
+        fs::create_dir(&alias).unwrap();
+        for root in [
+            w.ws.clone(),
+            w.base.clone(),
+            w.tmp.join(format!("claude-{UID}")),
+            w.home.join(".npm/_logs"),
+            t.granted().unwrap(),
+        ] {
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let program = bin.join("claude");
+            write_executable(&program, "#!/bin/sh\nexit 1\n");
+            refuses(&bin);
+            symlink(&program, alias.join("claude")).unwrap();
+            refuses(&alias);
+            fs::remove_file(alias.join("claude")).unwrap();
+            fs::remove_file(&program).unwrap();
+            symlink(trusted.join("claude"), &program).unwrap();
+            refuses(&bin);
+            // Even though the last link points outside, its name is writable.
+            symlink(&bin, alias.join("directory")).unwrap();
+            refuses(&alias.join("directory"));
+            fs::remove_file(alias.join("directory")).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "testing")]
+    fn guarded_claude_uses_the_first_executable_on_the_session_path() {
+        use crate::test_executable::write_executable;
+        use std::os::unix::fs::symlink;
+
+        let w = World::new();
+        let t = w.trusted().unwrap();
+        let bin = w.home.join("fake bin");
+        fs::create_dir_all(&bin).unwrap();
+        let version = w.home.join("2.1.346");
+        write_executable(&version, "#!/bin/sh\nexit 1\n");
+        symlink(&version, bin.join("claude")).unwrap();
+        let launcher = [("PATH".into(), w.ws.clone().into_os_string())];
+        write_executable(&w.ws.join("claude"), "#!/bin/sh\nexit 2\n");
+        let first = w.home.join("first");
+        fs::create_dir(&first).unwrap();
+        fs::write(first.join("claude"), "not executable").unwrap();
+        let path = std::env::join_paths([&first, &bin, &w.ws]).unwrap();
+        let env = SessionEnv::new(launcher, &[("PATH".into(), path)]);
+        assert_eq!(t.claude(&env).unwrap(), version);
+    }
+
+    #[test]
+    #[cfg(feature = "testing")]
+    fn guarded_claude_refuses_an_ambiguous_or_missing_session_path() {
+        let w = World::new();
+        let t = w.trusted().unwrap();
+        let bin = w.home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        crate::test_executable::write_executable(&bin.join("claude"), "#!/bin/sh\nexit 1\n");
+        for dir in ["", ".", "relative/bin"] {
+            let path = std::env::join_paths([Path::new(dir), &bin]).unwrap();
+            let env = SessionEnv::new([("PATH".into(), path)], &[]);
+            assert!(t.claude(&env).is_err(), "accepted {dir:?}");
+        }
+        assert!(t.claude(&SessionEnv::default()).is_err());
+        let empty = SessionEnv::new([("PATH".into(), bin.into())], &[("PATH".into(), "".into())]);
+        assert!(t.claude(&empty).is_err());
     }
 
     #[test]

@@ -176,7 +176,7 @@ pub(crate) fn before_launch<'a>(
         }),
         Box::new(move || {
             session
-                .and_then(|s| versions(&s.env).err())
+                .and_then(|s| versions(s.claude.as_os_str(), &s.env).err())
                 .map(|e| refusal(VERSION_ID, e.message))
                 .into_iter()
                 .collect()
@@ -196,7 +196,7 @@ pub(crate) fn before_launch<'a>(
             session
                 .and_then(|s| {
                     let var = |name: &str| s.session_env.get(name).map(OsStr::to_os_string);
-                    login(&s.env, &var, &ManagedPlaces::here())
+                    login(s.claude.as_os_str(), &s.env, &var, &ManagedPlaces::here())
                 })
                 .map(|t| refusal(LOGIN_ID, t))
                 .into_iter()
@@ -256,7 +256,12 @@ fn codex_problem(routes: &[RoleRoute]) -> Option<String> {
 /// settings files in `places` and the user settings of the launcher's and the session's Claude
 /// Code folders; and the session's environment `session`. A source that can't be read, and an
 /// answer that doesn't come, leave the login one leadhand can't place.
-fn login(env: &[(OsString, OsString)], session: Var, places: &ManagedPlaces) -> Option<String> {
+fn login(
+    program: &OsStr,
+    env: &[(OsString, OsString)],
+    session: Var,
+    places: &ManagedPlaces,
+) -> Option<String> {
     let cannot = |why: String| Some(format!("{CANNOT_TELL}: {why}"));
     let mut sources: Vec<Value> = match managed_documents(&places.folder) {
         Ok(documents) => documents
@@ -281,12 +286,7 @@ fn login(env: &[(OsString, OsString)], session: Var, places: &ManagedPlaces) -> 
             Err(e) => return cannot(format!("{} can't be read: {e}", shown(&file))),
         }
     }
-    match ask(
-        OsStr::new(CLAUDE_BIN),
-        &["auth", "status"],
-        env,
-        ASK_DEADLINE,
-    ) {
+    match ask(program, &["auth", "status"], env, ASK_DEADLINE) {
         Ok(answer) => login_problem(&answer, &sources, session),
         Err(why) => cannot(why),
     }
@@ -305,8 +305,8 @@ fn platform_problem_on(os: &str) -> Option<String> {
 /// Refuses a Claude Code older than `MIN_CLAUDE`, or one whose version can't be told: the
 /// error is the refusal's text. `claude --version` runs as the session's `claude` does, with
 /// `env` set over the launcher's environment (`ask`).
-pub fn versions(env: &[(OsString, OsString)]) -> Result<()> {
-    let printed = ask(OsStr::new(CLAUDE_BIN), &["--version"], env, ASK_DEADLINE)
+fn versions(program: &OsStr, env: &[(OsString, OsString)]) -> Result<()> {
+    let printed = ask(program, &["--version"], env, ASK_DEADLINE)
         .map_err(|why| Error::msg(format!("cannot tell Claude Code's version: {why}")))?;
     match version_problem(&printed) {
         None => Ok(()),
@@ -355,9 +355,8 @@ fn ask(
     env: &[(OsString, OsString)],
     deadline: Duration,
 ) -> std::result::Result<Vec<u8>, String> {
-    let mut words = vec![program.to_string_lossy().into_owned()];
-    words.extend(args.iter().map(|a| a.to_string()));
-    let named = format!("`{}`", words.join(" "));
+    // Keep naming the CLI command in refusals, even for a versioned installation.
+    let named = format!("`{CLAUDE_BIN} {}`", args.join(" "));
     let mut cmd = Command::new(program);
     cmd.args(args)
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -370,7 +369,7 @@ fn ask(
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("{named} can't be run: {e}"))?;
+        .map_err(|e| format!("{named} can't be run at {}: {e}", shown(program.as_ref())))?;
     let mut out = child.stdout.take().expect("its output is piped");
     let (tx, rx) = mpsc::channel();
     // Read apart, so an answer longer than the pipe holds can't stall the program.
