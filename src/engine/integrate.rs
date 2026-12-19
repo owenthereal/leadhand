@@ -65,19 +65,21 @@ use super::shell::{check_out, holding};
 use super::violations::{self, ensure_clean, run_id};
 use crate::briefs_write::write_scratch_bytes;
 use crate::dispatch::commit::{
-    commit_dispatch_at, exact_commit, sparse_removed_done, sparse_removed_kept, untracked_to_take,
+    commit_dispatch_at, exact_commit, sparse_removed_done, sparse_removed_kept, sparse_removed_now,
+    untracked_to_take,
 };
 use crate::error::{Error, Result};
 use crate::git::cards::{
     branch_ref, current_branch, is_ancestor, keep_ref, merge_base, rebase_onto, refuse_symbolic,
 };
-use crate::git::preserve::hide_again;
+use crate::git::preserve::{clear_index_marks, hide_again};
 use crate::git::replay::{
     self, AllowedPaths, ConflictedEntry, InfoRecord, IntegrationRecord, MergeRecord, Reason, Side,
     Unverifiable,
 };
+use crate::git::stage::CandidateIndex;
 use crate::git::workspace::head;
-use crate::git::{GIT_TIMEOUT, Git, split_nul, tree_of_exactly, unhide_index_entries};
+use crate::git::{GIT_TIMEOUT, Git, split_nul, unhide_index_entries};
 use crate::pytext::path_text;
 use crate::state::events::{self, IntegrationStarted, given};
 use crate::state::{CardRef, Event, append_event};
@@ -644,10 +646,8 @@ fn changed_paths(
 }
 
 /// What dispatch `d`'s worker's sparse checkout took out of the worktree, with the index's
-/// marks cleared (`Hidden::clear`): the one preparation of every look at an integration's
-/// checkout (`settle`), at the handback, for the operator's acknowledgment and at the commit
-/// of the tree they acknowledged, so that each computes the same tree. What the sparse
-/// checkout removed is no deletion of the worker's, and an edit it hid is its work.
+/// marks cleared at handback (`Hidden::clear`). What the sparse checkout removed is no
+/// deletion of the worker's, and an edit it hid is its work.
 struct Hidden {
     /// Beside the commit's intent: the paths removed, kept before the marks are cleared, so
     /// that a retry after a crash in between still leaves them out (`sparse_removed_kept`).
@@ -677,11 +677,10 @@ impl Hidden {
 /// with what `report` says (the handing-back dispatch's, `None` when it wrote none): step 4 of
 /// the module's doc, up to the commit. Nothing is staged, moved or recorded here; only the
 /// candidate tree's objects are written, in the run's copy. `removed` is what the worker's
-/// sparse checkout took out of the worktree, the index's marks cleared by the caller
-/// (`Hidden::clear`).
+/// sparse checkout took out of the worktree, the index's marks cleared by the caller.
 fn settle(
     run: &Run,
-    git: &Git,
+    index: CandidateIndex,
     card: u32,
     record: &IntegrationRecord,
     report: Option<&str>,
@@ -694,7 +693,7 @@ fn settle(
         Ok(lines) => lines,
         Err(e) => return Ok(Settled::Unreadable(PyStr::from(e.message))),
     };
-    let changed = changed_paths(run, git, record, removed)?;
+    let changed = changed_paths(run, index.git(), record, removed)?;
     let copy = holding(run, &[&record.run_tip, &record.card_tip])?;
     let allowed = AllowedPaths::new(&run.card(card)?.allowed_paths);
     let classified = replay::classify(&copy, record, &run.ws, &changed, &lines, &allowed)?;
@@ -731,7 +730,7 @@ fn settle(
     // conversions; the candidate tree knows neither: the commit is made only where the two
     // agree.
     let admitted = classified.admitted();
-    let staged = tree_of_exactly(git, &admitted)?;
+    let staged = index.tree(&admitted)?;
     if staged != tree {
         return Ok(Settled::Differs(PyStr::from(format!(
             "Git would stage the tree {staged} for the admitted paths, not the tree leadhand \
@@ -931,7 +930,14 @@ pub(super) fn handback(
     }
     let report = report_of(run, d)?;
     let hidden = Hidden::clear(run, &git, d)?;
-    let settled = settle(run, &git, card, &record, report.as_deref(), &hidden.removed)?;
+    let settled = settle(
+        run,
+        CandidateIndex::copy(&git)?,
+        card,
+        &record,
+        report.as_deref(),
+        &hidden.removed,
+    )?;
     if let Settled::Admitted {
         paths,
         tree,
@@ -987,8 +993,8 @@ pub(super) fn handback(
 /// dispatch of its chain that handed back: one preparation for both, so that the tree the
 /// operator is shown is the tree the commit computes. The card branch, `branch`, must be at
 /// the run tip (C5), and what `d`'s worker's sparse checkout hid is left out as at the
-/// handback (`Hidden`), the marks cleared; they are set again here when the look fails, and
-/// by the caller after it.
+/// handback. Only the private index's marks are cleared. The commit prepares the
+/// checkout itself once the tree matches.
 fn look_for_acknowledgment(
     run: &Run,
     git: &Git,
@@ -996,17 +1002,13 @@ fn look_for_acknowledgment(
     record: &IntegrationRecord,
     d: &Dispatch,
     branch: &PyStr,
-) -> Result<(Hidden, Settled)> {
+) -> Result<Settled> {
     at_tip(git, card, branch, &record.run_tip)?;
     let report = report_of(run, d)?;
-    let hidden = Hidden::clear(run, git, d)?;
-    match settle(run, git, card, record, report.as_deref(), &hidden.removed) {
-        Ok(settled) => Ok((hidden, settled)),
-        Err(e) => {
-            hidden.restore(git)?;
-            Err(e)
-        }
-    }
+    let index = CandidateIndex::copy(git)?;
+    let removed = sparse_removed_now(index.git(), &run.paths.dispatch_sparse_removed(d.id()))?;
+    clear_index_marks(index.git())?;
+    settle(run, index, card, record, report.as_deref(), &removed)
 }
 
 /// The candidate tree of the open integration `id` of `card` as its checkout stands now, for
@@ -1024,9 +1026,7 @@ pub(super) fn candidate_now(
     let git = run.git()?;
     let record = replay::read_record(&run.paths, id)?;
     let branch = work_branch(run, &log.cards(&run.numbers()), d)?;
-    let (hidden, settled) = look_for_acknowledgment(run, &git, card, &record, d, &branch)?;
-    hidden.restore(&git)?;
-    match settled {
+    match look_for_acknowledgment(run, &git, card, &record, d, &branch)? {
         Settled::Admitted { tree, .. } => Ok(tree),
         Settled::Refused { refused, .. } => Err(Error::msg(format!(
             "the checkout no longer gives a tree to commit: {}",
@@ -1085,7 +1085,7 @@ pub(super) fn commit_acknowledged(run: &Run, card: u32) -> Result<()> {
     )? {
         return resolved(run, card, id, &d, &sha);
     }
-    let (hidden, settled) = look_for_acknowledgment(run, &git, card, &record, &d, &branch)?;
+    let settled = look_for_acknowledgment(run, &git, card, &record, &d, &branch)?;
     if let Settled::Admitted { paths, tree, .. } = &settled
         && acknowledged == tree
     {
@@ -1102,7 +1102,6 @@ pub(super) fn commit_acknowledged(run: &Run, card: u32) -> Result<()> {
         )
         .map(|_| ());
     }
-    hidden.restore(&git)?;
     left_open(run, card, id, &d, |open| match settled {
         Settled::Refused { refused, .. } => open.refused = Some(refused),
         Settled::Unreadable(why) | Settled::Differs(why) => open.error = Some(Some(why)),

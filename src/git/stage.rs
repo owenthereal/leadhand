@@ -14,6 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::preserve::ScratchIndex;
 use super::{GIT_TIMEOUT, Git, split_nul};
 use crate::briefs::SCRATCH;
 use crate::error::{Error, Failure, Result};
@@ -253,7 +254,7 @@ pub fn stage_work(
             &input,
         )?;
     }
-    staged_but_gitlinks(&top, &at, &[])
+    staged_but_gitlinks(&top, &at)
 }
 
 /// Stages exactly `paths` (named from the checkout's top; those outside the workspace, when it
@@ -267,17 +268,6 @@ pub fn stage_exactly(
     paths: &[PyStr],
     deadline: Option<Instant>,
 ) -> Result<(bool, Vec<PyStr>)> {
-    stage_exactly_in(ws, paths, deadline, &[])
-}
-
-/// `stage_exactly` in the index `env` names (`GIT_INDEX_FILE`), the checkout's own when it
-/// names none.
-fn stage_exactly_in(
-    ws: &Git,
-    paths: &[PyStr],
-    deadline: Option<Instant>,
-    env: &[(&str, &OsStr)],
-) -> Result<(bool, Vec<PyStr>)> {
     let at = |git: &Git| -> Result<Git> { Ok(git.with_deadline(call_deadline(deadline)?)) };
     let scratch = refuse_tracked_scratch(&at(ws)?)?;
     let (root, prefix) = top_and_prefix(&at(ws)?)?;
@@ -287,11 +277,11 @@ fn stage_exactly_in(
         .filter(|p| scratch.workspace_file(p, &prefix))
         .cloned()
         .collect();
-    let files = to_stage(&root, &top, &at, env, named)?;
+    let files = to_stage(&root, &top, &at, named)?;
     if !files.is_empty() {
         // `--force`: a path named is staged though an ignore rule matches it (a file of the
         // card's that a `.gitignore` of the run tip's matches, say); a path not named never is.
-        at(&top)?.run_env_input(
+        at(&top)?.run_input(
             &[
                 os("--literal-pathspecs"),
                 os("add"),
@@ -300,22 +290,20 @@ fn stage_exactly_in(
                 os("--pathspec-from-file=-"),
                 os("--pathspec-file-nul"),
             ],
-            env,
             &pathspecs(&files)?,
         )?;
     }
-    staged_but_gitlinks(&top, &at, env)
+    staged_but_gitlinks(&top, &at)
 }
 
 /// Of `named` (named from the checkout's top, `root`), the paths there is anything to stage
-/// at: those the worktree has, and those it hasn't that the index `env` names has (a
+/// at: those the worktree has, and those it hasn't that the selected index has (a
 /// deletion). One that is in neither (a file a worker removed that the index never had) has
 /// nothing to stage, and `git add` would refuse every path named for it.
 fn to_stage(
     root: &std::path::Path,
     top: &Git,
     at: &dyn Fn(&Git) -> Result<Git>,
-    env: &[(&str, &OsStr)],
     named: Vec<PyStr>,
 ) -> Result<Vec<PyStr>> {
     let (mut files, mut absent) = (Vec::new(), Vec::new());
@@ -335,7 +323,7 @@ fn to_stage(
         }
     }
     if !absent.is_empty() {
-        let listed = at(top)?.run_env(&[os("ls-files"), os("-z"), os("--cached")], env)?;
+        let listed = at(top)?.run(&[os("ls-files"), os("-z"), os("--cached")])?;
         let index: std::collections::HashSet<Vec<u8>> = split_nul(&listed).into_iter().collect();
         for path in absent {
             if index.contains(path.to_os()?.as_bytes()) {
@@ -382,48 +370,50 @@ pub fn unstage_exactly(ws: &Git, paths: &[PyStr], deadline: Option<Instant>) -> 
 /// anything is staged: Git's own staging applies the checkout's filters and line-ending
 /// conversions, which that tree knows nothing of.
 pub fn tree_of_exactly(ws: &Git, paths: &[PyStr]) -> Result<String> {
-    let index = ws.run(&[
-        os("rev-parse"),
-        os("--path-format=absolute"),
-        os("--git-path"),
-        os("index"),
-    ])?;
-    let index = PathBuf::from(OsStr::from_bytes(strip_newlines(&index)));
-    let scratch = index.with_file_name("index.leadhand-exactly");
-    std::fs::copy(&index, &scratch).map_err(|e| Error::io(&scratch, e))?;
-    let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
-    let tree = stage_exactly_in(ws, paths, None, &env).and_then(|_| {
-        let out = ws.run_env(&[os("write-tree")], &env)?;
-        Ok(String::from_utf8_lossy(strip_newlines(&out)).into_owned())
-    });
-    let removed = std::fs::remove_file(&scratch).map_err(|e| Error::io(&scratch, e));
-    let tree = tree?;
-    removed?;
-    Ok(tree)
+    CandidateIndex::copy(ws)?.tree(paths)
 }
 
-/// The end of a staging in the checkout's `top`, in the index `env` names, each call but the
+/// Inspection, status and the staging comparison all use this one private index.
+pub(crate) struct CandidateIndex {
+    git: Git,
+    _scratch: ScratchIndex,
+}
+
+impl CandidateIndex {
+    pub(crate) fn copy(ws: &Git) -> Result<Self> {
+        let scratch = ScratchIndex::copy(ws)?;
+        Ok(Self {
+            git: ws.with_candidate_index(scratch.path()),
+            _scratch: scratch,
+        })
+    }
+
+    pub(crate) fn git(&self) -> &Git {
+        &self.git
+    }
+
+    pub(crate) fn tree(self, paths: &[PyStr]) -> Result<String> {
+        stage_exactly(&self.git, paths, None)?;
+        let out = self.git.run(&[os("write-tree")])?;
+        Ok(String::from_utf8_lossy(strip_newlines(&out)).into_owned())
+    }
+}
+
+/// The end of a staging in the checkout's `top`, in the selected index, each call but the
 /// last bounded by `at`: every gitlink staged is unstaged again (R45). Whether anything is
 /// staged, and those gitlinks (sorted).
-fn staged_but_gitlinks(
-    top: &Git,
-    at: &dyn Fn(&Git) -> Result<Git>,
-    env: &[(&str, &OsStr)],
-) -> Result<(bool, Vec<PyStr>)> {
-    let raw = at(top)?.run_env(
-        &[
-            os("diff"),
-            os("--cached"),
-            os("--raw"),
-            os("-z"),
-            os("--no-renames"),
-            os("--no-ext-diff"),
-            os("--ignore-submodules=none"),
-            os("HEAD"),
-            os("--"),
-        ],
-        env,
-    )?;
+fn staged_but_gitlinks(top: &Git, at: &dyn Fn(&Git) -> Result<Git>) -> Result<(bool, Vec<PyStr>)> {
+    let raw = at(top)?.run(&[
+        os("diff"),
+        os("--cached"),
+        os("--raw"),
+        os("-z"),
+        os("--no-renames"),
+        os("--no-ext-diff"),
+        os("--ignore-submodules=none"),
+        os("HEAD"),
+        os("--"),
+    ])?;
     let raw = split_nul(strip_newlines(&raw));
     let mut gitlinks: Vec<PyStr> = raw
         .as_chunks::<2>()
@@ -439,7 +429,7 @@ fn staged_but_gitlinks(
     gitlinks.sort_by(|a, b| a.as_wtf8().cmp(b.as_wtf8()));
     gitlinks.dedup();
     if !gitlinks.is_empty() {
-        at(top)?.run_env_input(
+        at(top)?.run_input(
             &[
                 os("--literal-pathspecs"),
                 os("reset"),
@@ -448,7 +438,6 @@ fn staged_but_gitlinks(
                 os("--pathspec-file-nul"),
                 os("HEAD"),
             ],
-            env,
             &pathspecs(&gitlinks)?,
         )?;
     }
@@ -462,7 +451,7 @@ fn staged_but_gitlinks(
         os("HEAD"),
         os("--"),
     ];
-    let out = top.output_env(&args, env)?;
+    let out = top.output(&args)?;
     let staged = match out.status.code() {
         Some(0) => false,
         Some(1) => true,
@@ -664,6 +653,53 @@ mod tests {
         assert!(!staged);
         assert_eq!(gitlinks, texts(&["nested"]));
         assert_eq!(f.git(&repo, &["diff", "--cached", "--name-only"]), "");
+    }
+
+    fn preserve_old_index_name(link: bool) {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        let old = repo.join(".git/index.leadhand-exactly");
+        let target = f.root().join("operator file");
+        if link {
+            std::os::unix::fs::symlink(&target, &old).unwrap();
+        }
+        let file = if link { &target } else { &old };
+        std::fs::write(file, b"operator data").unwrap();
+        f.write(&repo, &[("README.md", "change\n")]);
+        let git = git_at(&repo).unwrap();
+        let index = || std::fs::read(repo.join(".git/index")).unwrap();
+        let entries = || {
+            std::fs::read_dir(repo.join(".git"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let admin = entries();
+        let before = index();
+        let tree = tree_of_exactly(&git, &texts(&["README.md"])).unwrap();
+        assert_eq!(
+            f.git(&repo, &["show", &format!("{tree}:README.md")]),
+            "change"
+        );
+        assert_eq!(index(), before);
+        assert_eq!(
+            std::fs::read(file).as_deref().ok(),
+            Some(&b"operator data"[..])
+        );
+        if link {
+            assert_eq!(std::fs::read_link(old).unwrap(), target);
+        }
+        assert_eq!(entries(), admin);
+    }
+
+    #[test]
+    fn candidate_index_leaves_an_existing_file_alone() {
+        preserve_old_index_name(false);
+    }
+
+    #[test]
+    fn candidate_index_leaves_an_existing_link_and_its_target_alone() {
+        preserve_old_index_name(true);
     }
 
     // The tree an integration's commit would hold is asked of Git before anything is staged:

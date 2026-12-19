@@ -1733,6 +1733,136 @@ mod tests {
 
         const ID: &str = "c1-i1";
 
+        #[test]
+        fn candidate_index_preserves_marks_and_sparse_checkout_when_the_tree_changed() {
+            use crate::git::replay::{IntegrationRecord, MergeRecord, write_record};
+
+            let f = Fixture::new();
+            let (root, ws, _) = run_with_leftovers(&f);
+            let run = Run::load(&root).unwrap();
+            let tip = f.commit(
+                &ws,
+                &[
+                    ("README.md", "outside\n"),
+                    ("src/edit", "old\n"),
+                    ("src/other", "other\n"),
+                ],
+                "run tip",
+            );
+            let tree = f.git(&ws, &["rev-parse", "HEAD^{tree}"]);
+            Copy::create(&run.repo.join(".git"), run_id(&run).unwrap(), &tip).unwrap();
+            // A conflict reported only by the exit code, with an acknowledged tree.
+            write_record(
+                &run.paths,
+                ID,
+                &IntegrationRecord {
+                    base: tip.clone(),
+                    run_tip: tip.clone(),
+                    card_tip: tip.clone(),
+                    merge: MergeRecord {
+                        exit: 1,
+                        tree: tree.clone(),
+                        conflicted: vec![],
+                        messages: vec![],
+                    },
+                    replay: vec![],
+                    sides: vec![],
+                },
+            )
+            .unwrap();
+            let append = |event| append_event(&run.paths, event).unwrap();
+            let card = Some(CardRef::Number(1));
+            append(Event::IntegrationRecorded(events::IntegrationRecorded {
+                card: card.clone(),
+                id: Some(ID.into()),
+                ..Default::default()
+            }));
+            append(Event::DispatchRequested(events::DispatchRequested {
+                dispatch_id: Some("resolve".into()),
+                dispatch_kind: Some("integrate".into()),
+                card: card.clone(),
+                brief: Some(path_text(&ws.join(".leadhand/1/resolve/brief.md"))),
+                report: Some(path_text(&ws.join(".leadhand/1/resolve/report.md"))),
+                ..Default::default()
+            }));
+            append(Event::IntegrationOpen(events::IntegrationOpen {
+                card,
+                id: Some(ID.into()),
+                dispatch_id: Some("resolve".into()),
+                tree: Some(tree.clone()),
+                unverifiable: Some(vec![events::UnverifiableRecord::default()]),
+                ..Default::default()
+            }));
+            append(Event::Acknowledged(events::Acknowledged {
+                integration_id: Some(Some(ID.into())),
+                tree: Some(Some(tree.clone())),
+                ..Default::default()
+            }));
+            f.write(
+                &root,
+                &[(
+                    "cards/1/resolve/report.md",
+                    "## Resolutions\n- worker edit: src/edit: repair\n",
+                )],
+            );
+            f.git(&ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+            f.git(
+                &ws,
+                &[
+                    "update-index",
+                    "--assume-unchanged",
+                    "src/other",
+                    "src/edit",
+                ],
+            );
+            f.write(&ws, &[("src/edit", "changed\n")]);
+            let record = run.paths.dispatch_sparse_removed("resolve");
+            std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+            std::fs::write(&record, b"{\"paths\":[\"README.md\"]}").unwrap();
+            let dir = run.tree(&ws).unwrap().git_dir;
+            let state = || {
+                (
+                    f.git(&ws, &["ls-files", "-v"]),
+                    f.git(&ws, &["config", "--worktree", "--list"]),
+                    std::fs::read(dir.join("index")).unwrap(),
+                    std::fs::read(&record).ok(),
+                )
+            };
+            let before = state();
+            assert_eq!(before.0, "S README.md\nh src/edit\nh src/other");
+            let log = Log::read(&run.paths).unwrap();
+            let d = log.dispatch(Some("resolve")).unwrap();
+            let now = integrate::candidate_now(&run, &log, 1, ID, &d).unwrap();
+            assert_ne!(now, tree);
+            assert_eq!(f.git(&ws, &["show", &format!("{now}:src/edit")]), "changed");
+            assert_eq!(
+                f.git(&ws, &["show", &format!("{now}:README.md")]),
+                "outside"
+            );
+            assert_eq!(state(), before);
+            integrate::commit_acknowledged(&run, 1).unwrap();
+            assert_eq!(state(), before);
+            assert_eq!(f.git(&ws, &["rev-parse", "HEAD"]), tip);
+            assert!(!ws.join("README.md").exists());
+            let log = Log::read(&run.paths).unwrap();
+            assert_eq!(
+                log.integration_unverifiable(ID).unwrap().tree.as_ref(),
+                Some(&now)
+            );
+
+            // A fresh acknowledgment commits that candidate and leaves the absent
+            // path marked, without turning it into a deletion.
+            append(Event::Acknowledged(events::Acknowledged {
+                integration_id: Some(Some(ID.into())),
+                tree: Some(Some(now.clone())),
+                ..Default::default()
+            }));
+            integrate::commit_acknowledged(&run, 1).unwrap();
+            assert_eq!(f.git(&ws, &["rev-parse", "HEAD^{tree}"]), now);
+            assert_eq!(f.git(&ws, &["ls-files", "-v", "README.md"]), "S README.md");
+            assert!(!record.exists());
+        }
+
         // Stop after the dispatch's real commit, before integration_resolved.
         fn interrupted(f: &Fixture, acknowledged: bool) -> (Run, String) {
             let (root, ws, base) = run_with_leftovers(f);

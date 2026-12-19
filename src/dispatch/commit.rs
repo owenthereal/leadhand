@@ -196,14 +196,10 @@ struct Paths<'a> {
     paths: &'a [PyStr],
 }
 
-/// What the worker's sparse checkout took out of the worktree (`sparse_removed_entries`), kept
-/// in `record` before anything clears the marks, so that a retry after a crash between
-/// clearing them and marking them again (`hide_again`), which finds them unmarked, still leaves
-/// them out of the commit: those found now, and those `record` keeps that are still absent from
-/// the worktree. `record` (and its folder) is written only when there are any, and removed by
-/// `sparse_removed_done` once the span it guards is over. A record that is there and can't be
-/// read whole is an error (`sparse_removed_record`).
-pub(crate) fn sparse_removed_kept(git: &Git, record: &Path) -> Result<Vec<Vec<u8>>> {
+/// What the worker's sparse checkout took out of the worktree: those found now, and
+/// those `record` keeps that are still absent. An inspection reads but never changes
+/// the recovery record. One that can't be read whole is an error.
+pub(crate) fn sparse_removed_now(git: &Git, record: &Path) -> Result<Vec<Vec<u8>>> {
     let mut removed = sparse_removed_entries(git)?;
     if let Some(kept) = sparse_removed_record(record)? {
         let (top, _) = top_and_prefix(git)?;
@@ -220,6 +216,13 @@ pub(crate) fn sparse_removed_kept(git: &Git, record: &Path) -> Result<Vec<Vec<u8
             }
         }
     }
+    Ok(removed)
+}
+
+/// Keep the paths before clearing the real index's marks, so a retry after a crash
+/// before `hide_again` still leaves them out. `sparse_removed_done` ends that span.
+pub(crate) fn sparse_removed_kept(git: &Git, record: &Path) -> Result<Vec<Vec<u8>>> {
+    let removed = sparse_removed_now(git, record)?;
     if !removed.is_empty() {
         if let Some(dir) = record.parent() {
             std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;

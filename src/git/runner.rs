@@ -93,6 +93,7 @@ pub struct Git {
     cwd: PathBuf,
     deadline: Duration,
     selection: Selection,
+    candidate_index: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -163,7 +164,17 @@ impl Git {
         }
         git.selection = self.selection.clone();
         git.deadline = self.deadline;
+        git.candidate_index = self.candidate_index.clone();
         Ok(git)
+    }
+
+    /// Inspect and stage in a private copy of the index. Keep the selection on
+    /// every call, including those run from the top of the checkout.
+    pub(super) fn with_candidate_index(&self, index: &Path) -> Git {
+        Git {
+            candidate_index: Some(index.to_path_buf()),
+            ..self.clone()
+        }
     }
 
     fn environment(&self, extra: &[(&str, &OsStr)]) -> Vec<(OsString, OsString)> {
@@ -172,6 +183,9 @@ impl Git {
             env.retain(|(k, _)| k != key);
             env.push((key.into(), value.as_os_str().to_os_string()));
         };
+        if let Some(index) = &self.candidate_index {
+            set("GIT_INDEX_FILE", index);
+        }
         match &self.selection {
             Selection::Discover => {}
             Selection::Tree(tree, _) => {
@@ -206,6 +220,7 @@ impl Git {
             cwd: cwd.to_path_buf(),
             deadline: GIT_TIMEOUT,
             selection: Selection::Discover,
+            candidate_index: None,
         })
     }
 
@@ -375,9 +390,17 @@ impl Git {
             Selection::Own(_) => &OWN_CONFIG,
             _ => &[],
         };
+        // Simulate the full checkout a commit uses after clearing the worker's
+        // marks, without ever disabling sparse checkout in the worktree.
+        let candidate: &[&str] = if self.candidate_index.is_some() {
+            &["-c", "core.sparseCheckout=false"]
+        } else {
+            &[]
+        };
         let mut child = Command::new("git")
             .args(SAFE_CONFIG)
             .args(own)
+            .args(candidate)
             .args(args)
             .current_dir(child_cwd)
             .env_clear()

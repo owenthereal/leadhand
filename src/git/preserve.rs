@@ -17,9 +17,9 @@
 //!   cleared, and the untracked files a leftover kept, removed.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::OpenOptions;
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,6 +65,19 @@ pub fn hidden_index_entries(git: &Git) -> Result<Vec<Vec<u8>>> {
 /// the workspace after this. A sparse checkout a worker turned on is turned off again. The
 /// paths cleared.
 pub fn unhide_index_entries(git: &Git) -> Result<Vec<PyStr>> {
+    let hidden = clear_index_marks(git)?;
+    if !hidden.is_empty() && is_sparse(git) {
+        // With the flags already cleared it changes no file, so the edits stay visible.
+        let (top, _) = top_and_prefix(git)?;
+        git.in_dir(&top)?
+            .run(&[os("sparse-checkout"), os("disable")])?;
+    }
+    Ok(hidden)
+}
+
+/// Clear the marks in the selected index alone. A candidate inspection must
+/// never run `sparse-checkout disable`, even with GIT_INDEX_FILE set.
+pub(crate) fn clear_index_marks(git: &Git) -> Result<Vec<PyStr>> {
     let hidden = hidden_index_entries(git)?;
     if !hidden.is_empty() {
         let (top, _) = top_and_prefix(git)?;
@@ -80,10 +93,6 @@ pub fn unhide_index_entries(git: &Git) -> Result<Vec<PyStr>> {
                 &[os("update-index"), os(flag), os("-z"), os("--stdin")],
                 &paths,
             )?;
-        }
-        if is_sparse(&top) {
-            // With the flags already cleared it changes no file, so the edits stay visible.
-            top.run(&[os("sparse-checkout"), os("disable")])?;
         }
     }
     Ok(hidden.iter().map(|p| text(p)).collect())
@@ -586,10 +595,7 @@ fn snapshot_untracked(top: &Git, saved: &str, paths: &[PyStr]) -> Result<String>
 /// Commits the tracked working tree of a workspace whose index has conflicts, through a copy
 /// of the index so the real one is untouched (`gitops._snapshot_conflicted`).
 fn snapshot_conflicted(git: &Git) -> Result<String> {
-    let index = git_path(git, "index")?;
-    let scratch = ScratchIndex::beside(&index)?;
-    let data = std::fs::read(&index).map_err(|e| Error::io(&index, e))?;
-    std::fs::write(&scratch.0, &data).map_err(|e| Error::io(&scratch.0, e))?;
+    let scratch = ScratchIndex::copy(git)?;
     let env = [("GIT_INDEX_FILE", scratch.0.as_os_str())];
     git.run_env(&[os("add"), os("--update")], &env)?;
     let tree = sha_of(&git.run_env(&[os("write-tree")], &env)?);
@@ -650,12 +656,28 @@ pub fn lexists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-/// A scratch index file beside the real one, made empty and exclusive as `tempfile.mkstemp`
-/// makes it (`leadhand-index.<unique>`, mode 0600), and removed when dropped.
-struct ScratchIndex(PathBuf);
+/// A scratch index and its Git lock live in a fresh private directory beside the
+/// real index. No existing entry is opened for writing or removed.
+pub(super) struct ScratchIndex(PathBuf);
 
 impl ScratchIndex {
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(super) fn copy(git: &Git) -> Result<Self> {
+        let index = git_path(git, "index")?;
+        let mut source = File::open(&index).map_err(|e| Error::io(&index, e))?;
+        let (scratch, mut file) = Self::create(&index)?;
+        std::io::copy(&mut source, &mut file).map_err(|e| Error::io(&scratch.0, e))?;
+        Ok(scratch)
+    }
+
     fn beside(index: &Path) -> Result<ScratchIndex> {
+        Self::create(index).map(|(scratch, _)| scratch)
+    }
+
+    fn create(index: &Path) -> Result<(Self, File)> {
         static TAKEN: AtomicU64 = AtomicU64::new(0);
         let dir = crate::store::parent(index);
         let mut last = None;
@@ -668,13 +690,20 @@ impl ScratchIndex {
                 "leadhand-index.{}{nanos:08x}{n:x}",
                 std::process::id()
             ));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
-                Ok(_) => return Ok(ScratchIndex(path)),
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    let file = path.join("index");
+                    let opened = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&file)
+                        .map_err(|e| {
+                            let _ = std::fs::remove_dir(&path);
+                            Error::io(&file, e)
+                        })?;
+                    return Ok((ScratchIndex(file), opened));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(path),
                 Err(e) => return Err(Error::io(&path, e)),
             }
@@ -690,6 +719,7 @@ impl ScratchIndex {
 impl Drop for ScratchIndex {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir(crate::store::parent(&self.0));
     }
 }
 
