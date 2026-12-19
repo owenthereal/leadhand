@@ -35,9 +35,10 @@ use crate::dispatch::commit::{Staging, TRAILER, commit_dispatch};
 use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::git::cards::{
-    branch_ref, changed_paths, checked_out_branch, is_ancestor, operation, ref_sha,
+    branch_ref, changed_paths, checked_out_branch, direct_value, is_ancestor, keep_ref, operation,
+    ref_sha, refuse_symbolic,
 };
-use crate::git::preserve::keep_state;
+use crate::git::preserve::{saved_files_match, snapshot_for_keep};
 use crate::git::workspace::head;
 use crate::launch::GuardMode;
 use crate::pytext::py_splitlines;
@@ -230,26 +231,20 @@ fn keep_own_commits(
     if mine("restored").is_some() {
         return Ok(());
     }
-    let found = match mine("found") {
+    let prior = mine("found");
+    // What a crash between leadhand's staging and its commit left staged is not the worker's.
+    let staged = !staged_by_leadhand(run, d, at)? && !index_matches(git, "HEAD")?;
+    let reset = at != tip || staged;
+    if !reset && prior.is_none() {
+        return Ok(());
+    }
+    if reset {
+        // A whole mixed reset writes ORIG_HEAD, even if only the index changes (S1-R94).
+        refuse_symbolic(git, os("ORIG_HEAD"))?;
+    }
+    let found = match prior {
         Some(found) => found.clone(),
         None => {
-            // What a crash between leadhand's staging and its commit left staged is not the
-            // worker's.
-            let staged = !staged_by_leadhand(run, d, at)?
-                && !yes_or_no(
-                    git,
-                    &[
-                        os("diff"),
-                        os("--cached"),
-                        os("--quiet"),
-                        os("--no-ext-diff"),
-                        os("HEAD"),
-                        os("--"),
-                    ],
-                )?;
-            if at == tip && !staged {
-                return Ok(());
-            }
             let n = 1 + log
                 .violations()
                 .filter(|v| by(v) == KEPT && v.stage.as_deref() == Some("found"))
@@ -258,6 +253,7 @@ fn keep_own_commits(
                 "refs/leadhand/{}/violations/kept-{n}",
                 run_id(run)?
             ));
+            let saved = snapshot_for_keep(git, &saved_ref)?;
             let found = events::Violation {
                 stage: Some("found".into()),
                 by: Some(KEPT.into()),
@@ -266,6 +262,7 @@ fn keep_own_commits(
                 dispatch_kind: Some(Some(d.kind().to_string())),
                 n: Some(i64::try_from(n).unwrap_or(i64::MAX)),
                 r#ref: Some(saved_ref),
+                saved: Some(Some(saved)),
                 paths: Some(Some(violations::staged_paths(git, tip)?)),
                 head_moved: Some(Some(at != tip)),
                 index_dirty: Some(Some(staged)),
@@ -280,9 +277,32 @@ fn keep_own_commits(
         }
     };
     let saved_ref = found.r#ref.clone().unwrap_or_default();
-    let saved = keep_state(git, &saved_ref)?;
-    // The branch and the index back at the tip; the files as the worker left them.
-    git.run(&[os("reset"), os("--quiet"), os("--mixed"), os(tip), os("--")])?;
+    let saved = match given(&found.saved) {
+        Some(saved) => saved.clone(),
+        None => earlier_save(git, &saved_ref, &found, tip, reset)?,
+    };
+    // A retry must never discard a newer commit or index. A stash keeps the former as
+    // its first parent and the latter as its second parent's tree.
+    if reset
+        && !((saved == at && !staged)
+            || (ref_sha(git, os(&format!("{saved}^")))?.as_deref() == Some(at)
+                && index_matches(git, &format!("{saved}^2"))?))
+    {
+        return Err(Error::msg(format!(
+            "the branch or index differs from the save for {}; refusing to reset",
+            saved_ref.shown()
+        )));
+    }
+    keep_ref(
+        git,
+        &saved_ref,
+        &saved,
+        "leadhand: keep a worker's own Git changes",
+    )?;
+    if reset {
+        // The branch and the index back at the tip; the files as the worker left them.
+        git.run(&[os("reset"), os("--quiet"), os("--mixed"), os(tip), os("--")])?;
+    }
     append_event(
         &run.paths,
         Event::Violation(events::Violation {
@@ -297,6 +317,43 @@ fn keep_own_commits(
         }),
     )?;
     Ok(())
+}
+
+/// A staged index found without a recorded save ID. When the reset already ran we can
+/// check the stash against the recorded base and paths and the files left in place.
+/// Never use that weaker evidence to authorize a reset.
+fn earlier_save(
+    git: &Git,
+    name: &PyStr,
+    found: &events::Violation,
+    tip: &str,
+    reset: bool,
+) -> Result<String> {
+    let name_os = name.to_os()?;
+    refuse_symbolic(git, &name_os)?;
+    let invalid = || {
+        Error::msg(format!(
+            "cannot verify the earlier save at {}",
+            name.shown()
+        ))
+    };
+    let Some(saved) = direct_value(git, &name_os)? else {
+        return if reset {
+            snapshot_for_keep(git, name)
+        } else {
+            Err(invalid())
+        };
+    };
+    if given(&found.index_dirty) != Some(&true)
+        || given(&found.head_moved) != Some(&false)
+        || ref_sha(git, os(&format!("{saved}^")))?.as_deref() != Some(tip)
+        || ref_sha(git, os(&format!("{saved}^2^")))?.as_deref() != Some(tip)
+        || given(&found.paths) != Some(&changed_paths(git, tip, &format!("{saved}^2"))?)
+        || !saved_files_match(git, &saved)?
+    {
+        return Err(invalid());
+    }
+    Ok(saved)
 }
 
 /// Of what dispatch `d`'s worker's own commits and staged index held, kept at its handback
@@ -333,13 +390,22 @@ fn staged_by_leadhand(run: &Run, d: &Dispatch, at: &str) -> Result<bool> {
     Ok(before.as_deref() == Some(at))
 }
 
-/// `git` answers yes (exit 0) or no (exit 1); anything else is an error naming the command.
-fn yes_or_no(git: &Git, argv: &[&std::ffi::OsStr]) -> Result<bool> {
-    let out = git.output(argv)?;
+/// Whether the index is exactly the tree of `commit`.
+fn index_matches(git: &Git, commit: &str) -> Result<bool> {
+    let argv = [
+        os("diff"),
+        os("--cached"),
+        os("--quiet"),
+        os("--no-ext-diff"),
+        os("--ignore-submodules=none"),
+        os(commit),
+        os("--"),
+    ];
+    let out = git.output(&argv)?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(git.failure(argv, &out)),
+        _ => Err(git.failure(&argv, &out)),
     }
 }
 

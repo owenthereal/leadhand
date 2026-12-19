@@ -1725,6 +1725,285 @@ mod tests {
         (root, ws, base)
     }
 
+    mod reset_safety {
+        use super::*;
+        use crate::engine::{handback, integrate};
+        use crate::state::CardRef;
+
+        const KEEP: &str = "refs/leadhand/abc123abc123/violations/kept-1";
+
+        fn worker(f: &Fixture, commit: bool) -> Run {
+            let (root, ws, _) = run_with_leftovers(f);
+            let run = Run::load(&root).unwrap();
+            append_event(
+                &run.paths,
+                Event::DispatchRequested(events::DispatchRequested {
+                    dispatch_id: Some("work".into()),
+                    dispatch_kind: Some("implement".into()),
+                    card: Some(CardRef::Number(1)),
+                    ..events::DispatchRequested::default()
+                }),
+            )
+            .unwrap();
+            f.git(&ws, &["add", "README.md"]);
+            if commit {
+                f.git(&ws, &["commit", "-qm", "worker"]);
+            }
+            f.write(&ws, &[("README.md", "working version\n")]);
+            run
+        }
+
+        fn hand_back(run: &Run) -> Result<Option<events::Violation>> {
+            let log = Log::read(&run.paths)?;
+            let d = log.dispatch(Some("work")).unwrap();
+            handback::own_changes(run, &log, &d, &run.git()?, &CARD.into(), &run.base_sha)
+        }
+
+        fn symbolic_orig_head(f: &Fixture, run: &Run) -> PathBuf {
+            let admin = PathBuf::from(f.git(&run.ws, &["rev-parse", "--absolute-git-dir"]));
+            let topic = f.git(&run.ws, &["commit-tree", "-m", "topic", "HEAD^{tree}"]);
+            f.git(&run.ws, &["update-ref", "refs/heads/topic", &topic]);
+            f.write(&admin, &[("ORIG_HEAD", "ref: refs/heads/topic\n")]);
+            admin.join("ORIG_HEAD")
+        }
+
+        fn handback_refuses_symbolic_orig_head(commit: bool) {
+            let f = Fixture::new();
+            let run = worker(&f, commit);
+            symbolic_orig_head(&f, &run);
+            let before = f.checkout_state(&run.ws);
+            let err = hand_back(&run).unwrap_err();
+            assert!(
+                err.message
+                    .contains("ORIG_HEAD is a symbolic ref to refs/heads/topic"),
+                "{err}"
+            );
+            assert_eq!(f.checkout_state(&run.ws), before);
+            assert!(Log::read(&run.paths).unwrap().violations().next().is_none());
+        }
+
+        #[test]
+        fn staged_handback_refuses_symbolic_orig_head() {
+            handback_refuses_symbolic_orig_head(false);
+        }
+
+        #[test]
+        fn committed_handback_refuses_symbolic_orig_head() {
+            handback_refuses_symbolic_orig_head(true);
+        }
+
+        #[test]
+        fn clean_replay_restart_refuses_symbolic_orig_head_before_checkout_or_reset() {
+            let f = Fixture::new();
+            let (root, ws, base) = run_with_leftovers(&f);
+            let run = Run::load(&root).unwrap();
+            let tip = f.commit(&ws, &[("README.md", "card\n")], "card");
+            let onto = f.commit(&run.repo, &[("README.md", "run\n")], "run");
+            Copy::create(&run.repo.join(".git"), run_id(&run).unwrap(), &base).unwrap();
+            append_event(
+                &run.paths,
+                Event::IntegrationStarted(events::IntegrationStarted {
+                    card: Some(CardRef::Number(1)),
+                    tip: Some(tip),
+                    onto: Some(onto.clone()),
+                    ..events::IntegrationStarted::default()
+                }),
+            )
+            .unwrap();
+            let state = || RunState::new(&run, Log::read(&run.paths).unwrap());
+            integrate::record_integration(&state(), 1).unwrap();
+            let orig = symbolic_orig_head(&f, &run);
+            let before = f.checkout_state(&ws);
+            let err = integrate::write_replay(&state(), 1).unwrap_err();
+            assert!(
+                err.message
+                    .contains("ORIG_HEAD is a symbolic ref to refs/heads/topic"),
+                "{err}"
+            );
+            assert_eq!(f.checkout_state(&ws), before);
+            std::fs::remove_file(orig).unwrap();
+            integrate::write_replay(&state(), 1).unwrap();
+            assert_eq!(f.git(&ws, &["rev-parse", "HEAD"]), onto);
+        }
+
+        #[test]
+        fn unrelated_keep_ref_never_authorizes_reset_of_distinct_staged_and_working_versions() {
+            let f = Fixture::new();
+            let run = worker(&f, false);
+            f.git(&run.ws, &["update-ref", KEEP, "HEAD"]);
+            let before = f.checkout_state(&run.ws);
+            let err = hand_back(&run).unwrap_err();
+            assert!(err.message.contains(KEEP), "{err}");
+            assert_eq!(f.checkout_state(&run.ws), before);
+            assert!(Log::read(&run.paths).unwrap().violations().next().is_none());
+        }
+
+        #[test]
+        fn intent_identifies_the_save_that_keeps_both_versions_and_the_worker_tip() {
+            let f = Fixture::new();
+            let run = worker(&f, true);
+            let tip = f.git(&run.ws, &["rev-parse", "HEAD"]);
+            f.write(&run.ws, &[("README.md", "index version\n")]);
+            f.git(&run.ws, &["add", "README.md"]);
+            f.write(&run.ws, &[("README.md", "working version\n")]);
+            assert_eq!(hand_back(&run).unwrap(), None);
+            let log = Log::read(&run.paths).unwrap();
+            let found = log
+                .violations()
+                .find(|v| v.stage.as_deref() == Some("found"))
+                .unwrap();
+            let held = f.git(&run.ws, &["rev-parse", KEEP]);
+            assert_eq!(given(&found.saved), Some(&held));
+            assert_eq!(f.git(&run.ws, &["rev-parse", &format!("{held}^")]), tip);
+            assert_eq!(
+                f.git(&run.ws, &["show", &format!("{held}^2:README.md")]),
+                "index version"
+            );
+            assert_eq!(
+                f.git(&run.ws, &["show", &format!("{held}:README.md")]),
+                "working version"
+            );
+            assert_eq!(f.git(&run.ws, &["rev-parse", "HEAD"]), run.base_sha);
+            assert_eq!(f.git(&run.ws, &["show", ":README.md"]), "hello");
+            assert_eq!(
+                std::fs::read_to_string(run.ws.join("README.md")).unwrap(),
+                "working version\n"
+            );
+        }
+
+        fn interrupted(f: &Fixture, run: &Run, saved_intent: bool) -> String {
+            let saved = f.git(&run.ws, &["stash", "create", "leadhand: kept workspace"]);
+            let paths = f.git(&run.ws, &["diff", "--cached", "--name-only"]);
+            append_event(
+                &run.paths,
+                Event::Violation(events::Violation {
+                    stage: Some("found".into()),
+                    by: Some(KEPT.into()),
+                    dispatch_id: Some(Some("work".into())),
+                    n: Some(1),
+                    r#ref: Some(KEEP.into()),
+                    saved: saved_intent.then(|| Some(saved.clone())),
+                    paths: Some(Some(paths.lines().map(PyStr::from).collect())),
+                    head_moved: Some(Some(false)),
+                    index_dirty: Some(Some(true)),
+                    expected_head: Some(Some(run.base_sha.clone())),
+                    expected_branch: Some(Some(CARD.into())),
+                    ..events::Violation::default()
+                }),
+            )
+            .unwrap();
+            saved
+        }
+
+        #[test]
+        fn retry_refuses_a_changed_keep_ref_then_accepts_the_original_save() {
+            let f = Fixture::new();
+            let run = worker(&f, false);
+            let saved = interrupted(&f, &run, true);
+            f.git(&run.ws, &["update-ref", KEEP, "HEAD"]);
+            let before = f.checkout_state(&run.ws);
+            let err = hand_back(&run).unwrap_err();
+            assert!(err.message.contains(KEEP), "{err}");
+            assert_eq!(f.checkout_state(&run.ws), before);
+            f.git(&run.ws, &["update-ref", KEEP, &saved]);
+            assert_eq!(hand_back(&run).unwrap(), None);
+            assert_eq!(f.git(&run.ws, &["rev-parse", KEEP]), saved);
+            assert_eq!(f.git(&run.ws, &["show", ":README.md"]), "hello");
+        }
+
+        #[test]
+        fn retry_refuses_a_symbolic_orig_head_before_creating_the_keep_ref() {
+            let f = Fixture::new();
+            let run = worker(&f, false);
+            let saved = interrupted(&f, &run, true);
+            let orig = symbolic_orig_head(&f, &run);
+            let before = f.checkout_state(&run.ws);
+            let err = hand_back(&run).unwrap_err();
+            assert!(
+                err.message
+                    .contains("ORIG_HEAD is a symbolic ref to refs/heads/topic"),
+                "{err}"
+            );
+            assert_eq!(f.checkout_state(&run.ws), before);
+            std::fs::remove_file(orig).unwrap();
+            assert_eq!(hand_back(&run).unwrap(), None);
+            assert_eq!(f.git(&run.ws, &["rev-parse", KEEP]), saved);
+        }
+
+        #[test]
+        fn retry_never_resets_a_newer_index_even_when_the_original_save_is_intact() {
+            let f = Fixture::new();
+            let run = worker(&f, false);
+            let saved = interrupted(&f, &run, true);
+            f.git(&run.ws, &["update-ref", KEEP, &saved]);
+            f.git(&run.ws, &["add", "README.md"]);
+            f.write(&run.ws, &[("README.md", "later edits\n")]);
+            let before = f.checkout_state(&run.ws);
+            assert!(hand_back(&run).is_err());
+            assert_eq!(f.checkout_state(&run.ws), before);
+        }
+
+        #[test]
+        fn legacy_finding_cannot_use_an_unrelated_ref_to_discard_the_index() {
+            let f = Fixture::new();
+            let run = worker(&f, false);
+            interrupted(&f, &run, false);
+            f.git(&run.ws, &["update-ref", KEEP, "HEAD"]);
+            let before = f.checkout_state(&run.ws);
+            assert!(hand_back(&run).is_err());
+            assert_eq!(f.checkout_state(&run.ws), before);
+            f.git(&run.ws, &["update-ref", "-d", KEEP]);
+            assert_eq!(hand_back(&run).unwrap(), None);
+            assert_eq!(
+                f.git(&run.ws, &["show", &format!("{KEEP}^2:README.md")]),
+                "hello, left over"
+            );
+        }
+
+        #[test]
+        fn missing_save_id_does_not_admit_a_stash_with_the_same_paths_but_other_contents() {
+            let f = Fixture::new();
+            let run = worker(&f, false);
+            // The mixed reset leaves a staged addition untracked. A comparison using
+            // only the real index would miss the different contents on this path.
+            f.write(&run.ws, &[("new.txt", "new file\n")]);
+            f.git(&run.ws, &["add", "new.txt"]);
+            let saved = interrupted(&f, &run, false);
+            f.write(&run.ws, &[("new.txt", "unrelated contents\n")]);
+            let other = f.git(&run.ws, &["stash", "create"]);
+            f.git(&run.ws, &["update-ref", KEEP, &other]);
+            f.git(&run.ws, &["reset", "--quiet", "--mixed", "HEAD", "--"]);
+            f.write(&run.ws, &[("new.txt", "new file\n")]);
+            let before = f.checkout_state(&run.ws);
+            assert!(hand_back(&run).is_err());
+            assert_eq!(f.checkout_state(&run.ws), before);
+            f.git(&run.ws, &["update-ref", KEEP, &saved]);
+            assert_eq!(hand_back(&run).unwrap(), None);
+        }
+
+        #[test]
+        fn retry_after_reset_rejects_an_unrelated_commit_and_recognizes_the_real_save() {
+            for recorded in [false, true] {
+                let f = Fixture::new();
+                let run = worker(&f, false);
+                let saved = interrupted(&f, &run, recorded);
+                f.git(&run.ws, &["reset", "--quiet", "--mixed", "HEAD", "--"]);
+                f.git(&run.ws, &["update-ref", KEEP, "HEAD"]);
+                let before = f.checkout_state(&run.ws);
+                assert!(hand_back(&run).is_err());
+                assert_eq!(f.checkout_state(&run.ws), before);
+                f.git(&run.ws, &["update-ref", KEEP, &saved]);
+                assert_eq!(hand_back(&run).unwrap(), None);
+                let log = Log::read(&run.paths).unwrap();
+                let restored = log
+                    .violations()
+                    .find(|v| v.stage.as_deref() == Some("restored"))
+                    .unwrap();
+                assert_eq!(given(&restored.saved), Some(&saved));
+            }
+        }
+    }
+
     #[test]
     fn restoring_an_evidence_finding_records_a_later_difference_separately() {
         let f = Fixture::new();

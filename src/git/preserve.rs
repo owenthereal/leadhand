@@ -421,33 +421,44 @@ pub fn preserve_and_restore(
     Ok(saved)
 }
 
-/// Keeps the workspace's state on `ref_name` and changes nothing else (G5): a saved commit
-/// (`git stash create`: its first parent HEAD, holding the index and the tracked working tree)
-/// when either differs from HEAD, else HEAD itself, so commits on HEAD's branch are kept with
-/// it. A ref already holding a commit there is left as it is and its commit returned (a retry
-/// after a crash); nothing is written through a symbolic ref. The commit kept.
-pub fn keep_state(git: &Git, ref_name: &PyStr) -> Result<String> {
+/// The commit to keep on a fresh G5 ref: HEAD, or a stash with HEAD as its first parent,
+/// the index on its second and the tracked files in its tree. The handback records this ID
+/// before creating the ref, so a retry knows exactly which commit belongs there.
+pub fn snapshot_for_keep(git: &Git, ref_name: &PyStr) -> Result<String> {
     let ref_os = ref_name.to_os()?;
     refuse_symbolic_at(git, &ref_os, None)?;
     if let Some(held) = direct_value(git, &ref_os)? {
-        return Ok(held);
+        return Err(Error::msg(format!(
+            "{} already holds {held}; leadhand needs an unused ref to keep the worker's changes",
+            ref_name.shown()
+        )));
     }
     let mut stash: Vec<&OsStr> = NO_SIGN.iter().map(|a| os(a)).collect();
     stash.extend([os("stash"), os("create"), os("leadhand: kept workspace")]);
-    let saved = match git.run(&stash)?.trim_ascii() {
-        b"" => head(git, os("HEAD"))?,
-        sha => String::from_utf8_lossy(sha).into_owned(),
-    };
-    git.run(&[
-        os("update-ref"),
-        os("-m"),
-        os("leadhand: keep a worker's own Git changes"),
-        os("--no-deref"),
-        &ref_os,
-        os(&saved),
-        os(""),
-    ])?;
-    Ok(saved)
+    match git.run(&stash)?.trim_ascii() {
+        b"" => head(git, os("HEAD")),
+        sha => Ok(String::from_utf8_lossy(sha).into_owned()),
+    }
+}
+
+/// Compare the tracked files of a possible G5 save with the checkout. Use the save's
+/// index in isolation so a staged addition, now untracked after a reset, is compared too.
+pub fn saved_files_match(git: &Git, saved: &str) -> Result<bool> {
+    let scratch = ScratchIndex::beside(&git_path(git, "index")?)?;
+    let env = [("GIT_INDEX_FILE", scratch.0.as_os_str())];
+    git.run_env(&[os("read-tree"), os(saved)], &env)?;
+    Ok(git
+        .run_env(
+            &[
+                os("diff"),
+                os("--name-only"),
+                os("-z"),
+                os("--no-ext-diff"),
+                os("--"),
+            ],
+            &env,
+        )?
+        .is_empty())
 }
 
 /// `<ref><suffix>`, as Git takes it.

@@ -69,7 +69,7 @@ use crate::dispatch::commit::{
 };
 use crate::error::{Error, Result};
 use crate::git::cards::{
-    branch_ref, current_branch, is_ancestor, keep_ref, merge_base, rebase_onto,
+    branch_ref, current_branch, is_ancestor, keep_ref, merge_base, rebase_onto, refuse_symbolic,
 };
 use crate::git::preserve::hide_again;
 use crate::git::replay::{
@@ -366,6 +366,16 @@ fn open_record<'l>(
     Ok((integ, id, replay::read_record(&run.paths, id)?))
 }
 
+/// A replay that moves the card branch writes ORIG_HEAD. Check it before switching branches
+/// or keeping and clearing any leftovers, including when the replay resumes (S1-R94).
+fn check_out_for_replay(st: &RunState, card: u32, branch: &PyStr, onto: &str) -> Result<()> {
+    let git = st.run.git()?;
+    if head(&git, &branch_ref(branch)?)? != onto {
+        refuse_symbolic(&git, os("ORIG_HEAD"))?;
+    }
+    check_out(st, Some(card), branch)
+}
+
 /// Writes the replay of `card`'s open integration (step 2 of the module's doc): the card
 /// branch checked out and put at the run tip, its tip kept on the integration's `keep` ref
 /// first and what an implementer left in the workspace kept and cleared (R30); then the
@@ -381,7 +391,7 @@ pub(super) fn write_replay(st: &RunState, card: u32) -> Result<()> {
         .get(&card)
         .ok_or_else(|| Error::msg(format!("KeyError: {card}")))?;
     let branch = card_branch(run, c);
-    check_out(st, Some(card), &branch)?;
+    check_out_for_replay(st, card, &branch, &record.run_tip)?;
     let git = run.git()?;
     if head(&git, &branch_ref(&branch)?)? != record.run_tip {
         at_tip(&git, card, &branch, &record.card_tip)?;
@@ -449,13 +459,13 @@ pub(super) fn replay_held(st: &RunState, card: u32) -> Result<bool> {
 /// for the integrator's; then the replay is written from the record (`write_replay`).
 pub(super) fn write_replay_again(st: &RunState, card: u32) -> Result<()> {
     let run = st.run;
-    let (_, id, _) = open_record(run, &st.log, card)?;
+    let (_, id, record) = open_record(run, &st.log, card)?;
     let c = st
         .cards
         .get(&card)
         .ok_or_else(|| Error::msg(format!("KeyError: {card}")))?;
     let branch = card_branch(run, c);
-    check_out(st, Some(card), &branch)?;
+    check_out_for_replay(st, card, &branch, &record.run_tip)?;
     let why = PyStr::from(format!(
         "before writing card {card}'s replay again: the checkout wasn't the replay of \
          integration {id} as recorded"
