@@ -38,7 +38,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::Mode;
 use rustix::io::Errno;
@@ -135,23 +135,29 @@ pub enum Resolution {
 
 /// The card's allowed paths, as `classify` admits a worker edit inside them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AllowedPaths(Vec<Vec<u8>>);
+pub struct AllowedPaths(Vec<PathBuf>);
 
 impl AllowedPaths {
-    /// From the card's `Allowed paths` entries. A trailing `/` or `/**` on an entry is dropped
-    /// first; an entry then empty, or holding any other glob character (`*`, `?`, `[`), admits
-    /// nothing.
+    /// A card entry names a relative path, optionally ending in `/` or `/**`. Ignore redundant
+    /// separators and `.` components. Only an explicit root such as `.` yields an empty prefix.
     pub fn new(entries: &[String]) -> AllowedPaths {
         AllowedPaths(
             entries
                 .iter()
                 .filter_map(|entry| {
-                    let entry = entry
-                        .strip_suffix("/**")
-                        .or_else(|| entry.strip_suffix('/'))
-                        .unwrap_or(entry);
-                    (!entry.is_empty() && !entry.contains(['*', '?', '[']))
-                        .then(|| entry.as_bytes().to_vec())
+                    let entry = entry.strip_suffix("/**").unwrap_or(entry);
+                    if entry.is_empty() || entry.contains(['*', '?', '[', '\0']) {
+                        return None;
+                    }
+                    let mut prefix = PathBuf::new();
+                    for part in Path::new(entry).components() {
+                        match part {
+                            Component::CurDir => {}
+                            Component::Normal(name) => prefix.push(name),
+                            _ => return None,
+                        }
+                    }
+                    Some(prefix)
                 })
                 .collect(),
         )
@@ -162,11 +168,17 @@ impl AllowedPaths {
         let Ok(path) = path.to_os() else {
             return false;
         };
-        let path = path.as_bytes();
-        self.0.iter().any(|entry| {
-            path.strip_prefix(entry.as_slice())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
-        })
+        // Git paths must already be relative and in their tree spelling.
+        if path.as_bytes().split(|&b| b == b'/').any(|part| {
+            matches!(part, b"" | b"." | b"..")
+                || part.contains(&0)
+                || part.eq_ignore_ascii_case(b".git")
+        }) {
+            return false;
+        }
+        self.0
+            .iter()
+            .any(|entry| Path::new(&path).starts_with(entry))
     }
 }
 
@@ -2220,6 +2232,58 @@ mod tests {
         assert!(mixed.contains(&ps("tests/a.rs")));
     }
 
+    #[test]
+    fn relative_allowances_keep_component_boundaries_and_git_path_bytes() {
+        let a = allowed(&["./src//./lib/./**"]);
+        assert!(a.contains(&ps("src/lib")));
+        assert!(a.contains(&p(b"src/lib/\xff")));
+        assert!(!a.contains(&ps("src/library/x")));
+        assert!(!a.contains(&p(b"src/lib\xff/x")));
+        for root in [".", "./", "./**"] {
+            let a = allowed(&[root]);
+            assert!(a.contains(&ps("README.md")), "{root}");
+            assert!(a.contains(&p(b"src/\xff")), "{root}");
+        }
+    }
+
+    #[test]
+    fn relative_allowances_never_normalize_unsafe_entries_or_git_paths_into_scope() {
+        for entry in [
+            "/src/",
+            "//",
+            "/./**",
+            "../src",
+            "src/../src",
+            "src/..",
+            "src\0",
+            "./src/**/",
+            "./src/*",
+            "./src/[a]",
+            "./src/?",
+        ] {
+            let a = allowed(&[entry]);
+            for path in ["src", "src/a", "src/*", "src/[a]", "src/?", "README.md"] {
+                assert!(!a.contains(&ps(path)), "{entry:?} admitted {path}");
+            }
+        }
+        for entry in [".", "src"] {
+            let a = allowed(&[entry]);
+            for path in [
+                "",
+                "/src",
+                "./src",
+                "src/",
+                "src//a",
+                "src/./a",
+                "src/../a",
+                "src/\0",
+                "src/.git/x",
+            ] {
+                assert!(!a.contains(&ps(path)), "{entry:?} admitted {path:?}");
+            }
+        }
+    }
+
     // --- The classification ---
 
     /// A content conflict in f.txt (run: RUN, card: CARD).
@@ -2418,6 +2482,28 @@ mod tests {
             Some(("100644".into(), w.blob(b"fn a() { run; card }\n")))
         );
         assert_eq!(w.at(&tree, b"README.md"), w.at(&run, b"README.md"));
+    }
+
+    #[test]
+    fn relative_allowances_admit_worker_edits_in_the_named_folder_or_at_the_root() {
+        let (w, r) = content_conflict();
+        let dir = w.replayed(&r.merge.tree);
+        write(&dir, "f.txt", b"both\n");
+        std::fs::create_dir(dir.join("src")).unwrap();
+        write(&dir, "src/a.rs", b"new\n");
+        write(&dir, "README.md", b"changed\n");
+        let changed = [ps("README.md"), ps("src/a.rs")];
+        let lines = [
+            Resolution::Edited(ps("f.txt")),
+            Resolution::WorkerEdit(ps("README.md")),
+            Resolution::WorkerEdit(ps("src/a.rs")),
+        ];
+        let c = w.classify(&r, &dir, &changed, &lines, &["./src/"]);
+        assert_eq!(c.admitted_edits, [ps("src/a.rs")]);
+        assert_eq!(c.refused, [refused("README.md", Reason::OutsideAllowed)]);
+        let c = w.classify(&r, &dir, &changed, &lines, &["."]);
+        assert_eq!(c.admitted_edits, changed);
+        assert_eq!(c.refused, []);
     }
 
     #[test]
