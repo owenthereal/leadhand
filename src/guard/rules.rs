@@ -698,6 +698,17 @@ impl Walk {
         self.at = next;
     }
 
+    /// Even when a link leads nowhere, the walk can tell that it went through `/dev` or
+    /// `/proc`. On Linux the link at a descriptor can name a pipe instead of a path.
+    fn link_failure(&self, why: String) -> String {
+        for folder in PER_PROCESS {
+            if fs::metadata(folder).is_ok_and(|found| self.through.contains(&id_of(&found))) {
+                return format!("the path {}", per_process(folder));
+            }
+        }
+        why
+    }
+
     /// Follows the link at `link`, which stands in the folder the walk is in, a name of its
     /// text at a time, and stands where it leads. A `..` in the text steps up from where the
     /// walk stands by then, a path with no link on it. A link to nothing, one with no text
@@ -769,7 +780,9 @@ fn place(path: &Path) -> Result<Place, String> {
             Component::Normal(name) if missing.is_empty() => {
                 let next = walk.at.join(name);
                 match fs::symlink_metadata(&next) {
-                    Ok(found) if found.file_type().is_symlink() => walk.follow(&next)?,
+                    Ok(found) if found.file_type().is_symlink() => {
+                        walk.follow(&next).map_err(|why| walk.link_failure(why))?;
+                    }
                     Ok(found) => walk.onto(next, &found),
                     Err(e) if e.kind() == ErrorKind::NotFound => {
                         missing.push(name.to_os_string());
@@ -2618,6 +2631,19 @@ echo "focused exit=${PIPESTATUS[0]}""#;
             }
         }
         drop(held);
+    }
+
+    /// On Linux a link to `/dev/stdout` can lead on to a pipe with no path. A name below
+    /// `/dev/null` makes the walk fail inside `/dev` on either system.
+    #[test]
+    fn a_broken_link_through_dev_is_refused_for_going_through_dev() {
+        let w = World::new();
+        let t = w.dir.path();
+        symlink("/dev", t.join("ws/devs")).unwrap();
+        symlink("devs/null/child", t.join("ws/broken")).unwrap();
+        let path = w.at("ws/broken");
+        refused_in(read(&path, &w.facts), "/dev", &path);
+        write_refused_in(written(&path, &w.facts), "/dev", &path);
     }
 
     /// A link can go into `/dev` or `/proc` and out again: by a `..`, and on Linux by the
