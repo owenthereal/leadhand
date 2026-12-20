@@ -61,7 +61,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, getpid, getsid};
+use rustix::process::{Pid, getpid};
 
 use crate::dispatch::tracker::{self, Tracker};
 use crate::dispatch::{StoppedProc, field};
@@ -494,7 +494,7 @@ pub(crate) fn malformed(p: &ProcRecord) -> bool {
 pub(crate) fn record_of(info: ProcInfo) -> ProcRecord {
     ProcRecord {
         sid: Pid::from_raw(info.pid)
-            .and_then(|pid| getsid(Some(pid)).ok())
+            .and_then(|pid| sys::session_id(pid).ok())
             .map_or(0, Pid::as_raw_pid),
         pid: info.pid,
         start: info.start,

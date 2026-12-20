@@ -58,7 +58,7 @@ pub(crate) fn session_presence(pid: i32, start: &str, sid: i32) -> Presence {
         sid,
         getpid().as_raw_pid(),
         &sys::proc_lookup,
-        &|pid| rustix::process::getsid(Some(pid)),
+        &sys::session_id,
     )
 }
 

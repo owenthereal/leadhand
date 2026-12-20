@@ -10,7 +10,7 @@
 //!   installed and restored with `sigaction`, preserving the interrupted code's errno;
 //! - close-on-exec flags that keep inherited descriptors from children;
 //! - starting a child in a session of its own (`setsid` before `exec`);
-//! - the Linux subreaper call (`PR_SET_CHILD_SUBREAPER`);
+//! - Linux session IDs (`getsid`) and the subreaper call (`PR_SET_CHILD_SUBREAPER`);
 //! - local time (`tzset`, `localtime_r`).
 //!
 //! Test-only support also covers descriptor inheritance (`pass_fd_to_child`), macOS thread
@@ -155,6 +155,29 @@ pub fn all_procs() -> Option<Vec<ProcInfo>> {
     } else {
         platform::all_procs()
     }
+}
+
+/// The process's session. Linux can return zero for a kernel thread. rustix's `getsid`
+/// assumes every success is a nonzero `Pid`, so check the raw answer first on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn session_id(pid: Pid) -> rustix::io::Result<Pid> {
+    // SAFETY: `getsid(2)` takes only a process number and touches no caller memory.
+    let raw = unsafe { libc::getsid(pid.as_raw_pid()) };
+    session_result(raw, errno::get())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn session_id(pid: Pid) -> rustix::io::Result<Pid> {
+    rustix::process::getsid(Some(pid))
+}
+
+/// Only a failed call sets errno. Zero proves neither a usable session nor a missing process.
+#[cfg(any(target_os = "linux", test))]
+fn session_result(raw: i32, error: i32) -> rustix::io::Result<Pid> {
+    if raw < 0 {
+        return Err(rustix::io::Errno::from_raw_os_error(error));
+    }
+    Pid::from_raw(raw).ok_or(rustix::io::Errno::INVAL)
 }
 
 /// Every process in session `sid`, read as `all_procs` reads the table: on Linux the
@@ -618,6 +641,26 @@ pub(crate) mod tests {
             detach_session(&mut cmd);
         }
         Kid(cmd.spawn().expect("spawn sleep"))
+    }
+
+    #[test]
+    fn session_zero_is_unknown_even_when_errno_still_says_no_process() {
+        assert_eq!(session_result(0, libc::ESRCH), Err(Errno::INVAL));
+        assert_eq!(session_result(-1, libc::ESRCH), Err(Errno::SRCH));
+        assert_eq!(session_result(-1, libc::EPERM), Err(Errno::PERM));
+        assert_eq!(
+            session_result(70, libc::ESRCH),
+            Ok(Pid::from_raw(70).unwrap())
+        );
+    }
+
+    #[test]
+    fn session_id_of_a_detached_child_is_its_pid_until_reaped() {
+        let kid = sleeper(true);
+        let pid = Pid::from_child(&kid.0);
+        assert_eq!(session_id(pid), Ok(pid));
+        drop(kid);
+        assert_eq!(session_id(pid), Err(Errno::SRCH));
     }
 
     #[test]
