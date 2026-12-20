@@ -773,8 +773,12 @@ Not covered by any mechanism:
 - A process another service starts on the worker's behalf (`launchd`, `systemd`, a daemon it
   asks to): it is no descendant of any call, and is in no sandbox of the launch's (Plan 2's
   1.14).
-- A call that starts while a handback is being accounted for, or afterwards. Only one worker
-  runs at a time, and it has ended by its handback.
+- A shell still to start or a Write or Edit inside Claude Code. At a live guarded handback,
+  leadhand also checks the launch's census for outstanding writers, including the
+  supervisor's reply Write. Even `record result --stopped` blocks the dispatch if a writer
+  has no matching end. The hook cannot admit another call while the guarded handback holds
+  the state lock, from reading the dispatch through recording the result. After handback,
+  the run still relies on the worker having ended.
 - A call of a worker's that runs outside the launch's sandbox. The sandbox's profile is a
   mechanism only where every such call runs in it, which is why an unguarded launch has none.
 - A session whose own settings grant a launch's first folder by name: its processes would be

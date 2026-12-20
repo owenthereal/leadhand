@@ -13,6 +13,7 @@
 //! the file, and a reader gets it as a `Loss`, as it gets a line that isn't a census line and
 //! a break in `seq`. A later append must never complete a torn end event.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -22,6 +23,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::guard::{HookEvent, HookInput, input::SUPERVISOR};
+use crate::launch::lock::is_launch_nonce;
 use crate::state::RunPaths;
 use crate::store::{fsync, fsync_dir, parent, state_lock};
 use crate::wire;
@@ -115,6 +117,53 @@ impl Line {
 pub struct Census {
     pub lines: Vec<Line>,
     pub losses: Vec<Loss>,
+}
+
+impl Census {
+    /// Starts without a matching later return or permission denial, across the
+    /// whole launch. A hook also checks that no event already names its pending
+    /// call. Both callers block on a lost line before using these records.
+    pub(crate) fn open_calls(
+        &self,
+        launch: &str,
+        pending: Option<(&str, &str)>,
+    ) -> Result<impl Iterator<Item = &Line>> {
+        // Retain closed IDs too. A repeated start could otherwise borrow an
+        // earlier return if a hook were delivered twice.
+        let mut starts = HashMap::new();
+        for line in &self.lines {
+            if !is_launch_nonce(&line.launch) {
+                return Err(Error::msg("the census cannot identify a call's launch"));
+            }
+            if line.launch != launch {
+                continue;
+            }
+            let key = (line.agent_id.as_str(), line.tool_use_id.as_str());
+            if Some(key) == pending {
+                return Err(Error::msg("the census already names this call"));
+            }
+            if line.event == CensusEvent::Start {
+                if line.tool_use_id.is_empty()
+                    || line.tool.is_empty()
+                    || line.caller.as_ref().is_none_or(|c| {
+                        c.session_id.is_empty()
+                            || c.agent_type.is_empty()
+                            || line.agent_id.is_empty() != (c.agent_type == SUPERVISOR)
+                    })
+                {
+                    return Err(Error::msg("the census cannot identify an admitted call"));
+                }
+                if starts.insert(key, Some(line)).is_some() {
+                    return Err(Error::msg("the census has conflicting starts for one call"));
+                }
+            } else if let Some(start) = starts.get_mut(&key)
+                && start.is_some_and(|call| line.closes(call))
+            {
+                *start = None;
+            }
+        }
+        Ok(starts.into_values().flatten())
+    }
 }
 
 /// A record the census should hold and doesn't, or can't be read: which call it was is not

@@ -66,11 +66,11 @@ use rustix::process::{Pid, getpid};
 use crate::dispatch::tracker::{self, Tracker};
 use crate::dispatch::{StoppedProc, field};
 use crate::engine::cards::{Dispatch, Log, Run};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::guard::stamp;
 use crate::launch::GuardMode;
 use crate::launch::history::launches;
-use crate::launch::lock::read_holder;
+use crate::launch::lock::{holder_launch, is_launch_nonce, read_holder};
 use crate::procs::{self, NoSweep, Presence, ProcId, ProcInfo};
 use crate::state::RunPaths;
 use crate::state::events::given;
@@ -110,6 +110,8 @@ pub enum Gap {
     /// (`coverage::of_launch`); or the run is unguarded and this is recovery, where its census
     /// is no evidence.
     NoMechanism,
+    /// A live session can still start an admitted shell or make a native write.
+    OpenWriter { tool: String, tool_use_id: String },
     /// The transcript shows a call ran and the census lacks its start or its end, which the
     /// mechanism needed.
     LostRecord { tool_use_id: String },
@@ -276,6 +278,42 @@ fn ran_under<'a>(
         .filter(|s| !made_up(s))
         .map_or(d.req.seq, |s| s.seq);
     launches(events).filter(|l| l.seq < began).last()
+}
+
+/// A clear process scan can't see a shell still to start or a write inside
+/// Claude Code itself. Check the entire live launch, even calls that haven't
+/// reached a transcript. A dead session in recovery can start nothing more.
+pub(crate) fn admission_gap(paths: &RunPaths, d: &Dispatch) -> Result<Option<Gap>> {
+    let log = Log::read(paths)?;
+    let holder = holder_launch(paths)?;
+    let current = launches(&log.events)
+        .last()
+        .and_then(|l| l.launch.as_deref());
+    let Some(launch) = ran_under(&log.events, d).and_then(|l| l.launch.as_deref()) else {
+        return Err(Error::msg("the worker's launch is not recorded"));
+    };
+    if !is_launch_nonce(launch) || current != Some(launch) || holder.as_deref() != Some(launch) {
+        return Err(Error::msg(
+            "the worker's launch cannot be confirmed as the current launch",
+        ));
+    }
+    let census = census::read(paths)?;
+    if let Some(loss) = census.losses.first() {
+        return Ok(Some(Gap::CensusLine(loss.line)));
+    }
+    let writer = census
+        .open_calls(launch, None)?
+        .filter(|line| {
+            matches!(
+                line.tool.as_str(),
+                "Bash" | "Write" | "Edit" | "NotebookEdit"
+            )
+        })
+        .min_by_key(|line| line.seq);
+    Ok(writer.map(|line| Gap::OpenWriter {
+        tool: line.tool.clone(),
+        tool_use_id: line.tool_use_id.clone(),
+    }))
 }
 
 /// The only open worker's floor for the guard's stop advice. A session profile alone

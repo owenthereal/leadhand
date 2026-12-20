@@ -52,7 +52,6 @@
 //! designed no worker runs while `next` does.
 
 use std::any::Any;
-use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -532,41 +531,7 @@ fn overlap(s: &Session, input: &HookInput, who: Who) -> Result<Option<Refusal>> 
     }
     let id = call_id(input)?;
     let agent = input.agent_id.as_deref().unwrap_or_default();
-    // Retain closed IDs too. A repeated start could otherwise borrow an
-    // earlier return if a hook were delivered twice.
-    let mut starts = HashMap::new();
-    for line in &census.lines {
-        if !lock::is_launch_nonce(&line.launch) {
-            return Err(Error::msg("the census cannot identify a call's launch"));
-        }
-        if line.launch != s.launch {
-            continue;
-        }
-        let key = (line.agent_id.as_str(), line.tool_use_id.as_str());
-        if key == (agent, id) {
-            return Err(Error::msg("the census already names this call"));
-        }
-        if line.event == CensusEvent::Start {
-            if line.tool_use_id.is_empty()
-                || line.tool.is_empty()
-                || line.caller.as_ref().is_none_or(|c| {
-                    c.session_id.is_empty()
-                        || c.agent_type.is_empty()
-                        || line.agent_id.is_empty() != (c.agent_type == input::SUPERVISOR)
-                })
-            {
-                return Err(Error::msg("the census cannot identify an admitted call"));
-            }
-            if starts.insert(key, Some(line)).is_some() {
-                return Err(Error::msg("the census has conflicting starts for one call"));
-            }
-        } else if let Some(start) = starts.get_mut(&key)
-            && start.is_some_and(|call| line.closes(call))
-        {
-            *start = None;
-        }
-    }
-    let mut open = starts.into_values().flatten();
+    let mut open = census.open_calls(&s.launch, Some((agent, id)))?;
     if input.tool == "Bash" {
         if open.any(|l| FILE_TOOLS.contains(&l.tool.as_str())) {
             return Ok(Some(Refusal {

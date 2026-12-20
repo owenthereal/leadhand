@@ -6453,6 +6453,185 @@ mod e2_unaccounted_handback {
         fs::create_dir_all(&census).unwrap(); // a folder: it can't be read
         assert_blocked(&h, &["the accounting failed: ", path_str(&census)]);
     }
+
+    // A clear process scan and a transcript that hasn't caught up say nothing about
+    // a shell still to start, or a write inside Claude Code itself.
+    mod admissions {
+        use super::*;
+        use serde_json::{Value, json};
+
+        fn start(agent: &str, tool: &str, id: &str) -> Value {
+            let role = if agent.is_empty() {
+                "leadhand:supervisor"
+            } else {
+                "leadhand:implementer"
+            };
+            json!({
+                "at": 1.0, "launch": GUARDED_LAUNCH, "agent_id": agent,
+                "caller": {"session_id": "session", "agent_type": role},
+                "tool": tool, "tool_use_id": id, "event": {"kind": "start"}, "procs": []
+            })
+        }
+
+        fn census(h: &HandedBack, lines: impl IntoIterator<Item = Value>) {
+            let path = run_dir(&h.w).join("guard/census.jsonl");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut text = String::new();
+            for (i, mut line) in lines.into_iter().enumerate() {
+                line["seq"] = json!(i + 1);
+                text.push_str(&format!("{line}\n"));
+            }
+            fs::write(path, text).unwrap();
+        }
+
+        #[test]
+        fn a_stopped_worker_can_still_have_a_shell_waiting_to_start() {
+            let h = handed_back(true);
+            census(&h, [start(&h.worker, "Bash", "toolu_shell")]);
+            let before = checkout(&h.w);
+            let event = result(&h.w, &h.a, &h.worker, "", &os_args!["--stopped"]);
+            assert_eq!(event["source"], "unaccounted", "{event}");
+            assert!(
+                text(&event["commit_error"]).contains("toolu_shell"),
+                "{event}"
+            );
+            assert!(!event.get("committed").is_some_and(truthy), "{event}");
+            assert_eq!(checkout(&h.w), before);
+        }
+
+        #[test]
+        fn a_native_writer_in_the_launch_blocks_even_without_a_process() {
+            for (agent, tool) in [
+                (Some("another"), "Edit"),
+                (Some(""), "Write"),
+                (None, "Write"),
+            ] {
+                let h = handed_back(true);
+                census(&h, [start(agent.unwrap_or(&h.worker), tool, "toolu_write")]);
+                assert_blocked(&h, &["toolu_write", tool]);
+            }
+        }
+
+        #[test]
+        fn a_writer_cannot_borrow_an_end_or_a_guard_refusal() {
+            let h = handed_back(true);
+            let call = start(&h.worker, "Edit", "toolu_edit");
+            let mut end = call.clone();
+            end["event"] = json!({"kind": "ended", "outcome": {"kind": "succeeded"}});
+            let mut other = end.clone();
+            other["caller"]["session_id"] = json!("another");
+            let mut previous = end.clone();
+            previous["launch"] = json!("a".repeat(32));
+            let mut refused = call.clone();
+            refused["event"] = json!({"kind": "refused"});
+            census(&h, [end, call, other, previous, refused]);
+            assert_blocked(&h, &["toolu_edit"]);
+        }
+
+        #[test]
+        fn a_duplicate_start_or_a_missing_caller_blocks_the_handback() {
+            for duplicate in [true, false] {
+                let h = handed_back(true);
+                let mut call = start(&h.worker, "Bash", "toolu_bad");
+                if !duplicate {
+                    call["caller"] = Value::Null;
+                }
+                let mut lines = vec![call.clone()];
+                if duplicate {
+                    lines.push(call.clone());
+                }
+                call["event"] = json!({"kind":"permission_denied"});
+                lines.push(call);
+                census(&h, lines);
+                assert_blocked(&h, &["census"]);
+            }
+        }
+
+        #[test]
+        fn closed_writers_read_only_calls_and_other_launches_do_not_block() {
+            let h = handed_back(true);
+            let shell = start(&h.worker, "Bash", "shell");
+            let mut done = shell.clone();
+            done["event"] = json!({"kind": "ended", "outcome": {"kind": "succeeded"}});
+            let reply = start("", "Write", "reply");
+            let mut denied = reply.clone();
+            denied["event"] = json!({"kind": "permission_denied"});
+            let mut old = start(&h.worker, "Write", "old");
+            old["launch"] = json!("b".repeat(32));
+            let read = start(&h.worker, "Read", "read");
+            let handback = start(&h.worker, "SubagentHandback", "handback");
+            census(&h, [old, shell, done, reply, denied, read, handback]);
+            assert_committed(&h);
+        }
+
+        #[test]
+        fn an_open_admission_is_no_live_writer_after_the_session_dies() {
+            let mut h = handed_back(true);
+            census(&h, [start(&h.worker, "Edit", "toolu_dead")]);
+            common::recovery::resume_guarded(&mut h.w);
+            assert_eq!(h.w.next()["kind"], "review");
+            let event = one(h.w.events("result_recorded"));
+            assert_eq!(
+                event["committed"],
+                h.w.branch_tip(CARD1).as_str(),
+                "{event}"
+            );
+        }
+
+        #[test]
+        fn an_unguarded_handback_does_not_take_the_census_as_an_admission() {
+            let h = handed_back(false);
+            census(&h, [start(&h.worker, "Bash", "toolu_untrusted")]);
+            assert_committed(&h);
+        }
+
+        // Hold the crash counter to stop record just short of publishing the
+        // result. A hook must still be unable to admit a reply Write here.
+        #[test]
+        fn the_admission_lock_is_held_until_the_guarded_result_is_recorded() {
+            let h = handed_back(true);
+            let point = "after_charge_before_attempt";
+            let counter = h.w.tmp.join("counter");
+            let log = h.w.tmp.join("crash log");
+            let pause = common::hold_lock(&counter);
+            let lock = h.w.paths().state_lock;
+            let env = vec![
+                ("LEADHAND_CRASH_LOG".into(), log.clone().into_os_string()),
+                ("LEADHAND_CRASH_COUNTER".into(), counter.into_os_string()),
+                ("LEADHAND_CRASH_SKIP".into(), "1".into()),
+            ];
+            let check = std::thread::spawn(move || {
+                wait_for_with(point, WAIT, None, || {
+                    fs::read_to_string(&log)
+                        .ok()?
+                        .lines()
+                        .any(|s| s == point)
+                        .then_some(())
+                });
+                let free = common::lockable(&lock);
+                drop(pause);
+                free
+            });
+            let out = h.w.cli_with(
+                &os_args![
+                    "record",
+                    run_dir(&h.w),
+                    "result",
+                    "--dispatch",
+                    &h.did,
+                    "--worker",
+                    &h.worker
+                ],
+                common::supervisor::CliOpts {
+                    crash: Some(point),
+                    env,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(out.ok().json()["dispatch_id"], h.did.as_str());
+            assert!(!check.join().unwrap(), "a hook could still admit a writer");
+        }
+    }
 }
 
 // --------------------------------------------------------------------------

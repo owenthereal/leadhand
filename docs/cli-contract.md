@@ -1076,7 +1076,15 @@ the launch's mechanism (`docs/compatibility.md`, "Writer coverage for Claude wor
   for, at the handback and in recovery. Short of that, nothing is staged or committed and the
   dispatch is blocked until the operator acknowledges it (above). A guarded launch on macOS
   whose sandbox folders are not recorded has no mechanism, and each handback in it is blocked
-  so.
+  so. At a live guarded handback, even with `--stopped`, `record result` also checks the
+  census for the whole current launch. If a worker's Bash, Write or Edit lacks a matching
+  end (section 1, "The run guard's hook"), the dispatch is blocked until acknowledgment,
+  even before the call appears in a transcript. The same applies to the supervisor's reply
+  Write. A lost line or an admission the census can't identify also blocks the dispatch.
+  Leadhand still stops the worker's processes. The command holds `state.lock` from reading
+  the dispatch through `result_recorded`, so the hook can admit no new writer during the
+  check or the commit.
+  Recovery of a dead session needs only the process accounting.
 - **Where none does by rule** (an unguarded launch on macOS; any launch on Linux, where a
   guarded one is refused), a live handback is best effort: leadhand stops every process it can
   attribute to the worker, and then commits. An unguarded launch carries no hook, so it keeps

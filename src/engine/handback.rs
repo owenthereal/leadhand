@@ -2,7 +2,8 @@
 //! Claude dispatch's workspace before the result is recorded.
 //!
 //! - First every process the worker could have left writing is accounted for
-//!   (`quiesce::account`). Short of that nothing is staged or committed, the checkout is left
+//!   (`quiesce::account`). A live guarded session must have no admission outstanding for
+//!   a writer (`quiesce::admission_gap`). Short of either, the checkout is left
 //!   as it was found, and the dispatch is blocked (`Handback::Blocked`); an error making the
 //!   accounting blocks it too, naming the error (`Gap::Error`).
 //! - A read-only kind (review, verify, evidence, scout, the final review) gets only that, so its
@@ -42,13 +43,12 @@ use crate::git::preserve::{saved_files_match, snapshot_for_keep};
 use crate::git::workspace::head;
 use crate::launch::GuardMode;
 use crate::pytext::py_splitlines;
-use crate::quiesce::{Accounting, Gap, When, account};
+use crate::quiesce::{Accounting, Gap, When, account, admission_gap};
 use crate::state::events::{self, given};
 use crate::state::{Event, append_event};
 use crate::wire::{PyMap, PyStr};
 
-/// The `source` of a result whose handback was blocked: not every process its worker could
-/// have left writing was accounted for (`Handback::Blocked`).
+/// The `source` of a result whose handback was blocked on a possible writer.
 pub const UNACCOUNTED_SOURCE: &str = "unaccounted";
 
 /// What a Claude worker's handback came to.
@@ -64,7 +64,7 @@ pub enum Handback {
     /// changed kept on a `violations/` ref and the run's own state put back. The `found`
     /// record.
     Void(Box<events::Violation>),
-    /// Not every process the worker could have left writing is accounted for: nothing was
+    /// A call may still write or leave a process writing. Nothing was
     /// staged or committed, and the checkout is as it was found.
     Blocked(Vec<Gap>),
 }
@@ -73,11 +73,29 @@ pub enum Handback {
 /// error after the accounting (a Git call that failed, a commit that could not be made) is the
 /// caller's to record; the worker is quiescent by then.
 pub fn claude(run: &Run, d: &Dispatch, mode: GuardMode) -> Result<Handback> {
-    let gaps = match account(run, d, mode, When::Handback) {
+    after_account(run, d, mode, account(run, d, mode, When::Handback))
+}
+
+fn after_account(
+    run: &Run,
+    d: &Dispatch,
+    mode: GuardMode,
+    answer: Result<Accounting>,
+) -> Result<Handback> {
+    let mut gaps = match answer {
         Ok(Accounting::Accounted { .. }) => Vec::new(),
         Ok(Accounting::Unaccounted { gaps }) => gaps,
         Err(e) => vec![Gap::Error(e.message)],
     };
+    // Always make the stop and sweep before checking for outstanding calls.
+    // record_result keeps the hook's state lock through this check and the commit.
+    if mode == GuardMode::On
+        && let Some(gap) =
+            admission_gap(&run.paths, d).unwrap_or_else(|e| Some(Gap::Error(e.message)))
+        && !gaps.contains(&gap)
+    {
+        gaps.push(gap);
+    }
     if !gaps.is_empty() {
         return Ok(Handback::Blocked(gaps));
     }
@@ -452,6 +470,9 @@ pub(crate) fn describe(gap: &Gap, mode: GuardMode) -> String {
                 "no coverage mechanism holds the worker's processes on this platform".to_string()
             }
         },
+        Gap::OpenWriter { tool, tool_use_id } => {
+            format!("the census has no matching end for the admitted {tool} call {tool_use_id}")
+        }
         Gap::LostRecord { tool_use_id } => {
             format!("the census lost the record of the worker's call {tool_use_id}")
         }
@@ -475,5 +496,77 @@ pub(crate) fn describe(gap: &Gap, mode: GuardMode) -> String {
             .to_string(),
         Gap::Unvouched(why) => format!("nothing vouches for what the launch's sandbox says: {why}"),
         Gap::Error(why) => format!("the accounting failed: {why}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::next::tests::{SONNET, log, requested, started, world};
+    use crate::quiesce::census::{self, Caller, CensusEvent, Outcome, tests::line};
+
+    // Give the live handback a clear process scan. This review needs no Git
+    // once it clears, and there is deliberately no transcript to consult here.
+    #[test]
+    fn a_clear_process_scan_does_not_release_a_guarded_writer() {
+        const ID: &str = "c1-a1-review-1";
+        const LAUNCH: &str = "fedcba9876543210fedcba9876543210";
+        let w = world("");
+        let paths = &w.run.paths;
+        let events = log(&[
+            ("launched", &format!(r#""guard":"on","launch":"{LAUNCH}""#)),
+            ("dispatch_requested", &requested(ID, "review", 1, SONNET)),
+            ("worker_started", &started(ID, "worker")),
+        ]);
+        let lines: String = events
+            .raws
+            .iter()
+            .map(|r| format!("{}\n", r.get()))
+            .collect();
+        std::fs::write(&paths.events, lines).unwrap();
+        std::fs::write(&paths.holder, format!(r#"{{"launch":"{LAUNCH}"}}"#)).unwrap();
+        let d = events.dispatch(Some(ID)).unwrap();
+        let clear = |mode| {
+            after_account(
+                &w.run,
+                &d,
+                mode,
+                Ok(Accounting::Accounted { stopped: vec![] }),
+            )
+            .unwrap()
+        };
+        for (agent, tool, id) in [
+            ("worker", "Bash", "b"),
+            ("worker", "Edit", "e"),
+            ("other", "Write", "w"),
+            ("", "Write", "reply"),
+        ] {
+            let role = if agent.is_empty() {
+                "leadhand:supervisor"
+            } else {
+                "leadhand:implementer"
+            };
+            let mut call = line(LAUNCH, agent, id, CensusEvent::Start, vec![]);
+            call.tool = tool.into();
+            call.caller = Some(Caller {
+                session_id: "s".into(),
+                agent_type: role.into(),
+            });
+            census::append(paths, &call).unwrap();
+            assert_eq!(clear(GuardMode::Off), Handback::NoChange);
+            let got = clear(GuardMode::On);
+            assert!(matches!(got, Handback::Blocked(_)), "{tool}: {got:?}");
+            call.event = CensusEvent::Ended {
+                outcome: Outcome::Succeeded,
+            };
+            census::append(paths, &call).unwrap();
+            assert_eq!(clear(GuardMode::On), Handback::NoChange);
+        }
+        std::fs::write(
+            &paths.holder,
+            r#"{"launch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        )
+        .unwrap();
+        assert!(matches!(clear(GuardMode::On), Handback::Blocked(_)));
     }
 }

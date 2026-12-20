@@ -239,8 +239,15 @@ fn record_result(run: &Run, f: &RecordFields) -> Result<RecordOutput> {
             "record result takes a reply or a reply file, not both",
         ));
     }
+    // A guarded handback and the hook's decision to admit a writer must be
+    // ordered. Read the dispatch under the same lock we keep through the
+    // reply read, process scan, commit and result_recorded. Release it before
+    // waiting for a Codex runner, which takes this lock itself.
+    let lock = state_lock(&run.root)?;
     let log = Log::read(&run.paths)?;
     let d = known_dispatch(&log, f.dispatch.as_ref())?;
+    let mode = run_mode(&log.events);
+    let _admissions = (mode == GuardMode::On && d.vendor() != "codex").then_some(lock);
     if let Some(path) = &f.reply_file {
         check_reply_file(run, &d, path)?;
     }
@@ -277,7 +284,6 @@ fn record_result(run: &Run, f: &RecordFields) -> Result<RecordOutput> {
     };
     // A Claude worker's handback: its processes accounted for, then its work committed by
     // leadhand (design E1).
-    let mode = run_mode(&log.events);
     store_result(run, &d, &worker, &reply, f.stopped, false, true, Some(mode))
 }
 
