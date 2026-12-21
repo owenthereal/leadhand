@@ -332,11 +332,11 @@ row names exists.
 | test_engine_untracked::RunnerSide::test_runner_commits_only_tracked_changes_and_files_created_during_the_dispatch | cards::runner_side::test_runner_commits_only_tracked_changes_and_files_created_during_the_dispatch |
 | test_briefs::BriefTests::test_implement_brief_contains_contract_fields_verbatim | briefs::briefs::test_implement_brief_contains_contract_fields_verbatim |
 | test_briefs::BriefTests::test_test_first_defaults_to_when_cheap | briefs::briefs::test_test_first_defaults_to_when_cheap |
-| test_briefs::BriefTests::test_every_brief_kind_has_a_template | briefs::briefs::test_every_brief_kind_fills_its_values; briefs::briefs::test_integrate_permits_rebase_onto_run_tip; briefs::briefs::test_continue_brief_carries_on_from_the_branch |
+| test_briefs::BriefTests::test_every_brief_kind_has_a_template | briefs::briefs::test_every_brief_kind_fills_its_values; briefs::briefs::test_integrate_names_each_conflict_and_its_sides_and_forbids_git; briefs::briefs::test_continue_brief_carries_on_from_the_branch |
 | test_briefs::BriefTests::test_kind_specific_content | briefs::briefs::test_kind_specific_content; briefs::briefs::test_continue_brief_carries_on_from_the_branch |
 | test_briefs::BriefTests::test_card_briefs_require_card_base_and_branch | briefs::briefs::test_card_briefs_render_card_base_and_branch |
 | test_briefs::BriefTests::test_review_needs_implementer_report_unless_test_first_off | briefs::briefs::test_review_names_the_implementer_report |
-| test_briefs::BriefTests::test_integrate_permits_rebase_onto_run_tip | briefs::briefs::test_integrate_permits_rebase_onto_run_tip |
+| test_briefs::BriefTests::test_integrate_permits_rebase_onto_run_tip | briefs::briefs::test_integrate_names_each_conflict_and_its_sides_and_forbids_git |
 | test_briefs::BriefTests::test_final_briefs_list_scope | briefs::briefs::test_final_briefs_list_scope; briefs::briefs::test_final_briefs_cover_only_the_accepted_cards |
 | test_briefs::BriefTests::test_evidence_requires_cards | internal: Rust unit test (briefs) |
 | test_briefs::BriefTests::test_answer_quotes_every_ruling_line | briefs::briefs::test_answer_quotes_every_ruling_line |
@@ -348,7 +348,7 @@ row names exists.
 | test_briefs::BriefTests::test_claude_dispatch_message_names_paths | briefs::briefs::test_claude_dispatch_message_names_paths |
 | test_briefs::BriefTests::test_codex_dispatch_message_is_one_quoted_command | briefs::briefs::test_codex_dispatch_message_is_one_quoted_command; briefs::briefs::test_codex_dispatch_message_quotes_shell_metacharacters |
 | test_briefs::BriefTests::test_worker_prompt_for_codex_workers | briefs::briefs::test_worker_prompt_for_codex_workers |
-| test_briefs::BriefTests::test_codex_implementer_prompt_forbids_commits_and_claude_agents_do_not | briefs::briefs::test_codex_implementer_prompt_forbids_commits_and_claude_agents_do_not |
+| test_briefs::BriefTests::test_codex_implementer_prompt_forbids_commits_and_claude_agents_do_not | briefs::briefs::test_every_write_role_prompt_leaves_the_commit_to_leadhand |
 | test_briefs::BriefTests::test_parse_report_head_variants | briefs::briefs::test_parse_report_head_variants |
 | test_engine_integration::Integration::test_resumed_parked_card_is_rebased_rereviewed_verified_and_fast_forwarded | integration::integration::test_resumed_parked_card_is_rebased_rereviewed_verified_and_fast_forwarded |
 | test_engine_integration::Integration::test_integration_conflict_requests_integrate_attempt | integration::integration::test_integration_conflict_requests_integrate_attempt |
@@ -372,7 +372,7 @@ row names exists.
 | test_engine_integration::OneCardInFlight::test_engine_ref_moves_after_dispatch_are_not_violations | integration::one_card_in_flight::test_engine_ref_moves_after_dispatch_are_not_violations |
 | test_engine_integration::FixRound1::test_repeated_check_violations_park_the_card | integration::fix_round1::test_repeated_check_violations_park_the_card |
 | test_engine_integration::FixRound1::test_unpark_after_relaunch_starts_fresh_attempt_with_note | integration::fix_round1::test_unpark_after_relaunch_starts_fresh_attempt_with_note |
-| test_engine_integration::FixRound1::test_operation_left_in_progress_is_blocked_and_preserved | integration::fix_round1::test_operation_left_in_progress_is_blocked_and_preserved |
+| test_engine_integration::FixRound1::test_operation_left_in_progress_is_blocked_and_preserved | integration::fix_round1::test_operation_left_in_progress_voids_the_attempt_and_is_preserved |
 | test_engine_integration::FixRound1::test_implementer_leftovers_are_preserved_before_review_without_voiding | integration::fix_round1::test_implementer_leftovers_are_preserved_before_review_without_voiding |
 | test_engine_integration::FixRound1::test_integration_keeps_the_pre_integration_tip | integration::fix_round1::test_integration_keeps_the_pre_integration_tip |
 | test_engine_integration::FixRound1::test_integrate_moving_run_branch_is_violation | integration::fix_round1::test_integrate_moving_run_branch_is_violation |
@@ -456,7 +456,7 @@ row names exists.
 | test_recovery::PauseCancel::test_run_skill_steers_with_plain_commands | plugin file check (plugin_files) |
 | test_recovery::FixRound1::test_cancel_after_an_interrupted_acceptance_reconciles_first | recovery::fix_round1::test_cancel_after_an_interrupted_acceptance_reconciles_first |
 | test_recovery::FixRound1::test_cancel_commits_a_stopped_claude_workers_partial_work | recovery::fix_round1::test_cancel_commits_a_stopped_claude_workers_partial_work |
-| test_recovery::FixRound1::test_cancel_commits_partial_work_of_a_worker_that_died_with_its_session | recovery::fix_round1::test_cancel_commits_partial_work_of_a_worker_that_died_with_its_session |
+| test_recovery::FixRound1::test_cancel_commits_partial_work_of_a_worker_that_died_with_its_session | recovery::fix_round1::test_unguarded_cancel_blocks_a_worker_that_died_with_its_session_committing_nothing; recovery::fix_round1::test_cancel_commits_partial_work_of_a_worker_found_dead_once_recovery_accounts_for_it |
 | test_recovery::FixRound1::test_stopped_check_worker_changes_are_not_committed | recovery::fix_round1::test_stopped_check_worker_changes_are_not_committed |
 | test_recovery::FixRound1::test_failed_reconciliation_stops_live_codex_before_the_outcome | recovery::fix_round1::test_failed_reconciliation_stops_live_codex_before_the_outcome |
 | test_recovery::FixRound1::test_orphaned_codex_is_cancelled_before_anything_else | recovery::fix_round1::test_orphaned_codex_is_cancelled_before_anything_else |
@@ -472,7 +472,7 @@ row names exists.
 | test_recovery::FixRound2::test_run_branch_deleted_after_acceptance_ends_failed_on_relaunch | recovery::fix_round2::test_run_branch_deleted_after_acceptance_ends_failed_on_relaunch |
 | test_recovery::RunnerHelpers::test_runner_state | internal: Rust unit test (dispatch) |
 | test_recovery::RunnerHelpers::test_stop_strays_stops_what_a_dead_runner_left_and_leaves_a_live_runner_alone | recovery::runner_helpers::test_stop_strays_stops_what_a_dead_runner_left_and_leaves_a_live_runner_alone |
-| test_recovery::EveryCrashPoint::test_restart_from_every_crash_point_reaches_same_final_state | recovery::every_crash_point::test_restart_from_every_crash_point_reaches_same_final_state |
+| test_recovery::EveryCrashPoint::test_restart_from_every_crash_point_reaches_same_final_state | recovery::every_crash_point::test_restart_from_every_crash_point_guarded_or_acknowledged_reaches_the_same_final_state |
 | test_engine_recovery::ResumeAfterBlocked::test_blocked_provider_capacity_resumes_with_a_new_dispatch | recovery::resume_after_blocked::test_blocked_provider_capacity_resumes_with_a_new_dispatch |
 | test_engine_recovery::ResumeAfterBlocked::test_blocked_environment_resumes_with_a_fresh_retry_budget | recovery::resume_after_blocked::test_blocked_environment_resumes_with_a_fresh_retry_budget |
 | test_engine_recovery::ResumeAfterBlocked::test_relaunch_without_an_outcome_keeps_the_retry_budget | recovery::resume_after_blocked::test_relaunch_without_an_outcome_keeps_the_retry_budget |
@@ -640,7 +640,7 @@ row names exists.
 | test_state::WriteJsonAtomicTests::test_write_json_atomic_replace_failure_cleans_up | internal: Rust unit test (state) |
 | test_state::WriteJsonAtomicTests::test_write_json_atomic_fsyncs | internal: Rust unit test (state) |
 | test_state::CrashPointTests::test_crash_point_exits_97_only_when_testing | recovery::crash_protocol::test_a_crash_point_exits_97_only_when_testing_and_named |
-| test_state::CrashPointTests::test_crash_points_listed | recovery::every_crash_point::test_restart_from_every_crash_point_reaches_same_final_state; recovery::pause_cancel::test_crash_after_cancel_request_finishes_the_cancel_on_restart |
+| test_state::CrashPointTests::test_crash_points_listed | recovery::every_crash_point::test_restart_from_every_crash_point_guarded_or_acknowledged_reaches_the_same_final_state; recovery::pause_cancel::test_crash_after_cancel_request_finishes_the_cancel_on_restart |
 | test_state::CrashPointTests::test_event_kinds_listed | internal: Rust unit test (state) |
 | test_state::FoldCardsTests::test_fold_cards_tracks_requested_started_and_accepting | internal: Rust unit test (state) |
 | test_state::FoldCardsTests::test_fold_cards_fix_round | internal: Rust unit test (state) |

@@ -8,7 +8,7 @@
     {
       "name": "leadhand",
       "source": "./",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "description": "Give leadhand an approved plan. It carries the work through implementation and review with fresh, bounded workers, and returns a checked branch with clear evidence."
     }
   ]
