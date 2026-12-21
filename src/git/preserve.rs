@@ -668,8 +668,15 @@ impl ScratchIndex {
     pub(super) fn copy(git: &Git) -> Result<Self> {
         let index = git_path(git, "index")?;
         let mut source = File::open(&index).map_err(|e| Error::io(&index, e))?;
+        let modified = source
+            .metadata()
+            .and_then(|m| m.modified())
+            .map_err(|e| Error::io(&index, e))?;
         let (scratch, mut file) = Self::create(&index)?;
         std::io::copy(&mut source, &mut file).map_err(|e| Error::io(&scratch.0, e))?;
+        // Git rechecks files as new as the index. A newer copy can hide a same-size edit.
+        file.set_modified(modified)
+            .map_err(|e| Error::io(&scratch.0, e))?;
         Ok(scratch)
     }
 

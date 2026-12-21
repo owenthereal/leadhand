@@ -702,6 +702,44 @@ mod tests {
         preserve_old_index_name(true);
     }
 
+    #[test]
+    fn tree_of_exactly_captures_a_same_size_edit_at_the_index_mtime() {
+        let f = Fixture::new();
+        let repo = f.make_repo("repo");
+        f.git(&repo, &["config", "core.checkStat", "minimal"]);
+        f.git(&repo, &["config", "core.trustctime", "false"]);
+
+        // Make the edit indistinguishable by stat alone. Git must recheck the bytes
+        // because the file and the index have the same modification time.
+        let mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let pin = |path: &Path| {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+        let file = repo.join("shared.txt");
+        let index = repo.join(".git/index");
+        f.write(&repo, &[("shared.txt", "old\n")]);
+        pin(&file);
+        f.git(&repo, &["add", "shared.txt"]);
+        pin(&index);
+        let before = std::fs::read(&index).unwrap();
+        f.write(&repo, &[("shared.txt", "new\n")]);
+        pin(&file);
+
+        let tree = tree_of_exactly(&git_at(&repo).unwrap(), &texts(&["shared.txt"])).unwrap();
+        assert_eq!(
+            f.git(&repo, &["show", &format!("{tree}:shared.txt")]),
+            "new"
+        );
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(&index).unwrap().modified().unwrap(),
+            mtime
+        );
+    }
+
     // The tree an integration's commit would hold is asked of Git before anything is staged:
     // the same tree `stage_exactly` then stages, by Git's own rules (here a line-ending
     // conversion, which leadhand's tree of the checkout's bytes knows nothing of), with the
