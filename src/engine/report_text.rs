@@ -129,6 +129,19 @@ impl Head {
             cross_checked: false,
         }
     }
+
+    /// BLOCKED (environment) whatever the report says, from `source`: leadhand's handling of the
+    /// worker's work (a commit, or the accounting before one) failed, so the result must not
+    /// go on as the report has it.
+    pub(crate) fn block(&mut self, source: &'static str) {
+        self.status = "BLOCKED".into();
+        self.blocked_by = "environment".into();
+        self.head = "Status".into();
+        self.verdict = None;
+        self.result = None;
+        self.source = source;
+        self.interrupted = false;
+    }
 }
 
 /// `_has_status`: text that is not blank and has a status line.

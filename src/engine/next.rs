@@ -24,11 +24,12 @@
 //! a relaunched run is the shell's (`recover`), which `decide` asks for before anything else.
 
 mod gates;
+pub(crate) mod guard;
 mod recovery;
 mod run_level;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 pub use gates::is_instruction_path;
@@ -45,13 +46,15 @@ use super::protocol::{
     format_time, parse_time, tag, voided_notes,
 };
 use super::report_text::question;
-use super::violations::replace_ref_names;
+use super::violations::outside_ref_names;
 use crate::briefs::{CODEX_AGENT, agent_for, scratch_dir};
-use crate::briefs_write::dispatch_message;
+use crate::briefs_write::{RESOLUTIONS, dispatch_message};
+use crate::cli::human::shell_quote;
 use crate::config::Route;
 use crate::dispatch::DispatchResult;
 use crate::error::Error;
 use crate::git::cards::is_test_or_doc_path;
+use crate::paths::shown_absolute;
 use crate::pytext::path_text;
 use crate::route::{RouteError, RouteRequest, resolve};
 use crate::state::events::{self, given};
@@ -87,6 +90,9 @@ pub struct Observations {
     pub installed: Vec<String>,
     /// The supervisor session making this call (`engine._current_session`).
     pub session: Option<PyStr>,
+    /// The call, when the run guard approved it (a stamped `next`): only such a call issues
+    /// and judges a guarded launch's probe (design C).
+    pub approved: Option<crate::cli::caller::Approved>,
     /// The run branch's commit; `None` when the workspace or the branch is missing.
     pub run_tip: Option<String>,
     /// Why the source deck no longer matches the run's (`engine._deck_problem`).
@@ -124,6 +130,10 @@ pub struct Observations {
     pub ancestors: HashMap<(PyStr, String), bool>,
     /// A ref's commit, `None` when there is none (`_ref_sha`), by ref.
     pub ref_shas: HashMap<PyStr, Option<String>>,
+    /// Whether a card's checkout is the replay of its open integration as recorded, by card.
+    pub replays_held: HashMap<u32, bool>,
+    /// Whether this call of `next` already rewrote a replay after a failed comparison.
+    pub replay_retried: bool,
 }
 
 /// One more thing to observe before deciding.
@@ -155,6 +165,9 @@ pub enum Need {
     Ancestor(PyStr, String),
     /// This ref's commit, if it has one (`_ref_sha`).
     RefSha(PyStr),
+    /// Whether this card's checkout is the replay of its open integration as recorded
+    /// (`integrate::replay_held`, E4).
+    ReplayHeld(u32),
 }
 
 /// A dispatch to request (`engine._request`): the shell checks out the card branch, takes the
@@ -311,6 +324,19 @@ pub enum Decision {
     /// Rebase the integrating card again from its latest `integration_started`
     /// (`_integration_step` after a crash).
     Rebase { card: u32 },
+    /// Record the integration of a card whose rebase conflicted, before anything changes: the
+    /// merge as Git reports it, with its replay set (`integrate::record_integration`, E4).
+    RecordIntegration { card: u32 },
+    /// Write the replay of the card's open integration into its checkout, the card branch put
+    /// at the run tip first (`integrate::write_replay`).
+    WriteReplay { card: u32 },
+    /// Write the replay of the card's open integration again, its checkout, which nothing was
+    /// dispatched to since the replay was written, found not to be the replay as recorded:
+    /// what it holds kept and cleared first (`integrate::write_replay_again`, E4).
+    ReplayAgain { card: u32 },
+    /// Commit the card's open integration at the tree the operator acknowledged, or record it
+    /// open with the candidate the checkout gives now (`integrate::commit_acknowledged`, D27).
+    CommitIntegration { card: u32 },
     /// End the run: decide its outcome and record it (`_end`).
     End(Ending),
     /// The run has an outcome: release its branch (a terminal outcome), write the handoff, the
@@ -349,6 +375,12 @@ pub enum Decision {
         codex: Vec<String>,
         then: Box<Decision>,
     },
+    /// A guarded launch's probe is due and not issued (design C): append `probe_issued`, then
+    /// return the `probe` action with the command the launch recorded.
+    IssueProbe { launch: String },
+    /// The launch's probe was issued: judge what the hook and the launcher recorded, then
+    /// record `guard_checked`, or end the run blocked (environment), naming every reason.
+    JudgeProbe { launch: String },
     /// The step cannot be taken.
     Fail(Error),
 }
@@ -378,6 +410,20 @@ pub fn decide(st: &RunState, obs: &Observations) -> Decision {
 }
 
 fn decide_step(st: &RunState, obs: &Observations) -> Step<Decision> {
+    // A guarded launch decides nothing before its verdict (design C): its supervisor's first
+    // stamped `next` issues the probe, and the next one judges it. (The shell refuses any
+    // other `next` until then.)
+    match guard::probe_state(&st.log.events) {
+        guard::ProbeState::Due {
+            launch,
+            issued: false,
+        } => return Ok(Decision::IssueProbe { launch }),
+        guard::ProbeState::Due {
+            launch,
+            issued: true,
+        } => return Ok(Decision::JudgeProbe { launch }),
+        guard::ProbeState::None | guard::ProbeState::Passed | guard::ProbeState::Ended => {}
+    }
     if st.log.ended().is_some() {
         return Ok(Decision::WrapUp);
     }
@@ -407,6 +453,11 @@ fn decide_step(st: &RunState, obs: &Observations) -> Step<Decision> {
 
 /// One mechanical step, or an action (`engine._step`).
 fn step(st: &RunState, obs: &Observations) -> Step<Decision> {
+    if let Some(ending) = unaccounted_handbacks(st) {
+        // Nothing more is done in the workspace beside a writer leadhand could not account
+        // for: no retry, no leftovers cleared, no other card (D19).
+        return Ok(Decision::End(ending));
+    }
     if let Some(problem) = run_head_problem(st, obs)
         && !run_ref_guarded(st)
     {
@@ -432,8 +483,43 @@ fn step(st: &RunState, obs: &Observations) -> Step<Decision> {
             return Ok(decision);
         }
     }
-    let Some(n) = pick(st.run, &st.log, &st.cards)? else {
-        return gates::end_of_run(st, obs);
+    // An integration its last handback left with a conflict leadhand can't verify waits on the
+    // operator, whatever its worker reported (D23). Once they have acknowledged its candidate
+    // tree, the commit of exactly that tree is the next step (D27), before anything that the
+    // worker's status, a park or an unpark brings.
+    let waiting = waiting(st);
+    if let Some((held, integ, _)) = waiting
+        && let Some(id) = integ.id.as_deref()
+        && st.log.integration_acknowledged(id).is_some()
+    {
+        return Ok(Decision::CommitIntegration { card: held.number });
+    }
+    // An open integration's checkout is not leftovers (E4): while a card's replay is in the
+    // workspace nothing else takes it. Its card goes first once the operator unparks it, and
+    // while it is parked the run waits for them: for the unpark, and for the acknowledgment
+    // too when the integration waits on one.
+    let n = match holds_workspace(st) {
+        Some((held, id)) if held.state == CardStage::Parked => {
+            let mut why = vec![parked_open(st, obs, held, id)];
+            if let Some((_, integ, open)) = waiting.filter(|(c, ..)| c.number == held.number) {
+                why.extend(super::acknowledge::integration_reasons(
+                    &st.run.root,
+                    &obs.cli,
+                    integ,
+                    open,
+                ));
+            }
+            return Ok(Decision::End(Ending {
+                blocked: Some(Blocked::DecisionNeeded),
+                why,
+                ..Ending::default()
+            }));
+        }
+        Some((held, _)) if held.state == CardStage::Cut => held.number,
+        _ => match pick(st.run, &st.log, &st.cards)? {
+            Some(n) => n,
+            None => return gates::end_of_run(st, obs),
+        },
     };
     let c = &st.cards[&n];
     match c.state {
@@ -464,6 +550,67 @@ fn step(st: &RunState, obs: &Observations) -> Step<Decision> {
             }
         }
     }
+}
+
+/// The card whose open integration holds the workspace (E4): its replay is written and the
+/// checkout was not put back since, so what is there is the card's change and its worker's
+/// resolution so far, in no commit. With the integration's ID.
+fn holds_workspace<'s>(st: &'s RunState) -> Option<(&'s CardState, &'s str)> {
+    st.cards.values().find_map(|c| {
+        let id = st.log.open_integration(c.number)?.id.as_deref()?;
+        (!st.log.needs_replay(id)).then_some((c, id))
+    })
+}
+
+/// The card whose open integration waits on the operator (D23), with the integration and what
+/// its last handback recorded: every path classified, nothing refused, a conflict leadhand
+/// can't verify, and the candidate tree (`Log::integration_unverifiable`).
+fn waiting<'s>(
+    st: &'s RunState,
+) -> Option<(
+    &'s CardState,
+    &'s events::IntegrationRecorded,
+    &'s events::IntegrationOpen,
+)> {
+    st.cards.values().find_map(|c| {
+        let integ = st.log.open_integration(c.number)?;
+        let open = st.log.integration_unverifiable(integ.id.as_deref()?)?;
+        Some((c, integ, open))
+    })
+}
+
+/// Whether the integration dispatch `d` worked on was committed after `r`, `d`'s result: at
+/// the tree the operator acknowledged once `d`'s handback left it waiting on them
+/// (`Decision::CommitIntegration`, whose commit names `d`, ruling 5). A handback's own commit
+/// is recorded before its result.
+fn committed_on_acknowledgment(st: &RunState, d: &Dispatch, r: &events::ResultRecorded) -> bool {
+    st.log
+        .integration_of(d)
+        .and_then(|i| st.log.integration_resolved(i.id.as_deref()?))
+        .is_some_and(|done| done.seq > r.seq && done.dispatch_id.as_deref() == Some(d.id()))
+}
+
+/// Why the run waits on parked card `c`, whose integration `id` holds the workspace, and the
+/// command that resumes it.
+fn parked_open(st: &RunState, obs: &Observations, c: &CardState, id: &str) -> PyStr {
+    let reason = st.log.events.iter().rev().find_map(|e| match e {
+        Event::Parked(p) if is_card(p.card.as_ref(), c.number) => p.reason.clone(),
+        _ => None,
+    });
+    let mut why = PyStr::from(format!("card {} is parked (", c.number));
+    why.push(&reason.unwrap_or_else(|| "None".into()));
+    why.push_str(&format!(
+        ") while its integration {id} is open: its resolution so far is in the workspace, in no \
+         commit, so no other card can use the workspace. Resume it with a note for its next \
+         worker: "
+    ));
+    why.push(&PyStr::from_os_parts(&[
+        &shell_quote(obs.cli.as_os_str()),
+        OsStr::new(" unpark "),
+        &shell_quote(shown_absolute(&st.run.root).as_os_str()),
+        OsStr::new(&format!(" --card {} --note TEXT", c.number)),
+    ]));
+    why
 }
 
 /// Why the run head is not the last accepted commit (else the base), or `None`
@@ -648,7 +795,57 @@ fn integrated(st: &RunState, card: u32) -> bool {
 }
 
 /// The request, with its deterministic dispatch ID and the card's base.
+///
+/// An implementer-side step of a card whose integration is open works in its replay (E4): the
+/// replay is written first when it has to be (`Log::needs_replay`), and again when nothing was
+/// dispatched since it was written and the checkout isn't the replay as recorded
+/// (`replay_as_recorded`); an integrate is given the integration's ID, which its brief is
+/// written from, and any other step is told what the checkout holds. An integrate with no
+/// integration open (a conflict just recorded; one an older leadhand recorded, whose worker
+/// rebased) has the integration recorded first. Every such step runs on a Claude route
+/// (`request_integrate`, `integrate_attempt`, and an answer or a continuation on the route of
+/// the step it follows): one asked for on another route is an error naming the card, the
+/// integration and the route, and nothing is dispatched.
 fn request(st: &RunState, obs: &Observations, c: &CardState, mut r: Request) -> Step<Decision> {
+    if IMPLEMENTER_KINDS.contains(&r.kind.as_str()) {
+        let open = st.log.open_integration(c.number);
+        match open.and_then(|i| i.id.as_deref().map(|id| (i, id))) {
+            Some((_, id)) if r.route.vendor != "claude" => {
+                // leadhand commits an integration itself, from its worker's report: a runner
+                // that commits by itself has no place in the replay.
+                return fail(format!(
+                    "card {}: integration {id} is open, and the {} requested is on the route \
+                     {}/{}/{}: every step of an open integration runs on a Claude route, so \
+                     nothing is dispatched",
+                    c.number, r.kind, r.route.vendor, r.route.model, r.route.effort
+                ));
+            }
+            Some((_, id)) if st.log.needs_replay(id) => {
+                return Ok(Decision::WriteReplay { card: c.number });
+            }
+            Some((_, id)) if !replay_as_recorded(st, obs, c.number, id)? => {
+                if obs.replay_retried {
+                    return fail(format!(
+                        "card {}: the checkout still differs from integration {id}'s replay \
+                         after writing it again. Nothing was dispatched. Check the workspace \
+                         and run next again",
+                        c.number
+                    ));
+                }
+                return Ok(Decision::ReplayAgain { card: c.number });
+            }
+            Some((integ, id)) if r.kind == "integrate" => {
+                *r.extra.entry(&PyStr::from("integration"), || None) = Some(id.into());
+                *r.extra.entry(&PyStr::from("run_tip"), || None) =
+                    integ.onto.as_deref().map(PyStr::from);
+            }
+            Some((integ, id)) => r.notes = integration_notes(st, c, &r, integ, id),
+            None if r.kind == "integrate" => {
+                return Ok(Decision::RecordIntegration { card: c.number });
+            }
+            None => {}
+        }
+    }
     let n = 1 + st
         .log
         .events
@@ -665,7 +862,86 @@ fn request(st: &RunState, obs: &Observations, c: &CardState, mut r: Request) -> 
     Ok(Decision::Request(Box::new(r)))
 }
 
-/// A fresh implementer on the card's attempt, or the card parked (`_start_attempt`).
+/// Whether the checkout of `card`'s open integration `id`, whose replay is written, can be
+/// taken as that replay (spec E4's crash safety). Before anything is dispatched after the
+/// replay was written, only when the shell finds it the replay as recorded
+/// (`Need::ReplayHeld`). Once something was dispatched since, that dispatch's handback and
+/// recovery look at the checkout. A corrective write is itself a replay to check, even
+/// after a crash.
+fn replay_as_recorded(st: &RunState, obs: &Observations, card: u32, id: &str) -> Step<bool> {
+    let dispatched = st.log.events.iter().rev().find_map(|e| match e {
+        Event::DispatchRequested(d) if is_card(d.card.as_ref(), card) => Some(e.seq()),
+        _ => None,
+    });
+    let written = st
+        .log
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::ReplayWritten(w) if w.id.as_deref() == Some(id)))
+        .any(|e| dispatched.is_none_or(|at| e.seq() > at));
+    if !written {
+        return Ok(true);
+    }
+    match obs.replays_held.get(&card) {
+        Some(&held) => Ok(held),
+        None => need(Need::ReplayHeld(card)),
+    }
+}
+
+/// What an answer or a continuation is told of the open integration `id` it works in: its
+/// notes, with a section that names the integrate brief and forbids Git.
+fn integration_notes(
+    st: &RunState,
+    c: &CardState,
+    r: &Request,
+    integ: &events::IntegrationRecorded,
+    id: &str,
+) -> PyStr {
+    const HEAD: &str = "## The integration";
+    if r.notes.lossy().contains(HEAD) {
+        return r.notes.clone();
+    }
+    let brief = st
+        .log
+        .card_dispatches(c.number, None, Some(&["integrate"]))
+        .into_iter()
+        .filter(|d| {
+            d.extra()
+                .get(&PyStr::from("integration"))
+                .cloned()
+                .flatten()
+                == Some(id.into())
+        })
+        .max_by_key(Dispatch::seq)
+        .and_then(|d| d.req.brief.clone())
+        .unwrap_or_default();
+    let mut notes = r.notes.strip_ascii(b"\n", false);
+    if !notes.is_empty() {
+        notes.push_str("\n\n");
+    }
+    notes.push_str(&format!(
+        "{HEAD}\n\nThis card is being integrated with the run tip {} (integration {id}). \
+         leadhand wrote the merge of the two into the workspace, and nothing of it is committed \
+         yet: the card branch is at the run tip, and the workspace holds the card's change with \
+         its conflicts. The integrate brief names each conflict, the files that hold its sides \
+         and Git's records of the merge: ",
+        integ.onto.as_deref().unwrap_or("None"),
+    ));
+    notes.push(&brief);
+    notes.push_str(
+        "\n\nWhere this brief says to read the branch's commits since the base, skip that: the \
+         card branch is at the run tip, so those commits are the run's, and reading them takes \
+         Git. Read the checkout and the integrate brief instead.\n\nYour report needs a \
+         `## Resolutions` section again, complete: leadhand reads only the report of the worker \
+         that hands back.\n\n",
+    );
+    // The integrate brief's own text, from the same source (E4).
+    notes.push_str(RESOLUTIONS.trim_end_matches('\n'));
+    notes
+}
+
+/// A fresh implementer on the card's attempt, or the card parked (`_start_attempt`). While the
+/// card's integration is open the fresh worker is an integrate worker (`integrate_attempt`).
 fn start_attempt(
     st: &RunState,
     obs: &Observations,
@@ -675,7 +951,36 @@ fn start_attempt(
     notes: PyStr,
 ) -> Step<Decision> {
     let (role, route) = resolve_or_park(st, obs, c.number, "implementer", attempt, last_vendor)?;
+    if let Some(integ) = st.log.open_integration(c.number) {
+        return integrate_attempt(st, obs, c, integ, attempt, &role, route, notes);
+    }
     let mut r = Request::new(c.number, "implement", attempt, &role, route);
+    r.notes = notes;
+    request(st, obs, c, r)
+}
+
+/// The next attempt at the card's open integration (E4): a fresh integrate worker on the
+/// attempt's rung, briefed with the same record and the checkout as it stands. On a Claude
+/// route, as every integrate is (`claude_route`); with none the card is parked.
+#[allow(clippy::too_many_arguments)]
+fn integrate_attempt(
+    st: &RunState,
+    obs: &Observations,
+    c: &CardState,
+    integ: &events::IntegrationRecorded,
+    attempt: i64,
+    role: &str,
+    mut route: Route,
+    notes: PyStr,
+) -> Step<Decision> {
+    if route.vendor != "claude" {
+        match claude_route(st, obs, c.number, role, attempt)? {
+            Some(found) => route = found,
+            None => return Ok(park(c.number, "integration needs a Claude worker".into())),
+        }
+    }
+    let mut r = Request::new(c.number, "integrate", attempt, role, route);
+    r.extra = integrate_extra(st, c, integ.onto.as_deref(), &[])?;
     r.notes = notes;
     request(st, obs, c, r)
 }
@@ -700,10 +1005,14 @@ fn escalate(
     let mut lines: Vec<PyStr> = vec!["## Previous attempt".into(), "".into()];
     let mut said = PyStr::from(format!("Attempt {attempt} on this card "));
     said.push(&why);
-    said.push_str(
+    said.push_str(if st.log.open_integration(c.number).is_some() {
+        // Nothing of an open integration is committed: what the attempt did is in the checkout.
+        ". Read what it reported before you start; the workspace is as it left it, with \
+         nothing committed. Keep what is sound and resolve what is left."
+    } else {
         ". Read what it reported before you start; the card branch holds its commits. Keep \
-         what is sound and fix or replace the rest.",
-    );
+         what is sound and fix or replace the rest."
+    });
     lines.extend([said, "".into()]);
     for (name, d) in [("Its report", Some(last)), (label, review)] {
         if let Some(d) = d.filter(|d| d.result.is_some()) {
@@ -897,7 +1206,7 @@ fn codex_command(st: &RunState, obs: &Observations, d: &Dispatch) -> Step<Vec<Os
         obs.cli.clone().into_os_string(),
         os("dispatch"),
         os("--run"),
-        st.run.root.clone().into_os_string(),
+        shown_absolute(&st.run.root).into_owned().into_os_string(),
         os("--dispatch-id"),
         os(d.id()),
     ];
@@ -982,6 +1291,22 @@ fn dispatch_action(st: &RunState, obs: &Observations, d: &Dispatch) -> Step<Disp
     })
 }
 
+/// The dispatch action `next` prints for `d` (`dispatch_action`), for the guard's list of what
+/// the engine has issued (`engine::issued`), so that the two are the same code.
+pub(super) fn issued_action(
+    st: &RunState,
+    obs: &Observations,
+    d: &Dispatch,
+) -> crate::error::Result<DispatchAction> {
+    dispatch_action(st, obs, d).map_err(|decision| match *decision {
+        Decision::Fail(e) => e,
+        other => Error::msg(format!(
+            "the dispatch action for {} can't be composed: {other:?}",
+            d.id()
+        )),
+    })
+}
+
 // -- after a result ------------------------------------------------------------
 
 /// A dispatch's result, acted on (`_after_result`).
@@ -1011,7 +1336,27 @@ fn after_result(st: &RunState, obs: &Observations, c: &CardState, d: &Dispatch) 
             }
         }
     }
-    if given(&r.interrupted).copied().unwrap_or(false) {
+    // D23: the handback left the card's integration with a conflict leadhand can't verify, so
+    // it waits on the operator, whatever the worker reported: the step is not issued again,
+    // nothing escalates and the ladder doesn't move. Once the tree the operator acknowledged
+    // is committed (D27, `step`), their word has settled the integration, and the card goes
+    // on from that commit as after any integration (`after_integrate`), whatever the worker
+    // reported. Only a question still goes its way (below): its answer is the other way on,
+    // and the answer's dispatch ends the wait.
+    if r.status.as_deref() != Some("QUESTION") {
+        if let Some((_, integ, open)) = waiting(st).filter(|(held, ..)| held.number == c.number) {
+            return Ok(Decision::End(Ending {
+                blocked: Some(Blocked::DecisionNeeded),
+                why: super::acknowledge::integration_reasons(&st.run.root, &obs.cli, integ, open),
+                ..Ending::default()
+            }));
+        }
+        if committed_on_acknowledgment(st, d, r) {
+            return after_integrate(st, obs, c, d);
+        }
+    }
+    // An interruption, or a block the operator acknowledged (D27): the same step again.
+    if st.log.interrupted(d) {
         return recovery::after_interrupted(st, obs, c, d);
     }
     if d.kind() == "verify" {
@@ -1161,9 +1506,9 @@ fn worker_failed(st: &RunState, obs: &Observations, c: &CardState, d: &Dispatch)
             .card_dispatches(c.number, Some(d.attempt()), Some(&[d.kind()]))
             .into_iter()
             .filter(|x| {
-                x.result.is_some_and(|xr| {
-                    xr.seq > since && !given(&xr.interrupted).copied().unwrap_or(false)
-                }) && !voided.contains(x.id())
+                x.result.is_some_and(|xr| xr.seq > since)
+                    && !st.log.interrupted(x)
+                    && !voided.contains(x.id())
             })
             .collect();
         if status == "BLOCKED" {
@@ -1325,30 +1670,29 @@ fn after_fix(
     }))
 }
 
+/// The run's ending while a Claude handback stays blocked (`Log::unaccounted_handbacks`,
+/// design D19): blocked (environment), naming each such dispatch with what its result records
+/// was not accounted for. `None` when there is none.
+fn unaccounted_handbacks(st: &RunState) -> Option<Ending> {
+    let why: Vec<PyStr> = st
+        .log
+        .unaccounted_handbacks()
+        .map(|d| {
+            let recorded = d.result.and_then(|r| given(&r.commit_error));
+            super::acknowledge::blocked_reason(d.id(), recorded)
+        })
+        .collect();
+    (!why.is_empty()).then(|| Ending {
+        blocked: Some(Blocked::Environment),
+        why,
+        ..Ending::default()
+    })
+}
+
 /// The integrate dispatch `d` is, or that `d` answers or continues, through any chain
-/// (`_integrate_origin`).
+/// (`_integrate_origin`, `Log::integrate_origin`).
 fn integrate_origin<'l>(st: &'l RunState, d: Option<Dispatch<'l>>) -> Option<Dispatch<'l>> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut d = d;
-    while let Some(x) = d {
-        if seen.contains(x.id()) {
-            break;
-        }
-        if x.kind() == "integrate" {
-            return Some(x);
-        }
-        if !matches!(x.kind(), "answer" | "continue") {
-            return None;
-        }
-        seen.insert(x.id().to_string());
-        let next = given(&x.req.continues)
-            .cloned()
-            .filter(|s| !s.is_empty())
-            .or_else(|| x.req.resumes.clone().filter(|s| !s.is_empty()))
-            .unwrap_or_default();
-        d = st.log.dispatch(Some(&next));
-    }
-    None
+    st.log.integrate_origin(d)
 }
 
 // -- violations ------------------------------------------------------------------
@@ -1423,12 +1767,12 @@ fn after_void(st: &RunState, obs: &Observations, c: &CardState, d: &Dispatch) ->
             .collect();
         paths.sort();
         paths.dedup();
-        // The replacement refs a worker added or changed are named with the refs it moved.
+        // The refs outside the run a worker moved are named with the run's own it moved.
         let mut refs: Vec<PyStr> = count
             .iter()
             .flat_map(|v| given(&v.refs).into_iter().flat_map(|r| r.0.iter()))
             .map(|(name, _)| name.clone())
-            .chain(count.iter().flat_map(|v| replace_ref_names(v)))
+            .chain(count.iter().flat_map(|v| outside_ref_names(v)))
             .collect();
         refs.sort();
         refs.dedup();
@@ -1545,18 +1889,18 @@ fn integration_step(st: &RunState, obs: &Observations, c: &CardState) -> Step<De
     }
 }
 
-/// After a conflict, a new attempt on the route of the card's last implementer attempt (not
-/// escalated) that may rebase the card branch, and only it, onto the run tip
-/// (`_request_integrate`). Rebasing writes the Git directory, which Codex's sandbox refuses
-/// (R39), so a Codex route integrates on the role's Claude route, a card's pin set aside; with
-/// no Claude worker the card is parked.
+/// After a conflict, an integrate attempt on the route of the card's last implementer attempt
+/// (not escalated) (`_request_integrate`). No worker rebases: leadhand records the integration
+/// and writes its replay first (`request`), and the worker resolves it in the workspace (E4).
+/// An integrate runs on a Claude route, whose handback leadhand commits itself: a Codex route
+/// integrates on the role's Claude route, a card's pin set aside (`claude_route`); with no
+/// Claude worker the card is parked, before anything is recorded or written.
 fn request_integrate(
     st: &RunState,
     obs: &Observations,
     c: &CardState,
     conflict: &events::Conflict,
 ) -> Step<Decision> {
-    let card = st.run.card(c.number)?;
     let empty = || fail("max() arg is an empty sequence".into());
     let Some(last) = st
         .log
@@ -1575,6 +1919,69 @@ fn request_integrate(
     else {
         return empty();
     };
+    let extra = integrate_extra(
+        st,
+        c,
+        conflict.onto.as_deref(),
+        conflict.paths.as_deref().unwrap_or_default(),
+    )?;
+    let mut route = last.route();
+    if route.vendor != "claude" {
+        match claude_route(st, obs, c.number, last.role(), 1)? {
+            Some(found) => route = found,
+            None => return Ok(park(c.number, "integration needs a Claude worker".into())),
+        }
+    }
+    let mut r = Request::new(c.number, "integrate", top + 1, last.role(), route);
+    r.extra = extra;
+    request(st, obs, c, r)
+}
+
+/// `role`'s Claude route for an integration of `card`, on `attempt`'s rung, a card's pin set
+/// aside: a card pinned to Codex still integrates on Claude. `None` when Claude is not
+/// installed or the role has no Claude route there.
+fn claude_route(
+    st: &RunState,
+    obs: &Observations,
+    card: u32,
+    role: &str,
+    attempt: i64,
+) -> Step<Option<Route>> {
+    if !obs.installed.iter().any(|v| v == "claude") {
+        return Ok(None);
+    }
+    let mut pinless = st.run.card(card)?.clone();
+    pinless.route_pin = None;
+    let only = ["claude".to_string()];
+    let found = resolve(
+        &st.run.config,
+        &RouteRequest {
+            role,
+            card: Some(&pinless),
+            attempt,
+            last_implementer_vendor: None,
+            installed: &only,
+            security: false,
+            profile: st.run.deck.profile.as_deref(),
+        },
+    );
+    Ok(found
+        .ok()
+        .map(|res| res.route)
+        .filter(|route| route.vendor == "claude"))
+}
+
+/// What an integrate's request records of its integration: the run tip, the conflicting paths
+/// Git's rebase named (the brief's own list is written from the integration's record, with
+/// the files of each side: `integrate::brief_values`), and what the card and the cards
+/// accepted since it was cut are for.
+fn integrate_extra(
+    st: &RunState,
+    c: &CardState,
+    onto: Option<&str>,
+    paths: &[PyStr],
+) -> Step<PyMap<Option<PyStr>>> {
+    let card = st.run.card(c.number)?;
     let Some(cut) = st
         .log
         .events
@@ -1585,7 +1992,7 @@ fn request_integrate(
         })
         .max()
     else {
-        return empty();
+        return fail("max() arg is an empty sequence".into());
     };
     let numbers = st.run.numbers();
     let mut landed = Vec::new();
@@ -1600,56 +2007,25 @@ fn request_integrate(
             landed.push(format!("card {} ({}): {}", x.number, x.title, x.done_when));
         }
     }
-    let mut route = last.route();
-    if route.vendor != "claude" {
-        let mut claude = None;
-        if obs.installed.iter().any(|v| v == "claude") {
-            // A card pinned to Codex still integrates on Claude: the pin is set aside.
-            let mut pinless = card.clone();
-            pinless.route_pin = None;
-            let only = ["claude".to_string()];
-            claude = resolve(
-                &st.run.config,
-                &RouteRequest {
-                    role: last.role(),
-                    card: Some(&pinless),
-                    attempt: 1,
-                    last_implementer_vendor: None,
-                    installed: &only,
-                    security: false,
-                    profile: st.run.deck.profile.as_deref(),
-                },
-            )
-            .ok()
-            .map(|res| res.route);
-        }
-        match claude {
-            Some(found) if found.vendor == "claude" => route = found,
-            _ => return Ok(park(c.number, "integration needs a Claude worker".into())),
-        }
-    }
     let run_intent = if landed.is_empty() {
         "(no card was accepted since this card was cut)".to_string()
     } else {
         landed.join("; ")
     };
-    let mut r = Request::new(c.number, "integrate", top + 1, last.role(), route);
-    r.extra = PyMap(vec![
-        ("run_tip".into(), conflict.onto.clone().map(PyStr::from)),
-        (
-            "conflicts".into(),
-            Some(PyStr::join(
-                conflict.paths.as_deref().unwrap_or_default(),
-                ", ",
-            )),
-        ),
+    let conflicts = if paths.is_empty() {
+        PyStr::from("(Git named no conflicting path)")
+    } else {
+        PyStr::join(paths, ", ")
+    };
+    Ok(PyMap(vec![
+        ("run_tip".into(), onto.map(PyStr::from)),
+        ("conflicts".into(), Some(conflicts)),
         (
             "card_intent".into(),
             Some(format!("card {} ({}): {}", card.number, card.title, card.done_when).into()),
         ),
         ("run_intent".into(), Some(run_intent.into())),
-    ]);
-    request(st, obs, c, r)
+    ]))
 }
 
 /// Re-reviews the integrated diff with a fresh reviewer (`_request_integration_review`). Every
@@ -1710,11 +2086,117 @@ fn request_integration_review(
     request(st, obs, c, r)
 }
 
-/// An integrate attempt (or an answer or continuation of one) reported READY
-/// (`_after_integrate`): its branch must now contain the run tip and still hold the card's
-/// changes. Then the card is `rebased`, which its re-review follows; otherwise a fresh worker
-/// on the next rung gets the card, told where its commits before integration are kept.
+/// An integrate attempt (or an answer or continuation of one) reported READY: what its
+/// handback did with the integration decides (E4, `integrate::handback`).
+///
+/// - Resolved, by leadhand's one commit: the card is `rebased` at that commit, which its
+///   re-review follows; unless none of the card's changes is left on top of the run tip, when
+///   a fresh worker on the next rung gets the card.
+/// - Left open (a conflict unresolved, a report whose resolutions can't be read, a tree Git
+///   would stage otherwise): the next integrate attempt, on the next rung, with the checkout
+///   as it stands.
+///
+/// One left open with a conflict leadhand can't verify (D23) waits on the operator whatever
+/// its worker reported (`after_result`), and the commit of the tree they acknowledge is
+/// decided before any card's step (`step`). Once that commit is made, the dispatch comes here
+/// whatever it reported but a question, its integration resolved.
+///
+/// An integrate an older leadhand dispatched, whose worker rebased, is judged as it was
+/// (`after_rebasing_integrate`).
 fn after_integrate(
+    st: &RunState,
+    obs: &Observations,
+    c: &CardState,
+    d: &Dispatch,
+) -> Step<Decision> {
+    let origin = integrate_origin(st, Some(*d));
+    let Some(integ) = origin.as_ref().and_then(|o| st.log.integration_of(o)) else {
+        return after_rebasing_integrate(st, obs, c, d);
+    };
+    let Some(id) = integ.id.as_deref() else {
+        return fail("KeyError: 'id'".into());
+    };
+    let onto = integ.onto.clone().unwrap_or_default();
+    if st.log.integration_resolved(id).is_some() {
+        // The card branch is the run tip with the integration's commit on it, and whatever an
+        // answer committed since: the tip the run recorded for the card (C5).
+        let Some(tip) = c.tip.clone().filter(|t| !t.is_empty()) else {
+            return fail(format!(
+                "card {}: no tip recorded after its integration",
+                c.number
+            ));
+        };
+        let integ_tip = integ.tip.clone().unwrap_or_default();
+        let old_base = integ.base.clone().unwrap_or_default();
+        if !changed(obs, &old_base, &integ_tip)?.is_empty() && changed(obs, &onto, &tip)?.is_empty()
+        {
+            // Every conflict was settled for the run's side and nothing else of the card was
+            // left: SPENT, not integrated.
+            let mut why = PyStr::from(
+                "ended SPENT: its integration left none of the card's changes on top of the run \
+                 tip.",
+            );
+            why.push(&kept_on(integ.keep.as_ref()));
+            return escalate(st, obs, c, why, None, "The review findings");
+        }
+        return Ok(append(Event::Rebased(events::Rebased {
+            card: Some(CardRef::Number(c.number.into())),
+            onto: Some(onto),
+            tip: Some(tip),
+            dispatch_id: Some(Some(d.id().to_string())),
+            ..events::Rebased::default()
+        })));
+    }
+    let mut why = PyStr::from("reported READY with the card's integration unresolved");
+    match st.log.integration_left_open(id) {
+        Some(open) => {
+            let refused: Vec<PyStr> = open
+                .refused
+                .iter()
+                .flatten()
+                .map(|r| {
+                    let mut item = r.path.clone().unwrap_or_default();
+                    if !item.is_empty() {
+                        item.push_str(": ");
+                    }
+                    item.push_str(&r.reason);
+                    item
+                })
+                .collect();
+            if let Some(error) = given(&open.error) {
+                // No report, a `## Resolutions` that can't be read, or a tree Git would
+                // stage otherwise: the handback's own words.
+                why.push_str(": ");
+                why.push(error);
+            } else if !refused.is_empty() {
+                why.push_str(" (");
+                why.push(&PyStr::join(&refused, "; "));
+                why.push_str(")");
+            }
+        }
+        None => why.push_str(": its handback recorded no resolution"),
+    }
+    escalate(st, obs, c, why, None, "The review findings")
+}
+
+/// Where the card's commits before its integration are kept, as a sentence for the next
+/// worker; empty with no keep ref.
+fn kept_on(keep: Option<&PyStr>) -> PyStr {
+    let mut kept = PyStr::default();
+    if let Some(keep) = keep.filter(|k| !k.is_empty()) {
+        kept.push_str(" The card's commits before integration are kept on ");
+        kept.push(keep);
+        kept.push_str(".");
+    }
+    kept
+}
+
+/// An integrate an older leadhand (0.3.0) dispatched, or an answer or continuation of one,
+/// reported READY (`_after_integrate`): its worker rebased the card branch itself, so the
+/// branch must now contain the run tip and still hold the card's changes. Then the card is
+/// `rebased`, which its re-review follows; otherwise a fresh worker on the next rung gets the
+/// card, told where its commits before integration are kept.
+fn after_rebasing_integrate(
     st: &RunState,
     obs: &Observations,
     c: &CardState,
@@ -1728,12 +2210,7 @@ fn after_integrate(
     };
     let branch = card_branch(st.run, c);
     let onto = integ.onto.clone().unwrap_or_default();
-    let mut kept = PyStr::default();
-    if let Some(keep) = integ.keep.as_ref().filter(|k| !k.is_empty()) {
-        kept.push_str(" The card's commits before integration are kept on ");
-        kept.push(keep);
-        kept.push_str(".");
-    }
+    let kept = kept_on(integ.keep.as_ref());
     let why = |text: &str| {
         let mut why = PyStr::from(text);
         why.push(&kept);
@@ -1877,7 +2354,7 @@ fn resume_unparked(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::config::load_config_from;
     use crate::state::decode_event;
@@ -1890,12 +2367,12 @@ mod tests {
 
     /// A run of `DECK` with the given configuration, built without Git: the pure core never
     /// reaches the workspace.
-    pub(super) struct World {
+    pub(in crate::engine) struct World {
         _dir: tempfile::TempDir,
-        pub(super) run: Run,
+        pub(in crate::engine) run: Run,
     }
 
-    pub(super) fn world(config_text: &str) -> World {
+    pub(in crate::engine) fn world(config_text: &str) -> World {
         let dir = tempfile::Builder::new()
             .prefix("lh core ")
             .tempdir()
@@ -1926,7 +2403,7 @@ mod tests {
     }
 
     /// The events, each from `(kind, fields)`, numbered from 1.
-    pub(super) fn log(lines: &[(&str, &str)]) -> Log {
+    pub(in crate::engine) fn log(lines: &[(&str, &str)]) -> Log {
         let lines = lines
             .iter()
             .enumerate()
@@ -1942,7 +2419,7 @@ mod tests {
         Log::new(lines)
     }
 
-    pub(super) fn obs(installed: &[&str]) -> Observations {
+    pub(in crate::engine) fn obs(installed: &[&str]) -> Observations {
         Observations {
             now: 1_794_268_800.0,
             minute_seconds: 60.0,
@@ -1955,31 +2432,37 @@ mod tests {
         }
     }
 
-    const CUT: (&str, &str) = (
+    pub(in crate::engine) const CUT: (&str, &str) = (
         "card_cut",
         r#""card":1,"branch":"leadhand/demo--card-1","base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb""#,
     );
 
-    fn requested(id: &str, kind: &str, attempt: i64, route: (&str, &str, &str)) -> String {
+    pub(in crate::engine) fn requested(
+        id: &str,
+        kind: &str,
+        attempt: i64,
+        route: (&str, &str, &str),
+    ) -> String {
         format!(
             r#""dispatch_id":"{id}","card":1,"attempt":{attempt},"dispatch_kind":"{kind}","role":"implementer","vendor":"{}","model":"{}","effort":"{}","brief":"/ws/.leadhand/1/{id}/brief.md","report":"/ws/.leadhand/1/{id}/report.md","extra":{{}},"notes":"","resumes":null,"resume_worker":null,"resume_session":null,"minutes":60,"refs":{{"refs/heads/leadhand/demo":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"ref_scope":["refs/heads/leadhand/demo"],"start_tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","untracked":[]"#,
             route.0, route.1, route.2
         )
     }
 
-    fn started(id: &str, worker: &str) -> String {
+    pub(in crate::engine) fn started(id: &str, worker: &str) -> String {
         format!(
             r#""dispatch_id":"{id}","worker_id":"{worker}","card":1,"deadline":"2026-11-14T01:00:00Z","session":null"#
         )
     }
 
-    fn result(id: &str, kind: &str, status: &str, extra: &str) -> String {
+    pub(in crate::engine) fn result(id: &str, kind: &str, status: &str, extra: &str) -> String {
         format!(
             r#""dispatch_id":"{id}","card":1,"attempt":1,"dispatch_kind":"{kind}","worker_id":"w","tip":"cccccccccccccccccccccccccccccccccccccccc","session_id":null,"files":{{"report":"/run/cards/1/{id}/report.md","reply":"/run/cards/1/{id}/reply.md"}},"stopped":false,"charge_ids":[],"status":"{status}","blocked_by":"","head":"Status","verdict":null,"result":null,"source":"report","raw_kept":false{extra}"#
         )
     }
 
-    /// Decides with every guard observed clean and every card branch holding the run tip.
+    /// Decides with every guard observed clean, every card branch holding the run tip and
+    /// every replay's checkout as recorded.
     fn decide_clean(st: &RunState, obs: &mut Observations) -> Decision {
         loop {
             match decide(st, obs) {
@@ -1989,12 +2472,15 @@ mod tests {
                 Decision::Need(Need::NeedsIntegration(branch)) => {
                     obs.needs_integration.insert(branch, false);
                 }
+                Decision::Need(Need::ReplayHeld(card)) => {
+                    obs.replays_held.insert(card, true);
+                }
                 d => return d,
             }
         }
     }
 
-    const SONNET: (&str, &str, &str) = ("claude", "sonnet", "medium");
+    pub(in crate::engine) const SONNET: (&str, &str, &str) = ("claude", "sonnet", "medium");
 
     #[test]
     fn decide_requests_review_after_ready() {
@@ -2600,9 +3086,26 @@ mod tests {
         );
     }
 
+    /// The integration `c1-i1` of card 1 recorded onto `onto`, and its replay written.
+    fn replayed(onto: &str) -> [(&'static str, String); 2] {
+        let (b, c, t) = ("b".repeat(40), "c".repeat(40), "7".repeat(40));
+        [
+            (
+                "integration_recorded",
+                format!(
+                    r#""card":1,"id":"c1-i1","onto":"{onto}","tip":"{c}","base":"{b}","keep":"refs/leadhand/abc123abc123/integration/1-1","tree":"{t}""#
+                ),
+            ),
+            (
+                "replay_written",
+                format!(r#""card":1,"id":"c1-i1","tip":"{onto}""#),
+            ),
+        ]
+    }
+
     // `_integration_step` and `_request_integrate`: an integration still at its intent is
-    // rebased again; after a conflict, a new attempt on the last implementer's route is asked
-    // to rebase the card branch onto the run tip.
+    // rebased again; after a conflict, once leadhand has recorded the integration and written
+    // its replay (E4), a new attempt on the last implementer's route is asked to resolve it.
     #[test]
     fn decide_rebases_again_or_requests_an_integrate_attempt_after_a_conflict() {
         let w = world("");
@@ -2622,6 +3125,7 @@ mod tests {
             "conflict",
             format!(r#""card":1,"onto":"{onto}","paths":["src/a.txt","src/b.txt"]"#),
         ));
+        owned.extend(replayed(&onto));
         let st = RunState::new(&w.run, log(&lines(&owned)));
         let mut o = obs(&["claude"]);
         let key = (
@@ -2680,8 +3184,625 @@ mod tests {
         );
     }
 
-    // `_after_integrate`: an integrate attempt's READY is judged against the card's own
-    // integration, never a later one of another card onto another run tip.
+    // E4: after a conflict leadhand integrates the card itself, each step recorded before the
+    // next: the integration's record, then its replay, then the integrate attempt, which is
+    // given the integration's ID. A checkout kept and put back since the replay (a void) has
+    // the replay written again before the step is issued again.
+    #[test]
+    fn decide_records_the_integration_and_writes_its_replay_before_the_integrate_attempt() {
+        let w = world("");
+        let onto = "e".repeat(40);
+        let mut owned = implemented();
+        owned.push((
+            "integration_started",
+            format!(r#""card":1,"onto":"{onto}","tip":"{}","keep":"refs/leadhand/abc123abc123/integration/1-1""#, "c".repeat(40)),
+        ));
+        owned.push((
+            "conflict",
+            format!(r#""card":1,"onto":"{onto}","paths":[]"#),
+        ));
+        let decide_now = |owned: &[(&'static str, String)]| {
+            let st = RunState::new(&w.run, log(&lines(owned)));
+            let mut o = obs(&["claude"]);
+            let key = (
+                PyStr::from("refs/heads/leadhand/demo"),
+                PyStr::from("refs/heads/leadhand/demo--card-1"),
+            );
+            o.merge_bases.insert(key, "b".repeat(40));
+            decide_clean(&st, &mut o)
+        };
+        assert_eq!(decide_now(&owned), Decision::RecordIntegration { card: 1 });
+        let [recorded, written] = replayed(&onto);
+        owned.push(recorded);
+        assert_eq!(decide_now(&owned), Decision::WriteReplay { card: 1 });
+        owned.push(written);
+        let Decision::Request(r) = decide_now(&owned) else {
+            panic!("no integrate attempt");
+        };
+        let get = |k: &str| {
+            r.extra
+                .get(&PyStr::from(k))
+                .cloned()
+                .flatten()
+                .map(|v| v.lossy().into_owned())
+        };
+        assert_eq!(r.dispatch_id, "c1-a2-integrate-1");
+        assert_eq!(get("integration").as_deref(), Some("c1-i1"));
+        assert_eq!(get("run_tip"), Some(onto.clone()));
+        // A conflict that names no path still fills the brief's field.
+        assert_eq!(
+            get("conflicts").as_deref(),
+            Some("(Git named no conflicting path)")
+        );
+        owned.push(check_violation(1, "restored"));
+        assert_eq!(decide_now(&owned), Decision::WriteReplay { card: 1 });
+    }
+
+    // E4: the replay is due again only once the card's own checkout was kept and put back: by
+    // a violation that names the card, one of its dispatches or its branch, or by the
+    // operator's acknowledgment of one of the integration's dispatches (ruling 4), whether or
+    // not that saved anything. Another card's violation, or another branch's leftovers, leave
+    // it as it is.
+    #[test]
+    fn decide_writes_the_replay_again_only_after_the_cards_own_checkout_was_put_back() {
+        let w = world("");
+        let onto = "e".repeat(40);
+        let mut owned = implemented();
+        owned.push((
+            "integration_started",
+            format!(r#""card":1,"onto":"{onto}","tip":"{}","keep":"refs/leadhand/abc123abc123/integration/1-1""#, "c".repeat(40)),
+        ));
+        owned.push((
+            "conflict",
+            format!(r#""card":1,"onto":"{onto}","paths":[]"#),
+        ));
+        owned.extend(replayed(&onto));
+        let decide_now = |owned: &[(&'static str, String)]| {
+            let st = RunState::new(&w.run, log(&lines(owned)));
+            let mut o = obs(&["claude"]);
+            let key = (
+                PyStr::from("refs/heads/leadhand/demo"),
+                PyStr::from("refs/heads/leadhand/demo--card-1"),
+            );
+            o.merge_bases.insert(key, "b".repeat(40));
+            // the card branch is where every dispatch here started
+            o.ref_shas.insert(
+                PyStr::from("refs/heads/leadhand/demo--card-1"),
+                Some("b".repeat(40)),
+            );
+            decide_clean(&st, &mut o)
+        };
+        let after = |more: &[(&'static str, String)]| {
+            let mut owned = owned.clone();
+            owned.extend(more.iter().cloned());
+            decide_now(&owned)
+        };
+        let leftovers = |branch: &str| {
+            [
+                (
+                    "violation",
+                    format!(
+                        r#""stage":"found","by":"implementer","n":1,"ref":"refs/leadhand/abc123abc123/leftovers/1","paths":["src/a.txt"],"operation":null,"head_moved":false,"index_dirty":false,"expected_head":"{onto}","expected_branch":"{branch}","after_dispatch":null,"why":"before switching""#
+                    ),
+                ),
+                (
+                    "violation",
+                    r#""stage":"restored","by":"implementer","n":1,"ref":"refs/leadhand/abc123abc123/leftovers/1","saved":"dddddddddddddddddddddddddddddddddddddddd","after_dispatch":null,"siblings":[]"#.to_string(),
+                ),
+            ]
+        };
+        let replays = Decision::WriteReplay { card: 1 };
+        let is_request =
+            |d: Decision| matches!(d, Decision::Request(r) if r.dispatch_id == "c1-a2-integrate-1");
+
+        assert!(is_request(after(&[])));
+        // a check of the card's voided, its checkout put back
+        assert_eq!(after(&[check_violation(1, "restored")]), replays);
+        // another card's
+        let other = check_violation(1, "restored")
+            .1
+            .replace(r#""card":1"#, r#""card":2"#);
+        assert!(is_request(after(&[("violation", other)])));
+        // leftovers kept and cleared on the card's branch, and on another
+        assert_eq!(after(&leftovers("leadhand/demo--card-1")), replays);
+        assert!(is_request(after(&leftovers("leadhand/demo--card-2"))));
+        // a worker's own commits kept at its handback leave the files as they are (G5)
+        let kept = r#""stage":"restored","by":"kept","dispatch_id":"c1-a1-implement-1","card":1,"n":1,"ref":"refs/leadhand/abc123abc123/violations/kept-1""#;
+        assert!(is_request(after(&[("violation", kept.to_string())])));
+
+        // the operator's acknowledgment of a blocked dispatch of the integration, which left
+        // nothing to save: the checkout is the run tip's, so the replay is written again
+        let id = "c1-a2-integrate-1";
+        let request = requested(id, "integrate", 2, SONNET)
+            .replace(r#""extra":{}"#, r#""extra":{"integration":"c1-i1"}"#);
+        let blocked = result(id, "integrate", "BLOCKED", "")
+            .replace(r#""attempt":1"#, r#""attempt":2"#)
+            .replace(r#""source":"report""#, r#""source":"unaccounted""#);
+        let dead = [
+            ("dispatch_requested", request),
+            ("worker_started", started(id, "w2")),
+            ("result_recorded", blocked),
+            (
+                "acknowledged",
+                format!(r#""dispatch_id":"{id}","note":null"#),
+            ),
+        ];
+        assert_eq!(after(&dead), replays);
+    }
+
+    // E4's crash safety (B-M1): before anything is dispatched after the replay was written,
+    // each relaunch checks again, even after a corrective write. Once dispatched, the
+    // checkout belongs to the worker.
+    #[test]
+    fn decide_checks_the_replay_before_its_first_dispatch_on_each_relaunch() {
+        let w = world("");
+        let onto = "e".repeat(40);
+        let mut owned = implemented();
+        owned.push((
+            "integration_started",
+            format!(r#""card":1,"onto":"{onto}","tip":"{}","keep":"refs/leadhand/abc123abc123/integration/1-1""#, "c".repeat(40)),
+        ));
+        owned.push((
+            "conflict",
+            format!(r#""card":1,"onto":"{onto}","paths":[]"#),
+        ));
+        let [recorded, written] = replayed(&onto);
+        owned.push(recorded);
+        owned.push(written.clone());
+        let decide_now = |owned: &[(&'static str, String)], held: bool, retried: bool| {
+            let st = RunState::new(&w.run, log(&lines(owned)));
+            let mut o = obs(&["claude"]);
+            let key = (
+                PyStr::from("refs/heads/leadhand/demo"),
+                PyStr::from("refs/heads/leadhand/demo--card-1"),
+            );
+            o.merge_bases.insert(key, "b".repeat(40));
+            o.replays_held.insert(1, held);
+            o.replay_retried = retried;
+            decide_clean(&st, &mut o)
+        };
+        let is_request =
+            |d: Decision| matches!(d, Decision::Request(r) if r.dispatch_id == "c1-a2-integrate-1");
+        assert!(is_request(decide_now(&owned, true, false)));
+        assert_eq!(
+            decide_now(&owned, false, false),
+            Decision::ReplayAgain { card: 1 }
+        );
+        // Unobserved, it is asked for.
+        let st = RunState::new(&w.run, log(&lines(&owned)));
+        let mut o = obs(&["claude"]);
+        let key = (
+            PyStr::from("refs/heads/leadhand/demo"),
+            PyStr::from("refs/heads/leadhand/demo--card-1"),
+        );
+        o.merge_bases.insert(key, "b".repeat(40));
+        o.guards.insert("c1-a1-implement-1".into(), None);
+        assert_eq!(decide(&st, &o), Decision::Need(Need::ReplayHeld(1)));
+        let mut again = owned.clone();
+        again.push(written);
+        // Within one call, a second mismatch must stop without dispatching or looping.
+        let Decision::Fail(error) = decide_now(&again, false, true) else {
+            panic!("a second mismatch in the same call did not stop next");
+        };
+        assert!(error.message.contains("integration c1-i1"), "{error}");
+        assert!(is_request(decide_now(&again, true, true)));
+        // A crash after writing again still leaves the checkout to check on relaunch.
+        assert_eq!(
+            decide_now(&again, false, false),
+            Decision::ReplayAgain { card: 1 }
+        );
+        assert!(is_request(decide_now(&again, true, false)));
+        // Dispatched since: its handback and recovery look at the checkout.
+        let id = "c1-a2-integrate-1";
+        let mut dispatched = owned.clone();
+        dispatched.push((
+            "dispatch_requested",
+            requested(id, "integrate", 2, SONNET)
+                .replace(r#""extra":{}"#, r#""extra":{"integration":"c1-i1"}"#),
+        ));
+        assert_ne!(
+            decide_now(&dispatched, false, false),
+            Decision::ReplayAgain { card: 1 }
+        );
+    }
+
+    // E4, D23, D27: what an integrate's READY leads to is what its handback recorded of the
+    // integration. Resolved: the card is rebased at the commit the run recorded for it. Left
+    // open with a conflict leadhand can't verify: the run ends blocked (decision needed),
+    // naming the tree and the command, until the operator acknowledges a tree; then the
+    // commit. Left open with a conflict unresolved: the next integrate attempt, a rung up.
+    #[test]
+    fn decide_follows_what_the_handback_recorded_of_the_integration() {
+        let w = world("");
+        let [b, c, e, f, t] = ["b", "c", "e", "f", "7"].map(|h| h.repeat(40));
+        let id = "c1-a2-integrate-1";
+        let mut owned = implemented();
+        owned.push((
+            "integration_started",
+            format!(r#""card":1,"onto":"{e}","tip":"{c}","keep":"refs/leadhand/abc123abc123/integration/1-1""#),
+        ));
+        owned.push((
+            "conflict",
+            format!(r#""card":1,"onto":"{e}","paths":["src/card1/x"]"#),
+        ));
+        owned.extend(replayed(&e));
+        let request = requested(id, "integrate", 2, SONNET)
+            .replace(r#""extra":{}"#, r#""extra":{"integration":"c1-i1"}"#);
+        owned.push(("dispatch_requested", request));
+        owned.push(("worker_started", started(id, "w2")));
+        let ready = |tip: &str| {
+            (
+                "result_recorded",
+                result(id, "integrate", "READY", "")
+                    .replace(r#""attempt":1"#, r#""attempt":2"#)
+                    .replace(&c, tip),
+            )
+        };
+        let decide_now = |owned: &[(&'static str, String)]| {
+            let st = RunState::new(&w.run, log(&lines(owned)));
+            let mut o = obs(&["claude"]);
+            let key = (
+                PyStr::from("refs/heads/leadhand/demo"),
+                PyStr::from("refs/heads/leadhand/demo--card-1"),
+            );
+            o.merge_bases.insert(key, e.clone());
+            o.changed
+                .insert((b.clone(), c.clone()), vec![PyStr::from("src/card1/x")]);
+            o.changed
+                .insert((e.clone(), f.clone()), vec![PyStr::from("src/card1/x")]);
+            decide_clean(&st, &mut o)
+        };
+
+        // resolved by the handback's commit
+        let mut resolved = owned.clone();
+        resolved.push((
+            "integration_resolved",
+            format!(r#""card":1,"id":"c1-i1","dispatch_id":"{id}","commit":"{f}""#),
+        ));
+        resolved.push(ready(&f));
+        assert_eq!(
+            decide_now(&resolved),
+            Decision::Append(Box::new(Event::Rebased(events::Rebased {
+                card: Some(CardRef::Number(1)),
+                onto: Some(e.clone()),
+                tip: Some(f.clone()),
+                dispatch_id: Some(Some(id.to_string())),
+                ..events::Rebased::default()
+            })))
+        );
+
+        // left open with a conflict leadhand can't verify
+        let mut waiting = owned.clone();
+        waiting.push((
+            "integration_open",
+            format!(
+                r#""card":1,"id":"c1-i1","dispatch_id":"{id}","tree":"{t}","unverifiable":[{{"record":null}}],"refused":[]"#
+            ),
+        ));
+        waiting.push(ready(&e));
+        let Decision::End(ending) = decide_now(&waiting) else {
+            panic!("no ending");
+        };
+        assert_eq!(ending.blocked, Some(Blocked::DecisionNeeded));
+        let why: Vec<String> = ending.why.iter().map(|l| l.lossy().into_owned()).collect();
+        assert!(
+            why[0].starts_with("integration c1-i1 of card 1 is blocked (decision needed)"),
+            "{why:?}"
+        );
+        assert!(
+            why.last()
+                .is_some_and(|l| l.ends_with(&format!("--integration c1-i1 --tree {t}"))),
+            "{why:?}"
+        );
+        // the operator's acknowledgment lets the commit be tried, whatever tree it names
+        waiting.push((
+            "acknowledged",
+            format!(r#""integration_id":"c1-i1","tree":"{t}","note":null"#),
+        ));
+        assert_eq!(
+            decide_now(&waiting),
+            Decision::CommitIntegration { card: 1 }
+        );
+        // a new candidate recorded since: that acknowledgment no longer counts
+        waiting.push((
+            "integration_open",
+            format!(
+                r#""card":1,"id":"c1-i1","dispatch_id":"{id}","tree":"{b}","unverifiable":[{{"record":null}}],"refused":[]"#
+            ),
+        ));
+        assert!(matches!(decide_now(&waiting), Decision::End(_)));
+
+        // left open with a conflict unresolved: the next attempt, with the same record
+        let mut refused = owned.clone();
+        refused.push((
+            "integration_open",
+            format!(
+                r#""card":1,"id":"c1-i1","dispatch_id":"{id}","unverifiable":[],"refused":[{{"path":"src/card1/x","reason":"no resolution line"}}]"#
+            ),
+        ));
+        refused.push(ready(&e));
+        let Decision::Request(r) = decide_now(&refused) else {
+            panic!("no next attempt");
+        };
+        assert_eq!(
+            (r.dispatch_id.as_str(), r.kind.as_str(), r.attempt),
+            ("c1-a3-integrate-1", "integrate", 3)
+        );
+        assert_eq!(
+            r.extra.get(&PyStr::from("integration")).cloned().flatten(),
+            Some(PyStr::from("c1-i1"))
+        );
+        assert!(
+            r.notes.lossy().contains("src/card1/x: no resolution line"),
+            "{:?}",
+            r.notes
+        );
+    }
+
+    // D23, D27: an integration its handback left with a conflict leadhand can't verify waits
+    // on the operator whatever its worker reported. The run ends blocked (decision needed)
+    // with the integration's reasons, and nothing is issued again, escalated or parked. A
+    // question is still put, and its answer is the other way on. Once the operator has
+    // acknowledged a tree, the commit is the next step in every state the card can be in.
+    // Once it is made, the operator's word has settled the integration: the card goes on from
+    // that commit as after any integration, whatever the worker reported, and a question is
+    // still put.
+    #[test]
+    fn decide_waits_on_the_operator_whatever_the_integrator_reported() {
+        let w = world("");
+        let [b, c, e, f, t] = ["b", "c", "e", "f", "7"].map(|h| h.repeat(40));
+        let id = "c1-a2-integrate-1";
+        let mut owned = implemented();
+        owned.push((
+            "integration_started",
+            format!(r#""card":1,"onto":"{e}","tip":"{c}","keep":"refs/leadhand/abc123abc123/integration/1-1""#),
+        ));
+        owned.push(("conflict", format!(r#""card":1,"onto":"{e}","paths":[]"#)));
+        owned.extend(replayed(&e));
+        let request = requested(id, "integrate", 2, SONNET)
+            .replace(r#""extra":{}"#, r#""extra":{"integration":"c1-i1"}"#);
+        owned.push(("dispatch_requested", request));
+        owned.push(("worker_started", started(id, "w2")));
+        owned.push((
+            "integration_open",
+            format!(
+                r#""card":1,"id":"c1-i1","dispatch_id":"{id}","tree":"{t}","unverifiable":[{{"record":null}}],"refused":[]"#
+            ),
+        ));
+        let reported = |status: &str| {
+            (
+                "result_recorded",
+                result(id, "integrate", status, "")
+                    .replace(r#""attempt":1"#, r#""attempt":2"#)
+                    .replace(&c, &e),
+            )
+        };
+        let acknowledged = (
+            "acknowledged",
+            format!(r#""integration_id":"c1-i1","tree":"{t}","note":null"#),
+        );
+        let decide_now = |owned: &[(&'static str, String)]| {
+            let st = RunState::new(&w.run, log(&lines(owned)));
+            let mut o = obs(&["claude"]);
+            let key = (
+                PyStr::from("refs/heads/leadhand/demo"),
+                PyStr::from("refs/heads/leadhand/demo--card-1"),
+            );
+            o.merge_bases.insert(key, e.clone());
+            o.texts.insert(
+                PyStr::from(format!("/run/cards/1/{id}/report.md")),
+                Some("Status: QUESTION\n## Question\nWhich side?\n## Concerns\nNone\n".into()),
+            );
+            o.changed
+                .insert((b.clone(), c.clone()), vec![PyStr::from("src/card1/x")]);
+            o.changed
+                .insert((e.clone(), f.clone()), vec![PyStr::from("src/card1/x")]);
+            decide_clean(&st, &mut o)
+        };
+        let command = format!("--integration c1-i1 --tree {t}");
+        let waits = |owned: &[(&'static str, String)], what: &str| {
+            let Decision::End(ending) = decide_now(owned) else {
+                panic!("{what}: no ending");
+            };
+            assert_eq!(ending.blocked, Some(Blocked::DecisionNeeded), "{what}");
+            let why: Vec<String> = ending.why.iter().map(|l| l.lossy().into_owned()).collect();
+            assert!(why.last().is_some_and(|l| l.ends_with(&command)), "{why:?}");
+            why
+        };
+        let commits = |owned: &[(&'static str, String)], what: &str| {
+            let mut owned = owned.to_vec();
+            owned.push(acknowledged.clone());
+            assert_eq!(
+                decide_now(&owned),
+                Decision::CommitIntegration { card: 1 },
+                "{what}"
+            );
+        };
+        // the commit of the acknowledged tree made, naming the dispatch that handed back
+        let committed = |owned: &[(&'static str, String)]| {
+            let mut owned = owned.to_vec();
+            owned.push(acknowledged.clone());
+            owned.push((
+                "integration_resolved",
+                format!(r#""card":1,"id":"c1-i1","dispatch_id":"{id}","commit":"{f}""#),
+            ));
+            decide_now(&owned)
+        };
+        let rebased = Decision::Append(Box::new(Event::Rebased(events::Rebased {
+            card: Some(CardRef::Number(1)),
+            onto: Some(e.clone()),
+            tip: Some(f.clone()),
+            dispatch_id: Some(Some(id.to_string())),
+            ..events::Rebased::default()
+        })));
+
+        for status in ["READY", "BLOCKED", "SPENT"] {
+            let mut owned = owned.clone();
+            owned.push(reported(status));
+            let why = waits(&owned, status);
+            assert!(
+                why[0].starts_with("integration c1-i1 of card 1 is blocked (decision needed)"),
+                "{status}: {why:?}"
+            );
+            commits(&owned, status);
+            // nothing is issued again or escalated for the worker's status
+            assert_eq!(committed(&owned), rebased, "{status}");
+        }
+
+        // a question is still put to the supervisor, and its ruling's answer goes on
+        let mut asked = owned.clone();
+        asked.push(reported("QUESTION"));
+        let Decision::Act(Action::Answer(a)) = decide_now(&asked) else {
+            panic!("the question was not put");
+        };
+        assert_eq!(
+            (a.dispatch_id.as_str(), a.question.lossy().as_ref()),
+            (id, "Which side?")
+        );
+        commits(&asked, "a question");
+        let Decision::Act(Action::Answer(a)) = committed(&asked) else {
+            panic!("the question was not put after the commit");
+        };
+        assert_eq!(a.dispatch_id, id);
+        let mut ruled = asked.clone();
+        ruled.push((
+            "ruling",
+            format!(r#""card":1,"dispatch_id":"{id}","text":"The card's.""#),
+        ));
+        let Decision::Request(r) = decide_now(&ruled) else {
+            panic!("no answer");
+        };
+        assert_eq!(
+            (r.dispatch_id.as_str(), r.resume.as_deref()),
+            ("c1-a2-answer-1", Some(id))
+        );
+
+        // parked on the question: the run waits, naming the unpark and the acknowledgment
+        let mut parked = asked.clone();
+        parked.push(("parked", r#""card":1,"reason":"which side""#.to_string()));
+        let why = waits(&parked, "parked");
+        assert!(
+            why[0].starts_with("card 1 is parked (which side) while its integration c1-i1 is open"),
+            "{why:?}"
+        );
+        assert!(
+            why[1].starts_with("integration c1-i1 of card 1 is blocked (decision needed)"),
+            "{why:?}"
+        );
+        commits(&parked, "parked");
+
+        // unparked: the operator's note goes on, to a fresh integrate worker here, unless they
+        // acknowledged the tree as well, which is committed first
+        let mut unparked = parked.clone();
+        unparked.push(("unparked", r#""card":1,"note":"The card's.""#.to_string()));
+        commits(&unparked, "unparked");
+        let Decision::Request(r) = decide_now(&unparked) else {
+            panic!("the unpark was not followed");
+        };
+        assert_eq!(r.dispatch_id, "c1-a2-integrate-2");
+    }
+
+    // The command a card parked while its integration is open names to resume it is one the
+    // CLI takes as it is printed: `unpark` of the run, the card by `--card`, and the note.
+    #[test]
+    fn the_unpark_a_parked_card_with_an_open_integration_names_parses_as_printed() {
+        let w = world("");
+        let st = RunState::new(
+            &w.run,
+            log(&[("parked", r#""card":1,"reason":"which side""#)]),
+        );
+        let parked = CardState {
+            state: CardStage::Parked,
+            ..CardState::blank(1)
+        };
+        let why = parked_open(&st, &obs(&["claude"]), &parked, "c1-i1");
+        let why = why.lossy();
+        let (_, line) = why
+            .split_once("Resume it with a note for its next worker: ")
+            .unwrap_or_else(|| panic!("{why}"));
+        let words = crate::guard::words::split(line).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        assert!(words.plain, "{line}");
+        let cli = <crate::cli::Cli as clap::Parser>::try_parse_from(&words.commands[0])
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        assert_eq!(
+            line,
+            format!(
+                "/bin/leadhand unpark {} --card 1 --note TEXT",
+                shell_quote(w.run.root.as_os_str()).to_string_lossy()
+            )
+        );
+        match cli.command {
+            crate::cli::Command::Unpark {
+                run_dir: Some(run),
+                card: 1,
+                note,
+                json: false,
+            } => assert_eq!(
+                (std::path::Path::new(&run), note.as_os_str()),
+                (w.run.root.as_path(), OsStr::new("TEXT")),
+                "{line}"
+            ),
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+
+    // E4: every step of an open integration runs on a Claude route, whose handback leadhand
+    // commits itself; a Codex runner would commit by itself inside the replay. No path is
+    // known to request one elsewhere, and one that did is an error, with nothing dispatched.
+    // Here: an unpark whose note would go to the card's Codex implementer, its session known.
+    #[test]
+    fn decide_refuses_a_step_of_an_open_integration_on_a_route_that_is_not_claudes() {
+        let w = world("");
+        let e = "e".repeat(40);
+        let id = "c1-a1-implement-1";
+        let mut owned = vec![
+            (CUT.0, CUT.1.to_string()),
+            (
+                "dispatch_requested",
+                requested(id, "implement", 1, ("codex", "gpt-5", "high")),
+            ),
+            ("worker_started", started(id, "w1")),
+            (
+                "result_recorded",
+                result(id, "implement", "READY", "")
+                    .replace(r#""session_id":null"#, r#""session_id":"codex-session-1""#),
+            ),
+            (
+                "integration_started",
+                format!(
+                    r#""card":1,"onto":"{e}","tip":"{}","keep":"refs/leadhand/abc123abc123/integration/1-1""#,
+                    "c".repeat(40)
+                ),
+            ),
+            (
+                "conflict",
+                format!(r#""card":1,"onto":"{e}","paths":["src/a.txt"]"#),
+            ),
+        ];
+        owned.extend(replayed(&e));
+        owned.push(("parked", r#""card":1,"reason":"which side""#.to_string()));
+        owned.push(("unparked", r#""card":1,"note":"The card's.""#.to_string()));
+        let st = RunState::new(&w.run, log(&lines(&owned)));
+        let mut o = obs(&["claude", "codex"]);
+        let key = (
+            PyStr::from("refs/heads/leadhand/demo"),
+            PyStr::from("refs/heads/leadhand/demo--card-1"),
+        );
+        o.merge_bases.insert(key, e.clone());
+        let Decision::Fail(error) = decide_clean(&st, &mut o) else {
+            panic!("a step of the open integration was decided on a Codex route");
+        };
+        assert_eq!(
+            error.message,
+            "card 1: integration c1-i1 is open, and the answer requested is on the route \
+             codex/gpt-5/high: every step of an open integration runs on a Claude route, so \
+             nothing is dispatched"
+        );
+    }
+
+    // `_after_integrate`, for an integrate an older leadhand dispatched, whose worker rebased:
+    // its READY is judged against the card's own integration, never a later one of another
+    // card onto another run tip.
     #[test]
     fn decide_reads_the_cards_own_integration_after_an_integrate_ready() {
         let w = world("");

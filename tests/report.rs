@@ -542,3 +542,245 @@ mod outside_changes {
         assert!(!attention.contains("leadhand/demo"), "{attention}");
     }
 }
+
+mod guard {
+    use super::*;
+    use crate::common::rundir::append_event;
+    use crate::common::supervisor::{FakeSupervisor, Options, card};
+
+    /// A `launched` event's fields, guarded or not (D2).
+    fn launch(nonce: char, guard: &str, passed: &[&str]) -> [(&'static str, Json); 3] {
+        [
+            ("launch", Json::from(nonce.to_string().repeat(32))),
+            ("guard", Json::from(guard)),
+            ("passed", Json::from(passed)),
+        ]
+    }
+
+    #[test]
+    fn test_the_report_names_each_unguarded_launch_and_its_result_says_unguarded() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on", &[]));
+        let first = w.ev("launched", launch('b', "off", &["guard_not_built"]));
+        let second = w.ev(
+            "launched",
+            launch('c', "off", &["unguarded_launch", "guard_not_built"]),
+        );
+        w.accept(1);
+        w.ev("outcome", outcome("complete", "", &[]));
+        let text = report(&w);
+        let attention = section(&text, "Needs your attention", Some("Result"));
+        let named: Vec<&str> = attention
+            .lines()
+            .filter(|l| l.starts_with("- Unguarded launch at "))
+            .collect();
+        assert_eq!(named.len(), 2, "{attention}");
+        for (line, e) in named.iter().zip([&first, &second]) {
+            let seq = e["seq"].as_i64().unwrap();
+            assert!(line.contains(&format!("(event {seq})")), "{line}");
+            assert!(line.contains(e["ts"].as_str().unwrap()), "{line}");
+        }
+        assert!(
+            named[1].ends_with("unguarded_launch, guard_not_built"),
+            "{}",
+            named[1]
+        );
+        let result = section(&text, "Result", Some("Evidence"));
+        assert!(
+            result.lines().any(|l| l == "- Guard: unguarded"),
+            "{result}"
+        );
+    }
+
+    /// Writes `guard/denials.jsonl` as the guard's hook logs its refusals (C11): `lines`, each
+    /// a rule and a reason, in order.
+    fn denials(root: &std::path::Path, lines: &[(&str, &str)]) {
+        let guard = root.join("guard");
+        fs::create_dir_all(&guard).unwrap();
+        let text: String = lines
+            .iter()
+            .map(|(rule, reason)| {
+                let line = Json::object([
+                    ("at", Json::from(1.5)),
+                    ("who", Json::from("worker")),
+                    ("agent_type", Json::from("leadhand:implementer")),
+                    ("agent_id", Json::from("a1")),
+                    ("tool", Json::from("Bash")),
+                    ("rule", Json::from(*rule)),
+                    ("reason", Json::from(*reason)),
+                    ("input", Json::from("{}")),
+                ]);
+                format!("{}\n", common::json::dumps(&line))
+            })
+            .collect();
+        fs::write(guard.join("denials.jsonl"), text).unwrap();
+    }
+
+    /// The report's "Needs your attention" has one line per rule the guard refused calls under,
+    /// with its count and its first reason, shown as text a person reads is (control
+    /// characters as visible escapes), in place of `status`'s one line that counts them.
+    #[test]
+    fn test_the_report_lists_the_guards_refusals_by_rule_with_the_first_reason() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on", &[]));
+        denials(
+            &w.root,
+            &[
+                ("worker.bash.publish", "git push publishes \x1b[31mwork"),
+                ("worker.tool", "a worker may not call Grep"),
+                ("worker.bash.publish", "gh publishes work"),
+            ],
+        );
+        let text = report(&w);
+        let attention = section(&text, "Needs your attention", Some("Result"));
+        let lines: Vec<&str> = attention.lines().collect();
+        assert!(
+            lines.contains(
+                &"- The run guard refused 2 calls under worker.bash.publish; the first: git push \
+                  publishes \\x1b[31mwork"
+            ),
+            "{attention}"
+        );
+        assert!(
+            lines.contains(
+                &"- The run guard refused 1 call under worker.tool; the first: a worker may not \
+                  call Grep"
+            ),
+            "{attention}"
+        );
+        assert!(!attention.contains("refused 3 calls"), "{attention}");
+    }
+
+    #[test]
+    fn git_assignment_refusal_keeps_the_first_reason_but_not_the_old_payload() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on", &[]));
+        let why = "it gives git an alias through its environment, which may be a push";
+        let old = format!(
+            "{why}: \"GIT_CONFIG_PARAMETERS='http.extraHeader=helper-marker' 'alias.p=push'\""
+        );
+        denials(
+            &w.root,
+            &[
+                ("worker.bash.publish", &old),
+                ("worker.bash.publish", "git push publishes work"),
+            ],
+        );
+        let text = report(&w);
+        assert!(text.contains(&format!(
+            "2 calls under worker.bash.publish; the first: {why}"
+        )));
+        assert!(!text.contains("helper-marker"), "{text}");
+    }
+
+    #[test]
+    fn test_a_guarded_runs_report_says_nothing_of_the_guard() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on", &[]));
+        w.accept(1);
+        w.ev("outcome", outcome("complete", "", &[]));
+        let text = report(&w);
+        assert!(!text.contains("nguarded"), "{text}");
+        assert!(!text.contains("Guard"), "{text}");
+    }
+
+    #[test]
+    fn test_an_unguarded_runs_line_in_runs_md_says_so() {
+        for unguarded in [false, true] {
+            let mut w = FakeSupervisor::with_options(
+                &[card(1), card(2)],
+                Options {
+                    gates: true,
+                    ..Options::default()
+                },
+            );
+            let run_dir = w.start();
+            if unguarded {
+                append_event(
+                    &run_dir,
+                    "launched",
+                    launch('b', "off", &["guard_not_built"]),
+                );
+            } else {
+                w.guarded();
+            }
+            w.run();
+            w.next();
+            w.next();
+            let runs = fs::read_to_string(w.docs.join("runs.md")).unwrap();
+            let line = runs
+                .lines()
+                .find(|l| l.contains(run_dir.to_str().unwrap()))
+                .unwrap_or_else(|| panic!("no line for the run: {runs}"));
+            let outcome = line.split(" | ").nth(2).unwrap();
+            let want = if unguarded {
+                "complete, unguarded"
+            } else {
+                "complete"
+            };
+            assert_eq!(outcome, want, "{line}");
+        }
+    }
+
+    /// The line a run a leadhand before 0.4.0 started gets in "Needs your attention".
+    const BEFORE_0_4: &str =
+        "- This run was started by a leadhand before 0.4.0, so it is unguarded";
+
+    #[test]
+    fn test_a_run_started_before_0_4_is_named_unguarded() {
+        let w = RunDir::started_before_0_4(1);
+        w.accept(1);
+        w.ev("outcome", outcome("complete", "", &[]));
+        let text = report(&w);
+        let attention = section(&text, "Needs your attention", Some("Result"));
+        // First, before `status`'s attention items.
+        assert_eq!(
+            attention.lines().find(|l| l.starts_with("- ")),
+            Some(BEFORE_0_4),
+            "{attention}"
+        );
+        let result = section(&text, "Result", Some("Evidence"));
+        assert!(
+            result.lines().any(|l| l == "- Guard: unguarded"),
+            "{result}"
+        );
+        // A marked run never launched says nothing of the guard.
+        let w = RunDir::with_cards(1);
+        w.accept(1);
+        w.ev("outcome", outcome("complete", "", &[]));
+        let text = report(&w);
+        assert!(!text.contains("nguarded"), "{text}");
+    }
+
+    #[test]
+    fn test_the_runs_md_line_of_a_run_started_before_0_4_says_unguarded() {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1), card(2)],
+            Options {
+                gates: true,
+                ..Options::default()
+            },
+        );
+        let run_dir = w.start();
+        // As a leadhand before 0.4.0 started it: `run_started` without the mark.
+        let events = run_dir.join("events.jsonl");
+        let log = fs::read_to_string(&events).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[1].contains("\"requires_leadhand_0_4\""), "{log}");
+        fs::write(&events, format!("{}\n", lines[0])).unwrap();
+        w.run();
+        w.next();
+        w.next();
+        let runs = fs::read_to_string(w.docs.join("runs.md")).unwrap();
+        let line = runs
+            .lines()
+            .find(|l| l.contains(run_dir.to_str().unwrap()))
+            .unwrap_or_else(|| panic!("no line for the run: {runs}"));
+        assert_eq!(
+            line.split(" | ").nth(2),
+            Some("complete, unguarded"),
+            "{line}"
+        );
+    }
+}

@@ -22,6 +22,7 @@ use super::record::read_stdin;
 use crate::briefs_write::strip_pystr;
 use crate::cli::human::shell_quote;
 use crate::error::{Error, Result};
+use crate::paths::shown_absolute;
 use crate::runsel;
 use crate::state::events::{self, Outcome};
 use crate::state::{CardRef, CardStage, Event, append_event, run_paths, utc_now};
@@ -67,14 +68,16 @@ pub fn cancel(run_dir: &Path) -> Result<PathBuf> {
 }
 
 /// `_flag`: refuses a directory with no `run.json`, and a run that has ended (a blocked one
-/// only for a pause), then writes the flag.
+/// only for a pause), then writes the flag. The run's directory, as the call named it
+/// (`paths::shown_absolute`).
 fn flag(run_dir: &Path, what: Request) -> Result<PathBuf> {
     let root = py_absolute(run_dir)?;
     let paths = run_paths(&root);
+    let shown = shown_absolute(&root).into_owned();
     if !paths.run_json.is_file() {
         return Err(Error::msg(format!(
             "not a run directory (no run.json): {}",
-            root.display()
+            shown.display()
         )));
     }
     let log = Log::read(&paths)?;
@@ -96,7 +99,7 @@ fn flag(run_dir: &Path, what: Request) -> Result<PathBuf> {
         by_pid: std::process::id(),
     };
     write_json_atomic(path, &record)?;
-    Ok(root)
+    Ok(shown)
 }
 
 /// `outcome (qualifier)`, or the outcome alone (`_outcome_text`).
@@ -172,19 +175,18 @@ struct Unparked {
     message: String,
 }
 
-/// `leadhand pause [RUN] [--json]`.
-pub fn pause_command(arg: Option<&OsStr>, json: bool) -> Result<ExitCode> {
-    flag_command(arg, json, Request::Pause)
+/// `leadhand pause [RUN] [--json]`, of the run `runsel::selection` found.
+pub fn pause_command(run: runsel::Selection, json: bool) -> Result<ExitCode> {
+    flag_command(run, json, Request::Pause)
 }
 
-/// `leadhand cancel [RUN] [--json]`.
-pub fn cancel_command(arg: Option<&OsStr>, json: bool) -> Result<ExitCode> {
-    flag_command(arg, json, Request::Cancel)
+/// `leadhand cancel [RUN] [--json]`, of the run `runsel::selection` found.
+pub fn cancel_command(run: runsel::Selection, json: bool) -> Result<ExitCode> {
+    flag_command(run, json, Request::Cancel)
 }
 
-fn flag_command(arg: Option<&OsStr>, json: bool, what: Request) -> Result<ExitCode> {
-    let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
-    let run_dir = runsel::select_run(what.as_str(), arg, &cwd)?;
+fn flag_command(run: runsel::Selection, json: bool, what: Request) -> Result<ExitCode> {
+    let run_dir = run.take()?;
     let root = flag(&run_dir, what)?;
     let command = run_command(&root);
     let mut message = OsString::from(match what {
@@ -219,10 +221,21 @@ fn run_command(root: &Path) -> OsString {
     out
 }
 
-/// `leadhand unpark [RUN] --card N --note NOTE [--json]` (`cli._cmd_unpark`): a note of `-`
-/// is read from stdin.
+/// What follows the run in an `unpark` candidate's command (`runsel::selection`): the card
+/// and the note, so it works as printed.
+pub fn unpark_after(card: i64, note_arg: &OsStr) -> [OsString; 4] {
+    [
+        OsString::from("--card"),
+        OsString::from(card.to_string()),
+        OsString::from("--note"),
+        note_arg.to_os_string(),
+    ]
+}
+
+/// `leadhand unpark [RUN] --card N --note NOTE [--json]` (`cli._cmd_unpark`), of the run
+/// `runsel::selection` found (with `unpark_after`): a note of `-` is read from stdin.
 pub fn unpark_command(
-    arg: Option<&OsStr>,
+    run: runsel::Selection,
     card: i64,
     note_arg: &OsStr,
     json: bool,
@@ -232,22 +245,14 @@ pub fn unpark_command(
     } else {
         PyStr::from_os(note_arg)
     };
-    let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
-    // A candidate's command repeats the card and the note, so it works as printed.
-    let after = [
-        OsString::from("--card"),
-        OsString::from(card.to_string()),
-        OsString::from("--note"),
-        note_arg.to_os_string(),
-    ];
-    let run_dir = runsel::select_run_with("unpark", &after, arg, &cwd)?;
+    let run_dir = run.take()?;
     let event = unpark(&run_dir, card, &note)?;
     let Event::Unparked(u) = event else {
         unreachable!("unpark appends `unparked`");
     };
     let message = format!("card {card} unparked");
     let report = Unparked {
-        run: PyStr::from_os(py_absolute(&run_dir)?.as_os_str()),
+        run: PyStr::from_os(shown_absolute(&py_absolute(&run_dir)?).as_os_str()),
         card: u.card.as_ref().and_then(CardRef::number).unwrap_or(card),
         note: u.note.unwrap_or_default(),
         message: message.clone(),

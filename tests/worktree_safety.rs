@@ -30,7 +30,7 @@ use std::time::{Duration, SystemTime};
 use common::engine::{
     BY_RISK, CARD1, CODEX_CARD, NOTE, RUN, base_wt, codex_world, commit_on, drive_until_refused,
     files, found, found_by, gate_names, gated, marker, parked_world, relaunch_env, requested,
-    run_id, seq, tampering, unpark,
+    result, run_id, seq, tampering, unpark,
 };
 use common::git::{
     IDENTITY, commit, current_branch, make_repo_named, run_git, run_git_unchecked, write,
@@ -85,6 +85,11 @@ fn odd_name(world: &FakeSupervisor, ws: &Path, _a: &Json) {
     let mut args: Vec<&OsStr> = IDENTITY.iter().map(OsStr::new).collect();
     args.extend(["commit", "--quiet", "-m", "odd name"].map(OsStr::new));
     git_checked(&world.env, ws, &args);
+}
+
+/// A Codex worker's Git command, the arguments after `git` (`Step::git`).
+fn git_command(args: &[&OsStr]) -> Vec<OsString> {
+    args.iter().map(|a| a.to_os_string()).collect()
 }
 
 /// The paths of the tree at `rev`.
@@ -145,6 +150,15 @@ fn review(verdict: &str, findings: &[&str]) -> Step {
 #[track_caller]
 fn ref_of(v: &Json) -> String {
     text(&v["ref"]).to_string()
+}
+
+/// The kinds of the run's events, in order.
+#[track_caller]
+fn event_kinds(root: &Path) -> Vec<String> {
+    common::read_jsonl(&root.join("events.jsonl"))
+        .iter()
+        .map(|e| text(&e["kind"]).to_string())
+        .collect()
 }
 
 // --------------------------------------------------------------------------
@@ -369,6 +383,135 @@ mod sparse_checkouts {
             "hello"
         );
     }
+
+    #[test]
+    fn test_a_crash_before_the_sparse_marks_are_set_again_deletes_nothing_on_the_retry() {
+        // R64, with a crash in leadhand's commit of the implementer's work after the index
+        // flags are cleared and before README.md, which the sparse checkout removed, is marked
+        // skip-worktree again: the retry still leaves README.md out of the commit, as the
+        // record kept beside the dispatch's intent says, and the run goes on as R64's.
+        let sparse_on = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
+            run_git(ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        };
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [tampering(sparse_on)]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        let reply = w.perform(&a, &worker).expect("a reply");
+        let r = w.cli_with(
+            &os_args![
+                "record",
+                run_dir(&w),
+                "result",
+                "--dispatch",
+                &did,
+                "--worker",
+                worker,
+                "--reply",
+                "-"
+            ],
+            CliOpts {
+                crash: Some("after_sparse_marks_cleared"),
+                stdin: Some(&reply),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        let ws = w.workspace();
+        // The crash left README.md unmarked and out of the worktree: to Git, a deletion.
+        assert!(!ws.join("README.md").exists());
+        assert_empty!(flagged(&ws));
+        let record = run_dir(&w).join(format!("dispatches/{did}/sparse-removed.json"));
+        assert_json_eq!(read_json(&record), jv(r#"{"paths": ["README.md"]}"#));
+        let event = result(&w, &a, &worker, &reply, &[]);
+        let tip = text(&event["committed"]).to_string();
+        assert_eq!(w.branch_tip(CARD1), tip);
+        // The span the record guards is over once the commit is made.
+        assert!(!record.exists());
+        assert_eq!(
+            run_git(&ws, &["show", "--name-status", "--format=", &tip]),
+            format!("A\t{CARD1_FILE}")
+        );
+        assert!(tree_paths(&w.repo, &tip).contains(&"README.md".to_string()));
+        assert!(tags(&ws).contains(&"S README.md".to_string()));
+        // Then as R64: set aside before the review, put back, and the card accepted with it.
+        assert_eq!(run_to_end(&mut w)["action"], "done");
+        let v = one(found_by(&w, "implementer"));
+        assert!(strs(&v["hidden"]).contains(&"README.md".to_string()), "{v}");
+        assert_eq!(read_text(&w.workspace().join("README.md")), "hello\n");
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+        assert_eq!(
+            run_git(&w.repo, &["show", &format!("{RUN}:README.md")]),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn test_a_damaged_record_of_what_the_sparse_checkout_removed_blocks_the_retried_handback() {
+        // As above, but the record the crash left is damaged before the retry. It can't say
+        // what the sparse checkout removed, so the retried handback blocks naming it, and
+        // nothing is unmarked, staged or committed: README.md is not committed as a deletion.
+        let sparse_on = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
+            run_git(ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        };
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(1, "implement", [tampering(sparse_on)]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        let reply = w.perform(&a, &worker).expect("a reply");
+        let r = w.cli_with(
+            &os_args![
+                "record",
+                run_dir(&w),
+                "result",
+                "--dispatch",
+                &did,
+                "--worker",
+                worker,
+                "--reply",
+                "-"
+            ],
+            CliOpts {
+                crash: Some("after_sparse_marks_cleared"),
+                stdin: Some(&reply),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        let record = run_dir(&w).join(format!("dispatches/{did}/sparse-removed.json"));
+        fs::write(&record, "{\"paths\": [\"READ").unwrap();
+        let event = result(&w, &a, &worker, &reply, &[]);
+        assert_json_eq!(
+            pick(&event, &["status", "blocked_by", "source"]),
+            jv(r#"["BLOCKED", "environment", "leadhand commit"]"#),
+            "{event}"
+        );
+        assert_eq!(
+            event["commit_error"],
+            format!(
+                "{}: can't be read as the record of what the worker's sparse checkout removed: \
+                 not a JSON object",
+                record.display()
+            )
+            .as_str(),
+            "{event}"
+        );
+        assert!(event.get("committed").is_none_or(Json::is_null), "{event}");
+        let start = text(&requested(&w, &did)["start_tip"]).to_string();
+        assert_eq!(w.branch_tip(CARD1), start);
+        let ws = w.workspace();
+        assert!(!ws.join("README.md").exists());
+        assert_eq!(
+            run_git(&ws, &["ls-files", "-v", "--", "README.md"]),
+            "H README.md"
+        );
+        assert_eq!(run_git(&ws, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(read_text(&record), "{\"paths\": [\"READ");
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -461,38 +604,43 @@ mod leftovers {
     use super::*;
 
     #[test]
-    fn test_leftovers_preserved_on_ref_before_review() {
-        // The implementer commits, then leaves a staged edit, a different unstaged edit of the
-        // same file, and an edit hidden behind assume-unchanged. Before the review they are
-        // kept on refs/leadhand/<run id>/leftovers/1 (a stash-style commit: the work tree's
-        // files, the index as its second parent), the worktree is put back on the card tip,
-        // and the review is not voided.
+    fn test_staging_kept_on_a_ref_and_staged_and_hidden_edits_committed_before_review() {
+        // The implementer leaves a staged edit, a different unstaged edit of the same file,
+        // and an edit of a file the run tracks hidden behind assume-unchanged. At its
+        // handback its staging is kept on refs/leadhand/<run id>/violations/kept-1 (a
+        // stash-style commit: the work tree's files, the index as its second parent) and
+        // undone, leadhand's commit takes the unstaged and the hidden edits, and the review is
+        // not voided.
         let leave = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
             write(ws, &[("README.md", "staged by the implementer\n")]);
             run_git(ws, &["add", "--", "README.md"]);
             write(ws, &[("README.md", "unstaged by the implementer\n")]);
-            run_git(ws, &["update-index", "--assume-unchanged", CARD1_FILE]);
-            write(ws, &[(CARD1_FILE, "hidden by the implementer\n")]);
+            run_git(ws, &["update-index", "--assume-unchanged", "notes.txt"]);
+            write(ws, &[("notes.txt", "hidden by the implementer\n")]);
         };
         let mut w = FakeSupervisor::new(&[card(1)]);
+        w.base = commit(&w.repo, &[("notes.txt", "notes\n")], "notes");
+        w.write_deck(&[card(1)]);
         w.start();
         w.script(1, "implement", [tampering(leave)]);
         assert_eq!(run_to_end(&mut w)["action"], "done");
-        let v = one(found_by(&w, "implementer"));
-        let saved = format!("refs/leadhand/{}/leftovers/1", run_id(&w));
+        // Leadhand's commit took every edit, so nothing was left over before the review.
+        assert_empty!(found_by(&w, "implementer"));
+        let v = one(found_by(&w, "kept"));
+        let saved = format!("refs/leadhand/{}/violations/kept-1", run_id(&w));
         assert_eq!(v["ref"], saved.as_str());
-        assert_eq!(v["why"], "before review c1-a1-review-1");
+        assert_eq!(v["dispatch_id"], "c1-a1-implement-1");
         let mut paths = strs(&v["paths"]);
         paths.sort();
-        assert_eq!(paths, ["README.md", CARD1_FILE]);
+        assert_eq!(paths, ["README.md"]);
         assert!(truthy(&v["index_dirty"]), "{v}");
-        assert_json_eq!(v["hidden"], Json::from(&[CARD1_FILE][..]));
+        assert!(v.get("hidden").is_none(), "{v}");
         assert!(seq(&v) < seq(&requested(&w, "c1-a1-review-1")));
         let restored = one(w
             .events("violation")
             .into_iter()
             .filter(|e| {
-                e.get("by").is_some_and(|b| b == "implementer")
+                e.get("by").is_some_and(|b| b == "kept")
                     && e.get("stage").is_some_and(|s| s == "restored")
             })
             .collect());
@@ -502,7 +650,11 @@ mod leftovers {
         );
 
         let tip = text(&requested(&w, "c1-a1-review-1")["expected_head"]).to_string();
-        assert_eq!(run_git(&w.repo, &["rev-parse", &format!("{saved}^1")]), tip);
+        let start = text(&requested(&w, "c1-a1-implement-1")["start_tip"]).to_string();
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{saved}^1")]),
+            start
+        );
         assert_eq!(
             run_git(&w.repo, &["show", &format!("{saved}:README.md")]),
             "unstaged by the implementer"
@@ -512,7 +664,7 @@ mod leftovers {
             "staged by the implementer"
         );
         assert_eq!(
-            run_git(&w.repo, &["show", &format!("{saved}:{CARD1_FILE}")]),
+            run_git(&w.repo, &["show", &format!("{tip}:notes.txt")]),
             "hidden by the implementer"
         );
         assert_eq!(
@@ -527,7 +679,10 @@ mod leftovers {
             ""
         );
         assert_empty!(flagged(&ws));
-        assert_eq!(read_text(&ws.join("README.md")), "hello\n");
+        assert_eq!(
+            read_text(&ws.join("README.md")),
+            "unstaged by the implementer\n"
+        );
         assert_eq!(read_text(&ws.join(CARD1_FILE)), "c1-a1-implement-1\n");
         assert_empty!(found(&w));
         assert_eq!(w.dispatch_ids(), ["c1-a1-implement-1", "c1-a1-review-1"]);
@@ -538,7 +693,7 @@ mod leftovers {
         assert_eq!(w.branch_tip(RUN), tip);
         assert_eq!(
             run_git(&w.repo, &["show", &format!("{RUN}:README.md")]),
-            "hello"
+            "unstaged by the implementer"
         );
     }
 }
@@ -711,20 +866,40 @@ mod worktree_rewrites {
         // never the operator's, so cutting a card branch may overwrite it (an in-place run
         // refused to). Card 1 tracks local.env (ignored by .gitignore) and is accepted; card 2
         // stops tracking it, leaves its own version behind and is parked; card 3 is cut at the
-        // run tip, which tracks it again.
-        let track = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
-            write(ws, &[("local.env", "card one's settings\n")]);
-            run_git(ws, &["add", "--force", "--", "local.env"]);
-            run_git(ws, &["commit", "--quiet", "-m", "track local.env"]);
+        // run tip, which tracks it again. Cards 1 and 2 are Codex workers, whose own commits
+        // stay on their branches (a Claude worker's are kept and undone, G5, and leadhand's
+        // commit never adds an ignored file).
+        let track = Step {
+            files: Some(vec![
+                (CARD1_FILE.into(), "c1-a1-implement-1\n".into()),
+                ("local.env".into(), "card one's settings\n".into()),
+            ]),
+            git: vec![
+                git_command(&os_args!["add", "--force", "--", "local.env"]),
+                git_command(&os_args!["commit", "--quiet", "-m", "track local.env"]),
+            ],
+            ..Step::default()
         };
-        let untrack = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
-            run_git(ws, &["rm", "--quiet", "--cached", "--", "local.env"]);
-            run_git(ws, &["commit", "--quiet", "-m", "stop tracking local.env"]);
-            write(ws, &[("local.env", "a worker's leftover\n")]);
-            assert!(
-                lines(&run_git(ws, &["status", "--porcelain", "--ignored"]))
-                    .contains(&"!! local.env".to_string())
-            );
+        let untrack = Step {
+            status: Some("QUESTION".into()),
+            files: Some(vec![
+                (
+                    "src/card2/c2-a1-implement-1.txt".into(),
+                    "c2-a1-implement-1\n".into(),
+                ),
+                ("local.env".into(), "a worker's leftover\n".into()),
+            ]),
+            commit: Some(false),
+            git: vec![
+                git_command(&os_args!["rm", "--quiet", "--cached", "--", "local.env"]),
+                git_command(&os_args![
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "stop tracking local.env"
+                ]),
+            ],
+            ..Step::default()
         };
         let seen: Rc<RefCell<HashMap<&'static str, String>>> = Rc::default();
         let record = seen.clone();
@@ -734,8 +909,21 @@ mod worktree_rewrites {
                 .insert("local.env", read_text(&ws.join("local.env")));
         };
 
-        let cards = [card(1), card(2), card(3)];
-        let mut w = FakeSupervisor::new(&cards);
+        let routed = |n: i64, route: &'static str| {
+            card_with(
+                n,
+                CardOpts {
+                    route: Some(route),
+                    ..CardOpts::default()
+                },
+            )
+        };
+        let cards = [
+            routed(1, CODEX_CARD),
+            routed(2, CODEX_CARD),
+            routed(3, "claude sonnet low"),
+        ];
+        let mut w = codex_world(&cards, Options::default());
         w.base = commit(
             &w.repo,
             &[(".gitignore", "local.env\n")],
@@ -743,19 +931,33 @@ mod worktree_rewrites {
         );
         w.write_deck(&cards);
         w.start();
-        w.script(1, "implement", [tampering(track)]);
-        w.script(
-            2,
-            "implement",
-            [Step {
-                status: Some("QUESTION".into()),
-                ..tampering(untrack)
-            }],
-        );
+        w.script(1, "implement", [track]);
+        w.script(2, "implement", [untrack]);
         w.script(3, "implement", [tampering(look)]);
         w.parks
             .insert(2, "decision needed: settings format".to_string());
-        let done = run_to_end(&mut w);
+        // As `run_to_end`, which gives up after 80 actions.
+        let mut left_behind = false;
+        let mut done = None;
+        for _ in 0..80 {
+            let a = w.next();
+            if a["action"] == "done" {
+                done = Some(a);
+                break;
+            }
+            w.act(&a);
+            if a["action"] == "dispatch" && a["dispatch_id"] == "c2-a1-implement-1" {
+                // Card 2's worker has left local.env behind, ignored and untracked.
+                let ws = w.workspace();
+                assert!(
+                    lines(&run_git(&ws, &["status", "--porcelain", "--ignored"]))
+                        .contains(&"!! local.env".to_string())
+                );
+                left_behind = true;
+            }
+        }
+        let done = done.expect("the run did not finish in 80 actions");
+        assert!(left_behind);
         assert_eq!(done["action"], "done");
         assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1, 3]"));
         let accepted: HashMap<i64, Json> = w
@@ -788,22 +990,29 @@ mod worktree_rewrites {
     #[test]
     fn test_accept_moves_a_run_branch_checked_out_in_the_worktree() {
         // A low-risk card under by-risk review is accepted straight from its implementer's
-        // result, with no workspace check between. An implementer that commits on its card
-        // branch and then leaves the run's worktree on the run branch has the acceptance
-        // fast-forward a branch checked out there: the branch moves, and the worktree with it,
-        // clean and holding the card's work.
-        let to_run_branch = |_world: &FakeSupervisor, ws: &Path, _a: &Json| {
-            run_git(ws, &["checkout", "--quiet", RUN]);
+        // result, with no workspace check between. A Codex implementer that commits on its
+        // card branch and then leaves the run's worktree on the run branch (a Claude one has
+        // its attempt voided for that, G5) has the acceptance fast-forward a branch checked out
+        // there: the branch moves, and the worktree with it, clean and holding the card's work.
+        let to_run_branch = Step {
+            git: vec![git_command(&os_args!["checkout", "--quiet", RUN])],
+            ..Step::default()
         };
-        let mut w = FakeSupervisor::with_options(
-            &[card(1)],
+        let mut w = codex_world(
+            &[card_with(
+                1,
+                CardOpts {
+                    route: Some(CODEX_CARD),
+                    ..CardOpts::default()
+                },
+            )],
             Options {
                 config: BY_RISK,
                 ..Options::default()
             },
         );
         w.start();
-        w.script(1, "implement", [tampering(to_run_branch)]);
+        w.script(1, "implement", [to_run_branch]);
         assert_eq!(run_to_end(&mut w)["action"], "done");
         assert_eq!(w.dispatch_ids(), ["c1-a1-implement-1"]);
         let accepted = one(w.events("accepted"));
@@ -886,11 +1095,30 @@ mod worktree_rewrites {
         // Covers bug class 2 (path frames).
         // Spec contract item 13: an undecodable byte 0xXX of a name Git lists appears in the
         // JSON the CLI prints as \udcXX, in ASCII JSON. The fix commits a test file whose name
-        // is not UTF-8 (odd_name), so the diff check's `paths` carries it. The diff check's
+        // is not UTF-8 (ODD_NAME), so the diff check's `paths` carries it. The diff check's
         // note, non-ASCII text, goes the other way: `record` prints it, and writes it to
         // events.jsonl, as ASCII JSON escapes that parse back to the same text.
-        let mut w = FakeSupervisor::new(&[card(1)]);
+        let mut w = codex_world(
+            &[card_with(
+                1,
+                CardOpts {
+                    route: Some(CODEX_CARD),
+                    ..CardOpts::default()
+                },
+            )],
+            Options::default(),
+        );
         w.start();
+        // The fix is a Codex worker's (a Claude one has its own commit kept and undone, G5).
+        // It commits ODD_NAME through Git's index alone (the file system here may refuse such
+        // a name) and marks it skip-worktree, as a sparse checkout leaves a file out, so the
+        // runner's commit leaves the name's absence from the worktree out and the name stays
+        // in the card's commit.
+        let notes = w.tmp.join("notes blob.txt");
+        write_text(&notes, "notes\n");
+        let blob = run_git(&w.repo, &["hash-object", "-w", path_str(&notes)]);
+        let mut cacheinfo = format!("100644,{blob},").into_bytes();
+        cacheinfo.extend_from_slice(ODD_NAME);
         w.script(
             1,
             "review",
@@ -903,7 +1131,21 @@ mod worktree_rewrites {
             1,
             "fix",
             [Step {
-                tamper: Some(Box::new(odd_name)),
+                git: vec![
+                    git_command(&os_args![
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        os(&cacheinfo)
+                    ]),
+                    git_command(&os_args!["commit", "--quiet", "-m", "odd name"]),
+                    git_command(&os_args![
+                        "update-index",
+                        "--skip-worktree",
+                        "--",
+                        os(ODD_NAME)
+                    ]),
+                ],
                 ..files(&[("tests/test_widget.py", "assert more\n")])
             }],
         );
@@ -988,24 +1230,24 @@ mod worktree_rewrites {
     #[test]
     fn test_events_jsonl_keeps_undecodable_names_as_escapes() {
         // Spec contract item 13, on disk: an implementer that commits a name that is not UTF-8
-        // (odd_name) leaves the run's worktree with that file missing, so the check before the
-        // review finds a violation. Its `paths` is written to events.jsonl as \udcff in an
-        // ASCII line, and a later reader (`status`) reads it back. Whether the worktree can
-        // then be restored depends on the file system (APFS refuses the name; ext4 accepts it
-        // and a second violation line, stage restored, follows), so that `next`'s outcome is
-        // not asserted and the found line is selected by its stage.
+        // (odd_name) has that commit kept at its handback and undone (G5), on a `kept`
+        // violation's ref. Its `paths` is written to events.jsonl as \udcff in an ASCII line,
+        // and a later reader (`status`) reads it back. The found line is selected by its
+        // stage.
         let mut w = FakeSupervisor::new(&[card(1)]);
         w.start();
         w.script(1, "implement", [tampering(odd_name)]);
         let a = w.next();
         w.act(&a);
         w.cli(&os_args!["next", run_dir(&w)]); // the check before the review
-        let v = one(found_by(&w, "implementer"));
+        let v = one(found_by(&w, "kept"));
         assert_json_eq!(
             v["paths"],
             Json::Arr(vec![Json::Str(json::from_os(ODD_NAME))])
         );
-        assert_eq!(v["why"], "before review c1-a1-review-1");
+        assert_eq!(v["dispatch_id"], "c1-a1-implement-1");
+        // The ref keeps the worktree as a stash-style commit (the name, never in the worktree,
+        // is missing there) whose first parent is the worker's commit.
         assert!(
             run_git_bytes(
                 &w.env,
@@ -1015,7 +1257,7 @@ mod worktree_rewrites {
                     "-r",
                     "--name-only",
                     "-z",
-                    &format!("refs/heads/{CARD1}")
+                    &format!("{}^1", ref_of(&v))
                 ]
             )
             .contains(&ODD_NAME.to_vec())
@@ -1041,8 +1283,10 @@ mod worktree_rewrites {
         assert_eq!(st.code, 0, "{st}");
         let vref = ref_of(&v);
         let want = format!(
-            "Violation by a implementer worker (dispatch unknown): its changes were preserved \
-             at {vref} — next: inspect {vref}"
+            "Violation by a implement worker on card 1 (dispatch c1-a1-implement-1): its own \
+             commits and staged changes were kept at {vref} and undone; the attempt went on, its \
+             work re-committed by leadhand but for each path below, which leadhand's commit \
+             didn't take and is kept only there — next: inspect {vref}"
         );
         assert!(lines(&st.stdout_text()).contains(&want), "{st}");
     }
@@ -1797,7 +2041,12 @@ fn start_retries_interrupted_setup_and_returns_one_usable_run() {
         assert_eq!(final_meta["workspace"], workspace);
         assert!(final_meta.get("initializing").is_none());
         let events = read_text(&root.join("events.jsonl"));
-        assert_eq!(events.lines().count(), 1, "{events}");
+        assert_eq!(events.lines().count(), 2, "{events}");
+        assert_eq!(
+            event_kinds(&root),
+            ["run_started", "requires_leadhand_0_4"],
+            "{events}"
+        );
         assert!(events.contains("run_started"), "{events}");
         assert!(root.join("untracked-at-start.json").is_file());
         let next = w.cli(&os_args!["next", root]);
@@ -1839,7 +2088,8 @@ fn start_recovers_an_interrupted_add_only_with_its_creation_record() {
             assert_eq!(w.start(), root);
             assert!(!creation.exists());
             assert_eq!(w.start(), root);
-            assert_eq!(read_text(&root.join("events.jsonl")).lines().count(), 1);
+            assert_eq!(read_text(&root.join("events.jsonl")).lines().count(), 2);
+            assert_eq!(event_kinds(&root), ["run_started", "requires_leadhand_0_4"]);
             assert_eq!(w.cli(&os_args!["next", root]).json()["action"], "dispatch");
         } else {
             fs::remove_file(creation).unwrap();

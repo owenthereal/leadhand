@@ -16,11 +16,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use super::cards::{Dispatch, Log, Run, card_state, current_session, work_branch};
+use super::handback::{self, Handback, UNACCOUNTED_SOURCE, described, gap_records};
 use super::protocol::{
     Action, IMPLEMENTER_KINDS, REPLY_FILE, RecordOutput, WaitAction, budget_seconds, format_time,
     now, tag,
 };
-use super::recover::{Partial, commit_partial};
+use super::recover::{Partial, commit_partial, record_blocked, recovery_accounted};
 use super::report_text::{Head, head_of, read_text};
 use crate::briefs::{CODEX_AGENT, agent_for, scratch_dir};
 use crate::briefs_write::{ScratchError, read_scratch_file, strip_pystr};
@@ -30,7 +31,11 @@ use crate::dispatch::{DispatchResult, ExitReason, cancel, load_result, request_f
 use crate::error::{Error, Result};
 use crate::git::cards::{branch_ref, card_branch_name};
 use crate::git::workspace::{head, resolves_in_place};
+use crate::launch::GuardMode;
+use crate::launch::history::run_mode;
+use crate::paths::shown_absolute;
 use crate::pytext::{abspath, path_text, pure_path};
+use crate::quiesce::Gap;
 use crate::state::events;
 use crate::state::{
     AttemptRecord, CardRef, CardStage, CardState, Event, append_attempt, append_event,
@@ -234,8 +239,15 @@ fn record_result(run: &Run, f: &RecordFields) -> Result<RecordOutput> {
             "record result takes a reply or a reply file, not both",
         ));
     }
+    // A guarded handback and the hook's decision to admit a writer must be
+    // ordered. Read the dispatch under the same lock we keep through the
+    // reply read, process scan, commit and result_recorded. Release it before
+    // waiting for a Codex runner, which takes this lock itself.
+    let lock = state_lock(&run.root)?;
     let log = Log::read(&run.paths)?;
     let d = known_dispatch(&log, f.dispatch.as_ref())?;
+    let mode = run_mode(&log.events);
+    let _admissions = (mode == GuardMode::On && d.vendor() != "codex").then_some(lock);
     if let Some(path) = &f.reply_file {
         check_reply_file(run, &d, path)?;
     }
@@ -270,7 +282,9 @@ fn record_result(run: &Run, f: &RecordFields) -> Result<RecordOutput> {
         Some(path) => read_reply_file(run, &d, path)?,
         None => reply,
     };
-    store_result(run, &d, &worker, &reply, f.stopped, false, true)
+    // A Claude worker's handback: its processes accounted for, then its work committed by
+    // leadhand (design E1).
+    store_result(run, &d, &worker, &reply, f.stopped, false, true, Some(mode))
 }
 
 /// The dispatch's own reply file (`_reply_file`).
@@ -363,6 +377,7 @@ fn record_codex_result(
         result.exit_reason == ExitReason::Cancelled,
         false,
         true,
+        None,
     )
 }
 
@@ -429,16 +444,17 @@ fn read_scratch(d: &Dispatch, path: &PyStr) -> std::result::Result<Option<Vec<u8
     read_scratch_file(&ws, card, d.id(), &name).map_err(|e| e.reason())
 }
 
-/// Whether a cancel is recorded, or requested and not yet seen by `next` (`_cancelling`).
-fn cancelling(run: &Run, log: &Log) -> bool {
-    log.cancelled() || run.paths.cancel_flag.exists()
-}
-
 /// Copies the dispatch's files, works out its head, charges the worker and appends the
 /// attempt and `result_recorded`, each repeat-safe (`_store_result`). `interrupted`: the
 /// worker died with an earlier supervisor session; without a report the result is marked
 /// interrupted. `charge` false: no worker is known (its start was never recorded), so nothing
-/// is charged and no attempt is written.
+/// is charged and no attempt is written. `handback`: a live Claude worker's handback, in a run
+/// launched in that mode (`handback::claude`), made once the head is read and before the tip
+/// is: a handback that blocks, or fails after its worker is accounted for, makes the result
+/// BLOCKED (environment), naming why. A Claude worker found dead (`interrupted`, no handback)
+/// goes through recovery's accounting instead (D19): blocked the same way when it fails, and
+/// once it holds, the handback's own commit when the worker wrote its report.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_result(
     run: &Run,
     d: &Dispatch,
@@ -447,6 +463,7 @@ pub(crate) fn store_result(
     stopped: bool,
     interrupted: bool,
     charge_it: bool,
+    handback: Option<GuardMode>,
 ) -> Result<RecordOutput> {
     let did = d.id();
     crash_point("before_result_record");
@@ -458,12 +475,16 @@ pub(crate) fn store_result(
     for (name, src) in [("brief", &req.brief), ("report", &req.report)] {
         let dest = folder.join(format!("{name}.md"));
         if copy_if_missing(d, src.as_ref(), &dest, None, &mut skipped)? {
-            files.0.push((name.into(), path_text(&dest)));
+            files
+                .0
+                .push((name.into(), path_text(&shown_absolute(&dest))));
         }
     }
     let reply_copy = folder.join("reply.md");
     copy_if_missing(d, None, &reply_copy, Some(reply), &mut skipped)?;
-    files.0.push(("reply".into(), path_text(&reply_copy)));
+    files
+        .0
+        .push(("reply".into(), path_text(&shown_absolute(&reply_copy))));
     let codex_vendor = d.vendor() == "codex";
     let codex = if codex_vendor {
         load_result(&run.root.join("workers").join(did))?
@@ -483,25 +504,60 @@ pub(crate) fn store_result(
     {
         // The runner could not commit the worker's changes (R39): whatever the report says,
         // the work is not on the branch, so the card must not go on as if it were.
-        head.status = "BLOCKED".into();
-        head.blocked_by = "environment".into();
-        head.head = "Status".into();
-        head.verdict = None;
-        head.result = None;
-        head.source = "runner commit";
-        head.interrupted = false;
+        head.block("runner commit");
+    }
+    let mut commit = ClaudeCommit::default();
+    if let Some(mode) = handback {
+        commit.took(handback::claude(run, d, mode), mode, &mut head);
     }
     let implementer_side = IMPLEMENTER_KINDS.contains(&d.kind()) || d.kind() == "final_fix";
     let mut partial = Partial::default();
-    if d.vendor() == "claude"
-        && implementer_side
-        && (stopped || head.interrupted)
-        && cancelling(run, &Log::read(&run.paths)?)
-    {
-        // R42 (cancel): a Claude worker the cancel stopped, or found dead, leaves its partial
-        // work committed on its branch (a Codex runner does this itself, R39). Not for a stop
-        // at the deadline or an interruption found on a relaunch.
-        partial = commit_partial(run, d)?;
+    if d.vendor() == "claude" && handback.is_none() && interrupted {
+        // Recovery (D19; R42 when a cancel finds it): a Claude worker found dead has its work
+        // committed (a Codex runner does this itself, R39), and a read-only kind's result
+        // stands, only when every process its worker could have left writing is accounted for
+        // from what was recorded before (`recovery_accounted`). Then one that wrote its report
+        // finished: it gets the commit its handback would have made, with the step's own
+        // subject, through the handback's own path (`handback::accounted`, the owner's ruling
+        // of 2026-12-13); one that left none has what it left uncommitted committed as partial
+        // work (`commit_partial`), unless it worked on an integration. Otherwise the dispatch
+        // is blocked (`recovery_blocked`),
+        // nothing staged or committed and its checkout as found, until the operator
+        // acknowledges it (D27). A live handback commits through `handback::claude`.
+        let reported = head.source == "report";
+        match recovery_accounted(run, d) {
+            Ok(()) if reported => {
+                let mode = run_mode(&Log::read(&run.paths)?.events);
+                commit.took(handback::accounted(run, d), mode, &mut head);
+            }
+            // Nothing of an integration is committed partially (E4): a dead integrate
+            // worker, or one that answered or continued it, leaves its integration open and
+            // the checkout as it is, for the next attempt.
+            Ok(())
+                if implementer_side
+                    && Log::read(&run.paths)?.integrate_origin(Some(*d)).is_none() =>
+            {
+                partial = commit_partial(run, d)?;
+            }
+            Ok(()) => {}
+            Err(gaps) => {
+                // Blocked, and still the interruption it was: reconciliation goes on to
+                // compare the branch with where the dispatch started, so a rewritten branch
+                // still fails the run.
+                let interrupted = head.interrupted;
+                let mode = run_mode(&Log::read(&run.paths)?.events);
+                head.block(UNACCOUNTED_SOURCE);
+                head.interrupted = interrupted;
+                commit.commit_error = Some(unaccounted(&gaps, mode));
+                let records = gap_records(&gaps, mode);
+                record_blocked(run, d, records.clone())?;
+                commit.gaps = Some(records);
+            }
+        }
+    }
+    if d.vendor() == "claude" {
+        let left = handback::kept_only(run, d, commit.committed.as_deref())?;
+        commit.kept_only = (!left.is_empty()).then_some(left);
     }
     let tip = if IMPLEMENTER_KINDS.contains(&d.kind()) {
         let log = Log::read(&run.paths)?;
@@ -551,6 +607,7 @@ pub(crate) fn store_result(
             &head,
             &skipped,
             &partial,
+            &commit,
         )
     };
     let Some(charged) = charged else {
@@ -652,6 +709,57 @@ fn commit_failed(result: &DispatchResult) -> bool {
     reason(&result.commit_error) || reason(&result.commit_skipped)
 }
 
+/// What a Claude handback recorded on the result, a live one's or the one recovery makes for a
+/// dispatch that reported: leadhand's commit of the work, or why the handback blocked or
+/// failed. Neither when nothing was committed and nothing went wrong.
+#[derive(Default)]
+struct ClaudeCommit {
+    committed: Option<String>,
+    commit_error: Option<PyStr>,
+    /// The gitlinks the commit left out, when there are some (R45), as the runner's result
+    /// names them.
+    gitlinks_skipped: Option<Vec<PyStr>>,
+    /// The gaps that blocked it, at its handback or in recovery (D19).
+    gaps: Option<Vec<events::GapRecord>>,
+    /// Each path of the worker's own commits or staged index, kept at its handback (G5), that
+    /// leadhand's commit didn't take (`handback::kept_only`), when there are some.
+    kept_only: Option<Vec<PyStr>>,
+}
+
+impl ClaudeCommit {
+    /// Takes what the handback came to, in a run of `mode`: a handback that blocks, or fails
+    /// once its worker is accounted for, makes the result BLOCKED (environment), naming why.
+    fn took(&mut self, made: Result<Handback>, mode: GuardMode, head: &mut Head) {
+        match made {
+            Ok(Handback::Committed(sha, gitlinks)) => {
+                self.committed = Some(sha);
+                self.gitlinks_skipped = (!gitlinks.is_empty()).then_some(gitlinks);
+            }
+            Ok(Handback::NoChange | Handback::Void(_)) => {}
+            Ok(Handback::Blocked(gaps)) => {
+                head.block(UNACCOUNTED_SOURCE);
+                self.commit_error = Some(unaccounted(&gaps, mode));
+                self.gaps = Some(gap_records(&gaps, mode));
+            }
+            Err(e) => {
+                head.block("leadhand commit");
+                self.commit_error = Some(PyStr::from(e.message));
+            }
+        }
+    }
+}
+
+/// The `commit_error` of a Claude dispatch blocked because not every process its worker could
+/// have left writing is accounted for, at its handback or in recovery: the gaps, named.
+fn unaccounted(gaps: &[Gap], mode: GuardMode) -> PyStr {
+    let mut why = PyStr::from(
+        "leadhand could not account for every process its worker could have left writing: ",
+    );
+    why.push_str(&described(gaps, mode).join("; "));
+    why.push_str("; nothing was staged or committed");
+    why
+}
+
 /// The `result_recorded` event, in the Python's field order.
 #[allow(clippy::too_many_arguments)]
 fn result_event(
@@ -666,6 +774,7 @@ fn result_event(
     head: &Head,
     skipped: &[PyStr],
     partial: &Partial,
+    commit: &ClaudeCommit,
 ) -> Event {
     let flag = |on: bool| on.then_some(Some(true));
     let mut e = events::ResultRecorded {
@@ -707,6 +816,13 @@ fn result_event(
             .and_then(|c| c.gitlinks_skipped.clone())
             .filter(|g| !g.is_empty())
             .map(Some);
+    } else {
+        // A Claude worker's: leadhand's commit of its work, or why there is none.
+        e.committed = commit.committed.clone().map(Some);
+        e.commit_error = commit.commit_error.clone().map(Some);
+        e.gitlinks_skipped = commit.gitlinks_skipped.clone().map(Some);
+        e.gaps = commit.gaps.clone().map(Some);
+        e.kept_only = commit.kept_only.clone().map(Some);
     }
     Event::ResultRecorded(e)
 }

@@ -17,7 +17,10 @@
 //!   about, so the cancel fails rather than dispatching again). Otherwise
 //!   the worker counts as interrupted: a report in the scratch folder is recorded as its result,
 //!   else the result is marked interrupted, and the next step continues from the branch's commits
-//!   or requests the same attempt again (`next::recovery`);
+//!   or requests the same attempt again (`next::recovery`). A Claude worker's is recorded so
+//!   only when recovery accounts for every process it could have left writing (D19, with its
+//!   uncommitted work committed then); otherwise the dispatch is blocked (`recovery_blocked`),
+//!   its checkout left as found, until the operator acknowledges it (`acknowledge`, D27);
 //! - a Codex dispatch the run no longer waits on is cancelled; a finished one's leftover
 //!   processes are stopped (P14);
 //! - an acceptance whose fast-forward may not have happened is completed;
@@ -35,6 +38,7 @@ use super::cards::{
     session_env, short_sha,
 };
 use super::finish::{end, stop_codex_runners};
+use super::handback::UNACCOUNTED_SOURCE;
 use super::next::{Decision, Ending, Progress, RunState, branch_progress};
 use super::protocol::{IMPLEMENTER_KINDS, budget_seconds, format_time, now};
 use super::record::{cancel_codex, store_result};
@@ -42,18 +46,22 @@ use super::shell::{charge_session, finish_accept};
 use crate::deck::dependency_order;
 use crate::dispatch::cancel::CANCEL_TIMEOUT;
 use crate::dispatch::cmd::reply_lines;
-use crate::dispatch::commit::TRAILER;
+use crate::dispatch::commit::{TRAILER, sparse_removed_done, sparse_removed_kept};
 use crate::dispatch::{
     ExitReason, RunnerState, StoppedProc, load_result, read_json_object, runner_state, stop_strays,
     untracked_to_take,
 };
 use crate::error::{Error, Result};
 use crate::git::cards::{current_branch, is_ancestor, operation, ref_sha};
+use crate::git::preserve::hide_again;
 use crate::git::workspace::head;
 use crate::git::{GIT_TIMEOUT, stage_work, status_entries, unhide_index_entries};
+use crate::launch::history::run_mode;
+use crate::quiesce::{Accounting, Gap, When, account};
 use crate::state::events::{self, given};
 use crate::state::{CardRef, CardStage, Event, append_event};
 use crate::store::state_lock;
+use crate::testing::crash_point;
 use crate::wire::PyStr;
 
 /// Reconciles the run in `run_dir` after a relaunch: the summary `reconciled` event appended,
@@ -311,7 +319,16 @@ fn reconcile_dispatch(
                 load_result(&wd)?.ok_or_else(|| Error::msg(format!("no result for {}", d.id())))?;
             let reply = PyStr::from(reply_lines(&result).join("\n"));
             let stopped = result.exit_reason == ExitReason::Cancelled;
-            store_result(run, d, &worker(&s), &reply, stopped, false, !reconciled(&s))?;
+            store_result(
+                run,
+                d,
+                &worker(&s),
+                &reply,
+                stopped,
+                false,
+                !reconciled(&s),
+                None,
+            )?;
             return Ok(Ok(format!(
                 "{who}'s Codex worker had finished; its result was recorded"
             )));
@@ -344,17 +361,35 @@ fn reconcile_dispatch(
         false,
         true,
         !reconciled(&s),
+        None,
     )?;
     let fresh = Log::read(&run.paths)?;
-    let interrupted = fresh
-        .dispatch(Some(d.id()))
-        .and_then(|x| x.result)
+    let result = fresh.dispatch(Some(d.id())).and_then(|x| x.result);
+    let interrupted = result
         .and_then(|r| given(&r.interrupted).copied())
         .unwrap_or(false);
+    let blocked = result.is_some_and(|r| r.source.as_deref() == Some(UNACCOUNTED_SOURCE));
+    let implementer_side = IMPLEMENTER_KINDS.contains(&d.kind()) || d.kind() == "final_fix";
+    if blocked {
+        // Its checkout stays as found until the operator acknowledges it (D19, D27); a branch
+        // rewritten since the dispatch started still fails the run.
+        if implementer_side && interrupted {
+            let st = RunState::new(run, fresh);
+            if let Progress::Mismatch(why) = progress(&st, d)? {
+                return Ok(Err(why));
+            }
+        }
+        return Ok(Ok(format!(
+            "{who}'s {} worker could not be accounted for: dispatch {} is blocked until the \
+             operator acknowledges it",
+            d.kind(),
+            d.id()
+        )));
+    }
     if !interrupted {
         return Ok(Ok(format!("{who}'s report was found and recorded")));
     }
-    if IMPLEMENTER_KINDS.contains(&d.kind()) || d.kind() == "final_fix" {
+    if implementer_side {
         let st = RunState::new(run, fresh);
         return Ok(match progress(&st, d)? {
             Progress::Commits => Ok(format!("{who}'s commits were found and recorded")),
@@ -500,7 +535,9 @@ pub struct Partial {
 /// dispatched (I3), unsigned and without hooks, with the `Leadhand-Dispatch` trailer, after a
 /// `reconciled{stage: partial_work}` intent. Repeat-safe: after a crash past the commit the
 /// workspace is clean and nothing more is committed. A Git failure is reported in `error`;
-/// only the intent's own failure is an error.
+/// only the intent's own failure is an error. Recovery reaches it only once its own accounting
+/// holds (`recovery_accounted`), and only for a dispatch that left no report: one that wrote
+/// its report gets the commit its handback would have made (`handback::accounted`).
 pub(crate) fn commit_partial(run: &Run, d: &Dispatch) -> Result<Partial> {
     let branch = match &d.req.card {
         None => final_branch(run),
@@ -522,6 +559,39 @@ pub(crate) fn commit_partial(run: &Run, d: &Dispatch) -> Result<Partial> {
     }))
 }
 
+/// Recovery's accounting of Claude dispatch `d`, found without a result after its supervisor's
+/// session died (`quiesce::account`, `When::Recovery`; design D19): nothing when every process
+/// its worker could have left writing is accounted for, else the gaps (an error making the
+/// accounting among them, `Gap::Error`). An unguarded run's recovery never accounts for it.
+pub(crate) fn recovery_accounted(run: &Run, d: &Dispatch) -> std::result::Result<(), Vec<Gap>> {
+    let log = Log::read(&run.paths).map_err(|e| vec![Gap::Error(e.message)])?;
+    match account(run, d, run_mode(&log.events), When::Recovery) {
+        Ok(Accounting::Accounted { .. }) => Ok(()),
+        Ok(Accounting::Unaccounted { gaps }) => Err(gaps),
+        Err(e) => Err(vec![Gap::Error(e.message)]),
+    }
+}
+
+/// `recovery_blocked{dispatch_id, gaps}` (D19), once per dispatch: recovery could not account
+/// for every process the worker of `d` could have left writing.
+pub(crate) fn record_blocked(run: &Run, d: &Dispatch, gaps: Vec<events::GapRecord>) -> Result<()> {
+    let log = Log::read(&run.paths)?;
+    let recorded = log.events.iter().any(
+        |e| matches!(e, Event::RecoveryBlocked(b) if b.dispatch_id.as_deref() == Some(d.id())),
+    );
+    if !recorded {
+        append_event(
+            &run.paths,
+            Event::RecoveryBlocked(events::RecoveryBlocked {
+                dispatch_id: Some(d.id().to_string()),
+                gaps: Some(gaps),
+                ..events::RecoveryBlocked::default()
+            }),
+        )?;
+    }
+    Ok(())
+}
+
 /// `_commit_partial`'s Git steps; `intent` records the intent before anything is staged.
 fn partial_steps(
     run: &Run,
@@ -533,8 +603,17 @@ fn partial_steps(
     if current_branch(&git)?.as_ref() != Some(branch) || operation(&git)?.is_some() {
         return Ok(Partial::default());
     }
+    crate::git::stage::refuse_tracked_scratch(&git)?;
+    // What the worker's sparse checkout took out of the worktree is no deletion of its: left
+    // out, as the shared commit leaves it (`dispatch::commit`), and kept first beside the
+    // dispatch's records, for a retry after a crash before it is marked again.
+    let record = run.paths.dispatch_sparse_removed(d.id());
+    let removed = sparse_removed_kept(&git, &record)?;
     // An edit a worker hid behind an index flag is its work too.
     unhide_index_entries(&git)?;
+    if !removed.is_empty() {
+        crash_point("after_sparse_marks_cleared");
+    }
     let (tracked, loose) = status_entries(&git)?;
     let earlier: Vec<PyStr> = given(&d.req.untracked).cloned().unwrap_or_default();
     let new: Vec<PyStr> = untracked_to_take(&run.root, &git, &loose, GIT_TIMEOUT)?
@@ -549,7 +628,9 @@ fn partial_steps(
     intent(&before)?;
     // Tracked changes and the files that appeared during the dispatch; never another worker's
     // untracked leftovers (I3).
-    let (staged, gitlinks) = stage_work(&git, &new, None)?;
+    let (staged, gitlinks) = stage_work(&git, &new, &removed, None)?;
+    hide_again(&git, &removed)?;
+    sparse_removed_done(&record)?;
     if !staged {
         return Ok(Partial {
             gitlinks,
@@ -573,8 +654,9 @@ fn partial_steps(
     ]
     .map(OsStr::new);
     git.run(&args)?;
+    let commit = head(&git, &branch_ref)?;
     Ok(Partial {
-        commit: Some(head(&git, &branch_ref)?),
+        commit: Some(commit),
         gitlinks,
         error: None,
     })
@@ -682,6 +764,86 @@ mod tests {
             .collect()
     }
 
+    fn visible_scratch(partial: bool) {
+        let f = Fixture::new();
+        let (root, ws, base) = cut_run_with(&f, |repo| {
+            std::fs::write(repo.join(".git/info/exclude"), ".leadhand/\n").unwrap();
+            f.root().join("work space")
+        });
+        let folder = ws.join(".leadhand/1").join(ID);
+        f.write(
+            &ws,
+            &[
+                (".gitignore", "!.leadhand/\n"),
+                ("README.md", "changed\n"),
+                (".leadhand.toml", "setting = true\n"),
+                ("src/new.txt", "added\n"),
+            ],
+        );
+        f.write(
+            &folder,
+            &[("brief.md", "private\n"), ("report.md", "private\n")],
+        );
+        assert!(
+            f.git(&ws, &["ls-files", "--others", "--exclude-standard"])
+                .contains("brief.md")
+        );
+        let run = Run::load(&root).unwrap();
+        let log = Log::read(&run.paths).unwrap();
+        let d = log.dispatch(Some(ID)).unwrap();
+        let req = events::DispatchRequested {
+            brief: Some(crate::pytext::path_text(&folder.join("brief.md"))),
+            report: Some(crate::pytext::path_text(&folder.join("report.md"))),
+            ..d.req.clone()
+        };
+        let d = Dispatch { req: &req, ..d };
+        if partial {
+            assert!(commit_partial(&run, &d).unwrap().commit.is_some());
+        } else {
+            crate::engine::handback::accounted(&run, &d).unwrap();
+        }
+        assert_eq!(f.git(&ws, &["rev-parse", "HEAD^"]), base);
+        assert_eq!(
+            f.git(&ws, &["ls-tree", "-r", "--name-only", "HEAD"]),
+            ".gitignore\n.leadhand.toml\nREADME.md\nsrc/new.txt"
+        );
+        assert_eq!(f.git(&ws, &["show", "HEAD:README.md"]), "changed");
+        assert_eq!(
+            std::fs::read(folder.join("brief.md")).unwrap(),
+            b"private\n"
+        );
+    }
+
+    #[test]
+    fn claude_handback_excludes_visible_scratch() {
+        visible_scratch(false);
+    }
+
+    #[test]
+    fn partial_recovery_excludes_visible_scratch() {
+        visible_scratch(true);
+    }
+
+    #[test]
+    fn staged_scratch_is_refused_before_keep_or_commit() {
+        let f = Fixture::new();
+        let (root, ws, _) = cut_run(&f);
+        f.write(
+            &ws,
+            &[(".leadhand/report.md", "private\n"), ("README.md", "new\n")],
+        );
+        f.git(&ws, &["add", "-f", ".leadhand/report.md"]);
+        let before = f.checkout_state(&ws);
+        let run = Run::load(&root).unwrap();
+        let log = Log::read(&run.paths).unwrap();
+        let d = log.dispatch(Some(ID)).unwrap();
+        let err = crate::engine::handback::accounted(&run, &d).unwrap_err();
+        assert!(err.message.contains(".leadhand"), "{err:?}");
+        assert_eq!(f.checkout_state(&ws), before);
+        assert!(commit_partial(&run, &d).unwrap().error.is_some());
+        assert_eq!(f.checkout_state(&ws), before);
+    }
+
     // R42: what a stopped worker left is committed on its branch, an edit hidden behind an index
     // flag included, never a file that was untracked when it was dispatched (I3); once.
     #[test]
@@ -746,6 +908,67 @@ mod tests {
         f.git(&ws, &["checkout", "-q", "--detach"]);
         assert_eq!(commit_partial(&run, &d).unwrap(), Partial::default());
         assert_eq!(intents(&run).len(), 1);
+    }
+
+    // R64: what a stopped worker's sparse checkout took out of the worktree is no deletion of
+    // its: the partial commit leaves it out, as the shared commit does, and it stays marked
+    // skip-worktree for the leftovers rule (R30) to find.
+    #[test]
+    fn a_partial_commit_deletes_nothing_a_sparse_checkout_hid() {
+        let f = Fixture::new();
+        let (root, ws, _) = cut_run(&f);
+        f.git(&ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        assert!(!ws.join("README.md").exists());
+        f.write(&ws, &[("src/new.txt", "the worker's\n")]);
+        let run = Run::load(&root).unwrap();
+        let log = Log::read(&run.paths).unwrap();
+        let d = log.dispatch(Some(ID)).unwrap();
+        let partial = commit_partial(&run, &d).unwrap();
+        let tip = f.git(&ws, &["rev-parse", "refs/heads/leadhand/demo--card-1"]);
+        assert_eq!(partial.commit, Some(tip.clone()), "{partial:?}");
+        assert_eq!(
+            f.git(&ws, &["show", "--name-status", "--format=", &tip]),
+            "A\tsrc/new.txt"
+        );
+        assert_eq!(f.git(&ws, &["ls-files", "-v", "README.md"]), "S README.md");
+        assert!(!ws.join("README.md").exists());
+    }
+
+    // The record of what the sparse checkout removed is removed once the marks are set again,
+    // before the commit is made. A removal that fails (a folder takes the record's place here
+    // when the intent is recorded, which is after the record is written) fails the partial
+    // commit with nothing committed. With the folder gone, a retry finds README.md by its mark
+    // and commits the worker's file once, without that deletion.
+    #[test]
+    fn a_sparse_removed_record_that_cant_be_removed_commits_nothing_and_a_retry_commits_once() {
+        let f = Fixture::new();
+        let (root, ws, base) = cut_run(&f);
+        f.git(&ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        f.write(&ws, &[("src/new.txt", "the worker's\n")]);
+        let run = Run::load(&root).unwrap();
+        let log = Log::read(&run.paths).unwrap();
+        let d = log.dispatch(Some(ID)).unwrap();
+        let record = run.paths.dispatch_sparse_removed(ID);
+        let branch = PyStr::from("leadhand/demo--card-1");
+        let e = partial_steps(&run, &d, &branch, &mut |_| {
+            std::fs::remove_file(&record).unwrap();
+            std::fs::create_dir(&record).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(e.message.contains("sparse-removed.json"), "{e}");
+        let tip = || f.git(&ws, &["rev-parse", "refs/heads/leadhand/demo--card-1"]);
+        assert_eq!(tip(), base);
+        std::fs::remove_dir(&record).unwrap();
+        let partial = commit_partial(&run, &d).unwrap();
+        assert_eq!(partial.commit, Some(tip()), "{partial:?}");
+        assert_eq!(f.git(&ws, &["rev-parse", "HEAD^"]), base);
+        assert_eq!(
+            f.git(&ws, &["show", "--name-status", "--format=", "HEAD"]),
+            "A\tsrc/new.txt"
+        );
+        assert_eq!(f.git(&ws, &["ls-files", "-v", "README.md"]), "S README.md");
+        assert!(!record.exists());
     }
 
     // S2-R54, bug classes 1 and 4: recovery runs Git in the run worktree only once it has

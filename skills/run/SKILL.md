@@ -48,6 +48,16 @@ How to call the CLI:
 - When a completion notice and a timer notice are both waiting, handle the
   completion notice first.
 
+### `probe`
+
+The first action of a guarded launch: before any worker starts, the engine
+proves by effect that the session's sandbox holds. Run the action's `command`
+with the Bash tool exactly as given: one call, in the foreground (never
+`run_in_background`), the command unchanged and nothing added to it. It runs
+inside the sandbox and can take up to half a minute. Whatever it prints, run
+`next` right after it, and nothing else in between: `next` judges the probe.
+If the probe failed, the run ends blocked and `next` returns `done`.
+
 ### `dispatch` without `resume`
 
 1. Call the Agent tool:
@@ -107,10 +117,23 @@ that worker. Only if you have lost them, run `next`: a `wait` names
 
 1. Write the worker's reply to `reply_file` with the Write tool: the notice's
    result text, verbatim, never a summary. If the Write tool refuses because
-   the file already exists, Read it, then write it.
+   the file already exists, Read it, then write it. If the run guard refuses
+   it because a process is still running, leave the file unwritten and go on
+   to step 2: the handback stops that process, and takes the worker's status
+   from its report.
 2. Record it with one plain command:
    `<cli> record <run_dir> result --dispatch <dispatch_id> --worker <agent id> --reply-file '<reply_file>'`
+   This is the handback: before the command returns, leadhand checks the
+   worker's processes and, for a worker that edits, commits its work itself;
+   the event it prints names the commit, `committed`. A read-only worker's
+   result (a review, a check, a scout's answer) has no `committed`: nothing
+   of it is committed. Wait for it to return before anything else: start,
+   resume or stop no worker meanwhile.
 3. Run `next`.
+
+The worker's reply is never the commit: not its READY, not its `## Commits`.
+A finished Agent call or a TaskStop does not show that a worker's processes
+have stopped either; leadhand finds that out itself at the handback.
 
 For a Codex route the engine takes the result from the Codex runner, not from
 the proxy's reply. If the runner is still running, `record result` prints a
@@ -174,6 +197,25 @@ Print the first ten lines of the file the action's `report` names (Read
 tool, 10 lines). If `report` is null, print the action's `outcome`,
 `qualifier` and `reasons` instead. Then stop.
 
+If `outcome` is `blocked` and `qualifier` is `environment`, and a reason
+names a dispatch (`dispatch <id> is blocked: …`), leadhand could not account
+for that worker's processes and committed nothing of its work: also print
+the action's `reasons` verbatim, among them the operator's `acknowledge`
+command, then stop. Never run `acknowledge` yourself: it is the operator's,
+and the CLI refuses it inside a run.
+
+If `outcome` is `blocked` and any reason gives the operator a command (an
+`acknowledge` or `unpark` command: an integration waiting on the operator to
+check the tree leadhand would commit gives one, and so does a parked card
+whose integration is open), also print the action's `reasons` verbatim, then
+stop: the report's first ten lines may not reach it. Run none of those
+commands yourself: `acknowledge` is the operator's, and you run `unpark` only
+when the operator tells you to (Steering).
+
+If a reason names the launch probe (`the launch probe: …`), the session's
+sandbox did not hold as the run needs, and no worker started: also print the
+action's `reasons` verbatim, then stop.
+
 ## Hygiene
 
 - Never read worker transcripts. A worker's reply and the files the engine
@@ -182,7 +224,9 @@ tool, 10 lines). If `report` is null, print the action's `outcome`,
 - Never edit code, or any file in the workspace. Workers do the work. The one
   file you write is a dispatch's `reply_file` (in the git-ignored scratch
   folder), with the worker's reply verbatim.
-- Never run `git push`, `gh pr` or `gh merge`.
+- Never run Git, and never stage or commit anything: leadhand commits every
+  worker's work at its handback. Never run `gh` either.
+- Never run `acknowledge`: it is the operator's.
 - Record every ruling with `record ruling`. Never answer a worker any other
   way.
 - If you are unsure whether a worker was started, run `next` before starting

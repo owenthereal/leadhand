@@ -254,7 +254,12 @@ fn session<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String
 /// The worker folder's `request.json`: `None` where `dispatch._read_json` gives `None`
 /// (missing, not UTF-8, not a JSON object); an error when its fields do not fit.
 pub fn read_request(worker_dir: &Path) -> Result<Option<DispatchRequest>> {
-    read_typed(&worker_dir.join(super::REQUEST))
+    let Some(mut req) = read_typed::<DispatchRequest>(&worker_dir.join(super::REQUEST))? else {
+        return Ok(None);
+    };
+    // Follow no saved alias during the runner's work, cancellation or finalization.
+    req.run_dir = crate::paths::request_run(&req.run_dir)?;
+    Ok(Some(req))
 }
 
 /// The worker folder's `result.json` (`dispatch.load_result`), `None` the same way, and also
@@ -269,18 +274,24 @@ pub fn load_result(worker_dir: &Path) -> Result<Option<DispatchResult>> {
     if empty {
         return Ok(None);
     }
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|e| Error::msg(format!("{}: {e}", file.display())))
+    serde_json::from_str(&text).map(Some).map_err(|e| {
+        Error::msg(format!(
+            "{}: {e}",
+            crate::paths::shown_absolute(&file).display()
+        ))
+    })
 }
 
 fn read_typed<T: serde::de::DeserializeOwned>(file: &Path) -> Result<Option<T>> {
     let Some(text) = super::read_json_text(file)? else {
         return Ok(None);
     };
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|e| Error::msg(format!("{}: {e}", file.display())))
+    serde_json::from_str(&text).map(Some).map_err(|e| {
+        Error::msg(format!(
+            "{}: {e}",
+            crate::paths::shown_absolute(file).display()
+        ))
+    })
 }
 
 /// `Path(text)`: the text's OS bytes (surrogate escapes become their bytes), as `pathlib`

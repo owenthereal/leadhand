@@ -1,10 +1,12 @@
 //! leadhand's own copy of the history a run trusts (spec 1.8, "Verified history", C32, R13, R18): a
 //! bare repository at `<common>/leadhand/<run id>`, made at `start` with the base; leadhand puts
-//! objects in it only by fetch. It isn't write-protected, so a worker who can write the common
-//! folder can write it too (`docs/compatibility.md`'s known limit for the copy). Everything
-//! leadhand later reads of a run's commits comes from it, never from the shared store again.
+//! commits in it only by fetch, and otherwise writes there only the objects of a conflicting
+//! card's replay (`replay`), which Git hashes itself. It isn't write-protected, so a worker who
+//! can write the common folder can write it too (`docs/compatibility.md`'s known limit for the
+//! copy). Everything leadhand later reads of a run's commits comes from it, never from the
+//! shared store again.
 //!
-//! - **leadhand's objects enter only by fetch.** `git fetch` from `<common>`, named by its path
+//! - **Commits enter only by fetch.** `git fetch` from `<common>`, named by its path
 //!   (never a remote the repository's config names), with the sealed environment and the pinned
 //!   settings of every leadhand Git call. A fetch re-hashes every object it receives, so each
 //!   object leadhand takes is checked against its ID; one already in the copy is not checked
@@ -17,6 +19,11 @@
 //!   `GIT_NO_REPLACE_OBJECTS` on this side; Git's local transport strips that variable from
 //!   upload-pack's environment, and upload-pack and pack-objects ignore replacement refs
 //!   themselves.
+//! - **The replay's own objects.** `replay::merge` writes merge-tree's blobs and trees into the
+//!   copy's objects (from a scratch repository of leadhand's own), and `replay::candidate_tree`
+//!   the checkout's files (`hash-object -w`) and the candidate's tree. Git hashes each itself,
+//!   so each is the object its ID names, and none is a commit the run trusts: `has` takes only
+//!   a commit a ref under `refs/leadhand/` reaches, and the replay writes no commit and no ref.
 //! - **What it holds (R18).** The base, under `refs/leadhand/base`, and every commit from the base
 //!   to each commit taken, each with its trees and files, under `refs/leadhand/taken/<id>`. When a
 //!   remote-tracking ref of `origin` in `<common>` already contains the base, the base comes
@@ -34,10 +41,17 @@
 //!   before, without following one, and the removal deletes through those descriptors. `open`
 //!   refuses anything but the bare repository `create` made, and never initialises or repairs
 //!   it. A run ID is 12 hex digits; anything else is refused, never joined to a path.
-//! - **The checkout comparison.** `differences` lists what in a tree isn't a commit's checkout,
-//!   byte for byte, against a checkout made from the copy alone in a folder of its own
-//!   (`leadhand-checkout`), deleted afterwards. Nothing in the engine calls it yet: what a
-//!   difference does to a run waits for a ruling.
+//! - **The checkout comparison (H4).** `differences` lists what in a tree isn't a commit's
+//!   checkout, byte for byte, against a checkout made from the copy alone in a folder of its
+//!   own (`leadhand-checkout`), deleted afterwards; `restore` puts listed paths back the same
+//!   way. Both check out through a bare repository made empty there that reads the copy's
+//!   objects and the commit's own attributes (`GIT_ATTR_SOURCE`), never the copy's `config` or
+//!   `info/attributes`, so no filter driver a worker plants there runs. The engine calls them
+//!   at each point spec 1.8 lists (`engine::violations`).
+//! - **Its pins (design E3, D13).** `create` writes `fetch.bundleURI` and
+//!   `core.alternateRefsCommand` empty into the copy's `config`, and every Git call on the copy
+//!   repeats both on its command line (`OWN_CONFIG`), which wins over what the file says later:
+//!   no fetch into the copy fetches a bundle first, and none runs an alternate-refs command.
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -88,6 +102,8 @@ const CREATING: &str = ".creating";
 const REMOVING: &str = ".removing";
 /// The folder in the copy where `differences` checks a commit out, deleted afterwards.
 const CHECKOUT: &str = "leadhand-checkout";
+/// The bare repository a checkout from the copy runs in, inside `CHECKOUT`.
+const REPO: &str = "repo";
 
 /// Every fetch into the copy: no tags followed, no `FETCH_HEAD`, no maintenance started in the
 /// background, no submodule fetched.
@@ -100,13 +116,18 @@ const FETCH: [&str; 6] = [
     "--no-recurse-submodules",
 ];
 
+/// The settings `create` writes off (empty) in the copy's `config` (D13), as every Git call in
+/// the copy also sets them on its command line (`runner::OWN_CONFIG`).
+const PINS: [&str; 2] = ["fetch.bundleURI", "core.alternateRefsCommand"];
+
 /// How a folder under `<common>` is opened: never through a symlink.
-const DIR_FLAGS: OFlags = OFlags::RDONLY
+pub(super) const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-/// A run's copy: a bare repository leadhand puts objects in only by fetch.
+/// A run's copy: a bare repository leadhand puts commits in only by fetch (the replay adds
+/// objects of its own, which Git hashes itself; see the module's doc).
 #[derive(Debug)]
 pub struct Copy {
     common: PathBuf,
@@ -253,10 +274,11 @@ impl Copy {
     /// untracked folder once, by its own path), apart from the worktree's `.git` and
     /// leadhand's scratch folder.
     ///
-    /// The reference is checked out from the copy alone, in Git's environment for every
-    /// leadhand call (`SAFE_ENV`: a file stored through LFS is its pointer on both sides),
-    /// into a folder of the copy's own that is deleted afterwards. It reads the tree and
-    /// restores nothing. A commit the copy doesn't hold is refused, never taken.
+    /// The reference is checked out from the copy alone (`checkout_git`: none of the copy's
+    /// settings or `info/attributes` apply), in Git's environment for every leadhand call
+    /// (`SAFE_ENV`: a file stored through LFS is its pointer on both sides), into a folder of
+    /// the copy's own that is deleted afterwards. It reads the tree and restores nothing. A
+    /// commit the copy doesn't hold is refused, never taken.
     pub fn differences(&self, sha: &str, tree: &Tree, pristine: bool) -> Result<Vec<PyStr>> {
         object_id(sha)?;
         Copy::open(&self.common, &self.run_id)?;
@@ -265,6 +287,98 @@ impl Copy {
                 "{sha} is not in leadhand's copy of this run's commits"
             )));
         }
+        let listed =
+            self.with_scratch(|at, scratch| self.compare(sha, at, scratch, &tree.work, pristine))?;
+        Ok(listed
+            .iter()
+            .map(|p| PyStr::from_os(OsStr::from_bytes(p)))
+            .collect())
+    }
+
+    /// Puts each of `paths` (repository-relative, as `differences` lists them) in `tree.work`
+    /// back as a checkout of `sha` made from the copy produces it: a path `sha` tracks is checked
+    /// out over whatever is there (`checkout-index --force`, which replaces a folder, a file or
+    /// a symlink in its way, and never writes through a symlink on the way to it); any other is
+    /// deleted, a folder with everything in it, never following a symlink. Nothing else in the
+    /// tree is touched, the tree's index included. The checkout is `differences`' own
+    /// (`checkout_git`). It does not compare again: the caller does. A commit the copy doesn't
+    /// hold is refused.
+    pub fn restore(&self, sha: &str, tree: &Tree, paths: &[PyStr]) -> Result<()> {
+        object_id(sha)?;
+        Copy::open(&self.common, &self.run_id)?;
+        if !self.has(sha) {
+            return Err(Error::msg(format!(
+                "{sha} is not in leadhand's copy of this run's commits"
+            )));
+        }
+        let listed = self.git.run(&[
+            os("ls-tree"),
+            os("-r"),
+            os("-z"),
+            os("--name-only"),
+            os(sha),
+        ])?;
+        let tracked: BTreeSet<Vec<u8>> = super::split_nul(&listed).into_iter().collect();
+        let mut checkout = Vec::new();
+        let root = rustix::fs::open(&tree.work, DIR_FLAGS, Mode::empty())
+            .map_err(|e| Error::io(&tree.work, e.into()))?;
+        for path in paths {
+            let rel = path.to_os()?.as_bytes().to_vec();
+            if tracked.contains(&rel) {
+                checkout.extend_from_slice(&rel);
+                checkout.push(0);
+            } else {
+                remove(&root, &rel, &tree.work)?;
+            }
+        }
+        if checkout.is_empty() {
+            return Ok(());
+        }
+        self.with_scratch(|at, scratch| {
+            let (git, objects) = self.checkout_git(at, scratch)?;
+            let index = scratch.join("index");
+            let env = checkout_env(sha, &objects, &index);
+            git.run_env(&[os("read-tree"), os(sha)], &env)?;
+            let mut env = env.to_vec();
+            env.push(("GIT_WORK_TREE", tree.work.as_os_str()));
+            git.run_env_input(
+                &[os("checkout-index"), os("--force"), os("--stdin"), os("-z")],
+                &env,
+                &checkout,
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Git for a checkout from the copy that reads none of the copy's own settings: a bare
+    /// repository of leadhand's own, made empty in `scratch` (open as `at`) with no template,
+    /// whose calls read the copy's objects (`GIT_OBJECT_DIRECTORY`, set by `checkout_env`).
+    /// The copy's `config` (a filter driver it names, say) and its `info/attributes` are never
+    /// read; only the object format is, so the two agree. The path of the copy's objects.
+    pub(super) fn checkout_git(&self, at: &OwnedFd, scratch: &Path) -> Result<(Git, PathBuf)> {
+        let format = self
+            .git
+            .run(&[os("rev-parse"), os("--show-object-format")])?;
+        let format = String::from_utf8_lossy(format.trim_ascii_end()).into_owned();
+        let repo = scratch.join(REPO);
+        mkdirat(at, REPO, Mode::RWXU).map_err(|e| Error::io(&repo, e.into()))?;
+        let git = Git::own(&repo)?;
+        git.run(&[
+            os("init"),
+            os("--bare"),
+            os("--quiet"),
+            os("--template="),
+            os(&format!("--object-format={format}")),
+        ])?;
+        Ok((git, Copy::path(&self.common, &self.run_id)?.join("objects")))
+    }
+
+    /// `act` with the copy's scratch folder (`leadhand-checkout`, open, and its path) made empty
+    /// first and deleted afterwards, whatever `act` returned.
+    pub(super) fn with_scratch<T>(
+        &self,
+        act: impl FnOnce(&OwnedFd, &Path) -> Result<T>,
+    ) -> Result<T> {
         let path = Copy::path(&self.common, &self.run_id)?;
         let parent = folder(&self.common, false)?.ok_or_else(|| missing(&path))?;
         let dir = openat(&parent, self.run_id.as_str(), DIR_FLAGS, Mode::empty())
@@ -272,16 +386,13 @@ impl Copy {
         let scratch = path.join(CHECKOUT);
         discard(&dir, CHECKOUT, &scratch)?;
         mkdirat(&dir, CHECKOUT, Mode::RWXU).map_err(|e| Error::io(&scratch, e.into()))?;
-        let listed = openat(&dir, CHECKOUT, DIR_FLAGS, Mode::empty())
+        let out = openat(&dir, CHECKOUT, DIR_FLAGS, Mode::empty())
             .map_err(|e| refusal(&dir, CHECKOUT, &scratch, e))
-            .and_then(|at| self.compare(sha, &at, &scratch, &tree.work, pristine));
+            .and_then(|at| act(&at, &scratch));
         let removed = discard(&dir, CHECKOUT, &scratch);
-        let listed = listed?;
+        let out = out?;
         removed?;
-        Ok(listed
-            .iter()
-            .map(|p| PyStr::from_os(OsStr::from_bytes(p)))
-            .collect())
+        Ok(out)
     }
 
     /// `differences` once `scratch` (open as `at`) is an empty folder of the copy's own: `sha`
@@ -298,13 +409,12 @@ impl Copy {
         let index = scratch.join("index");
         let reference = scratch.join("tree");
         mkdirat(at, "tree", Mode::RWXU).map_err(|e| Error::io(&reference, e.into()))?;
-        let index_env = ("GIT_INDEX_FILE", index.as_os_str());
-        self.git
-            .run_env(&[os("read-tree"), os(sha)], &[index_env])?;
-        self.git.run_env(
-            &[os("checkout-index"), os("--all"), os("--force")],
-            &[index_env, ("GIT_WORK_TREE", reference.as_os_str())],
-        )?;
+        let (git, objects) = self.checkout_git(at, scratch)?;
+        let env = checkout_env(sha, &objects, &index);
+        git.run_env(&[os("read-tree"), os(sha)], &env)?;
+        let mut env = env.to_vec();
+        env.push(("GIT_WORK_TREE", reference.as_os_str()));
+        git.run_env(&[os("checkout-index"), os("--all"), os("--force")], &env)?;
         let listed = self
             .git
             .run(&[os("ls-tree"), os("-r"), os("-z"), os(sha)])?;
@@ -377,6 +487,21 @@ impl Copy {
     }
 }
 
+/// The environment of a checkout from the copy (`Copy::checkout_git`): the copy's `objects`,
+/// an index of the scratch folder's own, and `sha`'s attributes as the only attributes the
+/// commits give (`GIT_ATTR_SOURCE`), never a `.gitattributes` in the tree written to.
+fn checkout_env<'a>(
+    sha: &'a str,
+    objects: &'a Path,
+    index: &'a Path,
+) -> [(&'static str, &'a OsStr); 3] {
+    [
+        ("GIT_OBJECT_DIRECTORY", objects.as_os_str()),
+        ("GIT_INDEX_FILE", index.as_os_str()),
+        ("GIT_ATTR_SOURCE", OsStr::new(sha)),
+    ]
+}
+
 /// Initialises the copy in the empty folder `dir` (at `path`) and fetches the base into it.
 fn build(common: &Path, dir: &OwnedFd, path: &Path, base: &str) -> Result<()> {
     let shared = Git::bare(common)?;
@@ -393,6 +518,11 @@ fn build(common: &Path, dir: &OwnedFd, path: &Path, base: &str) -> Result<()> {
     ])?;
     // Exactly 0700, whatever the umask or a `core.sharedRepository` setting made of it.
     fchmod(dir, Mode::RWXU).map_err(|e| Error::io(path, e.into()))?;
+    // The copy's pins (D13), off in its own `config` too; every call also sets them on its
+    // command line (`OWN_CONFIG`), which wins over this file.
+    for key in PINS {
+        git.run(&[os("config"), os(key), os("")])?;
+    }
     let history = history(&shared, base)?;
     fetch(&git, common, base, BASE_REF, &history)?;
     if !reached(&git, base) {
@@ -463,7 +593,7 @@ fn reached(git: &Git, sha: &str) -> bool {
 }
 
 /// What is at a path in a tree, reached without following a symlink.
-enum Found {
+pub(super) enum Found {
     /// A regular file, open, and whether its owner may execute it.
     File(File, bool),
     /// A symlink, by its target.
@@ -476,7 +606,7 @@ enum Found {
 /// What is at the repository-relative path `name` under the folder `root`, each folder on the
 /// way opened without following a symlink. A component Git never checks out (empty, `.` or
 /// `..`) is not found.
-fn entry(root: &OwnedFd, name: &[u8]) -> rustix::io::Result<Found> {
+pub(super) fn entry(root: &OwnedFd, name: &[u8]) -> rustix::io::Result<Found> {
     let mut parts = name.split(|b| *b == b'/');
     let last = OsStr::from_bytes(parts.next_back().unwrap_or_default());
     let mut opened: Option<OwnedFd> = None;
@@ -512,11 +642,14 @@ fn entry(root: &OwnedFd, name: &[u8]) -> rustix::io::Result<Found> {
 
 /// Whether `got`, what the tree has at a path Git tracks with `mode`, is what the checkout
 /// made there, `want`: a file's bytes and executable bit, a symlink's target, a submodule's
-/// folder.
+/// folder. A file the checkout left as a Git LFS pointer (leadhand never fetches LFS content)
+/// may also hold the very object the pointer names (`lfs_object`).
 fn same(mode: &[u8], want: &Found, got: Option<&Found>) -> bool {
     match (mode, want, got) {
         (b"100644" | b"100755", Found::File(theirs, _), Some(Found::File(ours, exec))) => {
-            *exec == (mode == b"100755") && same_bytes(theirs, ours).unwrap_or(false)
+            *exec == (mode == b"100755")
+                && (same_bytes(theirs, ours).unwrap_or(false)
+                    || lfs_object(theirs, ours).unwrap_or(false))
         }
         (b"120000", Found::Link(theirs), Some(Found::Link(ours))) => theirs == ours,
         (b"160000", Found::Folder, Some(Found::Folder)) => true,
@@ -538,6 +671,74 @@ fn same_bytes(mut a: &File, mut b: &File) -> std::io::Result<bool> {
             return Ok(true);
         }
     }
+}
+
+/// The first line of a Git LFS pointer.
+const LFS_VERSION: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
+
+/// Whether `ours` is the object the Git LFS pointer `theirs` names, checked by its bytes alone
+/// (no filter runs): `theirs` is a pointer exactly as git-lfs writes one (`version …`,
+/// `oid sha256:<64 lowercase hex>`, `size <n>`, three lines and nothing else), and `ours`
+/// holds `n` bytes whose SHA-256 is that ID. Such a file cleans back to the pointer and nothing
+/// else does, so it is the commit's file with its content fetched (`git lfs pull`).
+fn lfs_object(theirs: &File, ours: &File) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let mut pointer = vec![0; 1024];
+    let n = read_full_at(theirs, &mut pointer, 0)?;
+    let Some(rest) = pointer[..n].strip_prefix(LFS_VERSION) else {
+        return Ok(false);
+    };
+    let Some(rest) = rest.strip_prefix(b"oid sha256:") else {
+        return Ok(false);
+    };
+    let Some((oid, size)) = rest.split_at_checked(64) else {
+        return Ok(false);
+    };
+    let size = size
+        .strip_prefix(b"\nsize ")
+        .and_then(|s| s.strip_suffix(b"\n"))
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .and_then(|s| s.parse::<u64>().ok().filter(|n| n.to_string() == s));
+    let (Some(size), true) = (
+        size,
+        oid.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+    ) else {
+        return Ok(false);
+    };
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut buf = vec![0; 1 << 16];
+    let mut at = 0_u64;
+    loop {
+        let k = match ours.read_at(&mut buf, at) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        at += k as u64;
+        if at > size {
+            return Ok(false);
+        }
+        sha2::Digest::update(&mut hasher, &buf[..k]);
+    }
+    let digest = sha2::Digest::finalize(hasher);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(at == size && hex.as_bytes() == oid)
+}
+
+/// Reads into `buf` from `offset` until it is full or the file ends; how much was read.
+fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut n = 0;
+    while n < buf.len() {
+        match file.read_at(&mut buf[n..], offset + n as u64) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
 }
 
 /// Reads into `buf` until it is full or the file ends; how much was read.
@@ -600,6 +801,50 @@ fn extras(
         }
     }
     Ok(())
+}
+
+/// Deletes what is at the repository-relative path `name` under the folder `root` (the tree
+/// at `work`): a folder with everything in it, anything else by unlinking its name. Each folder
+/// on the way is opened without following a symlink, and one that is missing leaves nothing to
+/// delete. A component Git never checks out (empty, `.` or `..`) is refused.
+pub(super) fn remove(root: &OwnedFd, name: &[u8], work: &Path) -> Result<()> {
+    let shown = work.join(OsStr::from_bytes(name));
+    let fail = |e: Errno| Error::io(&shown, e.into());
+    let mut parts = name.split(|b| *b == b'/');
+    let last = parts.next_back().unwrap_or_default();
+    let plain = |part: &[u8]| !matches!(part, b"" | b"." | b"..");
+    if !plain(last) || !name.split(|b| *b == b'/').all(plain) {
+        return Err(Error::msg(format!(
+            "refused: {} is not a path in the tree",
+            shown.display()
+        )));
+    }
+    let mut opened: Option<OwnedFd> = None;
+    for part in parts.map(OsStr::from_bytes) {
+        let at = opened.as_ref().unwrap_or(root);
+        match openat(at, part, DIR_FLAGS, Mode::empty()) {
+            Ok(fd) => opened = Some(fd),
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => {
+                let part = CString::new(part.as_bytes()).map_err(|_| fail(e))?;
+                return Err(refusal_c(at, &part, &shown, e));
+            }
+        }
+    }
+    let at = opened.as_ref().unwrap_or(root);
+    let last = OsStr::from_bytes(last);
+    let kind = match statat(at, last, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => FileType::from_raw_mode(st.st_mode),
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(fail(e)),
+    };
+    if kind.is_dir() {
+        let dir = openat(at, last, DIR_FLAGS, Mode::empty()).map_err(fail)?;
+        clear(&dir, &shown)?;
+        unlinkat(at, last, AtFlags::REMOVEDIR).map_err(fail)
+    } else {
+        unlinkat(at, last, AtFlags::empty()).map_err(fail)
+    }
 }
 
 /// A full object ID: 40 or 64 lowercase hex digits.
@@ -1579,6 +1824,43 @@ mod tests {
         assert_eq!(c.differences(false), ["src/a.txt"]);
     }
 
+    /// A file the commit holds as a Git LFS pointer: the pointer, or the object it names (its
+    /// content fetched, as `git lfs pull` leaves it), is its checkout; other bytes are not,
+    /// though they be the same size.
+    #[test]
+    fn an_lfs_pointer_is_matched_by_the_object_it_names_alone() {
+        let w = world();
+        let content = "large binary content\n";
+        let oid: String = <sha2::Sha256 as sha2::Digest>::digest(content.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n",
+            content.len()
+        );
+        let sha = w.f.commit(&w.repo, &[("big.bin", pointer.as_str())], "lfs");
+        let copy = Copy::create(&w.common, RUN, &sha).unwrap();
+        let tree = Tree {
+            work: w.repo.clone(),
+            git_dir: w.common.clone(),
+            common: w.common.clone(),
+        };
+        let differences = |bytes: &str| {
+            std::fs::write(w.repo.join("big.bin"), bytes).unwrap();
+            copy.differences(&sha, &tree, false)
+                .unwrap()
+                .iter()
+                .map(|p| p.lossy().into_owned())
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(differences(&pointer), Vec::<String>::new());
+        assert_eq!(differences(content), Vec::<String>::new());
+        assert_eq!(differences("large binary CONTENT\n"), ["big.bin"]);
+        assert_eq!(differences("large binary content\n\n"), ["big.bin"]);
+        assert_eq!(differences(""), ["big.bin"]);
+    }
+
     #[test]
     fn pristine_lists_untracked_and_ignored_files_and_never_the_scratch_folder() {
         let c = checkout("");
@@ -1606,5 +1888,125 @@ mod tests {
         let e = c.copy.differences(&later, &c.tree, false).unwrap_err();
         assert!(e.message.contains(&later), "{e}");
         assert!(!c.copy.has(&later));
+    }
+
+    /// The copy's pins (design E3, D13): `fetch.bundleURI` and `core.alternateRefsCommand` off
+    /// in the `config` `create` writes, and again as command-line settings on every Git call in
+    /// the copy, so a `config` a worker changed can't turn them back on. Each test plants the
+    /// setting in the copy's `config`, as such a worker would, and reads Git's trace2 events.
+    mod copy_pins {
+        use super::*;
+
+        /// The trace2 event log of every `Git` call `act` makes on this thread.
+        fn traced<T>(w: &World, act: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
+            let log = w.f.root().join("trace2.json");
+            let mut vars = w.f.hermetic_env();
+            vars.push((
+                "GIT_TRACE2_EVENT".into(),
+                Some(log.clone().into_os_string()),
+            ));
+            crate::git::runner::set_test_env(vars);
+            let out = act();
+            crate::git::runner::set_test_env(w.f.hermetic_env());
+            let events = std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            (out, events)
+        }
+
+        #[test]
+        fn the_copy_is_made_with_both_pins_off() {
+            let w = world();
+            Copy::create(&w.common, RUN, &w.base).unwrap();
+            let config = Copy::path(&w.common, RUN).unwrap().join("config");
+            let file = format!("--file={}", config.display());
+            for key in ["fetch.bundleURI", "core.alternateRefsCommand"] {
+                // `--get` fails for a key that isn't there; it is, and empty.
+                assert_eq!(
+                    w.f.git(&w.repo, &["config", &file, "--get", key]),
+                    "",
+                    "{key}"
+                );
+            }
+        }
+
+        // Inert: the bundle is a local file of a fixture repository's one commit; trace2
+        // shows whether Git unbundled it (a child started inside the `fetch-bundle-uri`
+        // region), and the copy whether that commit reached it.
+        #[test]
+        fn test_bundle_uri_in_the_copy_config_is_not_used() {
+            let w = world();
+            let copy = Copy::create(&w.common, RUN, &w.base).unwrap();
+            let tip = card(&w.f, &w.repo).pop().unwrap();
+            let other = w.f.make_repo("other");
+            let foreign =
+                w.f.commit(&other, &[("o.txt", "only here\n")], "only in other");
+            let bundle = w.f.root().join("other.bundle");
+            w.f.git(
+                &other,
+                &["bundle", "create", bundle.to_str().unwrap(), "HEAD"],
+            );
+            let path = Copy::path(&w.common, RUN).unwrap();
+            let dir = format!("--git-dir={}", path.display());
+            w.f.git(
+                &path,
+                &[&dir, "config", "fetch.bundleURI", bundle.to_str().unwrap()],
+            );
+            let (taken, events) = traced(&w, || copy.take(&tip));
+            let mut inside = false;
+            let mut unbundled = Vec::new();
+            for e in &events {
+                match (e["event"].as_str(), e["label"].as_str()) {
+                    (Some("region_enter"), Some("fetch-bundle-uri")) => inside = true,
+                    (Some("region_leave"), Some("fetch-bundle-uri")) => inside = false,
+                    (Some("child_start"), _) if inside => unbundled.push(e["argv"].clone()),
+                    _ => {}
+                }
+            }
+            assert!(unbundled.is_empty(), "the bundle was used: {unbundled:#?}");
+            assert!(!copy.git().ok(&[os("cat-file"), os("-e"), os(&foreign)]));
+            // The planted setting aside, the commit is taken from the shared store as ever.
+            assert_eq!(taken, Ok(()));
+            assert!(copy.has(&tip));
+        }
+
+        // Inert: the planted command names a program that does not exist, and trace2 shows
+        // whether Git tried to start it. Git runs the command only for a repository with
+        // alternates, which `open` refuses; they are planted after it looked, as a worker
+        // racing it would, and the copy's fetch run directly.
+        #[test]
+        fn test_alternate_refs_command_is_not_run() {
+            const PROGRAM: &str = "leadhand-probe-no-such-program";
+            let w = world();
+            let copy = Copy::create(&w.common, RUN, &w.base).unwrap();
+            let tip = card(&w.f, &w.repo).pop().unwrap();
+            let other = w.f.make_repo("other");
+            let path = Copy::path(&w.common, RUN).unwrap();
+            let dir = format!("--git-dir={}", path.display());
+            w.f.git(
+                &path,
+                &[&dir, "config", "core.alternateRefsCommand", PROGRAM],
+            );
+            std::fs::create_dir_all(path.join("objects/info")).unwrap();
+            std::fs::write(
+                path.join("objects/info/alternates"),
+                format!("{}\n", other.join(".git/objects").display()),
+            )
+            .unwrap();
+            let to = format!("{TAKEN}{tip}");
+            let (fetched, events) = traced(&w, || fetch(copy.git(), &w.common, &tip, &to, &[]));
+            let started: Vec<&serde_json::Value> = events
+                .iter()
+                .filter(|e| e["event"] == "child_start")
+                .filter(|e| e["argv"][0] == PROGRAM)
+                .collect();
+            assert!(
+                started.is_empty(),
+                "the planted command started: {started:#?}"
+            );
+            assert_eq!(fetched, Ok(()));
+        }
     }
 }

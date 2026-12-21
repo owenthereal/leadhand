@@ -28,7 +28,7 @@ use common::json::{self, Json};
 use common::supervisor::{
     CardOpts, CliOpts, FakeSupervisor, Options, Step, card_with, run_dir, truthy,
 };
-use common::{Env, cli, jv, n_of, one, read_json};
+use common::{Env, cli, jv, n_of, one, pick, read_json};
 use serde_json::{Value, json};
 
 const OPUS: &str = "claude-opus-4-1";
@@ -693,15 +693,33 @@ mod claude_charges {
     #[test]
     fn test_charge_missing_file_is_unknown_and_moves_no_checkpoint() {
         let mut w = claude_run(None, "");
-        let later = text(&[claude_line("m1", 10, Tok { inp: 2, ..NONE })]);
-        let [c1, c2] = n_of(charge_worker(&mut w, &[None, Some(&later)]));
+        let [c1] = n_of(charge_worker(&mut w, &[None]));
         assert!(!truthy(&c1["usage"]["known"]), "{c1}");
         assert_json_eq!(c1["checkpoint"], jv(r#"{"messages": {}}"#));
         let did1 = c1["dispatch_id"].as_str().unwrap();
         assert!(!truthy(&attempt_of(w.attempts(), did1)["usage_known"]));
-        // the file appears later: everything is still chargeable
-        assert!(truthy(&c2["usage"]["known"]), "{c2}");
-        assert_eq!(tokens(&c2, &["input", "output"]), [2, 10]);
+        // The handback reads the same missing transcript first, so it is blocked, and the run
+        // ends before a later charge: that the file appearing later is still all chargeable
+        // from the checkpoint this charge left is pinned on the charge itself
+        // (`usage::charges::tests::charge_missing_file_is_unknown_and_moves_no_checkpoint`).
+        let res = one(w.events("result_recorded"));
+        assert_json_eq!(
+            pick(&res, &["status", "blocked_by", "source"]),
+            jv(r#"["BLOCKED", "environment", "unaccounted"]"#),
+            "{res}"
+        );
+        let worker = res["worker_id"].as_str().unwrap();
+        assert_eq!(
+            res["commit_error"],
+            format!(
+                "leadhand could not account for every process its worker could have left \
+                 writing: the worker's transcript can't be read: no transcript of worker \
+                 {worker} (dispatch {did1}) under {}; nothing was staged or committed",
+                w.claude_home.join("projects").display()
+            )
+            .as_str(),
+            "{res}"
+        );
         // the totals say the run has an unknown charge
         let usage = sup_usage(&w);
         assert_eq!(usage["unknown_attempts"], 1);
@@ -1239,6 +1257,26 @@ mod codex_charges {
             &codex_charge(&mut w, "d2", THREAD, &[])["usage"]["known"]
         ));
         assert_eq!(world_usage(&w)["unknown_attempts"], 2);
+    }
+
+    #[test]
+    fn test_a_roles_totals_sum_its_known_charge_and_count_only_its_unknown_one() {
+        // One role with a known charge and an unknown one: its row sums the known charge's
+        // tokens and counts one unknown charge, not two.
+        let mut w = World::new();
+        append(&session_file(&w, THREAD), &[codex_line(300, 100, 25, 8)]);
+        let known = codex_charge(&mut w, "d1", THREAD, &[stream_turn()]);
+        assert!(truthy(&known["usage"]["known"]), "{known}");
+        let unknown = codex_charge(&mut w, "d2", "22222222-2222-4222-8222-222222222222", &[]);
+        assert!(!truthy(&unknown["usage"]["known"]), "{unknown}");
+        let usage = world_usage(&w);
+        assert_json_eq!(
+            usage["by_role"],
+            jv(
+                r#"{"implementer": {"input": 200, "output": 25, "cached": 100,
+                                    "estimated_usd": null, "unknown_charges": 1}}"#
+            )
+        );
     }
 
     #[test]

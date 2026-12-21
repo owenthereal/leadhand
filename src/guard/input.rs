@@ -8,12 +8,23 @@ use serde_json::{Map, Number, Value};
 use super::{Refusal, rule};
 
 /// Which hook a call reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookEvent {
     /// `PreToolUse`: the call is about to run.
     Pre,
     /// `PostToolUse`: the call has run, and `response` holds what it returned.
     Post,
+    /// `PostToolUseFailure`: the call has run and failed.
+    PostFailure {
+        /// `error`: what Claude Code says went wrong.
+        error: String,
+        /// `is_interrupt`, where the input has it.
+        is_interrupt: Option<bool>,
+        /// `duration_ms`, where the input has it: how long the call ran.
+        duration_ms: Option<u64>,
+    },
+    /// `PermissionDenied`: Claude Code's permission flow refused the call, so it never ran.
+    PermissionDenied,
 }
 
 /// One tool call, as Claude Code describes it to a hook.
@@ -24,8 +35,14 @@ pub struct HookInput {
     pub tool: String,
     /// `tool_input`.
     pub input: Map<String, Value>,
-    pub tool_use_id: String,
+    /// Always there for a PreToolUse input. An event at the end of a call may come without
+    /// one, and then says of no call that it ended.
+    pub tool_use_id: Option<String>,
     pub session_id: String,
+    /// `cwd`: the session's working folder, where the input names one. It is still parsed and
+    /// type-checked (a `cwd` that isn't text is refused), though no rule reads it since the
+    /// search rules went.
+    pub cwd: Option<String>,
     /// Present for a call a subagent makes, absent for the main session's.
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
@@ -219,9 +236,30 @@ fn text_if_there(top: &mut Map<String, Value>, key: &str) -> Result<Option<Strin
     }
 }
 
+/// A PostToolUseFailure input's own fields: `error`, and `is_interrupt` and `duration_ms` (a
+/// whole number of milliseconds) where each is there.
+fn failure(top: &mut Map<String, Value>) -> Result<HookEvent, Refusal> {
+    let error = text(top, "error")?;
+    let is_interrupt = match top.remove("is_interrupt") {
+        None => None,
+        Some(Value::Bool(said)) => Some(said),
+        Some(_) => return Err(unreadable("`is_interrupt` isn't true or false")),
+    };
+    let duration_ms = match top.remove("duration_ms") {
+        None => None,
+        Some(Value::Number(ms)) if ms.as_u64().is_some() => ms.as_u64(),
+        Some(_) => return Err(unreadable("`duration_ms` isn't a whole number")),
+    };
+    Ok(HookEvent::PostFailure {
+        error,
+        is_interrupt,
+        duration_ms,
+    })
+}
+
 /// The hook input in `bytes`. Anything that isn't one JSON object with the fields above, each
 /// of its type, is refused: nothing is guessed, defaulted or skipped. Keys the guard has no
-/// field for (`cwd`, `permission_mode`, …) are left unread.
+/// field for (`permission_mode`, `transcript_path`, …) are left unread.
 pub fn parse(bytes: &[u8]) -> Result<HookInput, Refusal> {
     let Strict(value) = serde_json::from_slice(bytes).map_err(unreadable)?;
     let Value::Object(mut top) = value else {
@@ -230,6 +268,8 @@ pub fn parse(bytes: &[u8]) -> Result<HookInput, Refusal> {
     let event = match text(&mut top, "hook_event_name")?.as_str() {
         "PreToolUse" => HookEvent::Pre,
         "PostToolUse" => HookEvent::Post,
+        "PostToolUseFailure" => failure(&mut top)?,
+        "PermissionDenied" => HookEvent::PermissionDenied,
         other => return Err(unreadable(format!("{other:?} is no event the guard knows"))),
     };
     let tool = text(&mut top, "tool_name")?;
@@ -238,12 +278,19 @@ pub fn parse(bytes: &[u8]) -> Result<HookInput, Refusal> {
         Some(_) => return Err(unreadable("`tool_input` isn't an object")),
         None => return Err(unreadable("it has no `tool_input`")),
     };
+    // A call that is about to run has its ID. An end event without one is read, and is the
+    // end of no call.
+    let tool_use_id = match event {
+        HookEvent::Pre => Some(text(&mut top, "tool_use_id")?),
+        _ => text_if_there(&mut top, "tool_use_id")?,
+    };
     Ok(HookInput {
         event,
         tool,
         input,
-        tool_use_id: text(&mut top, "tool_use_id")?,
+        tool_use_id,
         session_id: text(&mut top, "session_id")?,
+        cwd: text_if_there(&mut top, "cwd")?,
         agent_id: text_if_there(&mut top, "agent_id")?,
         agent_type: text_if_there(&mut top, "agent_type")?,
         response: top.remove("tool_response"),
@@ -279,11 +326,14 @@ mod tests {
 
     use super::*;
 
-    /// A recorded hook input, `tests/fixtures/guard/hook-input/<name>.json`: what a
-    /// PreToolUse or PostToolUse hook of Claude Code 2.1.334 was given, with every path and
-    /// ID replaced by a made-up one of the same shape and nothing else changed. The agent
-    /// types are the recording's own (`lhfacts:probe` for the main session, `lhfacts:worker`
-    /// for its subagent): a test that needs leadhand's sets them with `as_type`.
+    /// A recorded hook input, `tests/fixtures/guard/hook-input/<name>.json`: what a hook of
+    /// Claude Code was given, with every path and ID replaced by a made-up one of the same
+    /// shape and nothing else changed. The PreToolUse and PostToolUse inputs are from 2.1.334,
+    /// `worker-post-bash-failure` (PostToolUseFailure) from 2.1.346 and
+    /// `main-permission-denied` (PermissionDenied) from 2.1.341. The agent types are the
+    /// recording's own (`lhfacts:probe` for the main session and `lhfacts:worker` for its
+    /// subagent in the 2.1.334 inputs, `leadhand:implementer` and `lhreprobe:supervisor` in
+    /// the two later ones): a test that needs leadhand's sets them with `as_type`.
     fn recorded(name: &str) -> Vec<u8> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/guard/hook-input")
@@ -309,8 +359,9 @@ mod tests {
             event: HookEvent::Pre,
             tool: "Bash".to_string(),
             input: Map::new(),
-            tool_use_id: "toolu_01".to_string(),
+            tool_use_id: Some("toolu_01".to_string()),
             session_id: "s".to_string(),
+            cwd: None,
             agent_id: agent_id.map(str::to_string),
             agent_type: agent_type.map(str::to_string),
             response: None,
@@ -392,7 +443,7 @@ mod tests {
             assert_eq!(got.event, event, "{name}");
             assert_eq!(got.tool, tool, "{name}");
             let tool_use_id = format!("toolu_01{}", letter.repeat(22));
-            assert_eq!(got.tool_use_id, tool_use_id, "{name}");
+            assert_eq!(got.tool_use_id, Some(tool_use_id), "{name}");
             assert_eq!(got.session_id, session, "{name}");
             assert_eq!(got.agent_id.as_deref(), agent_id, "{name}");
             assert_eq!(name.starts_with("worker-"), agent_id.is_some(), "{name}");
@@ -451,6 +502,59 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    /// A PostToolUseFailure input that Claude Code 2.1.346 gave a guarded worker's hook when
+    /// its Bash command exited 1, saved as `recorded` says. The recording kept its keys in
+    /// alphabetical order, and so does the saved input.
+    #[test]
+    fn a_saved_post_tool_use_failure_parses() {
+        let got = parsed("worker-post-bash-failure");
+        let want = HookEvent::PostFailure {
+            error: "Exit code 1\n\nrunning 1 test\nLHR-STEP handback.fg-fail ran; control: refused"
+                .to_string(),
+            is_interrupt: Some(false),
+            duration_ms: Some(235),
+        };
+        assert_eq!(got.event, want);
+        assert_eq!(got.tool, "Bash");
+        let id = format!("toolu_01{}", "H".repeat(22));
+        assert_eq!(got.tool_use_id, Some(id.clone()));
+        assert_eq!(
+            got.input["command"],
+            json!(format!("./check handback.fg-fail {id}"))
+        );
+        assert_eq!(got.session_id, "99999999-9999-4999-8999-999999999999");
+        assert_eq!(got.response, None);
+        assert_eq!(got.agent_id.as_deref(), Some("a0000000000000004"));
+        assert_eq!(got.agent_type.as_deref(), Some("leadhand:implementer"));
+        assert_eq!(who(&got), Ok(Who::Worker(Agent::Implementer)));
+    }
+
+    /// A PermissionDenied input that Claude Code 2.1.341 gave the main session's hook when it
+    /// refused a Bash call with `dangerouslyDisableSandbox`, saved as `recorded` says. The
+    /// recording kept its keys in alphabetical order, and so does the saved input.
+    #[test]
+    fn a_saved_permission_denied_parses() {
+        let got = parsed("main-permission-denied");
+        assert_eq!(got.event, HookEvent::PermissionDenied);
+        assert_eq!(got.tool, "Bash");
+        let id = format!("toolu_01{}", "I".repeat(22));
+        let command = format!("./check f4-allowed.f4-dds-allowed {id}");
+        let want = json!({
+            "command": command,
+            "dangerouslyDisableSandbox": true,
+            "description": "Run the check script",
+        });
+        assert_eq!(Value::Object(got.input.clone()), want);
+        assert_eq!(got.tool_use_id, Some(id));
+        assert_eq!(got.session_id, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+        assert_eq!(got.response, None);
+        // The main session's call: no agent ID.
+        assert_eq!(got.agent_id, None);
+        assert_eq!(got.agent_type.as_deref(), Some("lhreprobe:supervisor"));
+        let input = as_type(got, "leadhand:supervisor");
+        assert_eq!(who(&input), Ok(Who::Supervisor));
     }
 
     #[test]
@@ -553,8 +657,9 @@ mod tests {
             event: HookEvent::Pre,
             tool: "Bash".to_string(),
             input,
-            tool_use_id: "t".to_string(),
+            tool_use_id: Some("t".to_string()),
             session_id: "s".to_string(),
+            cwd: None,
             agent_id: None,
             agent_type: Some("leadhand:supervisor".to_string()),
             response: None,
@@ -733,7 +838,7 @@ mod tests {
         let whole = around(r#"{"command":"ls"}"#);
         let more = whole.replacen(
             '{',
-            r#"{"cwd":"/x","effort":{"level":"low"},"new":[1,null],"#,
+            r#"{"transcript_path":"/x","effort":{"level":"low"},"new":[1,null],"#,
             1,
         );
         assert_eq!(parse(more.as_bytes()), parse(whole.as_bytes()));
@@ -744,12 +849,9 @@ mod tests {
     /// `tools:` line and the table differ, whichever of the two was changed.
     #[test]
     fn each_worker_has_the_tools_its_agent_file_lists() {
-        let reads = ["Bash", "Glob", "Grep", "Read"];
+        let reads = ["Bash", "Read"];
         let table: [(Agent, &[&str]); 5] = [
-            (
-                Agent::Implementer,
-                &["Bash", "Edit", "Glob", "Grep", "Read", "Write"],
-            ),
+            (Agent::Implementer, &["Bash", "Edit", "Read", "Write"]),
             (Agent::Reviewer, &reads),
             (Agent::Verifier, &reads),
             (Agent::Scout, &reads),
@@ -784,5 +886,213 @@ mod tests {
         assert_eq!(tools("---\ntools: Bash Read\n---\n"), none);
         assert_eq!(tools("---\ntools: Bash,, Read\n---\n"), none);
         assert_eq!(tools("---\ntools: Bash\ntools: Read\n---\n"), none);
+    }
+
+    /// A whole input of the event `event`, built from the least fields with `more` added and
+    /// each key of `less` taken out.
+    fn built(event: &str, more: Value, less: &[&str]) -> String {
+        let mut all: Value = serde_json::from_str(&around(r#"{"command":"false"}"#)).unwrap();
+        let top = all.as_object_mut().unwrap();
+        top.insert("hook_event_name".to_string(), json!(event));
+        for (key, value) in more.as_object().unwrap() {
+            top.insert(key.clone(), value.clone());
+        }
+        for key in less {
+            assert!(top.remove(*key).is_some(), "{key}");
+        }
+        all.to_string()
+    }
+
+    /// The two events at the end of a call the guard is registered for beside PostToolUse
+    /// (design B, E2). These inputs are built here from the fields Claude Code's documentation
+    /// names for each, to reach shapes the saved inputs don't show; a saved input of each is
+    /// parsed by `a_saved_post_tool_use_failure_parses` and `a_saved_permission_denied_parses`.
+    #[test]
+    fn the_end_events_of_a_call_parse_from_built_inputs() {
+        let failed = json!({"error": "Exit code 1", "is_interrupt": false, "duration_ms": 12});
+        let got = parse(built("PostToolUseFailure", failed.clone(), &[]).as_bytes()).unwrap();
+        let want = HookEvent::PostFailure {
+            error: "Exit code 1".to_string(),
+            is_interrupt: Some(false),
+            duration_ms: Some(12),
+        };
+        assert_eq!(got.event, want);
+        assert_eq!(got.tool, "Bash");
+        assert_eq!(got.input["command"], json!("false"));
+        assert_eq!(got.tool_use_id.as_deref(), Some("t"));
+        assert_eq!(got.response, None);
+        // Interrupted, and with no word on it.
+        let interrupted = json!({"error": "Interrupted", "is_interrupt": true, "duration_ms": 0});
+        let got = parse(built("PostToolUseFailure", interrupted, &[]).as_bytes()).unwrap();
+        let want = HookEvent::PostFailure {
+            error: "Interrupted".to_string(),
+            is_interrupt: Some(true),
+            duration_ms: Some(0),
+        };
+        assert_eq!(got.event, want);
+        let unsaid = json!({"error": "Exit code 2", "duration_ms": 7});
+        let got = parse(built("PostToolUseFailure", unsaid, &[]).as_bytes()).unwrap();
+        let want = HookEvent::PostFailure {
+            error: "Exit code 2".to_string(),
+            is_interrupt: None,
+            duration_ms: Some(7),
+        };
+        assert_eq!(got.event, want);
+        // With no duration: the census never reads it, so its absence is no lost record.
+        let timeless =
+            parse(built("PostToolUseFailure", failed.clone(), &["duration_ms"]).as_bytes());
+        let want = HookEvent::PostFailure {
+            error: "Exit code 1".to_string(),
+            is_interrupt: Some(false),
+            duration_ms: None,
+        };
+        assert_eq!(timeless.map(|input| input.event), Ok(want));
+        // A PermissionDenied input, with a key the guard has no field for.
+        let denied = json!({"reason": "denied by the settings"});
+        let got = parse(built("PermissionDenied", denied, &[]).as_bytes()).unwrap();
+        assert_eq!(got.event, HookEvent::PermissionDenied);
+        assert_eq!(got.tool, "Bash");
+        assert_eq!(got.tool_use_id.as_deref(), Some("t"));
+        // An end event with no tool use ID says of no call that it ended; it is read.
+        let no_id = [
+            ("PostToolUse", json!({"tool_response": {"stdout": ""}})),
+            ("PostToolUseFailure", failed.clone()),
+            ("PermissionDenied", json!({})),
+        ];
+        for (event, more) in no_id {
+            let got = parse(built(event, more, &["tool_use_id"]).as_bytes());
+            assert_eq!(got.map(|input| input.tool_use_id), Ok(None), "{event}");
+        }
+        // What isn't read: a failure's fields missing or holding what they don't, and a tool
+        // use ID that is there and isn't one.
+        let failure = |key: &str, value: Value| {
+            let mut fields = failed.clone();
+            fields[key] = value;
+            built("PostToolUseFailure", fields, &[])
+        };
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "no error",
+                built("PostToolUseFailure", failed.clone(), &["error"]),
+            ),
+            ("an empty error", failure("error", json!(""))),
+            ("an error that isn't text", failure("error", json!(1))),
+            (
+                "an interruption that is null",
+                failure("is_interrupt", json!(null)),
+            ),
+            (
+                "an interruption that is text",
+                failure("is_interrupt", json!("false")),
+            ),
+            (
+                "a duration that is null",
+                failure("duration_ms", json!(null)),
+            ),
+            ("a duration below zero", failure("duration_ms", json!(-1))),
+            (
+                "a duration with a fraction",
+                failure("duration_ms", json!(1.5)),
+            ),
+            (
+                "a duration that is text",
+                failure("duration_ms", json!("12")),
+            ),
+            (
+                "a tool use ID that is a number",
+                failure("tool_use_id", json!(7)),
+            ),
+            (
+                "an empty tool use ID",
+                built("PermissionDenied", json!({"tool_use_id": ""}), &[]),
+            ),
+            (
+                "a tool use ID that is null",
+                built("PostToolUse", json!({"tool_use_id": null}), &[]),
+            ),
+            (
+                "no tool",
+                built("PermissionDenied", json!({}), &["tool_name"]),
+            ),
+        ];
+        for (what, text) in cases {
+            let got = parse(text.as_bytes());
+            assert!(
+                matches!(&got, Err(Refusal { rule: "session.unknown", reason })
+                    if reason.starts_with("the hook input can't be read: ")),
+                "{what}: {got:?}"
+            );
+        }
+    }
+
+    /// A pin, not a test that failed first: an input of an event the guard isn't registered
+    /// for was refused before the end events were known, and still is.
+    #[test]
+    fn an_input_of_an_event_the_guard_is_not_registered_for_is_refused() {
+        for event in [
+            "Stop",
+            "SubagentStart",
+            "UserPromptSubmit",
+            "SessionStart",
+            "SessionEnd",
+            "Notification",
+            "PreCompact",
+            "PostToolFailure",
+            "postToolUseFailure",
+            "PostToolUseFailure ",
+            "Permissiondenied",
+            "PermissionRequest",
+            "",
+        ] {
+            let got = parse(built(event, json!({}), &[]).as_bytes());
+            assert!(
+                matches!(&got, Err(Refusal { rule: "session.unknown", reason })
+                    if reason.starts_with("the hook input can't be read: ")),
+                "{event:?}: {got:?}"
+            );
+        }
+    }
+
+    /// The session's working folder, as the input names it. No rule reads it since a worker's
+    /// Grep and Glob are refused (the ruling on I1), but it is still parsed and type-checked.
+    #[test]
+    fn the_working_folder_is_read_where_the_input_names_one() {
+        let ws = "/private/var/folders/xy/0123456789abcdefghijklmnopqrst/T/lhfacts-f1-Bbbbb2/repo\
+                  /.worktrees/ws";
+        assert_eq!(parsed("worker-pre-handback").cwd.as_deref(), Some(ws));
+        assert_eq!(parsed("worker-pre-bash").cwd.as_deref(), Some(ws));
+        for name in [
+            "main-pre-bash",
+            "main-post-bash",
+            "worker-post-bash",
+            "main-pre-write",
+            "worker-pre-write",
+            "main-pre-agent",
+            "main-pre-sendmessage",
+        ] {
+            let cwd = parsed(name).cwd;
+            assert!(
+                cwd.as_deref().is_some_and(|cwd| cwd.starts_with('/')),
+                "{name}: {cwd:?}"
+            );
+        }
+        // None named, and one that is there and isn't one.
+        let whole = around(r#"{"command":"ls"}"#);
+        assert_eq!(parse(whole.as_bytes()).map(|input| input.cwd), Ok(None));
+        for cwd in [json!(null), json!(""), json!(1), json!(["/x"])] {
+            let mut value: Value = serde_json::from_str(&whole).unwrap();
+            value["cwd"] = cwd.clone();
+            let got = parse(value.to_string().as_bytes());
+            assert!(
+                matches!(
+                    &got,
+                    Err(Refusal {
+                        rule: "session.unknown",
+                        ..
+                    })
+                ),
+                "{cwd}: {got:?}"
+            );
+        }
     }
 }

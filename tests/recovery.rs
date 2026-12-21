@@ -27,9 +27,13 @@
 //! with a deadline. A worker forks its crash child (`FakeSupervisor::fork_noting`), again its
 //! own process group, which drives the world with LEADHAND_CRASH_AT, _SKIP, _COUNTER and
 //! _KILL_PGID until the crash point kills the group; the worker then restarts the run and
-//! checks the final state. The test branches on `drive::selected()` first, so each child goes
-//! straight to its own part. `StableSupervisor`, the matrix's world, is `common::recovery`'s
-//! (`tests/rust_cli.rs` drives it too).
+//! checks the final state. It runs in two passes (the owner's ruling of 2026-12-13): a guarded
+//! world relaunched guarded, and an unguarded one whose recovery blocks a dead Claude worker's
+//! dispatch, which the driver acknowledges as the operator would before it relaunches; each
+//! compares with its own pass's reference run, without SHAs (`final_shape`). The test branches
+//! on `drive::selected()` first, so each child goes straight to its own part.
+//! `StableSupervisor`, the matrix's world, is `common::recovery`'s (`tests/rust_cli.rs` drives
+//! it too).
 //!
 //! **Wall clock** (ruling S3-R19). The tests whose assertions rest on the binary's stop ladder
 //! (a Codex runner or Codex stopped, with the 5 s acknowledgement and the stale-heartbeat second
@@ -66,13 +70,14 @@ use common::engine::{
 use common::git::{commit, run_git, write};
 use common::json::{self, Json};
 use common::recovery::{
-    DATES, codex_alive, codex_log, codex_starts, drive as stable_drive, final_state, relaunch,
-    resume, resume_as, stable_hooks, stable_supervisor, wait_for_orphans,
+    DATES, codex_alive, codex_log, codex_starts, differences, drive as stable_drive, final_shape,
+    final_shape_with, relaunch, resume, resume_as, resume_guarded, stable_hooks, stable_supervisor,
+    wait_for_orphans,
 };
 use common::rundir::{append_event, outcome};
 use common::supervisor::{
-    CardOpts, CliOpts, FakeSupervisor, NO_HOOKS, Options, Proc, Step, card, card_with,
-    kill_run_leftovers, os_path, run_dir, text, truthy, wait_timeout,
+    CardOpts, CliOpts, FakeSupervisor, IMPLEMENTER_KINDS, NO_HOOKS, Options, Proc, Step, card,
+    card_with, kill_run_leftovers, os_path, run_dir, text, truthy, wait_timeout,
 };
 use common::{
     Out, TIMEOUT, TempRoot, field, hold_lock, holds, json_in, jv, lines, lockable, one, patch_env,
@@ -430,10 +435,11 @@ mod reconcile {
     #[test]
     fn test_report_without_recorded_result_is_recorded() {
         let mut w = session_world(&[card(1)]);
+        w.guarded();
         let a = w.next();
         let worker = w.launch(&a);
         w.perform(&a, &worker); // report and commits written; the session died
-        resume(&mut w);
+        resume_guarded(&mut w);
         let nxt = w.next();
         assert_json_eq!(
             pick(&nxt, &["action", "dispatch_id"]),
@@ -471,10 +477,11 @@ mod reconcile {
     #[test]
     fn test_a_result_the_reconciliation_records_is_marked_reconciled() {
         let mut w = session_world(&[card(1)]);
+        w.guarded();
         let a = w.next();
         let worker = w.launch(&a);
         w.perform(&a, &worker);
-        resume(&mut w);
+        resume_guarded(&mut w);
         let nxt = w.next();
         let res = one(w.events("result_recorded"));
         assert_eq!(
@@ -494,13 +501,14 @@ mod reconcile {
     #[test]
     fn test_commits_without_report_continue_not_discard() {
         let mut w = session_world(&[card(1)]);
+        w.guarded();
         w.script(1, "implement", [crashing("after_commit")]);
         let a = w.next();
         let worker = w.launch(&a);
         assert!(w.perform(&a, &worker).is_none());
         let tip = w.branch_tip(CARD1);
         assert_ne!(tip, w.base);
-        resume(&mut w);
+        resume_guarded(&mut w);
         let nxt = w.next();
         assert_json_eq!(
             pick(
@@ -542,9 +550,10 @@ mod reconcile {
     fn test_nothing_on_the_branch_requests_the_same_attempt_again() {
         // Covers P9: a Claude worker without a recorded result counts as interrupted.
         let mut w = session_world(&[card(1)]);
+        w.guarded();
         let a = w.next();
         w.launch(&a); // the worker died before doing anything
-        resume(&mut w);
+        resume_guarded(&mut w);
         let nxt = w.next();
         assert_json_eq!(
             pick(&nxt, &["kind", "dispatch_id", "attempt", "resume"]),
@@ -574,6 +583,17 @@ mod reconcile {
             jv(r#"["fix", true]"#)
         );
         resume(&mut w); // the fix was requested, never started
+        // Its worker is unknown, so recovery blocks it until the operator acknowledges it
+        // (D19, D27); then the run is relaunched.
+        w.next();
+        w.cli(&os_args![
+            "acknowledge",
+            run_dir(&w),
+            "--dispatch",
+            text(&fix["dispatch_id"])
+        ])
+        .ok();
+        resume(&mut w);
         let nxt = w.next();
         assert_json_eq!(
             pick(&nxt, &["kind", "dispatch_id", "resume"]),
@@ -661,6 +681,7 @@ mod reconcile {
         let mut w = FakeSupervisor::new(&[card(1)]);
         w.session_with("supervisor-1", 2);
         w.start();
+        w.guarded();
         w.script(1, "implement", [crashing("before_commit")]);
         let a = w.next();
         let worker = w.launch(&a);
@@ -671,13 +692,24 @@ mod reconcile {
             w.append_message(&transcript, "claude-sonnet-4");
         }
         w.session_with("supervisor-1", 2); // supervisor turns after its last charge
-        resume(&mut w);
+        resume_guarded(&mut w);
         w.run();
         assert_json_eq!(cards_of(&w.events("accepted")), jv("[1]"));
+        // Every message with a usage record; the prompt that opened a worker's dispatch, which
+        // its launch left in its transcript, has none.
         let messages: i64 = walk(&w.claude_home.join("projects"))
             .iter()
             .filter(|p| p.extension() == Some(OsStr::new("jsonl")))
-            .map(|p| read_text(p).lines().count() as i64)
+            .map(|p| {
+                read_text(p)
+                    .lines()
+                    .filter(|l| {
+                        jv(l)
+                            .get("message")
+                            .is_some_and(|m| m.get("usage").is_some())
+                    })
+                    .count() as i64
+            })
             .sum();
         let charges = w.charges();
         assert!(
@@ -989,7 +1021,22 @@ mod pause_cancel {
         let res = one(w.events("result_recorded"));
         assert!(seq(&cancelled) < seq(&res));
         assert!(seq(&res) < seq(&out));
-        assert_eq!(w.branch_tip(CARD1), partial); // partial work stays on the card branch
+        // partial work stays on the card branch: the worker's own commit kept on a ref and
+        // undone, its files committed by leadhand (G5)
+        assert_eq!(w.branch_tip(CARD1), text(&res["committed"]));
+        run_git(
+            &w.repo,
+            &["cat-file", "-e", &format!("{CARD1}:src/card1/partial.txt")],
+        );
+        let kept = w
+            .events("violation")
+            .into_iter()
+            .find(|e| e["by"] == "kept" && e["stage"] == "found")
+            .expect("the worker's own commit kept");
+        run_git(
+            &w.repo,
+            &["merge-base", "--is-ancestor", &partial, text(&kept["ref"])],
+        );
         assert_eq!(w.branch_tip(RUN), w.base);
         assert_eq!(w.events("dispatch_requested").len(), 1);
         assert!(!w.paths().cancel_flag.exists());
@@ -1055,10 +1102,12 @@ mod pause_cancel {
         w.cli(&os_args!["cancel", run_dir(&w)]).ok();
         assert_eq!(w.next()["action"], "stop_worker"); // the session died before stopping it
         resume(&mut w);
-        let done = w.next(); // the dead session's worker needs no stop
+        // the dead session's worker needs no stop; the relaunched run is unguarded, so
+        // its recovery blocks the worker found dead instead of committing its work
+        let done = w.next();
         assert_json_eq!(
             pick(&done, &["outcome", "qualifier"]),
-            jv(r#"["incomplete", "cancelled"]"#)
+            jv(r#"["blocked", "environment"]"#)
         );
         assert_eq!(w.events("dispatch_requested").len(), 1);
     }
@@ -1247,15 +1296,25 @@ mod fix_round1 {
         let body = git_log_body(&w.repo, CARD1);
         let trailer = format!("Leadhand-Dispatch: {did}");
         assert!(lines(&body).contains(&trailer), "{body}");
-        assert!(body.contains("partial work (stopped)"), "{body}");
+        // leadhand's commit at the handback (E1, D18), with its intent beside the dispatch
+        assert!(
+            body.starts_with("implement card 1: Card number 1\n"),
+            "{body}"
+        );
+        assert_eq!(event["committed"], tip.as_str());
         assert_eq!(run_git(&ws, &["status", "--porcelain"]), "");
-        let intent = reconciled_at(&w, "partial_work");
-        assert_json_eq!(field(&intent, "dispatch_id"), ja![did.as_str()]);
-        assert!(seq(&intent[0]) < seq(&event));
+        assert_empty!(reconciled_at(&w, "partial_work"));
+        let intent = read_json(
+            &run_dir(&w)
+                .join("dispatches")
+                .join(&did)
+                .join("commit.json"),
+        );
+        assert_eq!(intent["head_before"], w.base.as_str());
     }
 
     #[test]
-    fn test_cancel_commits_partial_work_of_a_worker_that_died_with_its_session() {
+    fn test_unguarded_cancel_blocks_a_worker_that_died_with_its_session_committing_nothing() {
         let mut w = session_world(&[card(1)]);
         w.script(1, "implement", [crashing("before_commit")]);
         let a = w.next();
@@ -1265,25 +1324,180 @@ mod fix_round1 {
         w.cli(&os_args!["cancel", run_dir(&w)]).ok();
         resume(&mut w);
         let done = w.next(); // no stop needed: it died with the session
+        // An unguarded run's recovery never commits a found-dead worker's work (D19): the
+        // dispatch is blocked, its files left as the worker left them.
+        assert_json_eq!(
+            pick(&done, &["outcome", "qualifier"]),
+            jv(r#"["blocked", "environment"]"#)
+        );
+        assert_eq!(w.branch_tip(CARD1), w.base);
+        assert_eq!(
+            read_text(&w.workspace().join(format!("src/card1/{did}.txt"))),
+            format!("{did}\n")
+        );
+        let res = one(w.events("result_recorded"));
+        assert_json_eq!(
+            pick(&res, &["tip", "status", "source"]),
+            ja![w.base.as_str(), "BLOCKED", "unaccounted"]
+        );
+        assert!(res.get("partial_commit").is_none(), "{res}");
+        assert_eq!(
+            res["commit_error"],
+            "leadhand could not account for every process its worker could have left writing: \
+             the run is unguarded: no coverage mechanism holds its workers' processes; nothing \
+             was staged or committed",
+            "{res}"
+        );
+    }
+
+    // R42 in a guarded run: a worker the cancel found dead, every process it could have left
+    // writing accounted for (the census records none, and the test's mechanism holds the
+    // rest), has its partial work committed on its branch once, with its dispatch's trailer
+    // and the `partial_work` intent, and the run ends cancelled.
+    #[test]
+    fn test_cancel_commits_partial_work_of_a_worker_found_dead_once_recovery_accounts_for_it() {
+        let mut w = session_world(&[card(1)]);
+        w.guarded();
+        w.script(1, "implement", [crashing("before_commit")]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        assert!(w.perform(&a, &worker).is_none()); // its files are written, not committed
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        resume_guarded(&mut w);
+        let done = w.next(); // no stop needed: it died with the session
         assert_json_eq!(
             pick(&done, &["outcome", "qualifier"]),
             jv(r#"["incomplete", "cancelled"]"#)
         );
-        run_git(
-            &w.repo,
-            &["cat-file", "-e", &format!("{CARD1}:src/card1/{did}.txt")],
-        );
-        let body = git_log_body(&w.repo, CARD1);
-        assert!(
-            lines(&body).contains(&format!("Leadhand-Dispatch: {did}")),
-            "{body}"
-        );
         let res = one(w.events("result_recorded"));
         let tip = w.branch_tip(CARD1);
         assert_json_eq!(
-            pick(&res, &["tip", "partial_commit"]),
-            ja![tip.as_str(), tip.as_str()]
+            pick(&res, &["partial_commit", "tip", "interrupted"]),
+            ja![tip.as_str(), tip.as_str(), true]
         );
+        assert_eq!(run_git(&w.repo, &["rev-parse", &format!("{tip}^")]), w.base);
+        assert_eq!(
+            run_git(&w.repo, &["show", "--name-status", "--format=", &tip]),
+            format!("A\tsrc/card1/{did}.txt")
+        );
+        assert_eq!(
+            git_log_body(&w.repo, CARD1),
+            format!("{did}: partial work (stopped)\n\nLeadhand-Dispatch: {did}")
+        );
+        let intent = one(reconciled_at(&w, "partial_work"));
+        assert_json_eq!(
+            pick(&intent, &["dispatch_id", "head_before"]),
+            ja![did.as_str(), w.base.as_str()]
+        );
+        assert_eq!(run_git(&w.workspace(), &["status", "--porcelain"]), "");
+        assert_empty!(w.events("recovery_blocked"));
+        // Once: the run's end commits nothing more.
+        w.next();
+        assert_eq!(w.branch_tip(CARD1), tip);
+    }
+
+    // R42 in a guarded run (constraint 8): an error making the accounting of a worker the
+    // cancel found dead blocks the dispatch, naming the error, and nothing is committed.
+    #[test]
+    fn test_cancel_blocks_a_worker_found_dead_whose_accounting_fails_naming_the_error() {
+        let mut w = session_world(&[card(1)]);
+        w.guarded();
+        w.script(1, "implement", [crashing("before_commit")]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        assert!(w.perform(&a, &worker).is_none()); // its files are written, not committed
+        let census = run_dir(&w).join("guard").join("census.jsonl");
+        fs::create_dir_all(&census).unwrap(); // a folder: it can't be read
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        // A guarded relaunch, as `run` records one (its launch, then `resumed`, then its
+        // probe's verdict): the harness's `relaunch` is unguarded.
+        resume_guarded(&mut w);
+        let done = w.next(); // no stop needed: it died with the session
+        assert_json_eq!(
+            pick(&done, &["outcome", "qualifier"]),
+            jv(r#"["blocked", "environment"]"#)
+        );
+        assert_eq!(w.branch_tip(CARD1), w.base);
+        assert_eq!(
+            read_text(&w.workspace().join(format!("src/card1/{did}.txt"))),
+            format!("{did}\n")
+        );
+        let res = one(w.events("result_recorded"));
+        assert_json_eq!(
+            pick(&res, &["tip", "status", "source"]),
+            ja![w.base.as_str(), "BLOCKED", "unaccounted"]
+        );
+        assert!(res.get("partial_commit").is_none(), "{res}");
+        assert_eq!(
+            res["commit_error"],
+            format!(
+                "leadhand could not account for every process its worker could have left \
+                 writing: the accounting failed: [Errno 21] Is a directory: '{}'; nothing was \
+                 staged or committed",
+                census.display()
+            )
+            .as_str(),
+            "{res}"
+        );
+    }
+
+    // R42 in a guarded run, with a crash in the partial commit of a worker the cancel found
+    // dead, after the index flags are cleared and before README.md, which the worker's sparse
+    // checkout removed, is marked skip-worktree again: the retry still leaves README.md out of
+    // the commit, as the record kept beside the dispatch's records says.
+    #[test]
+    fn test_a_partial_commit_retried_after_a_crash_deletes_nothing_a_sparse_checkout_hid() {
+        let mut w = session_world(&[card(1)]);
+        w.guarded();
+        w.script(1, "implement", [crashing("before_commit")]);
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let worker = w.launch(&a);
+        assert!(w.perform(&a, &worker).is_none()); // its files are written, not committed
+        // Before it died, the worker turned sparse checkout on, which took README.md out.
+        let ws = w.workspace();
+        run_git(&ws, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+        assert!(!ws.join("README.md").exists());
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        // A guarded relaunch, as `run` records one (its launch, then `resumed`, then its
+        // probe's verdict).
+        resume_guarded(&mut w);
+        let r = w.cli_with(
+            &os_args!["next", run_dir(&w)],
+            CliOpts {
+                crash: Some("after_sparse_marks_cleared"),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        // The crash left README.md unmarked and out of the worktree: to Git, a deletion.
+        assert!(!ws.join("README.md").exists());
+        assert_eq!(
+            run_git(&ws, &["ls-files", "-v", "--", "README.md"]),
+            "H README.md"
+        );
+        let record = run_dir(&w).join(format!("dispatches/{did}/sparse-removed.json"));
+        assert_json_eq!(read_json(&record), jv(r#"{"paths": ["README.md"]}"#));
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["outcome", "qualifier"]),
+            jv(r#"["incomplete", "cancelled"]"#)
+        );
+        let res = one(w.events("result_recorded"));
+        let tip = w.branch_tip(CARD1);
+        assert_eq!(res["partial_commit"], tip.as_str(), "{res}");
+        assert_eq!(
+            run_git(&ws, &["show", "--name-status", "--format=", &tip]),
+            format!("A\tsrc/card1/{did}.txt")
+        );
+        assert_eq!(
+            run_git(&ws, &["ls-tree", "--name-only", &tip, "README.md"]),
+            "README.md"
+        );
+        // The span the record guards is over once the commit is made.
+        assert!(!record.exists());
     }
 
     #[test]
@@ -1445,6 +1659,7 @@ mod fix_round1 {
             let mut w = gated(&[card(1)]);
             w.session("supervisor-1");
             w.start();
+            w.guarded();
             let mut a = Json::Null;
             for _ in 0..50 {
                 a = w.next();
@@ -1456,7 +1671,7 @@ mod fix_round1 {
                 w.act(&a);
             }
             w.launch(&a); // the worker dies without a report
-            resume(&mut w);
+            resume_guarded(&mut w);
             let nxt = w.next();
             let done = w.run().pop().unwrap();
             assert_eq!(done["outcome"], "complete");
@@ -1517,6 +1732,7 @@ mod fix_round1 {
             );
             w.session("supervisor-1");
             w.start();
+            w.guarded();
             let mut a = Json::Null;
             for _ in 0..50 {
                 a = w.next();
@@ -1529,7 +1745,7 @@ mod fix_round1 {
             if crash.is_some() {
                 assert!(w.perform(&a, &worker).is_none());
             }
-            resume(&mut w);
+            resume_guarded(&mut w);
             let nxt = w.next();
             assert_json_eq!(
                 pick(&nxt, &["kind", "dispatch_id", "wave"]),
@@ -1788,17 +2004,32 @@ mod runner_helpers {
 
 mod every_crash_point {
     //! Crash at every occurrence of every crash point, restart, and reach the uninterrupted
-    //! run's final state. "The end" is the run's outcome with its report (the world runs the
-    //! end-of-run gates, so `before_gate_record` and the gate recovery are covered too). The
-    //! crash runs are independent, so they run in workers, a few at a time.
+    //! run's final state, in two passes (the owner's ruling of 2026-12-13): a guarded world
+    //! (`FakeSupervisor::guarded`, the stand-in mechanism) whose every restart is a guarded
+    //! relaunch (`resume_guarded`), so recovery accounts for a dead worker and records its
+    //! work; and an unguarded one whose every restart is `run --unguarded`, whose recovery
+    //! blocks every Claude dispatch it finds dead (D19), so while the run ends blocked naming
+    //! dispatches the driver acknowledges each the outcome names, as the operator would, and
+    //! relaunches, at most `ACKNOWLEDGMENTS` times. "The end" is the run's outcome with its
+    //! report (the world runs the end-of-run gates, so `before_gate_record` and the gate
+    //! recovery are covered too). The crash runs are independent, so they run in workers, a
+    //! few at a time, both passes' in one pool.
     //!
     //! The contract's crash points are the core plan's CRASH_POINTS and the harness's own
-    //! `before_commit` and `after_commit`. The reference run must pass every one of them
-    //! except `after_cancel_request` (a cancel's: covered by the cancel tests). The matrix
-    //! crashes at every point the reference run's LEADHAND_CRASH_LOG names, as often as it
+    //! `before_commit` and `after_commit`. Each pass's reference run must pass every one of
+    //! them except `after_cancel_request` (a cancel's: covered by the cancel tests). The matrix
+    //! crashes at every point a pass's reference run's LEADHAND_CRASH_LOG names, as often as it
     //! names it, so a point a binary adds is crash-tested too. "The same final state" is the
-    //! reference run's, by the same binary: the outcome, every card's state, the accepted
-    //! SHAs, and the run branch's tip and tree.
+    //! reference run's of the same pass, by the same binary (`final_shape`): the outcome, every
+    //! card's state, the run branch's tree, each accepted card's tree, and each commit's
+    //! message on the run branch and on each accepted card with its dispatch ID left out, and
+    //! for a card's answer or implement step its step word (a restart issues an answer again
+    //! as a fresh implement step). No SHA: a step a restart issues again takes a new dispatch
+    //! ID, which its commits carry. One exception, by the owner's ruling of 2026-12-13: in the
+    //! guarded pass, a crash at the harness's `before_commit` or `after_commit` kills a worker
+    //! after its edits and before its report, so recovery commits them as partial work; that
+    //! row expects exactly the partial-work commit, with its trailer, in place of the crashed
+    //! step's commit (`final_shape_with`), and everything else as the reference has it.
     //!
     //! Three processes take part, each its own process group (the drive helper's
     //! `process_group(0)`): the test; a worker per crash run (a drive child of the test,
@@ -1824,6 +2055,13 @@ mod every_crash_point {
         "after_commit",
     ];
     const NOT_ON_THE_PATH: [&str; 1] = ["after_cancel_request"];
+    /// The two passes: a guarded world relaunched guarded, and an unguarded one whose blocks
+    /// the driver acknowledges.
+    const GUARDED: &str = "guarded";
+    const UNGUARDED: &str = "unguarded";
+    const MODES: [&str; 2] = [GUARDED, UNGUARDED];
+    /// The unguarded pass's bound on one crash run's rounds of acknowledgments.
+    const ACKNOWLEDGMENTS: usize = 4;
     /// A worker's deadline (`RUN_TIMEOUT`).
     const RUN_TIMEOUT: Duration = Duration::from_secs(300);
     /// A crash child's deadline (crash_child's 180 s).
@@ -1834,15 +2072,15 @@ mod every_crash_point {
         thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4))
     }
 
-    /// A worker's drive label, built from the point's slug (`drive::slug`), so the label is
-    /// its own slug.
-    fn worker_label(point: &str, k: usize) -> String {
-        format!("worker-{}-{k}", drive::slug(point))
+    /// A worker's drive label, built from its pass and the point's slug (`drive::slug`), so
+    /// the label is its own slug.
+    fn worker_label(mode: &str, point: &str, k: usize) -> String {
+        format!("worker-{mode}-{}-{k}", drive::slug(point))
     }
 
     /// A worker's crash child's drive label.
-    fn crash_label(point: &str, k: usize) -> String {
-        format!("crash-{}-{k}", drive::slug(point))
+    fn crash_label(mode: &str, point: &str, k: usize) -> String {
+        format!("crash-{mode}-{}-{k}", drive::slug(point))
     }
 
     /// `stable_world`: a StableSupervisor with the supervisor session "supervisor-1",
@@ -1854,6 +2092,68 @@ mod every_crash_point {
         w.session("supervisor-1");
         w.start();
         w
+    }
+
+    /// `stable_world`, guarded from its start in the guarded pass.
+    #[track_caller]
+    fn pass_world(mode: &str) -> FakeSupervisor {
+        let mut w = stable_world();
+        if mode == GUARDED {
+            w.guarded();
+        }
+        w
+    }
+
+    /// The dispatches the run's last outcome names blocked until the operator acknowledges
+    /// them, each from its reason that gives the command which does (`next, once nothing of
+    /// dispatch <id>'s worker runs: …`): the outcome's words, and nothing else. None unless
+    /// the run ended blocked.
+    #[track_caller]
+    fn named_blocked(w: &FakeSupervisor) -> Vec<String> {
+        let out = w.events("outcome").pop().expect("no outcome event");
+        if out["outcome"] != "blocked" {
+            return Vec::new();
+        }
+        strs(&out["reasons"])
+            .iter()
+            .filter_map(|r| {
+                let rest = r.strip_prefix("next, once nothing of dispatch ")?;
+                rest.split_once("'s worker runs: ")
+                    .map(|(id, _)| id.to_string())
+            })
+            .collect()
+    }
+
+    /// The restart after a crash, by `mode`'s pass: a guarded relaunch and the drive; or
+    /// `run --unguarded` and the drive, then, while the run ends blocked naming dispatches,
+    /// `acknowledge RUN --dispatch <id>` for each it names and a relaunch, at most
+    /// `ACKNOWLEDGMENTS` times (`row` names the crash run in a failure).
+    #[track_caller]
+    fn restart(w: &mut FakeSupervisor, mode: &str, row: &str) {
+        if mode == GUARDED {
+            resume_guarded(w);
+            stable_drive(w);
+            return;
+        }
+        resume(w);
+        stable_drive(w);
+        for n in 0.. {
+            let named = named_blocked(w);
+            if named.is_empty() {
+                return;
+            }
+            assert!(
+                n < ACKNOWLEDGMENTS,
+                "{row}: the run still ended blocked after {n} rounds of acknowledgments, \
+                 naming {named:?}"
+            );
+            for id in &named {
+                w.cli(&os_args!["acknowledge", run_dir(w), "--dispatch", id])
+                    .ok();
+            }
+            resume_as(w, &format!("supervisor-{}", n + 3));
+            stable_drive(w);
+        }
     }
 
     /// Appends one JSON line to `path`.
@@ -1918,16 +2218,17 @@ mod every_crash_point {
         }
     }
 
-    /// One crash run, in a worker (`crash_run`): crash at the (k+1)-th pass of `point` in a
-    /// crash child, leave the mismatch, relaunch without the crash, run to the end, compare
-    /// with `expected`. `info` gets the world's paths and the crash child's group, for the
-    /// cleanup of a worker killed at its deadline (`kill_world`).
+    /// One crash run of `mode`'s pass, in a worker (`crash_run`): crash at the (k+1)-th pass
+    /// of `point` in a crash child, leave the mismatch, restart without the crash as the pass
+    /// does (`restart`), run to the end, compare with `expected`, its pass's reference. `info`
+    /// gets the world's paths and the crash child's group, for the cleanup of a worker killed
+    /// at its deadline (`kill_world`).
     macro_rules! assert_crash_run {
-        ($point:expr, $k:expr, $expected:expr, $info:expr) => {{
-            let (point, k, expected, info): (&str, usize, &Json, &Path) =
-                ($point, $k, $expected, $info);
+        ($mode:expr, $point:expr, $k:expr, $expected:expr, $info:expr) => {{
+            let (mode, point, k, expected, info): (&str, &str, usize, &Json, &Path) =
+                ($mode, $point, $k, $expected, $info);
             let _dates = patch_env(&DATES);
-            let mut w = stable_world();
+            let mut w = pass_world(mode);
             note(
                 info,
                 &Json::object([
@@ -1949,7 +2250,7 @@ mod every_crash_point {
                 .set("LEADHAND_CRASH_SKIP", k.to_string())
                 .set("LEADHAND_CRASH_COUNTER", &counter);
             let forked = w.fork_noting(
-                &crash_label(point, k),
+                &crash_label(mode, point, k),
                 CRASH_DEADLINE,
                 |pid| {
                     note(
@@ -1984,9 +2285,15 @@ mod every_crash_point {
             );
             assert_eq!(read_text(&counter).trim(), (k + 1).to_string());
             wait_for_orphans(&w, Duration::from_secs(30));
-            resume(&mut w);
-            stable_drive(&mut w);
-            assert_json_eq!(final_state(&w), *expected);
+            let row = format!("{mode} {point} #{}", k + 1);
+            restart(&mut w, mode, &row);
+            let found = final_shape(&w);
+            assert_json_eq!(
+                found,
+                *expected,
+                "{row}: the final state differs: {}",
+                differences(expected, &found).join("; ")
+            );
             assert_invariants!(w);
             assert!(!w.events("reconciled").is_empty());
             assert!(w.paths().report.is_file());
@@ -1994,13 +2301,21 @@ mod every_crash_point {
     }
 
     /// How one worker ended: "ok", what it wrote when it failed, or why there is nothing.
-    fn run_worker(test: &str, results: &Path, point: &str, k: usize, expected: &Json) -> String {
-        let label = worker_label(point, k);
+    fn run_worker(
+        test: &str,
+        results: &Path,
+        mode: &str,
+        point: &str,
+        k: usize,
+        expected: &Json,
+    ) -> String {
+        let label = worker_label(mode, point, k);
         let out = results.join(format!("{label}.txt"));
         let info = results.join(format!("{label}.info"));
         let payload = results.join(format!("{label}.json"));
         let output = results.join(format!("{label} output.txt"));
         let args = Json::object([
+            ("mode", Json::from(mode)),
             ("point", Json::from(point)),
             ("k", Json::from(k as i64)),
             ("expected", expected.clone()),
@@ -2042,72 +2357,56 @@ mod every_crash_point {
         }
     }
 
-    #[test]
-    fn test_restart_from_every_crash_point_reaches_same_final_state() {
-        // Covers bug class 7 (crash windows).
-        if let Some(sel) = drive::selected() {
-            if sel.chain.len() == 2 {
-                // The crash child: the worker's world, its hooks again, and the drive.
-                let _dates = patch_env(&DATES);
-                let mut w = FakeSupervisor::attach_drive(&sel.label)
-                    .expect("the crash child's world from its worker");
-                stable_hooks(&mut w);
-                w.fork(&sel.label, CRASH_DEADLINE, crash_drive);
-                unreachable!("fork ends the crash child");
-            }
-            // A worker: its one crash run; it writes "ok" to `out`, or the failure.
-            let args = read_json(&sel.payload);
-            let point = text(&args["point"]).to_string();
-            let k = args["k"].as_u64().expect("an occurrence") as usize;
-            let expected = args["expected"].clone();
-            let out = os_path(&args["out"]);
-            let info = os_path(&args["info"]);
-            drive::run_child(&out, || {
-                assert_crash_run!(&point, k, &expected, &info);
-                write_text(&out, "ok");
-            });
-        }
-
-        let _serial = common::serial(); // group: the stop ladder, beside the matrix's load
-        let began = Instant::now();
-        let _dates = patch_env(&DATES);
-        let mut reference = stable_world();
+    /// `mode`'s pass's reference run, uninterrupted, checked, and the crash runs it calls for,
+    /// each (point, occurrence) its LEADHAND_CRASH_LOG names, the contract's points first,
+    /// with the final state each must reach: the reference's (`final_shape`), but in the
+    /// guarded pass at the harness's `before_commit` and `after_commit`, where it is the
+    /// reference's with the crashed step's commit in the partial-work form
+    /// (`final_shape_with`). The crashed step is the row's own: the worker passes those points
+    /// once for each Claude dispatch of an implementer kind, as it is launched (`act` performs
+    /// each dispatch as it launches it), so the point's occurrence names it.
+    #[track_caller]
+    fn reference(mode: &str) -> Vec<(String, usize, Json)> {
+        let mut reference = pass_world(mode);
         let log = reference.tmp.join("crash points.txt");
         reference.env.set("LEADHAND_CRASH_LOG", &log);
         stable_drive(&mut reference);
         reference.env.remove("LEADHAND_CRASH_LOG");
-        let expected = final_state(&reference);
-        assert_json_eq!(expected["outcome"], jv(r#"["complete", ""]"#));
+        let expected = final_shape(&reference);
+        assert_json_eq!(expected["outcome"], jv(r#"["complete", ""]"#), "{mode}");
         let states: BTreeSet<String> = expected["cards"]
             .as_object()
             .expect("the cards' states")
             .iter()
             .map(|(_, s)| text(s).to_string())
             .collect();
-        assert_eq!(states, BTreeSet::from(["accepted".to_string()]));
+        assert_eq!(states, BTreeSet::from(["accepted".to_string()]), "{mode}");
         let mut accepted: Vec<i64> = expected["accepted"]
             .keys()
             .iter()
             .map(|k| json::parse(k.as_bytes()).as_i64().expect("an integer card"))
             .collect();
         accepted.sort();
-        assert_eq!(accepted, [1, 2, 3]);
+        assert_eq!(accepted, [1, 2, 3], "{mode}");
         assert!(
             !reference.events("integration_started").is_empty()
-                && !reference.events("fix_round").is_empty()
+                && !reference.events("fix_round").is_empty(),
+            "{mode}"
         );
         assert!(
             reference
                 .dispatch_ids()
-                .contains(&"c2-a1-rereview-1".to_string())
+                .contains(&"c2-a1-rereview-1".to_string()),
+            "{mode}"
         );
         assert!(
             reference
                 .started
                 .iter()
-                .any(|d| d["attempt"] == 2 && d["card"] == 3)
+                .any(|d| d["attempt"] == 2 && d["card"] == 3),
+            "{mode}"
         );
-        assert!(reference.paths().report.is_file());
+        assert!(reference.paths().report.is_file(), "{mode}");
         assert_invariants!(reference);
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         for p in read_text(&log).split_whitespace() {
@@ -2121,7 +2420,7 @@ mod every_crash_point {
             .copied()
             .filter(|p| !NOT_ON_THE_PATH.contains(p) && count(p) == 0)
             .collect();
-        assert_eq!(missing, Vec::<&str>::new(), "{seen:?}");
+        assert_eq!(missing, Vec::<&str>::new(), "{mode}: {seen:?}");
 
         let mut order: Vec<String> = POINTS
             .iter()
@@ -2137,19 +2436,106 @@ mod every_crash_point {
             .iter()
             .flat_map(|p| (0..count(p)).map(move |k| (p.clone(), k)))
             .collect();
+        assert_eq!(todo.len(), seen.values().sum::<usize>(), "{mode}");
+        // The steps whose worker passes the harness's own points, in the order it passes them.
+        let actions: Vec<&Json> = reference
+            .started
+            .iter()
+            .chain(&reference.run_started)
+            .collect();
+        let launched = read_text(reference.launch_log.as_ref().expect("the launch log"));
+        let steps: Vec<&str> = launched
+            .lines()
+            .filter(|did| {
+                let a = actions
+                    .iter()
+                    .find(|a| a["dispatch_id"] == *did)
+                    .unwrap_or_else(|| panic!("{mode}: no action launched {did}"));
+                a["agent"] != "leadhand:codex" && IMPLEMENTER_KINDS.contains(&text(&a["kind"]))
+            })
+            .collect();
+        for point in ["before_commit", "after_commit"] {
+            assert_eq!(steps.len(), count(point), "{mode}: {point} for {steps:?}");
+        }
+        todo.into_iter()
+            .map(|(point, k)| {
+                let partial =
+                    mode == GUARDED && ["before_commit", "after_commit"].contains(&point.as_str());
+                if !partial {
+                    return (point, k, expected.clone());
+                }
+                let shape = final_shape_with(&reference, Some(steps[k]));
+                // The crashed step's one commit on the run branch, and nothing else there.
+                let moved = differences(&expected, &shape);
+                let on_run = moved
+                    .iter()
+                    .filter(|d| d.starts_with("messages.run["))
+                    .count();
+                assert_eq!(
+                    on_run,
+                    1,
+                    "{mode} {point} #{}: {}: {moved:?}",
+                    k + 1,
+                    steps[k]
+                );
+                (point, k, shape)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_restart_from_every_crash_point_guarded_or_acknowledged_reaches_the_same_final_state() {
+        // Covers bug class 7 (crash windows).
+        if let Some(sel) = drive::selected() {
+            if sel.chain.len() == 2 {
+                // The crash child: the worker's world, its hooks again, and the drive.
+                let _dates = patch_env(&DATES);
+                let mut w = FakeSupervisor::attach_drive(&sel.label)
+                    .expect("the crash child's world from its worker");
+                stable_hooks(&mut w);
+                w.fork(&sel.label, CRASH_DEADLINE, crash_drive);
+                unreachable!("fork ends the crash child");
+            }
+            // A worker: its one crash run; it writes "ok" to `out`, or the failure.
+            let args = read_json(&sel.payload);
+            let mode = text(&args["mode"]).to_string();
+            let point = text(&args["point"]).to_string();
+            let k = args["k"].as_u64().expect("an occurrence") as usize;
+            let expected = args["expected"].clone();
+            let out = os_path(&args["out"]);
+            let info = os_path(&args["info"]);
+            drive::run_child(&out, || {
+                assert_crash_run!(&mode, &point, k, &expected, &info);
+                write_text(&out, "ok");
+            });
+        }
+
+        let _serial = common::serial(); // group: the stop ladder, beside the matrix's load
+        let began = Instant::now();
+        let _dates = patch_env(&DATES);
+        // Each pass's reference and its crash runs, both passes' in one queue, each with the
+        // final state it must reach.
+        let mut expected: BTreeMap<(&str, String, usize), Json> = BTreeMap::new();
+        let mut todo: Vec<(&str, String, usize)> = Vec::new();
+        for mode in MODES {
+            for (p, k, shape) in reference(mode) {
+                todo.push((mode, p.clone(), k));
+                expected.insert((mode, p, k), shape);
+            }
+        }
         let labels: BTreeSet<String> = todo
             .iter()
-            .map(|(p, k)| drive::slug(&worker_label(p, *k)))
+            .map(|(m, p, k)| drive::slug(&worker_label(m, p, *k)))
             .collect();
         assert!(
             labels.len() == todo.len(),
-            "two crash runs share a drive label after the slug: {order:?}"
+            "two crash runs share a drive label after the slug: {todo:?}"
         );
 
         let results_dir = TempRoot::new("lh crash results ");
         let test = drive::this_test();
         let queue = Mutex::new(todo.iter().cloned().collect::<VecDeque<_>>());
-        let results: Mutex<BTreeMap<(String, usize), String>> = Mutex::new(BTreeMap::new());
+        let results: Mutex<BTreeMap<(&str, String, usize), String>> = Mutex::new(BTreeMap::new());
         let abort = AtomicBool::new(false);
         let workers = parallel();
         let matrix_began = Instant::now();
@@ -2158,35 +2544,40 @@ mod every_crash_point {
                 s.spawn(|| {
                     let _abort = AbortOnPanic(&abort);
                     while !abort.load(Ordering::SeqCst) {
-                        let Some((point, k)) = queue.lock().unwrap().pop_front() else {
+                        let Some((mode, point, k)) = queue.lock().unwrap().pop_front() else {
                             break;
                         };
-                        let text = run_worker(&test, &results_dir, &point, k, &expected);
-                        results.lock().unwrap().insert((point, k), text);
+                        let shape = &expected[&(mode, point.clone(), k)];
+                        let text = run_worker(&test, &results_dir, mode, &point, k, shape);
+                        results.lock().unwrap().insert((mode, point, k), text);
                     }
                 });
             }
         });
         let results = results.into_inner().unwrap();
+        let per_pass: Vec<String> = MODES
+            .iter()
+            .map(|m| format!("{} {m}", todo.iter().filter(|(t, _, _)| t == m).count()))
+            .collect();
         println!(
-            "crash matrix: {} crash runs ({} points) on {workers} workers in {:.1} s; \
-             the test with its reference run in {:.1} s",
+            "crash matrix: {} crash runs ({}) on {workers} workers in {:.1} s; the test with \
+             its reference runs in {:.1} s",
             todo.len(),
-            order.len(),
+            per_pass.join(", "),
             matrix_began.elapsed().as_secs_f64(),
             began.elapsed().as_secs_f64()
         );
         let failed: Vec<String> = todo
             .iter()
-            .filter_map(|(point, k)| {
+            .filter_map(|(mode, point, k)| {
                 let text = results
-                    .get(&(point.clone(), *k))
+                    .get(&(*mode, point.clone(), *k))
                     .map_or("(no result: the matrix stopped)", String::as_str);
-                (text != "ok").then(|| format!("{point} #{}:\n{text}", k + 1))
+                (text != "ok").then(|| format!("{mode} {point} #{}:\n{text}", k + 1))
             })
             .collect();
         assert!(failed.is_empty(), "{}", failed.join("\n\n"));
-        assert_eq!(results.len(), seen.values().sum::<usize>());
+        assert_eq!(results.len(), todo.len());
     }
 }
 
@@ -2611,8 +3002,16 @@ mod untested {
     #[test]
     fn test_worker_crash_before_commit_escalates() {
         let (w, event) = assert_worker_crash!("before_commit");
-        assert_eq!(event["tip"], w.base.as_str());
-        assert_eq!(w.branch_tip(CARD1), w.base);
+        // the files it wrote are committed at its handback, whatever its status (D18): one
+        // leadhand commit on the base
+        let tip = text(&event["tip"]).to_string();
+        assert_eq!(tip, w.branch_tip(CARD1));
+        assert_eq!(run_git(&w.repo, &["rev-parse", &format!("{tip}^")]), w.base);
+        let body = git_log_body(&w.repo, CARD1);
+        assert!(
+            lines(&body).contains(&"Leadhand-Dispatch: c1-a1-implement-1".to_string()),
+            "{body}"
+        );
     }
 
     #[test]
@@ -2738,5 +3137,213 @@ mod crash_protocol {
                 assert_eq!(r.json()["status"], "READY", "env={overrides:?}");
             }
         }
+    }
+}
+
+// --------------------------------------------------------------------------
+// D21: the refs outside the run a dispatch's handback compares
+
+mod shared_refs {
+    use super::*;
+
+    /// A review step whose worker edits README.md, which voids it, and tags its card's tip,
+    /// a ref outside the run.
+    fn editing_and_tagging() -> Step {
+        Step {
+            verdict: Some("defects".into()),
+            ..common::engine::tampering(|_w, ws, _a| {
+                write(ws, &[("README.md", "changed by the reviewer\n")]);
+                run_git(ws, &["tag", "reviewed"]);
+            })
+        }
+    }
+
+    /// The `found` violations of checks.
+    fn found(w: &FakeSupervisor) -> Vec<Json> {
+        w.events("violation")
+            .into_iter()
+            .filter(|e| e["stage"] == "found")
+            .collect()
+    }
+
+    /// Status and the report name each ref outside the run that moved during an attempt, with
+    /// the attempt it voided: a review whose worker only tagged its card's tip (D21). The tag
+    /// is kept as found; the review runs again and the card is accepted.
+    #[test]
+    fn test_status_and_the_report_name_each_shared_ref_move_with_its_attempt() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let tagging = common::engine::tampering(|_w, ws, _a| {
+            run_git(ws, &["tag", "reviewed"]);
+        });
+        w.script(1, "review", [tagging, Step::default()]);
+        w.run();
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+        let v = one(found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        let tagged = run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]);
+        let want = format!(
+            "Violation by a review worker on card 1 (dispatch c1-a1-review-1): refs outside \
+             the run moved during its attempt, each kept as found — next: check whether you \
+             intended them\n  - refs/tags/reviewed: appeared at {}",
+            &tagged[..12]
+        );
+        let status = w
+            .cli(&os_args!["status", run_dir(&w), "--json"])
+            .ok()
+            .json();
+        let attention: Vec<&str> = status["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(text)
+            .collect();
+        assert!(
+            attention.contains(&want.as_str()),
+            "{want:?} in {attention:?}"
+        );
+        w.cli(&os_args!["report", run_dir(&w)]).ok();
+        let report = read_text(&run_dir(&w).join("report.md"));
+        assert!(report.contains(&format!("- {want}\n")), "{report}");
+    }
+
+    /// A review's handback whose snapshot of the refs outside the run, taken when the review
+    /// was issued, is gone stops `next`, naming the file: nothing then shows which of those refs
+    /// its worker moved. Nothing is recorded, and the tag is left as the reviewer left it.
+    #[test]
+    fn test_a_handback_without_its_refs_snapshot_stops_next() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(1, "review", [editing_and_tagging()]);
+        for _ in 0..2 {
+            let a = w.next();
+            w.act(&a); // implement, review
+        }
+        let snapshot = run_dir(&w)
+            .join("dispatches")
+            .join("c1-a1-review-1")
+            .join("refs.json");
+        assert!(snapshot.is_file(), "{}", snapshot.display());
+        fs::remove_file(&snapshot).unwrap();
+        let tagged = run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]);
+        let r = w.cli(&os_args!["next", run_dir(&w)]);
+        assert_fails!(r.clone(), snapshot.to_str().unwrap());
+        // The way on, alone on the last line: a new run of the deck.
+        let stderr = lines(&r.stderr_text());
+        let argv = common::shlex_split(stderr.last().unwrap()).expect("a shell line");
+        let meta = w.meta();
+        assert_eq!(
+            argv[1..],
+            [
+                "start",
+                text(&meta["deck_source"]),
+                "--repo",
+                text(&meta["repo"]),
+                "--new"
+            ],
+            "{r}"
+        );
+        assert_empty!(w.events("violation"));
+        assert_empty!(w.events("verdict_recorded"));
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]),
+            tagged
+        );
+    }
+
+    /// A run a leadhand before 0.4.0 started (its events have no `requires_leadhand_0_4`), resumed
+    /// while a review 0.3.0 issued is in flight: that review has no snapshot of the refs outside
+    /// the run (its `refs.json` is gone here), so they can't be compared. Its attempt is voided,
+    /// the `violation`'s `why` naming the missing snapshot, with nothing outside the run named
+    /// or put back; the review issued in its place has its snapshot, counts, and card 1 is
+    /// accepted.
+    #[test]
+    fn test_an_unmarked_runs_handback_without_its_refs_snapshot_is_voided() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let rd = w.start();
+        let events = rd.join("events.jsonl");
+        let unmarked: String = read_text(&events)
+            .lines()
+            .filter(|l| !l.contains(r#""kind": "requires_leadhand_0_4""#))
+            .filter(|l| !l.contains(r#""kind":"requires_leadhand_0_4""#))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_ne!(unmarked, read_text(&events), "no mark to drop");
+        write_text(&events, unmarked);
+        w.script(1, "review", [Step::default(), Step::default()]);
+        for _ in 0..2 {
+            let a = w.next();
+            w.act(&a); // implement, review
+        }
+        let snapshot = |id: &str| rd.join("dispatches").join(id).join("refs.json");
+        fs::remove_file(snapshot("c1-a1-review-1")).unwrap();
+        w.run();
+        let violations = w.events("violation");
+        assert_json_eq!(field(&violations, "stage"), jv(r#"["found", "restored"]"#));
+        let v = one(found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        assert_eq!(
+            v["why"],
+            "issued by a leadhand before 0.4.0: refs outside the run could not be compared",
+            "{v}"
+        );
+        assert!(v.get("shared_refs").is_none(), "{v}");
+        assert!(snapshot("c1-a1-review-2").is_file());
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-2"]"#)
+        );
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
+    }
+
+    /// A void that fails after its `found` is recorded (a ref under the violation ref's name,
+    /// made before anything is dispatched, blocks Git from making that ref) finishes on the
+    /// next `next` once the blocker is gone: the review's edit is kept and put back, and the
+    /// tag it made, a ref outside the run, is still as the reviewer left it at either point,
+    /// named in `shared_refs`.
+    #[test]
+    fn test_an_interrupted_void_puts_back_no_ref_outside_the_run() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let id = text(&w.meta()["run_id"]).to_string();
+        let blocker = format!("refs/leadhand/{id}/violations/1/blocker");
+        run_git(&w.repo, &["update-ref", &blocker, &w.base]);
+        w.script(1, "review", [editing_and_tagging(), Step::default()]);
+        for _ in 0..2 {
+            let a = w.next();
+            w.act(&a); // implement, review
+        }
+        let tagged = run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]);
+        let r = w.cli(&os_args!["next", run_dir(&w)]);
+        assert_eq!(r.code, 1, "{r}");
+        let v = one(found(&w));
+        assert_eq!(v["dispatch_id"], "c1-a1-review-1", "{v}");
+        assert_json_eq!(
+            v["shared_refs"],
+            Json::object([(
+                "refs/tags/reviewed",
+                Json::object([("old", Json::Null), ("new", tagged.as_str().into())]),
+            )]),
+            "{v}"
+        );
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]),
+            tagged
+        );
+        run_git(&w.repo, &["update-ref", "-d", &blocker]);
+        w.run();
+        assert_json_eq!(
+            field(&w.events("violation"), "stage"),
+            jv(r#"["found", "restored"]"#)
+        );
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", "refs/tags/reviewed"]),
+            tagged
+        );
+        assert_json_eq!(
+            field(&w.events("verdict_recorded"), "dispatch_id"),
+            jv(r#"["c1-a1-review-2"]"#)
+        );
+        assert_json_eq!(field(&w.events("accepted"), "card"), jv("[1]"));
     }
 }

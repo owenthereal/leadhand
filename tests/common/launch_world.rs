@@ -28,7 +28,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -41,6 +41,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use super::dispatch_world::{at, wait_for_with};
 use super::json::{self, Json};
 use super::rundir::{RunPaths, read_records, run_paths};
+use super::session::Session;
 use super::supervisor::{FakeSupervisor, Options, Proc, card};
 use super::{
     Env, Out, cli_with, hold_lock, names_bin, read_json, read_jsonl, same_process, started_by,
@@ -54,6 +55,23 @@ pub const FIRST_MESSAGE_END: &str =
     ". First invoke the Skill tool with leadhand:run, then follow it.";
 pub const SPACES_WARNING_TAIL: &str =
     "the sandbox exclusion may not match; install leadhand under a path without spaces";
+
+/// The fake `claude`'s default answers to the launch's checks (`claude --version` and
+/// `claude auth status`), as the head of a shell script.
+macro_rules! check_answers {
+    () => {
+        r#"if [ "$#" = 1 ] && [ "$1" = --version ]; then echo '2.1.346 (Claude Code)'; exit 0; fi
+if [ "$#" = 2 ] && [ "$1" = auth ] && [ "$2" = status ]; then
+  echo '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}'
+  exit 0
+fi
+"#
+    };
+}
+
+/// The claude-only preset, which routes no role to Codex: a guarded launch refuses a run that
+/// can route one to Codex (D3).
+pub const CLAUDE_ONLY: &str = "preset = \"claude-only\"\n";
 
 /// A keep-awake tool that does nothing: the default on the world's PATH.
 pub const NOOP_TOOL: &str = "#!/bin/sh\nexit 0\n";
@@ -165,8 +183,11 @@ pub const LOGGING_TOOL: &str = concat!(
 /// A fake `claude` that logs its descriptors, its LEADHAND_LOCK_FD (null when unset: the
 /// launcher no longer sets it) and its pid, then waits (at most 15 s) for the keep-awake
 /// tool's line, so the tool runs while the supervisor does (`contract_rust_launch.FD_CLAUDE`).
+/// The launch's checks, which start no session, it answers as the fake `claude` does by
+/// default, and logs nothing.
 pub const FD_CLAUDE: &str = concat!(
     "#!/bin/sh\n",
+    check_answers!(),
     sh_json!(),
     sh_open_fds!(),
     r#"open_fds
@@ -358,12 +379,14 @@ pub fn other_keep_awake_tool() -> &'static str {
 pub struct Held(usize);
 
 /// `run`'s keyword arguments: the target (default the world's run), the working directory
-/// (default `elsewhere`), and variables over the world's environment.
+/// (default `elsewhere`), variables over the world's environment, and whether the launch is
+/// guarded (default not: the world's launches are 0.3.0's launch, `--unguarded`, D1).
 #[derive(Default)]
 pub struct RunOpts<'a> {
     pub target: Option<&'a Path>,
     pub cwd: Option<&'a Path>,
     pub env: &'a [(&'a str, &'a str)],
+    pub guarded: bool,
 }
 
 /// A run `start` made, a PATH with the fake `claude` and no-op keep-awake tools, and the
@@ -395,10 +418,52 @@ impl World {
 
     #[track_caller]
     pub fn with_config(config: &str) -> World {
+        World::made(config, None)
+    }
+
+    /// A world a guarded launch can take: the claude-only preset (D3), macOS as its system
+    /// (`LEADHAND_TEST_PLATFORM`, D14), Claude Code's managed sources in the temp root's
+    /// `managed` folder, empty, in place of the machine's (`LEADHAND_TEST_MANAGED_DIR`), its
+    /// temp root outside Claude Code's own temporary folder (`guarded_temp_dir`), leadhand's
+    /// configuration in a folder of its own (the launch protects that folder, which must not
+    /// hold the run's workspace), and the launch's sandbox folders in the temp root's `state`
+    /// folder.
+    #[track_caller]
+    pub fn guardable() -> World {
+        World::guardable_with(&format!("{CLAUDE_ONLY}{SUPERVISOR_ROUTE}"))
+    }
+
+    /// `guardable`, with the user configuration `config` in place of the claude-only preset's.
+    #[track_caller]
+    pub fn guardable_with(config: &str) -> World {
+        let mut w = World::made(config, Some(&super::guarded_temp_dir()));
+        let config = w.tmp.join("leadhand config/config.toml");
+        fs::create_dir(config.parent().unwrap()).unwrap();
+        fs::copy(w.env.get("LEADHAND_CONFIG").unwrap(), &config).unwrap();
+        let state = w.tmp.join("state");
+        let managed = w.tmp.join("managed");
+        fs::create_dir(&managed).unwrap();
+        w.env
+            .set("LEADHAND_CONFIG", &config)
+            .set("XDG_STATE_HOME", &state)
+            .set("LEADHAND_TEST_PLATFORM", "macos")
+            .set("LEADHAND_TEST_MANAGED_DIR", &managed);
+        w
+    }
+
+    /// A world a guarded launch takes: `guardable`'s.
+    #[track_caller]
+    pub fn guarded() -> World {
+        World::guardable()
+    }
+
+    #[track_caller]
+    fn made(config: &str, temp_in: Option<&Path>) -> World {
         let mut sup = FakeSupervisor::with_options(
             &[card(1)],
             Options {
                 config,
+                temp_in,
                 ..Options::default()
             },
         );
@@ -465,18 +530,30 @@ impl World {
         a["dispatch_id"].as_str().unwrap().to_string()
     }
 
-    /// `run TARGET ARGS` in the foreground, from elsewhere.
+    /// The session of the guarded launch that started the world's run, which has ended, with
+    /// the test process standing in for its `claude` (`Session::launched`): its commands
+    /// carry the world's environment with the run's variables, and run from the workspace.
+    #[track_caller]
+    pub fn guarded_session(&self) -> Session {
+        Session::launched(&self.paths, &self.run_id, &self.env, &self.workspace)
+    }
+
+    /// `run TARGET ARGS --unguarded` in the foreground, from elsewhere.
     #[track_caller]
     pub fn run(&self, args: &[&OsStr]) -> Out {
         self.run_with(args, RunOpts::default())
     }
 
-    /// `run TARGET ARGS` with `o`'s target, working directory and environment; 60 s at most.
+    /// `run TARGET ARGS` with `o`'s target, working directory and environment, and
+    /// `--unguarded` unless `o.guarded`; 60 s at most.
     #[track_caller]
     pub fn run_with(&self, args: &[&OsStr], o: RunOpts) -> Out {
         let target = o.target.unwrap_or(&self.run_dir);
         let mut argv = vec![OsStr::new("run"), target.as_os_str()];
         argv.extend_from_slice(args);
+        if !o.guarded {
+            argv.push(OsStr::new("--unguarded"));
+        }
         let mut env = self.env.clone();
         for (k, v) in o.env {
             env.set(k, v);
@@ -559,7 +636,8 @@ impl World {
         }
     }
 
-    /// `run TARGET` in the background with a fake supervisor that sleeps `sleep` seconds.
+    /// `run TARGET --unguarded` in the background with a fake supervisor that sleeps `sleep`
+    /// seconds.
     #[track_caller]
     pub fn launcher(&mut self) -> Bg {
         self.launcher_with(None, "30", &[])
@@ -581,6 +659,7 @@ impl World {
             super::bin().into_os_string(),
             "run".into(),
             target.into_os_string(),
+            "--unguarded".into(),
         ];
         self.popen(&argv, &e)
     }
@@ -779,6 +858,23 @@ impl Drop for World {
     fn drop(&mut self) {
         self.held.clear(); // the hold cleanups, registered after the world's, run first
         self.cleanup();
+        // A guarded launch's sandbox folders: their folder is made unwritable, so the temp
+        // root's removal could not empty it.
+        writable_again(&self.tmp.join("state"));
+    }
+}
+
+/// Makes every folder in `dir`, and `dir`, writable by its owner again.
+fn writable_again(dir: &Path) {
+    let Ok(m) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !m.is_dir() {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        writable_again(&entry.path());
     }
 }
 

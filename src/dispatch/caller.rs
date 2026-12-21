@@ -138,15 +138,24 @@ pub fn check_dispatch_id(dispatch_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The run folder `run_dir` names, resolved as `anchored_run` resolves it: `Path(run_dir)`,
+/// as the Python's commands pass it, with every link followed.
+pub fn anchor_dir(run_dir: &Path) -> PathBuf {
+    let dir = pure_path(run_dir.as_os_str());
+    match crate::paths::reached(&dir) {
+        std::borrow::Cow::Owned(real) => real,
+        std::borrow::Cow::Borrowed(path) => real_path(path),
+    }
+}
+
 /// `anchored_run`: the run `run_dir` names, if the caller may act on it.
 pub fn anchored_run(caller: &Result<Caller>, run_dir: &Path) -> Result<Anchor> {
-    // `Path(run_dir)`, as the Python's commands pass it.
     let shown_run = pure_path(run_dir.as_os_str());
-    let real = real_path(&shown_run);
+    let real = anchor_dir(run_dir);
     // Set but empty: refused where `resolve_caller` read it.
     let caller = caller.as_ref().map_err(Clone::clone)?;
     if let Some(session) = &caller.run_dir
-        && real_path(session).as_os_str() != real.as_os_str()
+        && anchor_dir(session).as_os_str() != real.as_os_str()
     {
         return Err(refuse(format!(
             "{} is not this session's run ($LEADHAND_RUN_DIR is {})",
@@ -258,7 +267,10 @@ fn allowed_cwds(anchor: &Anchor, workspace: &PyStr, run_dir: &Path) -> Result<Ve
         let repo_os = repo.to_os()?;
         let ws_os = workspace.to_os()?;
         let real_repo = real_path(Path::new(&repo_os));
-        for name in [py_name(run_dir), py_name(&anchor.real)] {
+        for name in [
+            py_name(&crate::paths::shown_absolute(run_dir)),
+            py_name(&anchor.real),
+        ] {
             let base = base_worktree_path(Path::new(&repo_os), Path::new(&ws_os), &name);
             let base_name = py_name(&base);
             out.push(real_repo.join(".worktrees").join(base_name));
@@ -290,7 +302,11 @@ pub fn evidence_dirs(req: &DispatchRequest) -> Result<Vec<PathBuf>> {
         Some(ws) => PathBuf::from(ws.to_os()?),
         None => PathBuf::new(),
     };
-    let path = base_worktree_path(&repo_path, &workspace, &py_name(&req.run_dir));
+    let path = base_worktree_path(
+        &repo_path,
+        &workspace,
+        &py_name(&crate::paths::shown_absolute(&req.run_dir)),
+    );
     if !resolves_in_place(&repo_path, &path) {
         return Err(refuse(format!(
             "the evidence base worktree {} is a symlink or lies behind one",
@@ -330,7 +346,7 @@ pub fn evidence_dirs(req: &DispatchRequest) -> Result<Vec<PathBuf>> {
 pub fn check_request(req: &DispatchRequest, anchor: &Anchor) -> Result<()> {
     check_dispatch_id(&req.dispatch_id)?;
     let run_dir = pure_path(req.run_dir.as_os_str());
-    if real_path(&run_dir).as_os_str() != anchor.real.as_os_str() {
+    if anchor_dir(&run_dir).as_os_str() != anchor.real.as_os_str() {
         return Err(refuse(format!(
             "the request's run {} is not {}",
             shown(&run_dir),
@@ -371,14 +387,14 @@ pub fn check_request(req: &DispatchRequest, anchor: &Anchor) -> Result<()> {
 /// exactly to `<real run>/workers/<dispatch id>`.
 pub fn worker_dir(run_dir: &Path, anchor: &Anchor, dispatch_id: &str) -> Result<PathBuf> {
     check_dispatch_id(dispatch_id)?;
-    let wd = absolute(&pure_path(run_dir.as_os_str()))?
+    let wd = absolute(&crate::paths::reached(&pure_path(run_dir.as_os_str())))?
         .join("workers")
         .join(dispatch_id);
     let want = anchor.real.join("workers").join(dispatch_id);
     if real_path(&wd).as_os_str() != want.as_os_str() {
         return Err(refuse(format!(
             "the worker folder {} resolves outside the run",
-            shown(&wd)
+            crate::paths::shown_absolute(&wd).display()
         )));
     }
     Ok(wd)
@@ -406,12 +422,16 @@ pub fn anchored_worker(
     if !wd.join(REQUEST).exists() {
         return Ok((wd, None));
     }
-    let req = read_request(&wd)?
-        .ok_or_else(|| Error::msg(format!("no request.json in {}", shown(&wd))))?;
+    let req = read_request(&wd)?.ok_or_else(|| {
+        Error::msg(format!(
+            "no request.json in {}",
+            crate::paths::shown_absolute(&wd).display()
+        ))
+    })?;
     if req.dispatch_id != dispatch_id {
         return Err(refuse(format!(
             "{} is for dispatch {}, not {dispatch_id}",
-            shown(&wd.join(REQUEST)),
+            crate::paths::shown_absolute(&wd.join(REQUEST)).display(),
             req.dispatch_id
         )));
     }
@@ -426,14 +446,7 @@ pub fn runner_worker(
     caller: &Result<Caller>,
     worker_dir: &Path,
 ) -> Result<(PathBuf, DispatchRequest)> {
-    let wd = absolute(worker_dir)?;
-    let parent = py_parent(&wd);
-    if py_name(&parent) != "workers" {
-        return Err(refuse(format!(
-            "{} is not a run's worker folder",
-            shown(&wd)
-        )));
-    }
+    let (wd, run) = worker_run(worker_dir)?;
     let name = py_name(&wd);
     let Some(dispatch_id) = name.to_str() else {
         return Err(refuse(format!(
@@ -441,9 +454,29 @@ pub fn runner_worker(
             PyStr::from_os(&name).repr()
         )));
     };
-    let (wd, req) = anchored_worker(caller, &py_parent(&parent), dispatch_id)?;
-    let req = req.ok_or_else(|| Error::msg(format!("no request.json in {}", shown(&wd))))?;
+    let (wd, req) = anchored_worker(caller, &run, dispatch_id)?;
+    let req = req.ok_or_else(|| {
+        Error::msg(format!(
+            "no request.json in {}",
+            crate::paths::shown_absolute(&wd).display()
+        ))
+    })?;
     Ok((wd, req))
+}
+
+/// The worker folder a runner is given (`os.path.abspath`), and the run it is a worker folder
+/// of: refused unless it is in a `workers` folder.
+pub fn worker_run(worker_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let wd = absolute(worker_dir)?;
+    let parent = py_parent(&wd);
+    if py_name(&parent) != "workers" {
+        return Err(refuse(format!(
+            "{} is not a run's worker folder",
+            crate::paths::shown_absolute(&wd).display()
+        )));
+    }
+    let run = py_parent(&parent);
+    Ok((wd, run))
 }
 
 #[cfg(test)]

@@ -8,8 +8,9 @@
 //!
 //! New runs persist their repository registration before creating a worktree. Under the run
 //! state lock, setup makes leadhand's own copy of the run's commits with the base, registers
-//! the worktree, records its untracked files, appends the start event and publishes the
-//! workspace. A repeated start can finish an interrupted setup.
+//! the worktree, records its untracked files, appends the start event and the launch history's
+//! mark (`requires_leadhand_0_4`, D20) and publishes the workspace. A repeated start can finish
+//! an interrupted setup.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -34,7 +35,7 @@ use crate::git::{
     Copy, Git, RepoIdentity, Tree, default_base, objects_changed, prepare_worktree, untracked_files,
 };
 use crate::pytext::{py_splitlines_bytes, real_path};
-use crate::state::events::RunStarted;
+use crate::state::events::{RequiresLeadhand04, RunStarted};
 use crate::state::{Event, RunMeta, append_event, new_run_dir, read_events, run_paths, utc_now};
 use crate::store::{write_file_atomic, write_json_atomic};
 use crate::usage::meter::VendorStr;
@@ -123,6 +124,31 @@ pub fn start(deck: &Path, repo_arg: &Path, new: bool) -> Result<StartResult> {
     new_run(&deck_path, &id, &config, &parsed, &raw, &docs)
 }
 
+/// What `start` of the deck at `deck` in the repository `repo_arg` acts on, found as `start`
+/// finds it, by the same steps, saying nothing: the main working tree of the repository it
+/// starts its run in, and the unfinished run there its deck belongs to, which it would
+/// resume, or `--new` replace. Each `None` when there is none, or when a step fails, as it
+/// would fail `start` before it acts on any run. `start`'s checks of the deck itself are left
+/// out: a deck they refuse ends `start` before it reaches a run.
+pub fn start_target(deck: &Path, repo_arg: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let deck_path = real_path(or_dot(deck));
+    let Ok(parsed) = parse_deck(&deck_path) else {
+        return (None, None);
+    };
+    let given = std::path::absolute(or_dot(repo_arg)).ok();
+    let Some(top) = given.and_then(|given| Some(crate::runsel::typed_repo(&given).ok()?.top))
+    else {
+        return (None, None);
+    };
+    let found = load_config(&top).ok().and_then(|config| {
+        let docs = docs_dir_for(&config, &top);
+        let source = PyStr::from_os(deck_path.as_os_str());
+        let (found, _) = unfinished(&docs, &source, &parsed.digest, &top);
+        found.map(|(dir, _)| dir)
+    });
+    (Some(top), found)
+}
+
 /// `""` as `.`, as `pathlib` reads an empty path.
 fn or_dot(path: &Path) -> &Path {
     if path.as_os_str().is_empty() {
@@ -205,8 +231,28 @@ fn find_unfinished(
     digest: &str,
     top: &Path,
 ) -> Result<Option<(PathBuf, bool)>> {
+    let (found, unreadable) = unfinished(docs, source, digest, top);
+    let mut err = std::io::stderr().lock();
+    for (dir, e) in unreadable {
+        writeln!(
+            err,
+            "warning: skipping the earlier run {}: its event log is unreadable ({})",
+            crate::display::shown(&dir.display().to_string()),
+            crate::display::shown(&e.to_string())
+        )?;
+    }
+    Ok(found)
+}
+
+/// What `unfinished` found: the run, and whether it is still initializing; then each run
+/// skipped for an event log that can't be read, with why.
+type Unfinished = (Option<(PathBuf, bool)>, Vec<(PathBuf, Error)>);
+
+/// `find_unfinished`, saying nothing.
+fn unfinished(docs: &Path, source: &PyStr, digest: &str, top: &Path) -> Unfinished {
     let real_top = real_path(top);
     let mut found = Vec::new();
+    let mut unreadable = Vec::new();
     for (dir, run) in list_runs(docs) {
         if run.deck_source.0.as_ref() != Some(source) || !run.deck_digest.is(digest) {
             continue;
@@ -224,13 +270,7 @@ fn find_unfinished(
         let events = match read_events(&run_paths(&dir)) {
             Ok(events) => events,
             Err(e) => {
-                let mut err = std::io::stderr().lock();
-                writeln!(
-                    err,
-                    "warning: skipping the earlier run {}: its event log is unreadable ({})",
-                    crate::display::shown(&dir.display().to_string()),
-                    crate::display::shown(&e.to_string())
-                )?;
+                unreadable.push((dir, e));
                 continue;
             }
         };
@@ -246,7 +286,7 @@ fn find_unfinished(
             found.push((sort_key, (dir, false)));
         }
     }
-    Ok(found.into_iter().max().map(|(_, dir)| dir))
+    (found.into_iter().max().map(|(_, dir)| dir), unreadable)
 }
 
 /// The deck's branch, or its first free numeric suffix (`-2`, `-3`, …) when another run of
@@ -283,7 +323,7 @@ fn free_branch(docs: &Path, git: &Git, top: &Path, requested: &str) -> Result<St
 }
 
 /// Each ref under `refs/replace/` and the object it names, as `run.json` records them at
-/// `start` (spec 1.8, C32), and as each step's violation check compares them with that record:
+/// `start` (spec 1.8, C32), a record no handback compares with from 0.4.0 (D21):
 /// `for-each-ref`'s listing and `git replace -l`'s together (S1-R92), so a symbolic one,
 /// recorded as `ref:<target>` (S1-R91), is seen even when its target does not exist. A ref Git
 /// lists but cannot read is an error.
@@ -431,14 +471,18 @@ fn complete_setup(root: &Path, id: &RepoIdentity, meta: &RunMeta) -> Result<()> 
     let paths = run_paths(root);
     let baseline = root.join(UNTRACKED_AT_START);
     let events = read_events(&paths)?;
-    let started = match events.as_slice() {
-        [] => false,
-        [(Event::RunStarted(e), _)]
-            if e.run_id.as_ref() == Some(run_id)
-                && e.base_sha.as_deref() == Some(base)
-                && e.branch.as_ref() == Some(branch) =>
+    let this_run = |e: &RunStarted| {
+        e.run_id.as_ref() == Some(run_id)
+            && e.base_sha.as_deref() == Some(base)
+            && e.branch.as_ref() == Some(branch)
+    };
+    let (started, marked) = match events.as_slice() {
+        [] => (false, false),
+        [(Event::RunStarted(e), _)] if this_run(e) => (true, false),
+        [(Event::RunStarted(e), _), (Event::RequiresLeadhand04(m), _)]
+            if this_run(e) && m.run_id.as_ref() == Some(run_id) =>
         {
-            true
+            (true, true)
         }
         _ => return Err(invalid()),
     };
@@ -507,6 +551,18 @@ fn complete_setup(root: &Path, id: &RepoIdentity, meta: &RunMeta) -> Result<()> 
             }),
         )?;
     }
+    if !marked {
+        // D20: before the run is launchable, the kind 0.3.0's decoder refuses, so no 0.3.0
+        // launcher, `status` or `report` opens a run this version started.
+        append_event(
+            &paths,
+            Event::RequiresLeadhand04(RequiresLeadhand04 {
+                run_id: Some(run_id.clone()),
+                ..RequiresLeadhand04::default()
+            }),
+        )?;
+    }
+    crate::testing::crash_point("after_requires_leadhand_0_4");
     let mut registered = crate::state::read_run_meta(&paths)?;
     registered.workspace = Some(Some(PyStr::from_os(ws.as_os_str())));
     registered.initializing = false;

@@ -16,6 +16,7 @@
 //!   {"action": "last_message", "text": "..."}       writes the -o file
 //!   {"action": "write_file", "path": "rel", "text": "..."}
 //!   {"action": "commit", "message": "..."}          git add -A && git commit (if anything changed)
+//!   {"action": "git", "args": ["..."]}              git <args>, which must succeed
 //!   {"action": "append_loop", "path": "rel", "interval": 0.2}   background writer
 //!   {"action": "tool_child", "seconds": N}          a `sleep` child in its own group
 //!   {"action": "escaped_writer", "path": "rel", "interval": 0.05}
@@ -489,30 +490,34 @@ fn print_event(step: &Json) {
     }
 }
 
+/// `git ARGS` as the fake's own identity, unsigned: its exit status.
+fn git(args: &[&OsStr]) -> process::ExitStatus {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=Fake Codex",
+        "-c",
+        "user.email=fake@example.invalid",
+    ]);
+    cmd.args(args);
+    cmd.status()
+        .unwrap_or_else(|e| die(format_args!("git: {e}")))
+}
+
+/// `git ARGS`, which must succeed.
+fn checked(args: &[&OsStr]) {
+    let status = git(args);
+    if !status.success() {
+        die(format_args!(
+            "CalledProcessError: git {} returned {status}",
+            args[0].to_string_lossy()
+        ));
+    }
+}
+
 fn commit(message: &Json) {
-    let git = |args: &[&OsStr]| {
-        let mut cmd = Command::new("git");
-        cmd.args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "user.name=Fake Codex",
-            "-c",
-            "user.email=fake@example.invalid",
-        ]);
-        cmd.args(args);
-        cmd.status()
-            .unwrap_or_else(|e| die(format_args!("git: {e}")))
-    };
-    let checked = |args: &[&OsStr]| {
-        let status = git(args);
-        if !status.success() {
-            die(format_args!(
-                "CalledProcessError: git {} returned {status}",
-                args[0].to_string_lossy()
-            ));
-        }
-    };
     checked(&[OsStr::new("add"), OsStr::new("-A")]);
     if !git(&[
         OsStr::new("diff"),
@@ -734,6 +739,14 @@ fn run(argv: Vec<OsString>) -> i32 {
                 write_text(&path, utf8_of(field(&step, "text"), "text"));
             }
             "commit" => commit(field(&step, "message")),
+            "git" => {
+                let args = field(&step, "args")
+                    .as_array()
+                    .unwrap_or_else(|| die(format_args!("git: args is not a list: {text}")));
+                let args: Vec<OsString> = args.iter().map(|a| os_of(a, "git argument")).collect();
+                let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+                checked(&args);
+            }
             "append_loop" => append_loop(
                 PathBuf::from(os_of(field(&step, "path"), "path")),
                 py_float(field(&step, "interval"), "interval"),

@@ -1,13 +1,16 @@
 #![allow(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 //! The only module with `unsafe` code (spec, decision 5). It holds:
-//! - the macOS process table and session listing (`sysctl`, `getsid`); Linux reads `/proc`
-//!   without `unsafe`; neither runs `ps`;
+//! - the macOS process table and session listing (`sysctl`, `getsid`), every pid as of one
+//!   moment (`proc_listallpids`), and the file a process runs (`proc_pidpath`); Linux reads
+//!   `/proc` without `unsafe`; neither runs `ps`;
+//! - the macOS sandbox's answers about one process (`sandbox_check`): whether it is
+//!   sandboxed, and whether its sandbox lets it write a path; Linux has no such query;
 //! - signal dispositions and forwarding: SIGHUP ignored, and SIGINT/SIGTERM handlers
 //!   installed and restored with `sigaction`, preserving the interrupted code's errno;
 //! - close-on-exec flags that keep inherited descriptors from children;
 //! - starting a child in a session of its own (`setsid` before `exec`);
-//! - the Linux subreaper call (`PR_SET_CHILD_SUBREAPER`);
+//! - Linux session IDs (`getsid`) and the subreaper call (`PR_SET_CHILD_SUBREAPER`);
 //! - local time (`tzset`, `localtime_r`).
 //!
 //! Test-only support also covers descriptor inheritance (`pass_fd_to_child`), macOS thread
@@ -20,6 +23,7 @@ use std::os::fd::RawFd;
 #[cfg(test)]
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
@@ -97,6 +101,52 @@ pub fn proc_info(pid: i32) -> Option<ProcInfo> {
     }
 }
 
+/// How far through its life the process table shows a process to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Life {
+    /// Its entry: it runs, and has not begun to exit.
+    Running(ProcInfo),
+    /// Its entry: it has begun to exit, or has exited and is not yet reaped (a zombie). It
+    /// runs nothing more and starts no process, whatever it still holds.
+    Ending(ProcInfo),
+    /// No such process.
+    Missing,
+    /// The table could not say.
+    Unreadable,
+}
+
+/// How far through its life the process `pid` is. On macOS a process that has begun to exit
+/// (`P_WEXIT`) is told from one that runs, which `proc_lookup` shows alike until the exit is
+/// complete: while it exits the table lists it as it lists any other, and the system's query
+/// of one process (`sandbox_check`) already answers about it as about one that is gone. On
+/// Linux, where nothing asks yet, only a zombie is ending. A pid of 0 or less is no process;
+/// with the `testing` build's `LEADHAND_TEST_PROC_TABLE=unreadable`, every pid is `Unreadable`.
+pub fn proc_life(pid: i32) -> Life {
+    if pid <= 0 {
+        Life::Missing
+    } else if crate::testing::proc_table_unreadable() {
+        Life::Unreadable
+    } else {
+        life_of(pid)
+    }
+}
+
+/// The pid of every process there is, zombies included, all as of one moment: the kernel
+/// lists them without letting a process start or exit meanwhile (macOS's `proc_listallpids`),
+/// so a process that is there at that moment is listed, whatever it does next. Reading the
+/// whole table (`all_procs`) gives no such moment: a process that exits while the table is
+/// read is left out without a word, and one it started just before is not yet in it. `None`
+/// when the pids cannot be listed (with the `testing` build's
+/// `LEADHAND_TEST_PROC_TABLE=unreadable`, always), and on every system but macOS, where
+/// nothing asks yet.
+pub fn all_pids() -> Option<Vec<i32>> {
+    if crate::testing::proc_table_unreadable() {
+        None
+    } else {
+        pids_now()
+    }
+}
+
 /// The whole process table, zombies included; `None` when it cannot be read (with the
 /// `testing` build's `LEADHAND_TEST_PROC_TABLE=unreadable`, always).
 pub fn all_procs() -> Option<Vec<ProcInfo>> {
@@ -105,6 +155,29 @@ pub fn all_procs() -> Option<Vec<ProcInfo>> {
     } else {
         platform::all_procs()
     }
+}
+
+/// The process's session. Linux can return zero for a kernel thread. rustix's `getsid`
+/// assumes every success is a nonzero `Pid`, so check the raw answer first on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn session_id(pid: Pid) -> rustix::io::Result<Pid> {
+    // SAFETY: `getsid(2)` takes only a process number and touches no caller memory.
+    let raw = unsafe { libc::getsid(pid.as_raw_pid()) };
+    session_result(raw, errno::get())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn session_id(pid: Pid) -> rustix::io::Result<Pid> {
+    rustix::process::getsid(Some(pid))
+}
+
+/// Only a failed call sets errno. Zero proves neither a usable session nor a missing process.
+#[cfg(any(target_os = "linux", test))]
+fn session_result(raw: i32, error: i32) -> rustix::io::Result<Pid> {
+    if raw < 0 {
+        return Err(rustix::io::Errno::from_raw_os_error(error));
+    }
+    Pid::from_raw(raw).ok_or(rustix::io::Errno::INVAL)
 }
 
 /// Every process in session `sid`, read as `all_procs` reads the table: on Linux the
@@ -141,6 +214,105 @@ pub fn env_has(pid: i32, entry: &[u8]) -> Option<bool> {
     } else {
         platform::env_has(pid, entry)
     }
+}
+
+/// The file the process `pid` runs, as that file's device and inode: what the kernel records
+/// of the process's executable (`proc_pidpath` on macOS, `/proc/<pid>/exe` on Linux), never
+/// its argument area, which is the process's own memory and says what the process wrote
+/// there. `None` when it cannot be read: no such process, a zombie, another user's process, or
+/// a file that is no longer there.
+pub fn exe_file(pid: i32) -> Option<(u64, u64)> {
+    if pid <= 0 {
+        None
+    } else {
+        platform::exe_file(pid)
+    }
+}
+
+/// Whether the process `pid` runs in a sandbox (macOS's Seatbelt), as the system's query of
+/// one process says (`sandbox_check`). An error for anything but a clear yes or no: an answer
+/// that is neither, a pid of 0 or less, a pid that names no running process once it was asked
+/// about (the system answers for one that has exited, and for one that is exiting, as for a
+/// sandboxed process), a process table that can't say whether it does, and every system but
+/// macOS, which has no such query.
+///
+/// The pid is all the check after the question has: a caller that needs the answer to be of
+/// one process, and not of another that took its pid, compares the start time too.
+pub fn sandboxed(pid: i32) -> io::Result<bool> {
+    asked_of_a_live_process(pid, || in_sandbox(pid))
+}
+
+/// Whether the sandbox of the process `pid` lets it write the file or folder at `path`
+/// (`file-write-data`), as the same query says. A process in no sandbox may write every path
+/// that is there, as far as this goes, but for those the system keeps from every process
+/// (`/System`, say). An error as for `sandboxed`, and for a path that isn't absolute or holds
+/// a NUL byte.
+///
+/// A path that isn't there is one no process may write, sandboxed or not: the answer is of
+/// the sandbox only for a path that the caller knows is there.
+pub fn sandbox_may_write(pid: i32, path: &Path) -> io::Result<bool> {
+    if !path.is_absolute() {
+        let why = "the sandbox is asked about an absolute path";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    asked_of_a_live_process(pid, || may_write_in_sandbox(pid, path))
+}
+
+/// The answer `ask` gets about the process `pid`, once the process table shows that the pid
+/// still names a process that runs (`proc_life`): one that has begun to exit, or has exited,
+/// answers as a sandboxed process that may write nothing, which is no answer about it. A
+/// process never stops exiting, so one that runs after the question ran when it was asked.
+fn asked_of_a_live_process(pid: i32, ask: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
+    if pid <= 0 {
+        let why = "no process has a pid of 0 or less";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    let answer = ask()?;
+    match proc_life(pid) {
+        Life::Running(_) => Ok(answer),
+        Life::Ending(_) | Life::Missing => {
+            let why = format!("process {pid} is gone, or going");
+            Err(io::Error::new(io::ErrorKind::NotFound, why))
+        }
+        Life::Unreadable => Err(io::Error::other(format!(
+            "the process table can't say whether process {pid} is there"
+        ))),
+    }
+}
+
+// The sandbox's query of one process is macOS's. No other system has one, and there every
+// question is an error.
+#[cfg(target_os = "macos")]
+use macos::{sandbox_may_write as may_write_in_sandbox, sandboxed as in_sandbox};
+
+// What only macOS's table tells: a process that has begun to exit, and every pid at one
+// moment.
+#[cfg(target_os = "macos")]
+use macos::{all_pids as pids_now, proc_life as life_of};
+
+#[cfg(not(target_os = "macos"))]
+fn life_of(pid: i32) -> Life {
+    match platform::proc_lookup(pid) {
+        Lookup::Found(info) if info.zombie => Life::Ending(info),
+        Lookup::Found(info) => Life::Running(info),
+        Lookup::Missing => Life::Missing,
+        Lookup::Unreadable => Life::Unreadable,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pids_now() -> Option<Vec<i32>> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn in_sandbox(_pid: i32) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn may_write_in_sandbox(_pid: i32, _path: &Path) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// One process's record as the platform gives it (a `/proc/<pid>/stat` line on Linux, a
@@ -472,6 +644,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn session_zero_is_unknown_even_when_errno_still_says_no_process() {
+        assert_eq!(session_result(0, libc::ESRCH), Err(Errno::INVAL));
+        assert_eq!(session_result(-1, libc::ESRCH), Err(Errno::SRCH));
+        assert_eq!(session_result(-1, libc::EPERM), Err(Errno::PERM));
+        assert_eq!(
+            session_result(70, libc::ESRCH),
+            Ok(Pid::from_raw(70).unwrap())
+        );
+    }
+
+    #[test]
+    fn session_id_of_a_detached_child_is_its_pid_until_reaped() {
+        let kid = sleeper(true);
+        let pid = Pid::from_child(&kid.0);
+        assert_eq!(session_id(pid), Ok(pid));
+        drop(kid);
+        assert_eq!(session_id(pid), Err(Errno::SRCH));
+    }
+
+    #[test]
     fn detached_child_has_new_session() {
         let kid = sleeper(true);
         let pid = kid.pid();
@@ -598,10 +790,322 @@ pub(crate) mod tests {
         );
     }
 
+    /// The device and inode of the file at `path`.
+    fn file_of(path: impl AsRef<std::path::Path>) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    }
+
+    #[test]
+    fn the_file_a_process_runs_is_the_kernels_record_whatever_its_arguments_say() {
+        let me = getpid().as_raw_pid();
+        let own = std::env::current_exe().unwrap();
+        assert_eq!(exe_file(me), Some(file_of(&own)));
+        // A child running `/bin/sleep` whose argument area names this binary: what it runs
+        // is `/bin/sleep` all the same.
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg0(&own).arg("30").stdin(Stdio::null());
+        let kid = Kid(cmd.spawn().expect("spawn /bin/sleep"));
+        assert_eq!(exe_file(kid.pid()), Some(file_of("/bin/sleep")));
+        assert_ne!(exe_file(kid.pid()), exe_file(me));
+        // Once it is gone there is nothing to read, nor is there of a pid no process has.
+        let pid = kid.pid();
+        drop(kid);
+        for pid in [pid, 0, -1, (1 << 22) + 12345] {
+            assert_eq!(exe_file(pid), None, "pid {pid}");
+        }
+    }
+
     #[test]
     fn env_has_is_none_for_a_missing_process() {
         assert_eq!(env_has(0, b"A=1"), None);
         assert_eq!(env_has((1 << 22) + 12345, b"A=1"), None);
+    }
+
+    /// Whether a sandbox can be put on a new process from here, by the system's own tool,
+    /// which fails inside a sandbox before it runs anything. It is what `sandboxed`'s answer
+    /// about this process is checked against, and takes no part in that answer.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn a_sandbox_can_be_started_here() -> bool {
+        let out = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run sandbox-exec");
+        out.status.success()
+    }
+
+    /// These tests run in a sandbox when Claude Code runs them and in none on CI, and mean
+    /// something in both: each expected answer is written for either.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_is_sandboxed_as_the_system_says_and_its_children_are_as_it_is() {
+        let me = getpid().as_raw_pid();
+        let inside = sandboxed(me).expect("an answer about this process");
+        assert_eq!(inside, !a_sandbox_can_be_started_here());
+        // A child is in its parent's sandbox, or in none as its parent is, and stays so in a
+        // session of its own.
+        for detach in [false, true] {
+            let kid = sleeper(detach);
+            assert_eq!(
+                sandboxed(kid.pid()).ok(),
+                Some(inside),
+                "detached: {detach}"
+            );
+        }
+        // `launchd` is in none.
+        assert_eq!(sandboxed(1).ok(), Some(false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sandbox_says_which_paths_a_process_may_write() {
+        let me = getpid().as_raw_pid();
+        let inside = sandboxed(me).expect("an answer about this process");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        File::create(&file).unwrap();
+        // The temporary folder is this test's to write: its sandbox grants it, or it has none.
+        // `/Users` is no sandbox's to write, and a process in none may write whatever is
+        // there, as far as a sandbox goes.
+        let users = Path::new("/Users");
+        let kid = sleeper(true);
+        for pid in [me, kid.pid()] {
+            assert_eq!(sandbox_may_write(pid, dir.path()).ok(), Some(true));
+            assert_eq!(sandbox_may_write(pid, &file).ok(), Some(true));
+            assert_eq!(sandbox_may_write(pid, users).ok(), Some(!inside));
+        }
+        assert_eq!(sandbox_may_write(1, dir.path()).ok(), Some(true));
+        assert_eq!(sandbox_may_write(1, users).ok(), Some(true));
+        // A path that isn't there is never one a process may write, in a sandbox or in none.
+        let missing = dir.path().join("missing");
+        for pid in [me, 1] {
+            assert_ne!(sandbox_may_write(pid, &missing).ok(), Some(true), "{pid}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sandbox_gives_no_answer_about_what_is_no_live_process_or_no_whole_path() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let me = getpid().as_raw_pid();
+        let dir = tempfile::tempdir().unwrap();
+        for pid in [0, -1, (1 << 22) + 12345] {
+            assert!(sandboxed(pid).is_err(), "pid {pid}");
+            assert!(sandbox_may_write(pid, dir.path()).is_err(), "pid {pid}");
+        }
+        // A process that has exited, before it is reaped and after.
+        let mut kid = sleeper(false);
+        let pid = kid.pid();
+        kid.0.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !matches!(proc_lookup(pid), Lookup::Found(info) if info.zombie) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(sandboxed(pid).is_err(), "a zombie");
+        assert!(sandbox_may_write(pid, dir.path()).is_err(), "a zombie");
+        kid.0.wait().unwrap();
+        assert!(sandboxed(pid).is_err(), "reaped");
+        assert!(sandbox_may_write(pid, dir.path()).is_err(), "reaped");
+        // A path that isn't absolute, and one that holds a NUL byte.
+        assert!(sandbox_may_write(me, Path::new("relative")).is_err());
+        let cut = std::ffi::OsStr::from_bytes(b"/tmp/cut\0short");
+        assert!(sandbox_may_write(me, Path::new(cut)).is_err());
+    }
+
+    /// Waits until the table shows that the child `pid`, which nothing has reaped, has exited.
+    fn until_exited(pid: i32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !matches!(proc_lookup(pid), Lookup::Found(info) if info.zombie) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_process_runs_then_is_ending_then_is_missing() {
+        let me = getpid().as_raw_pid();
+        let mut kid = sleeper(false);
+        let pid = kid.pid();
+        for running in [me, pid] {
+            match proc_life(running) {
+                Life::Running(info) => assert_eq!((info.pid, info.zombie), (running, false)),
+                other => panic!("pid {running}: {other:?}"),
+            }
+        }
+        // Exited and not reaped, it is ending; reaped, it is missing.
+        kid.0.kill().unwrap();
+        until_exited(pid);
+        match proc_life(pid) {
+            Life::Ending(info) => assert_eq!((info.pid, info.zombie), (pid, true)),
+            other => panic!("a zombie: {other:?}"),
+        }
+        kid.0.wait().unwrap();
+        assert_eq!(proc_life(pid), Life::Missing, "reaped");
+        for pid in [0, -1, (1 << 22) + 12345] {
+            assert_eq!(proc_life(pid), Life::Missing, "pid {pid}");
+        }
+    }
+
+    /// Runs `/usr/bin/true` `n` times, one after another. `watch` is given each child's pid
+    /// again and again, from its start until the table shows that it has exited, and once more
+    /// then; the child is reaped after that, so that its pid is its own all the while.
+    #[cfg(target_os = "macos")]
+    fn each_short_life(n: usize, mut watch: impl FnMut(i32)) {
+        for _ in 0..n {
+            let mut child = Command::new("/usr/bin/true")
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("spawn true");
+            let pid = i32::try_from(child.id()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !matches!(proc_lookup(pid), Lookup::Found(info) if info.zombie) {
+                watch(pid);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the child never exited"
+                );
+            }
+            watch(pid);
+            child.wait().unwrap();
+        }
+    }
+
+    /// While a process exits, the table's entry for it reads as a running process's does
+    /// (`proc_lookup`) until the exit is complete. `proc_life` tells the two apart from the
+    /// moment the exit begins.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_has_begun_to_exit_is_ending_before_it_is_a_zombie() {
+        let mut exiting = 0;
+        let mut ended: Option<i32> = None;
+        each_short_life(100, |pid| {
+            let life = proc_life(pid);
+            let plain = proc_lookup(pid);
+            match life {
+                // Once it is ending it never runs again.
+                Life::Running(info) => {
+                    assert_eq!(info.pid, pid);
+                    assert_ne!(ended, Some(pid), "pid {pid} ran again");
+                }
+                Life::Ending(info) => {
+                    assert_eq!(info.pid, pid);
+                    ended = Some(pid);
+                    if matches!(plain, Lookup::Found(still) if !still.zombie) {
+                        exiting += 1;
+                    }
+                }
+                Life::Missing => ended = Some(pid),
+                Life::Unreadable => panic!("pid {pid}: the table can't say"),
+            }
+        });
+        assert!(
+            exiting > 0,
+            "no child was seen exiting before it was a zombie"
+        );
+    }
+
+    /// While a process exits the system answers about it as about one that is gone: in a
+    /// sandbox, and allowed to write nothing. That is no answer about it, though the table
+    /// still lists it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_sandbox_gives_no_answer_about_a_process_that_has_begun_to_exit() {
+        let me = getpid().as_raw_pid();
+        let inside = sandboxed(me).expect("an answer about this process");
+        let dir = tempfile::tempdir().unwrap();
+        let (mut answers, mut refusals) = (0, 0);
+        each_short_life(100, |pid| {
+            // A child is as its parent is and may write what its parent may, for as long as
+            // it runs: every answer about it says so, or is an error.
+            match sandbox_may_write(pid, dir.path()) {
+                Ok(may) => {
+                    assert!(may, "pid {pid} may not write the temporary folder");
+                    answers += 1;
+                }
+                Err(_) => refusals += 1,
+            }
+            match sandboxed(pid) {
+                Ok(is) => assert_eq!(is, inside, "pid {pid}"),
+                Err(_) => refusals += 1,
+            }
+        });
+        // Both were seen: an answer while a child ran, and none once it had exited.
+        assert!(
+            answers > 0 && refusals > 0,
+            "{answers} answers, {refusals} refusals"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_process_there_is_is_listed_by_its_pid_once() {
+        let me = getpid().as_raw_pid();
+        let parent = rustix::process::getppid().unwrap().as_raw_pid();
+        let kid = sleeper(true);
+        // A child that has exited and is not reaped is listed still.
+        let mut dead = sleeper(false);
+        let gone = dead.pid();
+        dead.0.kill().unwrap();
+        until_exited(gone);
+        let pids = all_pids().expect("the pids list");
+        for pid in [me, parent, 1, kid.pid(), gone] {
+            assert!(pids.contains(&pid), "pid {pid} is not listed");
+        }
+        let mut once = pids.clone();
+        once.sort_unstable();
+        once.dedup();
+        assert_eq!(once.len(), pids.len(), "a pid is listed twice");
+        // Reaped, it is listed no more.
+        dead.0.wait().unwrap();
+        let pids = all_pids().expect("the pids list");
+        assert!(!pids.contains(&gone), "a reaped child is listed");
+        assert!(pids.contains(&kid.pid()));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_macos_lists_every_pid_at_one_moment() {
+        assert_eq!(all_pids(), None);
+    }
+
+    /// A table that cannot be read (the testing build's hook, in a child: it is the whole
+    /// process's) lists no pid and shows no process's life.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_table_that_cannot_be_read_lists_no_pid_and_shows_no_life() {
+        let unreadable = [
+            ("LEADHAND_TESTING", "1"),
+            ("LEADHAND_TEST_PROC_TABLE", "unreadable"),
+        ];
+        assert_eq!(start_with("table", &unreadable), "None Unreadable");
+        let readable = if cfg!(target_os = "macos") {
+            "Some(true) Running"
+        } else {
+            "None Running"
+        };
+        assert_eq!(start_with("table", &[("LEADHAND_TESTING", "1")]), readable);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_macos_has_a_sandbox_to_ask() {
+        let me = getpid().as_raw_pid();
+        let kind = |answer: io::Result<bool>| answer.map_err(|e| e.kind());
+        assert_eq!(kind(sandboxed(me)), Err(io::ErrorKind::Unsupported));
+        assert_eq!(
+            kind(sandbox_may_write(me, Path::new("/"))),
+            Err(io::ErrorKind::Unsupported)
+        );
     }
 
     /// The check `start_child` makes, when its variable names one: `sighup` or `descriptors`.
@@ -653,6 +1157,16 @@ pub(crate) mod tests {
             Some("session") => {
                 let sid = getsid(None).unwrap().as_raw_pid();
                 format!("{:?}", session_procs(sid).map(|found| found.len()))
+            }
+            Some("table") => {
+                let me = getpid().as_raw_pid();
+                let life = match proc_life(me) {
+                    Life::Running(_) => "Running",
+                    Life::Ending(_) => "Ending",
+                    Life::Missing => "Missing",
+                    Life::Unreadable => "Unreadable",
+                };
+                format!("{:?} {life}", all_pids().map(|pids| pids.contains(&me)))
             }
             Some("wait") => {
                 let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());

@@ -3,7 +3,8 @@
 //! worker changed and how its work is staged for the runner's commit (`stage`), a run's base
 //! and worktree (`workspace`), its card branches, integration and acceptance (`cards`), and a
 //! worker's changes found, kept and undone (`preserve`), the evidence base worktree
-//! (`base_worktree`), and leadhand's own copy of the commits a run trusts (`copy`).
+//! (`base_worktree`), leadhand's own copy of the commits a run trusts (`copy`), and the record,
+//! classification and candidate tree of a conflicting card's replay (`replay`).
 //!
 //! Nothing outside this module starts a `git` process: later modules call `Git` only. The
 //! one other place that runs `git` is the unit tests' fixture below, which plays the operator
@@ -13,6 +14,7 @@ pub mod base_worktree;
 pub mod cards;
 pub mod copy;
 pub mod preserve;
+pub mod replay;
 mod repo;
 mod runner;
 pub mod stage;
@@ -25,7 +27,10 @@ pub use repo::{
     LinkedWorktree, RepoIdentity, git_common_dir, linked_worktree, repo_identity, sparse_problem,
 };
 pub use runner::{FETCH_TIMEOUT, GIT_TIMEOUT, Git, REPO_VARS, SAFE_CONFIG, SAFE_ENV, split_nul};
-pub use stage::{stage_work, status_entries, top_and_prefix, untracked_files};
+pub use stage::{
+    stage_exactly, stage_work, status_entries, top_and_prefix, tree_of_exactly, unstage_exactly,
+    untracked_files,
+};
 pub use tree::Tree;
 pub use tree::admission::Registration;
 pub use workspace::{default_base, prepare_worktree};

@@ -9,13 +9,19 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use super::words::read;
 use super::{Agent, HookInput, Refusal, Who, rule, split};
+
+/// The explanation safe to show outside the rule. The matching word can hold other
+/// configuration too, including credentials.
+pub(crate) const ENV_ALIAS: &str =
+    "it gives git an alias through its environment, which may be a push";
 
 /// What a decision rests on beside the call itself: the run's state and the launch's
 /// settings, as the caller read them.
@@ -119,9 +125,29 @@ fn text_at<'a>(input: &'a Map<String, Value>, key: &str) -> Result<&'a str, Stri
 
 // ---- A worker (spec 1.4) ----
 
-/// A worker has the tools its agent file lists, each under the rule for it.
+/// The call every worker makes to hand its reply back, which no agent file lists.
+pub(crate) const HANDBACK: &str = "SubagentHandback";
+
+/// The search tools, which a worker may not call.
+const SEARCHES: [&str; 2] = ["Grep", "Glob"];
+
+/// What a worker is told for a Grep or a Glob.
+const SEARCH_REFUSED: &str = "a worker may not call Grep or Glob: search with Bash (`grep -r`, \
+                              `rg` or `find`), where the sandbox applies";
+
+/// A worker has the tools its agent file lists, each under the rule for it, and hands its
+/// reply back.
 fn worker(input: &HookInput, agent: Agent, facts: &Facts) -> Result<Decision, Refusal> {
     let tool = input.tool.as_str();
+    if tool == HANDBACK {
+        return handback(&input.input);
+    }
+    // Whether a Grep or a Glob follows a link out of the workspace can't be shown: Claude
+    // Code offers a worker neither (the ruling on I1). A search is a Bash command, where the
+    // sandbox applies.
+    if SEARCHES.contains(&tool) {
+        return Err(deny(rule::WORKER_TOOL, SEARCH_REFUSED));
+    }
     if !agent.tools().contains(&tool) {
         return Err(deny(
             rule::WORKER_TOOL,
@@ -136,13 +162,23 @@ fn worker(input: &HookInput, agent: Agent, facts: &Facts) -> Result<Decision, Re
             let keys = ["file_path", "old_string", "new_string", "replace_all"];
             worker_write(input, &keys, facts)
         }
-        "Read" => worker_read(input, FileTool::Read, facts),
-        "Grep" => worker_read(input, FileTool::Grep, facts),
-        "Glob" => worker_read(input, FileTool::Glob, facts),
+        "Read" => worker_read(input, facts),
         // A tool an agent file lists and the guard has no rule for.
         _ => Err(deny(
             rule::WORKER_TOOL,
             format!("the guard has no rule for a worker's {tool:?}"),
+        )),
+    }
+}
+
+/// A worker's hand-back: the keys the saved input shows (`message`, which holds text), and
+/// no other.
+fn handback(input: &Map<String, Value>) -> Result<Decision, Refusal> {
+    match known_keys(input, &["message"]).and_then(|()| text_at(input, "message")) {
+        Ok(_) => Ok(Decision::Pass),
+        Err(why) => Err(deny(
+            rule::WORKER_TOOL,
+            format!("a worker's {HANDBACK}: {why}"),
         )),
     }
 }
@@ -182,7 +218,7 @@ fn cli_of(facts: &Facts) -> Option<&str> {
 }
 
 /// The flag that carries a CLI call's token, which the guard alone adds.
-const TOKEN_FLAG: &str = "--guard-token";
+pub(crate) const TOKEN_FLAG: &str = "--guard-token";
 
 /// `word` is the token's flag, or a start of it that the CLI would take for it.
 fn names_token(word: &str) -> bool {
@@ -245,10 +281,34 @@ fn worker_bash(
     if command.contains(cli) || bare(command).contains(&bare(cli)) {
         return Err(names_cli());
     }
-    for words in commands_of(command)? {
-        if let Some(why) = publishes(&words) {
+    let seen = commands_of(command)?;
+    for words in &seen.commands {
+        if let Some(why) = publishes(words) {
             return Err(deny(rule::WORKER_BASH_PUBLISH, why));
         }
+    }
+    let leading = seen.assignments.iter().map(|word| (word, Stand::Leading));
+    let given = seen.commands.iter().flat_map(|words| {
+        let place = match words
+            .iter()
+            .any(|word| SETTERS.contains(&name_of(word).as_str()))
+        {
+            true => Stand::Given,
+            false => Stand::Other,
+        };
+        words.iter().map(move |word| (word, place))
+    });
+    if let Some((word, _)) = leading
+        .chain(given)
+        .find(|(word, place)| gives_git_an_alias(word, *place))
+    {
+        return Err(deny(
+            rule::WORKER_BASH_PUBLISH,
+            format!("{ENV_ALIAS}: {word:?}"),
+        ));
+    }
+    if seen.rough.iter().any(|text| may_give_git_an_alias(text)) {
+        return Err(deny(rule::WORKER_BASH_PUBLISH, ENV_ALIAS));
     }
     Ok(Decision::Pass)
 }
@@ -257,12 +317,27 @@ fn worker_bash(
 /// could be a command of its own.
 const TEXTS: usize = 256;
 
+/// What the guard sees in a command.
+struct Seen {
+    commands: Vec<Vec<String>>,
+    /// What stands before the command words: the assignments, as `NAME=value`.
+    assignments: Vec<String>,
+    /// The texts read roughly, as [`roughly`] reads them, whose words may part what a shell
+    /// keeps whole.
+    rough: Vec<String>,
+}
+
 /// Every command the guard can see in `command`: those [`split`] reads, and those in the
 /// text of a word that holds more than one bare word, since `sh -c 'git push'` runs what its
 /// quoted word says. Such a word is read like the command; when the reader refuses it, it is
-/// read roughly instead, because a refusal there would refuse every quoted sentence.
-fn commands_of(command: &str) -> Result<Vec<Vec<String>>, Refusal> {
-    let mut commands = Vec::new();
+/// read roughly instead, because a refusal there would refuse every quoted sentence. A
+/// here-document's body is read as such a word is, quoted or not, since `sh <<'EOF'` runs it.
+fn commands_of(command: &str) -> Result<Seen, Refusal> {
+    let mut all = Seen {
+        commands: Vec::new(),
+        assignments: Vec::new(),
+        rough: Vec::new(),
+    };
     let mut seen = HashSet::new();
     let mut texts = vec![command.to_string()];
     while let Some(text) = texts.pop() {
@@ -273,21 +348,29 @@ fn commands_of(command: &str) -> Result<Vec<Vec<String>>, Refusal> {
             let why = "the guard can't read this command: it holds too many quoted commands";
             return Err(deny(rule::WORKER_BASH_SPLIT, why));
         }
-        let found = match split(&text) {
-            Ok(words) => words.commands,
+        let (found, bodies) = match read(&text) {
+            Ok(reading) => {
+                all.assignments.extend(reading.assignments);
+                (reading.words.commands, reading.bodies)
+            }
             // Nothing is seen yet, so this is the command itself.
             Err(refusal) if seen.is_empty() => return Err(refusal),
-            Err(_) => roughly(&text),
+            Err(_) => {
+                let rough = roughly(&text);
+                all.assignments.extend(rough.assignments);
+                all.rough.extend(rough.rough);
+                (rough.commands, Vec::new())
+            }
         };
-        for word in found.iter().flatten() {
+        for word in found.iter().flatten().chain(&bodies) {
             if *word != text && !is_token(word) {
                 texts.push(word.clone());
             }
         }
-        commands.extend(found);
+        all.commands.extend(found);
         seen.insert(text);
     }
-    Ok(commands)
+    Ok(all)
 }
 
 /// `word` is one bare word of the plainest kind: every shell reads it as it stands, and it
@@ -297,10 +380,43 @@ fn is_token(word: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || "_-./:,+@%=".contains(c))
 }
 
-/// The commands of a text [`split`] refuses, read roughly: parted where a shell parts
-/// commands, each part's words parted by blanks with their quote signs dropped, and what a
-/// shell reads before a command word (its own words, an assignment) left out.
-fn roughly(text: &str) -> Vec<Vec<String>> {
+/// The commands of a text [`split`] refuses, read roughly, both ways a shell may read its
+/// line breaks: as they stand, and with each backslash before one that no backslash quotes
+/// taken out with it, as a shell joins the two lines. What either reading finds is found.
+fn roughly(text: &str) -> Seen {
+    let mut rough = roughly_once(text);
+    let joined = joined(text);
+    if joined != text {
+        let more = roughly_once(&joined);
+        rough.commands.extend(more.commands);
+        rough.assignments.extend(more.assignments);
+        rough.rough.extend(more.rough);
+    }
+    rough
+}
+
+/// `text` with each backslash that comes right before a line break, and is quoted by no
+/// backslash before it (an odd count of them stands there), taken out with the line break.
+fn joined(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut backslashes = 0;
+    for c in text.chars() {
+        if c == '\n' && backslashes % 2 == 1 {
+            out.pop();
+            backslashes = 0;
+            continue;
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        out.push(c);
+    }
+    out
+}
+
+/// One reading of a text [`split`] refuses: parted where a shell parts commands, each part's
+/// words parted by blanks with their quote signs dropped, and what a shell reads before a
+/// command word (its own words, an assignment) left out of the commands. What is left out is
+/// kept among the assignments.
+fn roughly_once(text: &str) -> Seen {
     let before = |word: &String| {
         let own = [
             "!", "coproc", "do", "elif", "else", "if", "then", "time", "until", "while",
@@ -310,16 +426,26 @@ fn roughly(text: &str) -> Vec<Vec<String>> {
         });
         own.contains(&word.as_str()) || assigns
     };
-    text.split([';', '|', '&', '(', ')', '{', '}', '`', '\n'])
-        .map(|part| {
-            part.split_whitespace()
-                .map(|word| word.replace(['\'', '"', '\\'], ""))
-                .filter(|word| !word.is_empty())
-                .skip_while(before)
-                .collect::<Vec<String>>()
-        })
-        .filter(|words| !words.is_empty())
-        .collect()
+    let mut rough = Seen {
+        commands: Vec::new(),
+        assignments: Vec::new(),
+        rough: Vec::new(),
+    };
+    for part in text.split([';', '|', '&', '(', ')', '{', '}', '`', '\n']) {
+        let mut words: Vec<String> = part
+            .split_whitespace()
+            .map(|word| word.replace(['\'', '"', '\\'], ""))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let command = words.iter().position(|word| !before(word));
+        let command = words.split_off(command.unwrap_or(words.len()));
+        rough.assignments.extend(words);
+        if !command.is_empty() {
+            rough.commands.push(command);
+        }
+    }
+    rough.rough.push(text.to_string());
+    rough
 }
 
 /// The name a command word runs by: what follows its last `/`, in lower case, since a volume
@@ -364,6 +490,84 @@ fn publishes(words: &[String]) -> Option<String> {
         return Some(why.to_string());
     }
     None
+}
+
+/// What a shell may make of a word something other than its text with: a parameter, a
+/// substitution, braces, a pattern or a home folder.
+const UNSURE: [char; 8] = ['$', '`', '{', '}', '*', '?', '[', '~'];
+
+/// Commands whose words may set a variable for what they run or for the shell, so that a
+/// word of theirs whose name only a shell can tell may be a setting.
+const SETTERS: [&str; 7] = [
+    "declare", "env", "export", "local", "readonly", "sudo", "typeset",
+];
+
+/// Where a word with an `=` in it stands.
+#[derive(Clone, Copy)]
+enum Stand {
+    /// Before a command word, where a shell reads it as an assignment, so that `NAME[…]=`
+    /// there sets a part of `NAME`.
+    Leading,
+    /// In a command one of whose words is one of [`SETTERS`].
+    Given,
+    /// Anywhere else, where it is program text, a URL or a pattern as often as not.
+    Other,
+}
+
+/// `word` sets a variable through which git reads its configuration from the environment
+/// (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>`), or, where it may be a setting, one whose
+/// name only a shell can tell, to a value that names an alias or that only a shell can tell;
+/// or it sets a part of such a variable, by `+=` or a subscript, as zsh does, so that its
+/// value is not all git reads. An alias given so may be a push, as one given with
+/// `-c alias.*` may.
+fn gives_git_an_alias(word: &str, stand: Stand) -> bool {
+    let Some((name, value)) = word.split_once('=') else {
+        return false;
+    };
+    let (name, appended) = match name.strip_suffix('+') {
+        Some(name) => (name, true),
+        None => (name, false),
+    };
+    // `NAME[…]`: the variable it sets a part of.
+    let subscripted = name
+        .split_once('[')
+        .map(|(named, _)| named)
+        .filter(|named| name.ends_with(']') && is_name(named));
+    let numbered = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let git_reads = |name: &str| {
+        name == "GIT_CONFIG_PARAMETERS"
+            || name.strip_prefix("GIT_CONFIG_KEY_").is_some_and(numbered)
+    };
+    if git_reads(subscripted.unwrap_or(name)) && (appended || subscripted.is_some()) {
+        return true;
+    }
+    // A name only a shell can tell may be one of them once it is expanded, as
+    // `GIT_CONFIG_{KEY,X}_0` is; but a subscript before a command word is no pattern.
+    let unsure_name = match stand {
+        Stand::Leading => subscripted.is_none() && name.contains(UNSURE),
+        Stand::Given => name.contains(UNSURE),
+        Stand::Other => false,
+    };
+    (git_reads(name) || unsure_name)
+        && (value.to_ascii_lowercase().contains("alias.") || value.contains(UNSURE))
+}
+
+/// `text` is a shell variable's name: letters, digits and `_`, not starting with a digit.
+fn is_name(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with(|c: char| c.is_ascii_digit())
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `text`, read roughly, may give git an alias through its environment: it names a variable
+/// through which git reads its configuration and holds an alias or what only a shell can
+/// tell, or it holds an alias beside `GIT_CONFIG` or a brace that may make that name. Its
+/// words are parted at blanks a quoted value may hold, and at braces, so it is judged whole.
+fn may_give_git_an_alias(text: &str) -> bool {
+    let alias = text.to_ascii_lowercase().contains("alias.");
+    let names = text.contains("GIT_CONFIG_PARAMETERS") || text.contains("GIT_CONFIG_KEY_");
+    (names && (alias || text.contains(UNSURE)))
+        || (alias && (text.contains("GIT_CONFIG") || text.contains('{')))
 }
 
 /// git's options before its subcommand that take the next word as their value.
@@ -442,6 +646,10 @@ fn git_pushes(args: &[String]) -> Option<String> {
         if matches!(flag, "-c" | "--config-env") && value.is_some_and(alias) {
             return Some("it gives git an alias, which may be a push".to_string());
         }
+        if matches!(flag, "-c" | "--config-env") && value.is_some_and(|v| v.contains(UNSURE)) {
+            let why = "it gives git a setting only a shell can tell, which may be an alias";
+            return Some(why.to_string());
+        }
         // Should a git take no value where this reader gives it one.
         if value.is_some_and(|value| value.eq_ignore_ascii_case("push")) {
             return Some("it may be a `git push`: `push` stands as an option's value".to_string());
@@ -488,6 +696,17 @@ impl Walk {
     fn onto(&mut self, next: PathBuf, found: &fs::Metadata) {
         self.through.push(id_of(found));
         self.at = next;
+    }
+
+    /// Even when a link leads nowhere, the walk can tell that it went through `/dev` or
+    /// `/proc`. On Linux the link at a descriptor can name a pipe instead of a path.
+    fn link_failure(&self, why: String) -> String {
+        for folder in PER_PROCESS {
+            if fs::metadata(folder).is_ok_and(|found| self.through.contains(&id_of(&found))) {
+                return format!("the path {}", per_process(folder));
+            }
+        }
+        why
     }
 
     /// Follows the link at `link`, which stands in the folder the walk is in, a name of its
@@ -561,7 +780,9 @@ fn place(path: &Path) -> Result<Place, String> {
             Component::Normal(name) if missing.is_empty() => {
                 let next = walk.at.join(name);
                 match fs::symlink_metadata(&next) {
-                    Ok(found) if found.file_type().is_symlink() => walk.follow(&next)?,
+                    Ok(found) if found.file_type().is_symlink() => {
+                        walk.follow(&next).map_err(|why| walk.link_failure(why))?;
+                    }
                     Ok(found) => walk.onto(next, &found),
                     Err(e) if e.kind() == ErrorKind::NotFound => {
                         missing.push(name.to_os_string());
@@ -631,7 +852,13 @@ fn worker_write(
 ) -> Result<Decision, Refusal> {
     let placed = known_keys(input, keys)
         .and_then(|()| text_at(input, "file_path"))
-        .and_then(|path| in_workspace(path, &facts.workspace));
+        .and_then(|path| {
+            if holds_nothing(path) {
+                Ok(())
+            } else {
+                in_workspace(path, &facts.workspace)
+            }
+        });
     match placed {
         Ok(()) => Ok(Decision::Pass),
         Err(why) => Err(deny(
@@ -704,35 +931,20 @@ fn in_workspace(path: &str, workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The file tools that read.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FileTool {
-    Read,
-    Grep,
-    Glob,
-}
+/// The devices that hold nothing a worker may not see or write: `/dev/null` and the
+/// standard streams. Each passes for a Read, a Write and an Edit, by this name and by no
+/// other (design F, D11); the rest of `/dev` and `/proc` stays refused. A worker's Grep or
+/// Glob is refused whatever it names.
+const HOLD_NOTHING: [&str; 4] = ["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"];
 
-const GREP_KEYS: [&str; 14] = [
-    "pattern",
-    "path",
-    "glob",
-    "output_mode",
-    "-A",
-    "-B",
-    "-C",
-    "context",
-    "-n",
-    "-i",
-    "type",
-    "head_limit",
-    "offset",
-    "multiline",
-];
+fn holds_nothing(path: &str) -> bool {
+    HOLD_NOTHING.contains(&path)
+}
 
 /// Folders where a name leads to one file in the guard's process and to another in the
 /// session's: `/dev/fd/0`, `/dev/stdin`, `/proc/self`. The guard can't place a path in one or
-/// through one, so a worker reads and searches nothing there (ruling S1-R80) and writes
-/// nothing there (ruling S1-R81).
+/// through one, so a worker reads nothing there (ruling S1-R80) and writes nothing there
+/// (ruling S1-R81).
 const PER_PROCESS: [&str; 2] = ["/dev", "/proc"];
 
 /// `path`, as it is spelled, is `folder` or below it, without regard to case.
@@ -781,542 +993,36 @@ fn per_process(folder: &str) -> String {
     )
 }
 
-/// macOS's lookup roots: below each, a name leads to a file by another road than the
-/// folders above it. `/.vol/<device>/<inode>` is a file by its volume and inode, and
-/// `/.nofollow/<path>` and `/.resolve/<flags>/<path>` are a path with its links not
-/// followed. A search that starts in one has a second road to every folder, one the
-/// settings deny reading too, and what it would list by that road is for the tool to say.
-/// So while anything is denied a worker searches nothing there (ruling S1-R82).
-const LOOKUP_ROOTS: [&str; 3] = ["/.vol", "/.nofollow", "/.resolve"];
-
-/// What is wrong with a search in `root`, one of `LOOKUP_ROOTS`, or through it: the rest of
-/// a reason that starts with the path.
-fn lookup_root(root: &str) -> String {
-    format!(
-        "is in `{root}` or goes through it, where a name leads to a file past the folders \
-         above it, so the guard can't tell what a search there would reach"
-    )
-}
-
-/// Every place the file system that holds `file` is mounted. `file` exists, and its path
-/// has no link on it.
-///
-/// macOS says it of the file: `statfs` names the place its file system is mounted.
-#[cfg(target_os = "macos")]
-fn mount_points(file: &Path) -> Result<Vec<PathBuf>, String> {
-    let found = rustix::fs::statfs(file).map_err(|e| {
-        let kind = std::io::Error::from(e).kind();
-        format!("the system doesn't say where it is mounted ({kind})")
-    })?;
-    Ok(vec![mount_name(&found.f_mntonname)?])
-}
-
-/// The mount point in `field`, the name `statfs` writes: the bytes before its first zero
-/// byte, which make an absolute path. A field with no zero byte holds a name cut short.
-#[cfg(target_os = "macos")]
-fn mount_name(field: &[std::ffi::c_char]) -> Result<PathBuf, String> {
-    let name: Vec<u8> = field
-        .iter()
-        .map(|&byte| byte as u8)
-        .take_while(|&byte| byte != 0)
-        .collect();
-    if name.len() == field.len() || name.first() != Some(&b'/') {
-        return Err("the system's name for where it is mounted is no path".to_string());
-    }
-    Ok(PathBuf::from(OsString::from_vec(name)))
-}
-
-/// The paths besides its own that may lead to `file`. `file` exists, and its path has no
-/// link on it. Whether a path given here is found, and leads to the same file, is for the
-/// caller to see.
-///
-/// macOS keeps folders of its data volume in view from the root too: `/usr/local` is
-/// `/System/Volumes/Data/usr/local`, though the `usr` above each is another folder. A
-/// folder kept so under two names that differ below the volume is not found (ruling
-/// S1-R83).
-#[cfg(target_os = "macos")]
-fn other_roads(file: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut roads = Vec::new();
-    for mount in mount_points(file)? {
-        roads.extend(roads_by(&mount, file));
-        // The settings may spell the mount point in other letters than the system does, for
-        // the volume takes a name in any letter case. So the mount point is found on the
-        // path's chain by what it is, not by how it is spelled (ruling S1-R84).
-        let at = fs::symlink_metadata(&mount)
-            .map_err(|e| format!("its mount point can't be looked at ({})", e.kind()))?;
-        let chain = place(file)
-            .map_err(|why| format!("it can't be placed a second time: {why}"))?
-            .chain;
-        if let Some(below) = names_below(&chain, id_of(&at)) {
-            let road = Path::new("/").join(below);
-            if road != file && !roads.contains(&road) {
-                roads.push(road);
-            }
-        }
-    }
-    Ok(roads)
-}
-
-/// The paths `file` may have besides its own on a volume mounted at `mount`: its path below
-/// the mount point and, where its path goes through the mount point, the path without it.
-#[cfg(any(target_os = "macos", test))]
-fn roads_by(mount: &Path, file: &Path) -> Vec<PathBuf> {
-    let mut roads = Vec::new();
-    if let Ok(from_root) = file.strip_prefix("/") {
-        roads.push(mount.join(from_root));
-    }
-    if let Ok(below) = file.strip_prefix(mount) {
-        roads.push(Path::new("/").join(below));
-    }
-    roads.retain(|road| road != file);
-    roads
-}
-
-/// The names of the path whose chain is `chain` that stand below `folder`, where `folder` is
-/// on the chain. A folder is told by its identity, however the path spells it.
-#[cfg(any(target_os = "macos", test))]
-fn names_below(chain: &[(PathBuf, Id)], folder: Id) -> Option<&Path> {
-    let (whole, _) = chain.last()?;
-    let (above, _) = chain.iter().find(|(_, id)| *id == folder)?;
-    whole.strip_prefix(above).ok()
-}
-
-/// The number of the mount that holds `file`, and the system's list of mounts. `file`
-/// exists, and its path has no link on it.
-///
-/// Linux says which mount holds the file, and lists every mount in `/proc/self/mountinfo`.
-#[cfg(target_os = "linux")]
-fn mount_of(file: &Path) -> Result<(u64, Vec<u8>), String> {
-    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
-    let unsaid = "the system doesn't say which mount holds it";
-    let found = statx(CWD, file, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)
-        .map_err(|e| format!("{unsaid} ({})", std::io::Error::from(e).kind()))?;
-    // A kernel that doesn't know the question answers the others and leaves this one out.
-    if !StatxFlags::from_bits_retain(found.stx_mask).contains(StatxFlags::MNT_ID) {
-        return Err(unsaid.to_string());
-    }
-    let list = fs::read("/proc/self/mountinfo")
-        .map_err(|e| format!("the system's list of mounts can't be read ({})", e.kind()))?;
-    Ok((found.stx_mnt_id, list))
-}
-
-/// Every place the file system that holds `file` is mounted. `file` exists, and its path
-/// has no link on it.
-///
-/// A file system may be mounted more than once on Linux, a folder of it bound somewhere
-/// else too, and each mount of it is a road to its files.
-#[cfg(target_os = "linux")]
-fn mount_points(file: &Path) -> Result<Vec<PathBuf>, String> {
-    let (mount, list) = mount_of(file)?;
-    mounts_listed(&list, mount)
-}
-
-/// The paths besides its own that may lead to `file`. `file` exists, and its path has no
-/// link on it. Whether a path given here is found, and leads to the same file, is for the
-/// caller to see.
-///
-/// Linux lists with each mount the folder of its file system that the mount shows, so the
-/// places a file shows are worked out from the list (ruling S1-R83).
-#[cfg(target_os = "linux")]
-fn other_roads(file: &Path) -> Result<Vec<PathBuf>, String> {
-    let (mount, list) = mount_of(file)?;
-    roads_listed(&list, mount, file)
-}
-
-/// One mount of the system's list.
-#[cfg(any(target_os = "linux", test))]
-struct Mount {
-    id: u64,
-    /// The device of its file system, which every mount of that file system has.
-    device: (u32, u32),
-    /// The folder of its file system that it shows, as that file system has it.
-    root: PathBuf,
-    at: PathBuf,
-}
-
-/// Every mount in `list`, the text of `/proc/self/mountinfo`.
-///
-/// Every line must read, those of other file systems too: a line the guard can't read may
-/// be a second mount of the one it is asked about.
-#[cfg(any(target_os = "linux", test))]
-fn mounts_read(list: &[u8]) -> Result<Vec<Mount>, String> {
-    let mut mounts = Vec::new();
-    for line in list.split(|&byte| byte == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let Some(read) = mount_line(line) else {
-            let why = "a line of the system's list of mounts isn't one the guard knows";
-            return Err(why.to_string());
-        };
-        mounts.push(read);
-    }
-    Ok(mounts)
-}
-
-/// The mount numbered `mount` among `mounts`.
-#[cfg(any(target_os = "linux", test))]
-fn numbered(mounts: &[Mount], mount: u64) -> Result<&Mount, String> {
-    let found = mounts.iter().find(|m| m.id == mount);
-    found.ok_or_else(|| "the mount that holds it isn't in the system's list of mounts".to_string())
-}
-
-/// Every mount point of the file system that the mount numbered `mount` is of, from `list`,
-/// the text of `/proc/self/mountinfo`.
-#[cfg(any(target_os = "linux", test))]
-fn mounts_listed(list: &[u8], mount: u64) -> Result<Vec<PathBuf>, String> {
-    let mounts = mounts_read(list)?;
-    let device = numbered(&mounts, mount)?.device;
-    let of_it = mounts.into_iter().filter(|m| m.device == device);
-    Ok(of_it.map(|m| m.at).collect())
-}
-
-/// Every other place `file` shows, from `list`, the text of `/proc/self/mountinfo`. The
-/// mount numbered `mount` holds `file`, below its mount point.
-///
-/// A mount shows one folder of its file system, its root, and what is below that folder.
-/// So `file` shows below every mount of its file system whose root is `file` or a folder
-/// above it, as far below the mount point as it is below the root. A mount whose root is
-/// neither is no road to it.
-#[cfg(any(target_os = "linux", test))]
-fn roads_listed(list: &[u8], mount: u64, file: &Path) -> Result<Vec<PathBuf>, String> {
-    let mounts = mounts_read(list)?;
-    let holder = numbered(&mounts, mount)?;
-    let Ok(below) = file.strip_prefix(&holder.at) else {
-        return Err("the mount said to hold it isn't mounted above it".to_string());
-    };
-    // The file as its file system has it.
-    let inside = holder.root.join(below);
-    let mut roads = Vec::new();
-    for other in mounts.iter().filter(|m| m.device == holder.device) {
-        let Ok(below) = inside.strip_prefix(&other.root) else {
-            continue;
-        };
-        let road = other.at.join(below);
-        // The mount that holds it shows it at its own path, which is no other road.
-        if road != file {
-            roads.push(road);
-        }
-    }
-    Ok(roads)
-}
-
-/// One line of the list: fields parted by single blanks, of which the first is the mount's
-/// number, the third its device as `major:minor`, the fourth the folder of its file system
-/// that it shows and the fifth its mount point. After the sixth come fields that vary in
-/// number, and a lone `-` ends them.
-#[cfg(any(target_os = "linux", test))]
-fn mount_line(line: &[u8]) -> Option<Mount> {
-    let fields: Vec<&[u8]> = line.split(|&byte| byte == b' ').collect();
-    if !fields.iter().skip(6).any(|field| *field == b"-") {
-        return None;
-    }
-    let mut device = fields[2].split(|&byte| byte == b':');
-    let device = (
-        number(device.next()?)?,
-        number(device.next()?)?,
-        device.next(),
-    );
-    let (major, minor, None) = device else {
-        return None;
-    };
-    // A root need not be a path: a name space's mount has one like `net:[4026531840]`. A
-    // root with no name at all would stand above every folder, and is none.
-    let root = unescaped(fields[3])?;
-    if root.is_empty() {
-        return None;
-    }
-    let at = unescaped(fields[4])?;
-    if at.first() != Some(&b'/') {
-        return None;
-    }
-    Some(Mount {
-        id: number(fields[0])?,
-        device: (major, minor),
-        root: PathBuf::from(OsString::from_vec(root)),
-        at: PathBuf::from(OsString::from_vec(at)),
-    })
-}
-
-/// A field of digits, as the number it writes.
-#[cfg(any(target_os = "linux", test))]
-fn number<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
-    let digits = std::str::from_utf8(field).ok()?;
-    // Digits only: `parse` alone takes a sign before them.
-    let plain = digits.bytes().all(|byte| byte.is_ascii_digit());
-    plain.then(|| digits.parse().ok())?
-}
-
-/// A name of the list as its bytes: the list writes a blank, a tab, a line break and a
-/// backslash as a backslash and the byte's number, three octal digits.
-#[cfg(any(target_os = "linux", test))]
-fn unescaped(name: &[u8]) -> Option<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(name.len());
-    let mut rest = name;
-    while let Some((&byte, after)) = rest.split_first() {
-        rest = after;
-        if byte != b'\\' {
-            bytes.push(byte);
-            continue;
-        }
-        let (digits, after) = rest.split_at_checked(3)?;
-        if !digits.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
-            return None;
-        }
-        let digits = std::str::from_utf8(digits).ok()?;
-        bytes.push(u8::from_str_radix(digits, 8).ok()?);
-        rest = after;
-    }
-    Some(bytes)
-}
-
-/// One of `mounts`, the mount points of the file system that holds a denied path, is the
-/// search's root at `target` or lies below it. A walk down from the root goes into that
-/// file system there, by a road that need not be the denied path's own.
-fn mounted_below(mounts: &[PathBuf], target: &Place) -> Result<bool, String> {
-    for mount in mounts {
-        let mount = place(mount)
-            .map_err(|why| format!("one of its mount points can't be placed: {why}"))?;
-        // Nothing found where the system says it is mounted: no place to tell a road from.
-        if !mount.missing.is_empty() {
-            return Err("one of its mount points isn't found".to_string());
-        }
-        if mount.within(target) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// The search's root at `target` is on the chain of one of `roads`, the other roads to the
-/// path at `denied`: a walk down from it reaches that path by a road that is not the path's
-/// own (ruling S1-R83).
-///
-/// A road counts where it is found and leads to the same file, by identity, as the denied
-/// path's deepest part that exists; the names of the denied path still to be made stand
-/// below a road as they stand below its own path. A road the guard can't place is an
-/// error, and the caller refuses the search.
-fn on_another_road(roads: &[PathBuf], denied: &Place, target: &Place) -> Result<bool, String> {
-    let same = denied.chain.last().map(|(_, id)| id);
-    for road in roads {
-        let there =
-            place(road).map_err(|why| format!("another road to it can't be placed: {why}"))?;
-        // Nothing there, or another file: no road to the denied path.
-        if !there.missing.is_empty() || there.chain.last().map(|(_, id)| id) != same {
-            continue;
-        }
-        let road = Place {
-            missing: denied.missing.clone(),
-            ..there
-        };
-        if road.within(target) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// The most mount points the guard goes up through, from one to the root.
-#[cfg(any(target_os = "macos", test))]
-const NESTED: usize = 32;
-
-/// `mounts`, and after each the mount points above it: the place where the file system is
-/// mounted that holds the folder the mount point stands in, the place where the one is
-/// mounted that holds that place's folder, and so on up to the root. The root stands in no
-/// folder, and is left out. `held_at` says where the file system that holds a folder is
-/// mounted.
-///
-/// A way up that goes through more than `NESTED` mount points is an error: the guard can't
-/// tell that it ends.
-#[cfg(any(target_os = "macos", test))]
-fn mount_points_above(
-    mounts: &[PathBuf],
-    held_at: impl Fn(&Path) -> Result<Vec<PathBuf>, String>,
-) -> Result<Vec<PathBuf>, String> {
-    let mut found = Vec::new();
-    // Those still to go up from, the next one last.
-    let mut waiting: Vec<PathBuf> = mounts.iter().rev().cloned().collect();
-    while let Some(at) = waiting.pop() {
-        // The root: the way up ends.
-        let Some(holder) = at.parent() else {
-            continue;
-        };
-        if found.len() == NESTED {
-            return Err(format!(
-                "the way up from its mount point to the root goes through more than {NESTED} \
-                 mount points"
-            ));
-        }
-        waiting.extend(held_at(holder)?);
-        found.push(at);
-    }
-    Ok(found)
-}
-
-/// The search's root at `target` is above one of `mounts`, the mount points of the file
-/// system that holds a denied path, or above a mount point above one of them, by a road
-/// that is on no chain of that mount point's own (ruling S1-R86).
-///
-/// A mount point stands in a folder, and every other road to that folder is one to the
-/// mount point, with the mount point's name below it. `/Volumes` is a folder of macOS's
-/// data volume, so a volume mounted at `/Volumes/disk` is found at
-/// `/System/Volumes/Data/Volumes/disk` too. A road counts where it is found and leads to
-/// the same folder as the mount point's own path, by identity. A walk down that reaches a
-/// mount point above the denied path's own goes on down to that one, so every mount point
-/// on the way up to the root is asked the same.
-///
-/// A mount point or a road the guard can't place is an error, and so is a way up that
-/// doesn't end: the caller refuses the search.
-#[cfg(target_os = "macos")]
-fn above_a_mount_point_by_another_road(mounts: &[PathBuf], target: &Place) -> Result<bool, String> {
-    for at in mount_points_above(&without_links(mounts)?, held_at_by_the_system)? {
-        let (Some(holder), Some(name)) = (at.parent(), at.file_name()) else {
-            return Err("a mount point on the way up from it has no name".to_string());
-        };
-        let roads: Vec<PathBuf> = other_roads(holder)
-            .map_err(of_folder)?
-            .iter()
-            .map(|road| road.join(name))
-            .collect();
-        if on_another_road(&roads, &mount_point_placed(&at)?, target)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// A mount point on the way up, as the guard places it: found where the system says it is.
-#[cfg(target_os = "macos")]
-fn mount_point_placed(at: &Path) -> Result<Place, String> {
-    match place(at) {
-        Ok(there) if there.missing.is_empty() => Ok(there),
-        Ok(_) => Err("a mount point on the way up from it isn't found".to_string()),
-        Err(why) => Err(format!(
-            "a mount point on the way up from it can't be placed: {why}"
-        )),
-    }
-}
-
-/// `mounts`, each by its path with no link on it: the last folder of that path is the one
-/// the mount point stands in.
-#[cfg(target_os = "macos")]
-fn without_links(mounts: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    let real = |at: &PathBuf| mount_point_placed(at).map(|there| there.real);
-    mounts.iter().map(real).collect()
-}
-
-/// What went wrong, when it went wrong with the folder a mount point stands in.
-#[cfg(target_os = "macos")]
-fn of_folder(why: String) -> String {
-    format!("of the folder a mount point stands in, {why}")
-}
-
-/// Where the file system that holds `folder` is mounted, as the system says: what
-/// `mount_points_above` asks on its way up.
-#[cfg(target_os = "macos")]
-fn held_at_by_the_system(folder: &Path) -> Result<Vec<PathBuf>, String> {
-    without_links(&mount_points(folder).map_err(of_folder)?)
-}
-
-/// One of `mounts`, the mount points of the file system that holds a denied path, or a
-/// mount point above one of them, is the search's root at `target` or lies below it (ruling
-/// S1-R87). `held_at` says where the file system that holds a folder is mounted, as for
-/// `mount_points_above`.
-///
-/// A file system shows whole below the place it is mounted, with every folder it holds and
-/// so with each mount point that stands in one. A walk down from a mount point on the way
-/// up, or from above it, comes to the denied path's own, whatever the folders between are
-/// named there: no road has to be worked out.
-#[cfg(any(target_os = "macos", test))]
-fn mounted_below_on_the_way_up(
-    mounts: &[PathBuf],
-    held_at: impl Fn(&Path) -> Result<Vec<PathBuf>, String>,
-    target: &Place,
-) -> Result<bool, String> {
-    mounted_below(&mount_points_above(mounts, held_at)?, target)
-}
-
-/// The same, with the system asked where the file system that holds a folder is mounted.
-#[cfg(target_os = "macos")]
-fn at_or_above_a_mount_point_on_the_way_up(
-    mounts: &[PathBuf],
-    target: &Place,
-) -> Result<bool, String> {
-    mounted_below_on_the_way_up(&without_links(mounts)?, held_at_by_the_system, target)
-}
-
-/// What a search whose root is at `target` has against it for the way up from `mounts`,
-/// the mount points of the file system that holds a denied path. The root is above a mount
-/// point on that way by another road than the mount point's own (ruling S1-R86), or a
-/// mount point on that way is the root or lies below it (ruling S1-R87). `None` where
-/// neither is so.
-#[cfg(target_os = "macos")]
-fn road_by_the_way_up(mounts: &[PathBuf], target: &Place) -> Result<Option<&'static str>, String> {
-    if above_a_mount_point_by_another_road(mounts, target)? {
-        return Ok(Some(
-            "the file system of a path the session's settings deny reading is mounted below \
-             its path by another road than its mount point's own, so the search would go \
-             down into it",
-        ));
-    }
-    if at_or_above_a_mount_point_on_the_way_up(mounts, target)? {
-        return Ok(Some(
-            "the file system of a path the session's settings deny reading is mounted inside \
-             another file system, and its path is the place that one is mounted or is above \
-             it, so the search would go down through both",
-        ));
-    }
-    Ok(None)
-}
-
-/// A worker's Read, Grep or Glob (spec 1.4, C29): nowhere the session's settings deny
-/// reading, and nowhere in `/dev` or `/proc`. Nor does a Grep or Glob start where a second
-/// road may lead to a path the settings deny reading (rulings S1-R82, S1-R83, S1-R86 and
-/// S1-R87).
-fn worker_read(
-    input: &Map<String, Value>,
-    tool: FileTool,
-    facts: &Facts,
-) -> Result<Decision, Refusal> {
-    match readable(input, tool, &facts.deny_read) {
+/// A worker's Read (spec 1.4, C29): nowhere the session's settings deny reading, and nowhere
+/// in `/dev` or `/proc`.
+fn worker_read(input: &Map<String, Value>, facts: &Facts) -> Result<Decision, Refusal> {
+    match readable(input, facts) {
         Ok(()) => Ok(Decision::Pass),
         Err(why) => Err(deny(rule::WORKER_READ_DENIED, why)),
     }
 }
 
-fn readable(
-    input: &Map<String, Value>,
-    tool: FileTool,
-    deny_read: &[PathBuf],
-) -> Result<(), String> {
-    let (keys, at): (&[&str], &str) = match tool {
-        FileTool::Read => (
-            &["file_path", "offset", "limit", "pages", "allow_large"],
-            "file_path",
-        ),
-        FileTool::Grep => (&GREP_KEYS, "path"),
-        FileTool::Glob => (&["pattern", "path"], "path"),
-    };
-    known_keys(input, keys)?;
-    if tool != FileTool::Read && !input.contains_key(at) {
-        return Err(
-            "it names no folder to search, and the guard isn't told where it would start"
-                .to_string(),
-        );
+/// Whether a `denyRead` entry is a pattern (`*`, `?`, `[`, `{`) rather than a path. The hook
+/// can't apply a pattern to a file tool's path; the sandbox applies it to Bash.
+pub(crate) fn is_pattern(entry: &Path) -> bool {
+    entry
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .any(|b| b"*?[{".contains(b))
+}
+
+fn readable(input: &Map<String, Value>, facts: &Facts) -> Result<(), String> {
+    known_keys(
+        input,
+        &["file_path", "offset", "limit", "pages", "allow_large"],
+    )?;
+    // A Read's path is taken as it is.
+    let named = text_at(input, "file_path")?;
+    if holds_nothing(named) {
+        return Ok(());
     }
-    let path = text_at(input, at)?;
-    let pattern = match tool {
-        FileTool::Read => None,
-        FileTool::Grep => match input.get("glob") {
-            Some(_) => Some(text_at(input, "glob")?),
-            None => None,
-        },
-        FileTool::Glob => Some(text_at(input, "pattern")?),
-    };
-    if pattern.is_some_and(|pattern| !stays(pattern)) {
-        return Err("its pattern may leave the folder it searches".to_string());
-    }
-    let path = Path::new(path);
+    let path = Path::new(named);
     if let Some(folder) = spelled_among(path, &PER_PROCESS) {
         return Err(format!("its path {}", per_process(folder)));
     }
@@ -1324,25 +1030,9 @@ fn readable(
     if let Some(folder) = placed_among(&target, &PER_PROCESS)? {
         return Err(format!("its path {}", per_process(folder)));
     }
-    let searches = tool != FileTool::Read;
-    // With nothing denied there is no folder for a second road to lead to.
-    if searches && !deny_read.is_empty() {
-        let root = match spelled_among(path, &LOOKUP_ROOTS) {
-            Some(root) => Some(root),
-            None => placed_among(&target, &LOOKUP_ROOTS)?,
-        };
-        if let Some(root) = root {
-            return Err(format!("its path {}", lookup_root(root)));
-        }
-    }
-    for entry in deny_read {
+    for entry in &facts.deny_read {
         // A pattern is no path: placed as one, it would deny nothing.
-        let is_pattern = entry
-            .as_os_str()
-            .as_bytes()
-            .iter()
-            .any(|b| b"*?[{".contains(b));
-        let denied = if is_pattern {
+        let denied = if is_pattern(entry) {
             Err("it is a pattern".to_string())
         } else {
             place(entry)
@@ -1353,74 +1043,26 @@ fn readable(
         if target.within(&denied) {
             return Err("its path is in one the session's settings deny reading".to_string());
         }
-        if !searches {
-            continue;
-        }
-        if denied.within(&target) {
-            return Err("a path the session's settings deny reading is below its path".into());
-        }
-        // The denied path's own chain is one road to it. Where its file system is mounted,
-        // another may start (ruling S1-R82): a search from that place or from above it is
-        // refused, and so is one for which the guard can't learn the place.
-        let unknown = |why: String| {
-            format!(
-                "the guard can't tell what its search would reach: the file system of a path \
-                 the settings deny reading may be mounted below its path, and {why}"
-            )
-        };
-        // What isn't there yet is held by the file system of its deepest part that is.
-        let mounts = mount_points(&denied.real).map_err(unknown)?;
-        if mounted_below(&mounts, &target).map_err(unknown)? {
-            return Err(
-                "the file system of a path the session's settings deny reading is mounted at \
-                 its path or below it, so another road than that path's own may lead to it"
-                    .to_string(),
-            );
-        }
-        // The folder a mount point stands in may have another road to it, and that road
-        // leads on to the mount point, by folders that are on no chain of the mount point's
-        // own (ruling S1-R86): a search from one of those is refused too. And the file
-        // system that holds that folder shows whole below the place it is mounted, so a
-        // search from that place or from above it is refused as well, and so on up to the
-        // root (ruling S1-R87). Linux lists every place where a file system shows, so
-        // there the list has said it already.
-        #[cfg(target_os = "macos")]
-        if let Some(why) = road_by_the_way_up(&mounts, &target).map_err(unknown)? {
-            return Err(why.to_string());
-        }
-        // Its file system may show the denied path in another place too, with folders
-        // above it there that are on no chain of its own (ruling S1-R83): a search from
-        // one of those is refused, and so is one for which the guard can't work out the
-        // places.
-        let unsure = |why: String| {
-            format!(
-                "the guard can't tell what its search would reach: a path the settings deny \
-                 reading may have another road to it below its path, and {why}"
-            )
-        };
-        let roads = other_roads(&denied.real).map_err(unsure)?;
-        if on_another_road(&roads, &denied, &target).map_err(unsure)? {
-            return Err(
-                "a path the session's settings deny reading is below its path by another \
-                 road than the one the settings name"
-                    .to_string(),
-            );
-        }
     }
     Ok(())
 }
 
-/// A glob pattern stays below the folder it is given: no part of it starts at the root or at
-/// a home folder, and none steps up.
-fn stays(pattern: &str) -> bool {
-    !pattern.starts_with(['/', '~'])
-        && !["{/", "{~", ",/", ",~"]
-            .iter()
-            .any(|start| pattern.contains(start))
-        && !pattern.split(['/', '{', '}', ',']).any(|part| part == "..")
-}
-
 // ---- The supervisor (spec 1.5) ----
+
+/// The tools the run skill uses, which are the supervisor's: its agent file lists exactly
+/// these (`tools:`), in guarded and unguarded launches alike, and each has its rule below.
+pub const SUPERVISOR_TOOLS: [&str; 10] = [
+    "Bash",
+    "Agent",
+    "SendMessage",
+    "TaskStop",
+    "Write",
+    "Read",
+    "Grep",
+    "Glob",
+    "Skill",
+    "ToolSearch",
+];
 
 /// The supervisor has the tools the run skill uses, each for what the run skill does with
 /// it.
@@ -1431,6 +1073,12 @@ fn supervisor(input: &HookInput, facts: &Facts) -> Result<Decision, Refusal> {
         Ok(()) => Ok(Decision::Pass),
         Err(why) => Err(deny(rule, why)),
     };
+    if !SUPERVISOR_TOOLS.contains(&tool) {
+        return Err(deny(
+            rule::SUPERVISOR_TOOL,
+            format!("the run skill has no use for the tool {tool:?}"),
+        ));
+    }
     match tool {
         "Bash" => supervisor_bash(input, facts),
         "Agent" => checked(
@@ -1446,9 +1094,10 @@ fn supervisor(input: &HookInput, facts: &Facts) -> Result<Decision, Refusal> {
         // Any (spec 1.5): the supervisor's reads are not restricted, and the other two
         // stop a worker and load a tool's description.
         "TaskStop" | "Read" | "Grep" | "Glob" | "ToolSearch" => Ok(Decision::Pass),
+        // A tool of `SUPERVISOR_TOOLS` with no rule here.
         _ => Err(deny(
             rule::SUPERVISOR_TOOL,
-            format!("the run skill has no use for the tool {tool:?}"),
+            format!("the guard has no rule for the supervisor's {tool:?}"),
         )),
     }
 }
@@ -1499,11 +1148,24 @@ fn text_if_there<'a>(input: &'a Map<String, Value>, key: &str) -> Result<Option<
 
 /// The supervisor's Agent call is a dispatch the engine issued (spec 1.5): its agent type,
 /// its model and its effort, each left out where the engine gave none, and its message,
-/// compared without the whitespace round it. It has the keys the run skill passes and no
-/// other.
+/// compared without the whitespace round it. Claude Code runs the agent in the
+/// background by default. The supervisor may also request that explicitly.
 fn issued_dispatch(input: &Map<String, Value>, issued: &[IssuedDispatch]) -> Result<(), String> {
-    let keys = ["subagent_type", "model", "effort", "description", "prompt"];
+    let keys = [
+        "subagent_type",
+        "model",
+        "effort",
+        "description",
+        "prompt",
+        "run_in_background",
+    ];
     known_keys(input, &keys)?;
+    if !matches!(
+        input.get("run_in_background"),
+        None | Some(Value::Bool(true))
+    ) {
+        return Err("run_in_background must be true when supplied".to_string());
+    }
     let agent_type = text_at(input, "subagent_type")?;
     let model = text_if_there(input, "model")?;
     let effort = text_if_there(input, "effort")?;
@@ -1522,10 +1184,21 @@ fn issued_dispatch(input: &Map<String, Value>, issued: &[IssuedDispatch]) -> Res
     }
 }
 
-/// The supervisor's SendMessage call is a resume the engine issued (spec 1.5): its worker
-/// and its message, as they stand. Claude Code gives the hook both a second time, as
-/// `recipient` and `content`, beside a `type` and a `recipient_kind`: where one of the four
-/// is there, it says what the recorded calls say.
+// Claude Code 2.1.351 showed the first 49 characters of a long message and an
+// ellipsis in `content`. Only the ASCII prefix is unambiguous across encodings.
+fn is_resume_preview(content: &str, message: &str) -> bool {
+    let Some(prefix) = content.strip_suffix('…') else {
+        return false;
+    };
+    prefix.len() == 49
+        && prefix.is_ascii()
+        && message.starts_with(prefix)
+        && message.chars().nth(50).is_some()
+}
+
+/// The supervisor's SendMessage call must match the worker and full message the
+/// engine issued (spec 1.5). Claude Code can also give the hook `recipient`,
+/// `content` (a copy or a preview), `type` and `recipient_kind`. Check each present field.
 fn issued_resume(input: &Map<String, Value>, issued: &[IssuedResume]) -> Result<(), String> {
     let keys = [
         "to",
@@ -1548,6 +1221,7 @@ fn issued_resume(input: &Map<String, Value>, issued: &[IssuedResume]) -> Result<
     ] {
         match text_if_there(input, key)? {
             Some(found) if found == want => {}
+            Some(found) if key == "content" && is_resume_preview(found, message) => {}
             None => {}
             Some(_) => return Err(format!("`{key}` isn't what the guard knows it to hold")),
         }
@@ -1766,8 +1440,9 @@ mod tests {
             event: HookEvent::Pre,
             tool: tool.to_string(),
             input,
-            tool_use_id: "toolu_01".to_string(),
+            tool_use_id: Some("toolu_01".to_string()),
             session_id: "s".to_string(),
+            cwd: None,
             agent_id: None,
             agent_type: None,
             response: None,
@@ -1803,7 +1478,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_has_the_tools_of_its_agent_file_and_no_other() {
+    fn a_worker_has_the_tools_of_its_agent_file_but_grep_and_glob_and_no_other() {
         let w = World::new();
         let file = w.at("ws/src/a.rs");
         let ws = w.at("ws");
@@ -1834,7 +1509,10 @@ mod tests {
             for (tool, input) in &calls {
                 let got = decide(&call(tool, input.clone()), &worker(agent), &w.facts);
                 let what = format!("{agent:?} {tool}");
-                if tools.contains(tool) {
+                // A Grep or a Glob is refused, whatever the agent file lists (the ruling on I1).
+                if SEARCHES.contains(tool) {
+                    refused_as_a_search(got, &what);
+                } else if tools.contains(tool) {
                     passes(got, &what);
                 } else {
                     refused(got, "worker.tool", &what);
@@ -1862,6 +1540,37 @@ mod tests {
                     &w.facts,
                 );
                 refused(got, "worker.tool", &format!("{agent:?} {tool:?}"));
+            }
+        }
+    }
+
+    /// The ruling on I1: Claude Code 2.1.341 and 2.1.346 offer a worker neither Grep nor Glob,
+    /// so whether either follows a link out of the workspace can't be shown. A worker's call of
+    /// either is refused, whatever it names, and the worker is told to search with Bash, where
+    /// the sandbox applies.
+    #[test]
+    fn a_workers_grep_or_glob_is_refused_whatever_it_names() {
+        let w = World::new();
+        let (ws, outside) = (w.at("ws"), w.at("outside"));
+        let calls = [
+            ("Grep", json!({"pattern": "x", "path": ws})),
+            ("Grep", json!({"pattern": "x"})),
+            ("Grep", json!({"pattern": "x", "path": outside})),
+            ("Glob", json!({"pattern": "*.rs", "path": ws})),
+            ("Glob", json!({"pattern": "*.rs"})),
+            ("Glob", json!({"pattern": "*.rs", "path": outside})),
+        ];
+        for agent in Agent::ALL {
+            for (tool, input) in &calls {
+                let mut search = call(tool, input.clone());
+                search.cwd = Some(ws.clone());
+                let what = format!("{agent:?} {tool} {input}");
+                match decide(&search, &worker(agent), &w.facts) {
+                    Decision::Deny(refusal) if refusal.rule == "worker.tool" => {
+                        assert!(refusal.reason.contains("Bash"), "{what}: {refusal:?}");
+                    }
+                    other => panic!("{what}: want worker.tool, got {other:?}"),
+                }
             }
         }
     }
@@ -2229,12 +1938,43 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewer_can_report_pipestatus_after_tailing_test_output() {
+        let command = r#"python -m unittest discover -s tests -v 2>&1 | tail -n 8; echo "exit=${PIPESTATUS[0]}"; git status --porcelain"#;
+        passes(bash(Agent::Reviewer, command, &facts()), command);
+    }
+
+    #[test]
+    fn a_verifier_can_report_pipestatus_after_each_pipeline() {
+        let command = r#"python -m unittest 2>&1 | tail -n 8
+echo "branch-full exit=${PIPESTATUS[0]}"
+python -m unittest tests.test_example 2>&1 | tail -n 8
+echo "focused exit=${PIPESTATUS[0]}""#;
+        passes(bash(Agent::Verifier, command, &facts()), command);
+    }
+
+    #[test]
+    fn reporting_pipestatus_leaves_the_publish_rule_in_force() {
+        let facts = facts();
+        for command in [
+            r#"echo "exit=${PIPESTATUS[0]}"; git push"#,
+            r#"echo "exit=${PIPESTATUS[0]} $(git push)""#,
+            r#"git -c "${PIPESTATUS[0]}" status"#,
+        ] {
+            refused(
+                bash(Agent::Reviewer, command, &facts),
+                "worker.bash.publish",
+                command,
+            );
+        }
+    }
+
+    #[test]
     fn a_command_the_guard_cannot_split_is_refused() {
         let facts = facts();
         for command in [
             "echo 'never closed",
             "echo $'a'",
-            "cat <<EOF\nx\nEOF",
+            "cat <<EOF\nx",
             "ls \\\n-l",
             "ls # a comment",
             "if true; then ls; fi",
@@ -2339,7 +2079,7 @@ mod tests {
             "./src/a.rs",
             "~/x",
             "ws/src/a.rs",
-            "/dev/null",
+            "/dev/tty",
             "/tmp/a\0b",
         ] {
             refused(written(path, &w.facts), "worker.write.path", path);
@@ -2437,6 +2177,16 @@ mod tests {
         got
     }
 
+    /// The refusal of a worker's Grep or Glob, whatever it names (the ruling on I1).
+    #[track_caller]
+    fn refused_as_a_search(got: Decision, what: &str) {
+        let want = Decision::Deny(Refusal {
+            rule: "worker.tool",
+            reason: SEARCH_REFUSED.to_string(),
+        });
+        assert_eq!(got, want, "{what}");
+    }
+
     #[test]
     fn a_worker_reads_nothing_the_settings_deny() {
         let w = World::new();
@@ -2460,12 +2210,12 @@ mod tests {
             "run//guard/./stamp",
         ] {
             refused(read(&w.at(rel), &w.facts), "worker.read.denied", rel);
-            refused(searched(&w.at(rel), &w.facts), "worker.read.denied", rel);
+            refused_as_a_search(searched(&w.at(rel), &w.facts), rel);
         }
         if w.folds_case {
             for rel in ["RUN/guard/stamp", "run/GUARD/stamp", "run/Guard", "LATER/x"] {
                 refused(read(&w.at(rel), &w.facts), "worker.read.denied", rel);
-                refused(searched(&w.at(rel), &w.facts), "worker.read.denied", rel);
+                refused_as_a_search(searched(&w.at(rel), &w.facts), rel);
             }
         }
         for rel in [
@@ -2485,7 +2235,8 @@ mod tests {
         for path in ["src/a.rs", "", "~/x", "./x", "/tmp/a\0b"] {
             refused(read(path, &w.facts), "worker.read.denied", path);
         }
-        // A search reads everything below where it starts.
+        // A search is refused wherever it starts: in a folder a Read may read in, and above
+        // a denied path.
         for rel in [
             "ws",
             "ws/src",
@@ -2494,13 +2245,13 @@ mod tests {
             "ws/link",
             "run/guardian",
         ] {
-            passes(searched(&w.at(rel), &w.facts), rel);
+            refused_as_a_search(searched(&w.at(rel), &w.facts), rel);
         }
         for rel in ["run", "records", "ws/peekrun", ""] {
-            refused(searched(&w.at(rel), &w.facts), "worker.read.denied", rel);
+            refused_as_a_search(searched(&w.at(rel), &w.facts), rel);
         }
         for path in ["/", "src", ".", "", "~"] {
-            refused(searched(path, &w.facts), "worker.read.denied", path);
+            refused_as_a_search(searched(path, &w.facts), path);
         }
     }
 
@@ -2527,7 +2278,12 @@ mod tests {
         ];
         for (tool, input) in whole {
             let what = format!("{tool} {input}");
-            passes(decide(&call(tool, input), &who, &w.facts), &what);
+            let got = decide(&call(tool, input), &who, &w.facts);
+            if SEARCHES.contains(&tool) {
+                refused_as_a_search(got, &what);
+            } else {
+                passes(got, &what);
+            }
         }
         for (tool, input) in [
             ("Read", json!({})),
@@ -2538,7 +2294,8 @@ mod tests {
                 "Read",
                 json!({"file_path": file, "path": w.at("run/guard/stamp")}),
             ),
-            // The folder a search starts in when it names none is not among the facts.
+            // A search is refused whatever its input: with no path, and with a key or a value
+            // the guard doesn't know.
             ("Grep", json!({"pattern": "x"})),
             ("Glob", json!({"pattern": "*.rs"})),
             ("Grep", json!({"pattern": "x", "path": null})),
@@ -2564,11 +2321,12 @@ mod tests {
             ),
         ] {
             let what = format!("{tool} {input}");
-            refused(
-                decide(&call(tool, input), &who, &w.facts),
-                "worker.read.denied",
-                &what,
-            );
+            let got = decide(&call(tool, input), &who, &w.facts);
+            if SEARCHES.contains(&tool) {
+                refused_as_a_search(got, &what);
+            } else {
+                refused(got, "worker.read.denied", &what);
+            }
         }
         // A denied path the guard can't place denies everything.
         let mut facts = w.facts.clone();
@@ -2584,16 +2342,18 @@ mod tests {
             "worker.read.denied",
             "an entry in a loop",
         );
-        // So does a pattern, which is no path: read as one it would deny nothing.
+        // So does a pattern, which is no path: read as one it would deny nothing. A search is
+        // refused in any case.
         for pattern in ["run/guard/**", "run/gu?rd", "run/[g]uard", "run/{guard,x}"] {
             facts.deny_read = vec![w.dir.path().join(pattern)];
             refused(read(&file, &facts), "worker.read.denied", pattern);
-            refused(searched(&ws, &facts), "worker.read.denied", pattern);
+            refused_as_a_search(searched(&ws, &facts), pattern);
         }
-        // With nothing denied, nothing is refused that the guard can place.
+        // With nothing denied, no Read is refused that the guard can place; a search still
+        // is.
         facts.deny_read = Vec::new();
         passes(read(&w.at("run/guard/stamp"), &facts), "nothing denied");
-        passes(searched("/", &facts), "nothing denied");
+        refused_as_a_search(searched("/", &facts), "nothing denied");
     }
 
     /// The name macOS gives the file at `rel` in the temp folder by its volume and inode,
@@ -2664,11 +2424,11 @@ mod tests {
             (t.join("outside"), names(&["new", "folder"]))
         );
         // So a worker still writes a new file in a new folder of its workspace, and reads
-        // and searches what isn't there yet.
+        // what isn't there yet; a search of it is refused.
         for rel in ["ws/new/folder/b.rs", "ws/a/b/c/d/e.rs", "ws/inner/new/c.rs"] {
             passes(written(&w.at(rel), &w.facts), rel);
             passes(read(&w.at(rel), &w.facts), rel);
-            passes(searched(&w.at(rel), &w.facts), rel);
+            refused_as_a_search(searched(&w.at(rel), &w.facts), rel);
         }
         refused(
             written(&w.at("ws/link/new/folder"), &w.facts),
@@ -2683,7 +2443,8 @@ mod tests {
     }
 
     /// A path by volume and inode goes past every folder above the file, a denied one too.
-    /// The guard can't place it, so it reads and searches nothing through one.
+    /// The guard can't place it, so a worker reads nothing through one. A search is refused in
+    /// any case.
     #[test]
     fn a_path_by_volume_and_inode_reads_nothing() {
         let w = World::new();
@@ -2703,34 +2464,30 @@ mod tests {
             named("ws/hardrec"),
         ] {
             refused(read(&path, &w.facts), "worker.read.denied", &path);
-            refused(searched(&path, &w.facts), "worker.read.denied", &path);
+            refused_as_a_search(searched(&path, &w.facts), &path);
         }
         // A folder above the denied one, and one beside it: by such a path the guard can
         // tell neither from it.
         for rel in ["run", "records", "ws", "ws/src", "ws/src/a.rs", "outside/x"] {
             let path = named(rel);
             refused(read(&path, &w.facts), "worker.read.denied", &path);
-            refused(searched(&path, &w.facts), "worker.read.denied", &path);
+            refused_as_a_search(searched(&path, &w.facts), &path);
             let below = format!("{path}/guard/stamp");
             refused(read(&below, &w.facts), "worker.read.denied", &below);
-            refused(searched(&below, &w.facts), "worker.read.denied", &below);
+            refused_as_a_search(searched(&below, &w.facts), &below);
         }
         // Through a link a worker made to such a path.
         symlink(&folder, w.dir.path().join("ws/byinode")).unwrap();
         for rel in ["ws/byinode", "ws/byinode/stamp", "ws/byinode/new"] {
             refused(read(&w.at(rel), &w.facts), "worker.read.denied", rel);
-            refused(searched(&w.at(rel), &w.facts), "worker.read.denied", rel);
+            refused_as_a_search(searched(&w.at(rel), &w.facts), rel);
         }
         // With nothing denied, too: a path the guard can't place is refused for that alone.
         let mut open = w.facts.clone();
         open.deny_read = Vec::new();
         let stamp = format!("{folder}/stamp");
         refused(read(&stamp, &open), "worker.read.denied", "nothing denied");
-        refused(
-            searched(&folder, &open),
-            "worker.read.denied",
-            "nothing denied",
-        );
+        refused_as_a_search(searched(&folder, &open), "nothing denied");
         // A write by such a path was refused before, for leading out of the workspace, and
         // still is.
         for path in [
@@ -2772,11 +2529,11 @@ mod tests {
             ] {
                 let path = at(rel);
                 refused(read(&path, &w.facts), "worker.read.denied", &path);
-                refused(searched(&path, &w.facts), "worker.read.denied", &path);
+                refused_as_a_search(searched(&path, &w.facts), &path);
             }
             for rel in ["run", "records"] {
                 let path = at(rel);
-                refused(searched(&path, &w.facts), "worker.read.denied", &path);
+                refused_as_a_search(searched(&path, &w.facts), &path);
             }
             for rel in [
                 "ws/.git/config",
@@ -2817,9 +2574,10 @@ mod tests {
 
     /// A name in `/dev` or `/proc` leads to one file in the guard's process and to another
     /// in the session's: a descriptor by its number, `self`. The guard can't place a path
-    /// there, so a worker reads and searches nothing in them, by any spelling.
+    /// there, so a worker reads nothing in them, by any spelling. A search is refused in any
+    /// case.
     #[test]
-    fn a_worker_reads_and_searches_nothing_in_dev_or_proc() {
+    fn a_worker_reads_nothing_in_dev_or_proc_and_searches_nothing() {
         let w = World::new();
         let t = w.dir.path();
         // A descriptor this process is sure to hold, on a file a worker may read.
@@ -2828,8 +2586,8 @@ mod tests {
         let spelled = [
             ("/dev/fd/0", "/dev"),
             (held_as.as_str(), "/dev"),
-            ("/dev/stdin", "/dev"),
-            ("/dev/null", "/dev"),
+            ("/dev/tty", "/dev"),
+            ("/dev/zero", "/dev"),
             ("/dev/fd", "/dev"),
             ("/dev", "/dev"),
             ("/dev/", "/dev"),
@@ -2865,14 +2623,27 @@ mod tests {
         for facts in &denied_or_not(&w) {
             for (path, folder) in spelled {
                 refused_in(read(path, facts), folder, path);
-                refused_in(searched(path, facts), folder, path);
+                refused_as_a_search(searched(path, facts), path);
             }
             for (rel, folder) in linked {
                 refused_in(read(&w.at(rel), facts), folder, rel);
-                refused_in(searched(&w.at(rel), facts), folder, rel);
+                refused_as_a_search(searched(&w.at(rel), facts), rel);
             }
         }
         drop(held);
+    }
+
+    /// On Linux a link to `/dev/stdout` can lead on to a pipe with no path. A name below
+    /// `/dev/null` makes the walk fail inside `/dev` on either system.
+    #[test]
+    fn a_broken_link_through_dev_is_refused_for_going_through_dev() {
+        let w = World::new();
+        let t = w.dir.path();
+        symlink("/dev", t.join("ws/devs")).unwrap();
+        symlink("devs/null/child", t.join("ws/broken")).unwrap();
+        let path = w.at("ws/broken");
+        refused_in(read(&path, &w.facts), "/dev", &path);
+        write_refused_in(written(&path, &w.facts), "/dev", &path);
     }
 
     /// A link can go into `/dev` or `/proc` and out again: by a `..`, and on Linux by the
@@ -2896,7 +2667,7 @@ mod tests {
         for facts in &denied_or_not(&w) {
             for rel in &through_dev {
                 refused_in(read(&w.at(rel), facts), "/dev", rel);
-                refused_in(searched(&w.at(rel), facts), "/dev", rel);
+                refused_as_a_search(searched(&w.at(rel), facts), rel);
             }
         }
         if fs::symlink_metadata("/proc/self/cwd").is_err() {
@@ -2914,7 +2685,7 @@ mod tests {
         for facts in &denied_or_not(&w) {
             for rel in &through_proc {
                 refused_in(read(&w.at(rel), facts), "/proc", rel);
-                refused_in(searched(&w.at(rel), facts), "/proc", rel);
+                refused_as_a_search(searched(&w.at(rel), facts), rel);
             }
         }
         drop(held);
@@ -2932,7 +2703,7 @@ mod tests {
             if Path::new("/.nofollow").is_dir() {
                 for path in ["/.nofollow/dev/null", "/.nofollow/dev", held_as.as_str()] {
                     refused_in(read(path, facts), "/dev", path);
-                    refused_in(searched(path, facts), "/dev", path);
+                    refused_as_a_search(searched(path, facts), path);
                 }
             } else {
                 eprintln!("skipped: this system has no /.nofollow");
@@ -2940,7 +2711,7 @@ mod tests {
             if Path::new("/.resolve").is_dir() {
                 for path in ["/.resolve/1/dev/null", "/.resolve/1/dev"] {
                     refused(read(path, facts), "worker.read.denied", path);
-                    refused(searched(path, facts), "worker.read.denied", path);
+                    refused_as_a_search(searched(path, facts), path);
                 }
             } else {
                 eprintln!("skipped: this system has no /.resolve");
@@ -2950,7 +2721,8 @@ mod tests {
     }
 
     /// A folder elsewhere that is only named `dev` or `proc`, and a name at the root that
-    /// only starts with those letters, is no concern of the rule.
+    /// only starts with those letters, is no concern of the rule: a Read there passes. A
+    /// search is refused, as any worker's search is.
     #[test]
     fn a_folder_that_only_shares_a_name_with_dev_or_proc_is_read() {
         let w = World::new();
@@ -2972,7 +2744,7 @@ mod tests {
         for facts in &denied_or_not(&w) {
             for rel in files.into_iter().chain(["ws/dev/new", "ws/proc/new/z"]) {
                 passes(read(&w.at(rel), facts), rel);
-                passes(searched(&w.at(rel), facts), rel);
+                refused_as_a_search(searched(&w.at(rel), facts), rel);
             }
             for rel in [
                 "ws/dev",
@@ -2981,7 +2753,7 @@ mod tests {
                 "ws/proc/self",
                 "outside/dev",
             ] {
-                passes(searched(&w.at(rel), facts), rel);
+                refused_as_a_search(searched(&w.at(rel), facts), rel);
             }
             for path in [
                 "/devices/x",
@@ -2997,12 +2769,12 @@ mod tests {
                     continue;
                 }
                 passes(read(path, facts), path);
-                passes(searched(path, facts), path);
+                refused_as_a_search(searched(path, facts), path);
             }
         }
         // A write in `/dev` or `/proc` was refused before, for leading out of the workspace,
         // and still is; in a folder of the workspace that is named like them it passes.
-        for path in ["/dev/null", "/dev/fd/1", "/proc/self/mem", "/proc/x"] {
+        for path in ["/dev/tty", "/dev/fd/1", "/proc/self/mem", "/proc/x"] {
             refused(written(path, &w.facts), "worker.write.path", path);
         }
         for rel in ["ws/dev/new.rs", "ws/proc/self/new.rs"] {
@@ -3106,7 +2878,7 @@ mod tests {
         }
         for rel in ["ws/src/back/stamp", "ws/src/back", "ws/src/back/new"] {
             refused(read(&w.at(rel), &w.facts), "worker.read.denied", rel);
-            refused(searched(&w.at(rel), &w.facts), "worker.read.denied", rel);
+            refused_as_a_search(searched(&w.at(rel), &w.facts), rel);
         }
         // A link with no text leads nowhere, where the system lets one be made.
         if symlink("", t.join("ws/empty")).is_ok() {
@@ -3196,7 +2968,7 @@ mod tests {
             refused(written(&w.at(&rel), &w.facts), "worker.write.path", &rel);
         }
         for path in [
-            "/dev/null".to_string(),
+            "/dev/tty".to_string(),
             format!("/dev/fd/{}", file.as_raw_fd()),
             format!("/dev/fd/{}/new.rs", folder.as_raw_fd()),
             "/DEV/null".to_string(),
@@ -3218,7 +2990,7 @@ mod tests {
         symlink("/", t.join("ws/root")).unwrap();
         for (path, folder) in [
             (w.at("ws/null"), "/dev"),
-            ("/dev/null".to_string(), "/dev"),
+            ("/dev/tty".to_string(), "/dev"),
             (w.at("ws/root/proc/self/mem"), "/proc"),
             ("/proc/self/mem".to_string(), "/proc"),
         ] {
@@ -3253,7 +3025,8 @@ mod tests {
         drop((file, folder));
     }
 
-    // ---- A second road to a denied folder (ruling S1-R82) ----
+    // ---- Searches with a second road to a denied folder (ruling S1-R82), now refused like
+    // any worker's search (the ruling on I1) ----
 
     /// What a scout is told for a Grep with the glob `pattern` below `path` and for a Glob
     /// of that pattern there, which are the same.
@@ -3269,23 +3042,6 @@ mod tests {
             "{path} {pattern}"
         );
         got
-    }
-
-    /// A refusal of a search for what is mounted at its root or below it.
-    #[track_caller]
-    fn refused_for_a_mount(got: Decision, what: &str) {
-        match got {
-            Decision::Deny(refusal) if refusal.rule == "worker.read.denied" => {
-                assert!(
-                    refusal
-                        .reason
-                        .contains("is mounted at its path or below it"),
-                    "{what}: the reason is another: {}",
-                    refusal.reason
-                );
-            }
-            other => panic!("{what}: want worker.read.denied, got {other:?}"),
-        }
     }
 
     /// Where macOS mounts its data volume. What is on that volume is found from the root as
@@ -3307,9 +3063,9 @@ mod tests {
 
     /// The folders above the place a denied folder's file system is mounted are on no chain
     /// of the denied folder, and a plain walk down from one reaches it all the same. A
-    /// search from one is refused, whatever its pattern.
+    /// search from one is refused, whatever its pattern, as any worker's search is.
     #[test]
-    fn a_search_from_above_a_denied_folders_mount_point_is_refused() {
+    fn a_search_from_above_a_denied_folders_mount_point_is_refused_like_any_workers_search() {
         let w = World::new();
         let Some(t) = on_the_data_volume(&w) else {
             eprintln!("{NOT_ON_DATA}");
@@ -3322,7 +3078,7 @@ mod tests {
             ("/System", format!("Volumes/Data/{down}")),
         ];
         for (root, down) in &roads {
-            refused_for_a_mount(searched(root, &w.facts), root);
+            refused_as_a_search(searched(root, &w.facts), root);
             for pattern in [
                 format!("{down}/run/guard/**"),
                 format!("{down}/run/guard/stamp"),
@@ -3331,7 +3087,7 @@ mod tests {
                 "*.rs".to_string(),
             ] {
                 let what = format!("{root} {pattern}");
-                refused_for_a_mount(searched_for(root, &pattern, &w.facts), &what);
+                refused_as_a_search(searched_for(root, &pattern, &w.facts), &what);
             }
         }
         // By another spelling, and through links a worker could have made with its shell.
@@ -3345,7 +3101,7 @@ mod tests {
             w.at("ws/vols/Data"),
             w.at("ws/data"),
         ] {
-            refused_for_a_mount(searched(&root, &w.facts), &root);
+            refused_as_a_search(searched(&root, &w.facts), &root);
         }
         // For each kind of denied path alone: a folder, a file, and one that isn't there
         // yet, which the file system of its deepest part that exists holds.
@@ -3354,7 +3110,7 @@ mod tests {
             facts.deny_read = vec![entry.clone()];
             for (root, _) in &roads {
                 let what = format!("{root}, with {} denied", entry.display());
-                refused_for_a_mount(searched(root, &facts), &what);
+                refused_as_a_search(searched(root, &facts), &what);
             }
         }
     }
@@ -3362,9 +3118,9 @@ mod tests {
     /// macOS has roots below which a name leads to a file by another road than the folders
     /// above it: by volume and inode, or with links not followed. A search that starts at
     /// one, or in one, is refused whatever its pattern, by any spelling of the root and
-    /// through a link to it.
+    /// through a link to it, as any worker's search is.
     #[test]
-    fn a_search_in_a_lookup_root_is_refused() {
+    fn a_search_in_a_lookup_root_is_refused_like_any_workers_search() {
         let w = World::new();
         let t = fs::canonicalize(w.dir.path()).unwrap();
         let t = t.to_str().unwrap();
@@ -3382,20 +3138,19 @@ mod tests {
         ];
         for (root, other_case, to_denied) in &roots {
             for path in [root.to_string(), other_case.to_string(), format!("{root}/")] {
-                refused_in(searched(&path, &w.facts), root, &path);
+                refused_as_a_search(searched(&path, &w.facts), &path);
                 for pattern in [to_denied.as_str(), "**", "*.rs", "x"] {
                     let what = format!("{path} {pattern}");
-                    refused_in(searched_for(&path, pattern, &w.facts), root, &what);
+                    refused_as_a_search(searched_for(&path, pattern, &w.facts), &what);
                 }
             }
         }
-        // In one: folders a worker may search by their own paths.
+        // In one: folders a worker may read by their own paths.
         for rel in ["ws", "ws/src", "outside", "ws/new/folder"] {
             let path = format!("/.nofollow{t}/{rel}");
-            refused_in(searched(&path, &w.facts), "/.nofollow", &path);
+            refused_as_a_search(searched(&path, &w.facts), &path);
         }
-        // As placed: links a worker could have made with its shell, to a root and through
-        // one. A link to a root that isn't there leads nowhere, and is refused for that.
+        // Links a worker could have made with its shell, to a root and through one.
         for (root, _, _) in &roots {
             if !Path::new(root).is_dir() {
                 eprintln!("skipped: this system has no {root}, so no link to it");
@@ -3403,7 +3158,7 @@ mod tests {
             }
             let link = format!("ws/to{}", &root[2..]);
             symlink(root, w.dir.path().join(&link)).unwrap();
-            refused_in(searched(&w.at(&link), &w.facts), root, &link);
+            refused_as_a_search(searched(&w.at(&link), &w.facts), &link);
         }
         if Path::new("/.nofollow").is_dir() {
             symlink(
@@ -3411,213 +3166,15 @@ mod tests {
                 w.dir.path().join("ws/round"),
             )
             .unwrap();
-            refused_in(
-                searched(&w.at("ws/round"), &w.facts),
-                "/.nofollow",
-                "ws/round",
-            );
+            refused_as_a_search(searched(&w.at("ws/round"), &w.facts), "ws/round");
         }
     }
 
-    /// A made-up list of mounts, as Linux writes `/proc/self/mountinfo`: the second file
-    /// system of the disk is mounted at `/home`, and another disk at a place with a blank in
-    /// its name.
-    const MOUNTS: &str = r"22 28 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw
-28 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro
-31 28 0:26 / /tmp rw,nosuid,nodev shared:5 master:1 propagate_from:2 - tmpfs tmpfs rw,size=1024k
-40 28 8:3 / /home rw,relatime shared:20 - ext4 /dev/sda3 rw
-44 28 8:21 / /media/my\040disk rw,relatime - ext4 /dev/sdb5 rw
-";
-
-    /// The mount points `list` has for the file system of its mount `mount`, as text.
-    fn listed(list: &str, mount: u64) -> Result<Vec<String>, String> {
-        let mounts = mounts_listed(list.as_bytes(), mount)?;
-        Ok(mounts
-            .iter()
-            .map(|at| at.to_str().unwrap().to_string())
-            .collect())
-    }
-
-    /// Every place a file system is mounted is read from the system's list: once, a second
-    /// time, and with the signs the list writes a blank and its like with.
-    #[test]
-    fn a_file_systems_mount_points_are_read_from_the_systems_list() {
-        let one = |at: &str| Ok(vec![at.to_string()]);
-        // Mounted once.
-        assert_eq!(listed(MOUNTS, 40), one("/home"));
-        assert_eq!(listed(MOUNTS, 28), one("/"));
-        assert_eq!(listed(MOUNTS, 31), one("/tmp"));
-        // A blank in a mount point is written as a backslash and its number.
-        assert_eq!(listed(MOUNTS, 44), one("/media/my disk"));
-        // Mounted a second time: a folder of it, somewhere else. Asked by either mount,
-        // both are its mount points.
-        let second = "57 28 8:3 /u/shared /srv/copy rw,relatime shared:20 - ext4 /dev/sda3 rw\n";
-        let twice = format!("{MOUNTS}{second}");
-        for mount in [40, 57] {
-            let both = vec!["/home".to_string(), "/srv/copy".to_string()];
-            assert_eq!(listed(&twice, mount), Ok(both), "mount {mount}");
-        }
-        assert_eq!(listed(&twice, 28), one("/"));
-        // The other signs: a tab, a line break and the backslash itself.
-        let signs = r"61 28 8:33 / /a\011b\012c\134d rw - ext4 /dev/sdc1 rw";
-        assert_eq!(listed(signs, 61), one("/a\tb\nc\\d"));
-        // A name that is no text is a name still.
-        let bytes = b"62 28 8:34 / /caf\xe9 rw - ext4 /dev/sdc2 rw\n";
-        let name = PathBuf::from(OsString::from_vec(b"/caf\xe9".to_vec()));
-        assert_eq!(mounts_listed(bytes, 62), Ok(vec![name]));
-    }
-
-    /// A list the guard can't read gives no mount points, and neither does one that lacks
-    /// the mount asked for: the caller refuses the search.
-    #[test]
-    fn a_list_of_mounts_the_guard_cannot_read_gives_none() {
-        for line in [
-            "nonsense",
-            // No `-` after its fields, and one that stands too early.
-            "41 28 8:3 / /h rw shared:20",
-            "41 28 8:3 / /h - ext4 /dev/sda3 rw",
-            // A mount's number and a device that aren't numbers.
-            "x 28 8:3 / /h rw - ext4 /dev/sda3 rw",
-            "+41 28 8:3 / /h rw - ext4 /dev/sda3 rw",
-            "41 28 8-3 / /h rw - ext4 /dev/sda3 rw",
-            "41 28 8: / /h rw - ext4 /dev/sda3 rw",
-            "41 28 8:3:1 / /h rw - ext4 /dev/sda3 rw",
-            // A mount point that is no absolute path, and one that isn't there.
-            "41 28 8:3 / h rw - ext4 /dev/sda3 rw",
-            "41 28 8:3 /  rw - ext4 /dev/sda3 rw",
-            // A backslash with no three octal digits after it, or with more than a byte.
-            r"41 28 8:3 / /h\04 rw - ext4 /dev/sda3 rw",
-            r"41 28 8:3 / /h\09x rw - ext4 /dev/sda3 rw",
-            r"41 28 8:3 / /h\ rw - ext4 /dev/sda3 rw",
-            r"41 28 8:3 / /h\777 rw - ext4 /dev/sda3 rw",
-        ] {
-            // Asked for a mount on a line that reads: a line that doesn't may be a second
-            // mount of its file system.
-            let list = format!("{MOUNTS}{line}\n");
-            assert!(listed(&list, 40).is_err(), "{line:?} is read");
-            assert!(listed(line, 41).is_err(), "{line:?} alone is read");
-        }
-        assert!(listed(MOUNTS, 99).is_err(), "a mount that isn't listed");
-        assert!(listed("", 40).is_err(), "an empty list");
-    }
-
-    /// With the mount points of a denied folder's file system known, a search's root is a
-    /// place with a second road when one of them is the root or lies below it, and not
-    /// when they lie beside it or above it.
-    #[test]
-    fn a_second_mount_below_a_searchs_root_is_a_second_road() {
-        let w = World::new();
-        let t = fs::canonicalize(w.dir.path()).unwrap();
-        for folder in ["mnt/my copy/inner", "mnt/other"] {
-            fs::create_dir_all(t.join(folder)).unwrap();
-        }
-        // A made-up list: the denied folder's file system is mounted over `run`, and a
-        // second time in `mnt`, at a name with a blank; another one is beside that.
-        let at = t.to_str().unwrap();
-        let list = format!(
-            "28 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n\
-             40 28 8:3 / {at}/run rw shared:20 - ext4 /dev/sda3 rw\n\
-             57 28 8:3 / {at}/mnt/my\\040copy rw shared:20 - ext4 /dev/sda3 rw\n\
-             61 28 8:4 / {at}/mnt/other rw - ext4 /dev/sda4 rw\n"
-        );
-        let mounts = mounts_listed(list.as_bytes(), 40).unwrap();
-        assert_eq!(mounts, [t.join("run"), t.join("mnt/my copy")]);
-        symlink("../mnt", t.join("ws/tomnt")).unwrap();
-        let below = |rel: &str| {
-            let root = place(&t.join(rel)).unwrap_or_else(|why| panic!("{rel}: {why}"));
-            mounted_below(&mounts, &root)
-        };
-        // The second mount is below the root, or is the root: refused.
-        for rel in ["mnt", "mnt/my copy", "ws/tomnt", "ws/tomnt/my copy", "run"] {
-            assert_eq!(below(rel), Ok(true), "{rel}");
-        }
-        assert_eq!(mounted_below(&mounts, &place(&t).unwrap()), Ok(true));
-        assert_eq!(
-            mounted_below(&mounts, &place(Path::new("/")).unwrap()),
-            Ok(true)
-        );
-        // It is beside the root or above it: passes.
-        for rel in [
-            "ws",
-            "outside",
-            "mnt/other",
-            "mnt/my copy/inner",
-            "mnt/new",
-            "run/guard",
-        ] {
-            assert_eq!(below(rel), Ok(false), "{rel}");
-        }
-        // A mount point the guard can't place tells it nothing, and neither does one that
-        // isn't where the system says: refused.
-        let root = place(&t.join("ws")).unwrap();
-        for unplaced in [
-            t.join("ws/loop/x"),
-            PathBuf::from("mnt"),
-            t.join("nowhere"),
-            t.join("mnt/gone/below"),
-        ] {
-            let mounts = [t.join("run"), unplaced.clone()];
-            assert!(
-                mounted_below(&mounts, &root).is_err(),
-                "{} is a mount point",
-                unplaced.display()
-            );
-        }
-    }
-
-    /// The system says where the file system that holds a file is mounted, and says the
-    /// same of every file in it; of a file that isn't there it says nothing.
-    #[test]
-    fn the_system_says_where_a_files_file_system_is_mounted() {
-        let w = World::new();
-        let t = fs::canonicalize(w.dir.path()).unwrap();
-        let mounts = mount_points(&t.join("run/guard")).unwrap();
-        assert!(!mounts.is_empty(), "no mount point");
-        for mount in &mounts {
-            assert!(mount.is_absolute(), "{} is no path", mount.display());
-        }
-        for rel in ["run/guard/stamp", "ws", "records/session.jsonl"] {
-            assert_eq!(mount_points(&t.join(rel)).as_ref(), Ok(&mounts), "{rel}");
-        }
-        if on_the_data_volume(&w).is_some() {
-            assert_eq!(mounts, [PathBuf::from(DATA)]);
-        }
-        assert!(mount_points(&t.join("nowhere")).is_err(), "nowhere");
-    }
-
-    /// macOS writes a mount point's name into a field of fixed length, with a zero byte at
-    /// its end. A field without one holds a name cut short, which is no name.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_mount_points_name_ends_at_its_first_zero_byte() {
-        let field = |name: &[u8]| {
-            let field = name.iter().map(|&b| b as std::ffi::c_char);
-            field.collect::<Vec<_>>()
-        };
-        let named = |name: &[u8]| mount_name(&field(name));
-        assert_eq!(named(b"/\0"), Ok(PathBuf::from("/")));
-        assert_eq!(
-            named(b"/System/Volumes/Data\0old/bytes\0\0"),
-            Ok(PathBuf::from(DATA))
-        );
-        let name = PathBuf::from(OsString::from_vec(b"/Volumes/caf\xe9 1".to_vec()));
-        assert_eq!(named(b"/Volumes/caf\xe9 1\0"), Ok(name));
-        for bad in [
-            &b"/Volumes/cut-short"[..],
-            b"",
-            b"\0",
-            b"\0/after",
-            b"Volumes/x\0",
-        ] {
-            assert!(named(bad).is_err(), "{bad:?} is a name");
-        }
-    }
-
-    /// Pins, not tests that failed first: a search with no second road to a denied folder
-    /// passes as it did. The workspace, folders beside the denied one, folders of the same
+    /// A search with no second road to a denied folder passed before the ruling on I1, and is
+    /// refused now: from the workspace, folders beside the denied one, folders of the same
     /// file system that are not above it, and with nothing denied every root there is.
     #[test]
-    fn a_search_with_no_second_road_passes_as_it_did() {
+    fn a_search_with_no_second_road_is_refused_like_any_workers_search() {
         let w = World::new();
         for rel in [
             "ws",
@@ -3628,26 +3185,26 @@ mod tests {
             "outside",
             "run/guardian",
         ] {
-            passes(searched(&w.at(rel), &w.facts), rel);
+            refused_as_a_search(searched(&w.at(rel), &w.facts), rel);
         }
         for pattern in ["src/**/*.rs", "**", "*"] {
             let what = format!("ws {pattern}");
-            passes(searched_for(&w.at("ws"), pattern, &w.facts), &what);
+            refused_as_a_search(searched_for(&w.at("ws"), pattern, &w.facts), &what);
         }
         // The same folders by the data volume's road, and folders of the system volume
         // beside the place the data volume is mounted.
         if let Some(t) = on_the_data_volume(&w) {
             for rel in ["ws", "ws/src", "outside"] {
                 let path = format!("{DATA}{t}/{rel}");
-                passes(searched(&path, &w.facts), &path);
+                refused_as_a_search(searched(&path, &w.facts), &path);
             }
             for path in ["/System/Library", "/System/Volumes/Preboot", "/usr"] {
-                passes(searched(path, &w.facts), path);
+                refused_as_a_search(searched(path, &w.facts), path);
             }
         } else {
             eprintln!("{NOT_ON_DATA}");
         }
-        // With nothing denied there is no folder to have a second road to.
+        // With nothing denied, too.
         let mut open = w.facts.clone();
         open.deny_read = Vec::new();
         for path in [
@@ -3660,50 +3217,26 @@ mod tests {
             "/.nofollow",
             "/.resolve",
         ] {
-            passes(searched(path, &open), path);
-            passes(searched_for(path, "**", &open), path);
+            refused_as_a_search(searched(path, &open), path);
+            refused_as_a_search(searched_for(path, "**", &open), path);
         }
     }
 
-    /// A pin, not a test that failed first: a search from above a denied folder by the
-    /// folder's own chain was refused before, and is refused still, for the reason it was.
+    /// A search from above a denied folder by the folder's own chain was refused before as
+    /// `worker.read.denied`, and is refused now as any worker's search is.
     #[test]
-    fn a_search_from_above_a_denied_folder_by_its_own_chain_is_refused_as_it_was() {
+    fn a_search_from_above_a_denied_folder_by_its_own_chain_is_refused_like_any_workers_search() {
         let w = World::new();
         let t = fs::canonicalize(w.dir.path()).unwrap();
         // `run`, the temp folder, and every folder above it up to the root.
         for root in t.join("run").ancestors() {
             let root = root.to_str().unwrap();
-            match searched(root, &w.facts) {
-                Decision::Deny(refusal) if refusal.rule == "worker.read.denied" => {
-                    assert_eq!(
-                        refusal.reason,
-                        "a path the session's settings deny reading is below its path",
-                        "{root}"
-                    );
-                }
-                other => panic!("{root}: want worker.read.denied, got {other:?}"),
-            }
+            refused_as_a_search(searched(root, &w.facts), root);
         }
     }
 
-    // ---- Another road to a denied folder (ruling S1-R83) ----
-
-    /// A refusal of a search whose root is above a denied path by another road than the
-    /// path's own.
-    #[track_caller]
-    fn refused_for_a_road(got: Decision, what: &str) {
-        match got {
-            Decision::Deny(refusal) if refusal.rule == "worker.read.denied" => {
-                assert!(
-                    refusal.reason.contains("is below its path by another road"),
-                    "{what}: the reason is another: {}",
-                    refusal.reason
-                );
-            }
-            other => panic!("{what}: want worker.read.denied, got {other:?}"),
-        }
-    }
+    // ---- Searches by another road to a denied folder (ruling S1-R83), now refused like any
+    // worker's search ----
 
     /// A folder macOS keeps on its data volume and shows from the root too, two names deep:
     /// `/usr/local` and `/System/Volumes/Data/usr/local` are one folder, and the `usr`
@@ -3742,9 +3275,10 @@ mod tests {
     }
 
     /// A denied folder that is shared two names deep: a search from the folder above it on
-    /// its other road reaches it, and is refused, whichever road the settings spell.
+    /// its other road would reach it. It is refused, as any worker's search is, whichever
+    /// road the settings spell.
     #[test]
-    fn a_search_from_above_a_denied_folder_by_its_other_road_is_refused() {
+    fn a_search_from_above_a_denied_folder_by_its_other_road_is_refused_like_any_workers_search() {
         if let Some(why) = no_shared_folder() {
             eprintln!("{why}");
             return;
@@ -3754,20 +3288,21 @@ mod tests {
         for (denied, root) in [(SHARED, data_usr.as_str()), (by_data.as_str(), "/usr")] {
             let facts = denying(&[denied]);
             let what = format!("{root}, with {denied} denied");
-            refused_for_a_road(searched(root, &facts), &what);
+            refused_as_a_search(searched(root, &facts), &what);
             for pattern in ["local/**", "local/*/guard", "**", "*.rs"] {
                 let what = format!("{what}: {pattern}");
-                refused_for_a_road(searched_for(root, pattern, &facts), &what);
+                refused_as_a_search(searched_for(root, pattern, &facts), &what);
             }
             let spelled = format!("{root}/");
-            refused_for_a_road(searched(&spelled, &facts), &spelled);
+            refused_as_a_search(searched(&spelled, &facts), &spelled);
         }
     }
 
     /// A denied folder that isn't there yet, below one shared two names deep: its other
-    /// road is the shared folder's, with the missing names below it.
+    /// road is the shared folder's, with the missing names below it. A search from above it
+    /// is refused, as any worker's search is.
     #[test]
-    fn a_search_from_above_a_denied_folder_still_to_be_made_by_its_other_road_is_refused() {
+    fn a_search_above_a_folder_to_be_made_by_its_other_road_is_refused_like_any_workers_search() {
         if let Some(why) = no_shared_folder() {
             eprintln!("{why}");
             return;
@@ -3786,24 +3321,24 @@ mod tests {
             ] {
                 let facts = denying(&[denied]);
                 let what = format!("{root}, with {denied} denied");
-                refused_for_a_road(searched(root, &facts), &what);
+                refused_as_a_search(searched(root, &facts), &what);
                 for pattern in [
                     format!("local/{down}/**"),
                     "**".to_string(),
                     "*.rs".to_string(),
                 ] {
                     let what = format!("{what}: {pattern}");
-                    refused_for_a_road(searched_for(root, &pattern, &facts), &what);
+                    refused_as_a_search(searched_for(root, &pattern, &facts), &what);
                 }
             }
         }
     }
 
-    /// Pins, not tests that failed first: with a folder shared two names deep denied, by
-    /// either spelling, there or still to be made, a search beside it passes as it did, on
-    /// the system volume and on the data volume.
+    /// With a folder shared two names deep denied, by either spelling, there or still to be
+    /// made, a search beside it passed before the ruling on I1, and is refused now, on the
+    /// system volume and on the data volume.
     #[test]
-    fn a_search_beside_a_denied_folder_with_two_roads_passes_as_it_did() {
+    fn a_search_beside_a_denied_folder_with_two_roads_is_refused_like_any_workers_search() {
         if let Some(why) = no_shared_folder() {
             eprintln!("{why}");
             return;
@@ -3830,8 +3365,8 @@ mod tests {
             let facts = denying(&[denied]);
             for root in beside {
                 let what = format!("{root}, with {denied} denied");
-                passes(searched(root, &facts), &what);
-                passes(searched_for(root, "**", &facts), &what);
+                refused_as_a_search(searched(root, &facts), &what);
+                refused_as_a_search(searched_for(root, "**", &facts), &what);
             }
         }
         // Beside a folder still to be made, in the shared folder itself.
@@ -3839,7 +3374,7 @@ mod tests {
             let facts = denying(&[denied]);
             for root in ["/usr/local/bin", "/System/Volumes/Data/usr/local/bin"] {
                 let what = format!("{root}, with {denied} denied");
-                passes(searched(root, &facts), &what);
+                refused_as_a_search(searched(root, &facts), &what);
             }
         }
     }
@@ -3866,318 +3401,14 @@ mod tests {
         }
     }
 
-    /// macOS shows a volume's folders below the place it is mounted and, for the data
-    /// volume, from the root too. So a folder's other road is its path below the mount
-    /// point or, for a path spelled through the mount point, the path without it.
-    #[test]
-    fn a_folders_other_roads_on_macos_are_its_path_with_and_without_the_mount_point() {
-        let by = |mount: &str, file: &str| roads_by(Path::new(mount), Path::new(file));
-        let are = |roads: &[&str]| roads.iter().map(PathBuf::from).collect::<Vec<_>>();
-        assert_eq!(
-            by(DATA, "/usr/local"),
-            are(&["/System/Volumes/Data/usr/local"])
-        );
-        assert_eq!(
-            by(DATA, "/System/Volumes/Data/usr/local"),
-            are(&[
-                "/System/Volumes/Data/System/Volumes/Data/usr/local",
-                "/usr/local"
-            ])
-        );
-        // The mount point itself.
-        assert_eq!(
-            by(DATA, DATA),
-            are(&["/System/Volumes/Data/System/Volumes/Data", "/"])
-        );
-        // A mount point is taken off by whole names, and may hold a blank.
-        assert_eq!(
-            by("/Volumes/disk", "/Volumes/disk2/x"),
-            are(&["/Volumes/disk/Volumes/disk2/x"])
-        );
-        assert_eq!(
-            by("/Volumes/my disk", "/Volumes/my disk/a b"),
-            are(&["/Volumes/my disk/Volumes/my disk/a b", "/a b"])
-        );
-        // A folder of the volume mounted at the root has its own path and no other.
-        assert_eq!(by("/", "/usr/local"), are(&[]));
-        assert_eq!(by("/", "/"), are(&[]));
-    }
-
-    /// A made-up list of mounts in which folders of one file system are bound in other
-    /// places. The file system mounted whole at `/home` shows its folder `/u/shared` at
-    /// `/srv/copy` too, a folder with a blank in its name at `/srv/files`, two folders
-    /// beside the first, one of them with a name that starts like its own, and its `/u`
-    /// at `/srv/u`. The last line is a mount whose root is no path.
-    const BINDS: &str = r"28 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
-40 28 8:3 / /home rw,relatime shared:20 - ext4 /dev/sda3 rw
-44 28 8:21 / /media/my\040disk rw,relatime - ext4 /dev/sdb5 rw
-57 28 8:3 /u/shared /srv/copy rw,relatime shared:20 - ext4 /dev/sda3 rw
-58 28 8:3 /u/my\040files /srv/files rw,relatime - ext4 /dev/sda3 rw
-59 28 8:3 /u/other /srv/other rw,relatime - ext4 /dev/sda3 rw
-60 28 8:3 /u/share /srv/near rw,relatime - ext4 /dev/sda3 rw
-61 28 8:3 /u /srv/u rw,relatime - ext4 /dev/sda3 rw
-62 28 0:4 net:[4026531840] /run/netns/one rw shared:30 - nsfs nsfs rw
-";
-
-    /// The other roads `list` has to `file`, which its mount `mount` holds.
-    fn roads(list: &str, mount: u64, file: &str) -> Result<Vec<PathBuf>, String> {
-        roads_listed(list.as_bytes(), mount, Path::new(file))
-    }
-
-    /// Linux lists, with each mount, the folder of its file system that the mount shows.
-    /// A folder shows below every mount of its file system whose root is the folder or is
-    /// above it, and each such place is a road to it.
-    #[test]
-    fn a_folders_other_roads_are_worked_out_from_each_mounts_root() {
-        let are = |roads: &[&str]| Ok(roads.iter().map(PathBuf::from).collect::<Vec<_>>());
-        // A folder bound elsewhere shows below the whole mount too, and below a bind of the
-        // folder above it; asked by any of the three roads, the other two are given.
-        assert_eq!(
-            roads(BINDS, 57, "/srv/copy/guard"),
-            are(&["/home/u/shared/guard", "/srv/u/shared/guard"])
-        );
-        assert_eq!(
-            roads(BINDS, 40, "/home/u/shared/guard"),
-            are(&["/srv/copy/guard", "/srv/u/shared/guard"])
-        );
-        assert_eq!(
-            roads(BINDS, 61, "/srv/u/shared/guard"),
-            are(&["/home/u/shared/guard", "/srv/copy/guard"])
-        );
-        // The folder a mount shows, itself.
-        assert_eq!(
-            roads(BINDS, 57, "/srv/copy"),
-            are(&["/home/u/shared", "/srv/u/shared"])
-        );
-        // A root with a blank in its name, written as a backslash and its number.
-        assert_eq!(
-            roads(BINDS, 40, "/home/u/my files/notes"),
-            are(&["/srv/files/notes", "/srv/u/my files/notes"])
-        );
-        assert_eq!(
-            roads(BINDS, 58, "/srv/files/notes"),
-            are(&["/home/u/my files/notes", "/srv/u/my files/notes"])
-        );
-        // A mount whose root is not above the folder is no road to it: the mounts of the
-        // folders beside it, and of one whose name only starts like the folder's.
-        assert_eq!(
-            roads(BINDS, 59, "/srv/other/x"),
-            are(&["/home/u/other/x", "/srv/u/other/x"])
-        );
-        assert_eq!(
-            roads(BINDS, 60, "/srv/near/x"),
-            are(&["/home/u/share/x", "/srv/u/share/x"])
-        );
-        assert_eq!(roads(BINDS, 40, "/home/v/guard"), are(&[]));
-        // A file system mounted once has one road to each folder, and so has a mount whose
-        // root is no path.
-        assert_eq!(roads(BINDS, 44, "/media/my disk/x"), are(&[]));
-        assert_eq!(roads(BINDS, 28, "/etc/x"), are(&[]));
-        assert_eq!(roads(BINDS, 62, "/run/netns/one"), are(&[]));
-    }
-
-    /// Where the roads can't be worked out the guard is given none, and an error: the
-    /// caller refuses the search.
-    #[test]
-    fn roads_the_guard_cannot_work_out_are_an_error() {
-        // The mount isn't in the list.
-        assert!(roads(BINDS, 99, "/srv/copy/guard").is_err(), "mount 99");
-        assert!(roads("", 57, "/srv/copy/guard").is_err(), "an empty list");
-        // The mount said to hold the file isn't mounted above it.
-        for file in ["/srv/elsewhere/guard", "/srv/copying/guard", "/srv"] {
-            assert!(roads(BINDS, 57, file).is_err(), "{file} is below /srv/copy");
-        }
-        // A line that doesn't read, another file system's too, and a root that is no name
-        // or is written with a sign the list doesn't have.
-        for line in [
-            "nonsense",
-            "63 28 8:9 / h rw - ext4 /dev/sdd1 rw",
-            "63 28 8:3  /srv/x rw - ext4 /dev/sda3 rw",
-            r"63 28 8:3 /u\04 /srv/x rw - ext4 /dev/sda3 rw",
-            r"63 28 8:3 /u\777 /srv/x rw - ext4 /dev/sda3 rw",
-        ] {
-            let list = format!("{BINDS}{line}\n");
-            let got = roads(&list, 57, "/srv/copy/guard");
-            assert!(got.is_err(), "{line:?} is read");
-        }
-        // Such a root makes the list one the guard can't read for mount points either.
-        for line in [
-            "63 28 8:3  /srv/x rw - ext4 /dev/sda3 rw",
-            r"63 28 8:3 /u\04 /srv/x rw - ext4 /dev/sda3 rw",
-        ] {
-            let list = format!("{BINDS}{line}\n");
-            assert!(listed(&list, 40).is_err(), "{line:?} is read");
-        }
-    }
-
-    /// With the other roads to a denied folder known, a search's root has a second road to
-    /// it when the root is on the chain of a road that leads to the same folder.
-    #[test]
-    fn a_root_on_the_chain_of_another_road_to_a_denied_folder_has_a_second_road() {
-        let w = World::new();
-        let t = fs::canonicalize(w.dir.path()).unwrap();
-        for folder in [
-            "srv/copy/guard",
-            "whole/u/shared/guard/deep",
-            "whole/u/other",
-            "whole/v",
-        ] {
-            fs::create_dir_all(t.join(folder)).unwrap();
-        }
-        // A file system is mounted whole at `whole`, say, and its folder `/u/shared` is
-        // bound at `srv/copy`: the denied folder `srv/copy/guard` has this other road.
-        let roads = [t.join("whole/u/shared/guard")];
-        // No folder is bound in the temp folder, so the two `guard` folders are two. The
-        // denied place is given the identity of the one below `whole`, as a bound folder
-        // has it: one folder at the end of both roads.
-        let bound = |missing: &[&str]| {
-            let mut denied = place(&t.join("srv/copy/guard")).unwrap();
-            let other = fs::symlink_metadata(t.join("whole/u/shared/guard")).unwrap();
-            denied.chain.last_mut().unwrap().1 = id_of(&other);
-            denied.missing = missing.iter().map(OsString::from).collect();
-            denied
-        };
-        let root = |rel: &str| place(&t.join(rel)).unwrap_or_else(|why| panic!("{rel}: {why}"));
-        let denied = bound(&[]);
-        // The root is inside the whole mount, on the other road's chain: refused.
-        for rel in ["whole", "whole/u", "whole/u/shared", "whole/u/shared/guard"] {
-            let got = on_another_road(&roads, &denied, &root(rel));
-            assert_eq!(got, Ok(true), "{rel}");
-        }
-        let above = place(&t).unwrap();
-        assert_eq!(on_another_road(&roads, &denied, &above), Ok(true));
-        // The root is beside every road, or below the folder: passes.
-        for rel in [
-            "ws",
-            "outside",
-            "whole/v",
-            "whole/u/other",
-            "whole/new",
-            "whole/u/shared/guard/deep",
-        ] {
-            let got = on_another_road(&roads, &denied, &root(rel));
-            assert_eq!(got, Ok(false), "{rel}");
-        }
-        // A road that isn't there, though its deepest part that is be the denied folder,
-        // and one that leads to another folder, is no road.
-        for road in [
-            "whole/u/shared/gone",
-            "whole/gone/shared/guard",
-            "whole/u/shared/guard/absent",
-            "whole/u/other",
-            "whole/u/shared",
-        ] {
-            let roads = [t.join(road)];
-            let got = on_another_road(&roads, &denied, &root("whole/u"));
-            assert_eq!(got, Ok(false), "{road}");
-        }
-        // A denied folder still to be made: its road is that of its deepest part that is
-        // there, with the missing names below it.
-        let later = bound(&["new", "deeper"]);
-        for rel in [
-            "whole",
-            "whole/u/shared/guard",
-            "whole/u/shared/guard/new",
-            "whole/u/shared/guard/new/deeper",
-        ] {
-            let got = on_another_road(&roads, &later, &root(rel));
-            assert_eq!(got, Ok(true), "{rel}");
-        }
-        for rel in [
-            "whole/v",
-            "whole/u/shared/guard/deep",
-            "whole/u/shared/guard/newer",
-            "whole/u/shared/guard/new/deeper/still",
-        ] {
-            let got = on_another_road(&roads, &later, &root(rel));
-            assert_eq!(got, Ok(false), "{rel}");
-        }
-        // A road the guard can't place tells it nothing: refused.
-        for unplaced in [t.join("ws/loop/x"), PathBuf::from("whole/u/shared/guard")] {
-            let roads = [t.join("whole/u/shared/guard"), unplaced.clone()];
-            let got = on_another_road(&roads, &denied, &root("ws"));
-            assert!(got.is_err(), "{} is a road", unplaced.display());
-        }
-        // That road is the one a list of mounts gives for the two mounts said above.
-        let at = t.to_str().unwrap();
-        let list = format!(
-            "28 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n\
-             40 28 8:3 / {at}/whole rw shared:20 - ext4 /dev/sda3 rw\n\
-             57 28 8:3 /u/shared {at}/srv/copy rw shared:20 - ext4 /dev/sda3 rw\n"
-        );
-        let from_list = roads_listed(list.as_bytes(), 57, &t.join("srv/copy/guard"));
-        assert_eq!(from_list, Ok(roads.to_vec()));
-    }
-
-    /// The system says what other roads lead to a file, and of a file that isn't there it
-    /// says nothing. On macOS the temp folder's volume shows it below its mount point too.
-    #[test]
-    fn the_system_says_what_other_roads_lead_to_a_file() {
-        let w = World::new();
-        let t = fs::canonicalize(w.dir.path()).unwrap();
-        let file = t.join("run/guard");
-        let roads = other_roads(&file).unwrap();
-        for road in &roads {
-            assert!(road.is_absolute(), "{} is no path", road.display());
-            assert_ne!(road, &file, "its own path is no other road");
-        }
-        if let Some(t) = on_the_data_volume(&w) {
-            assert_eq!(roads, [PathBuf::from(format!("{DATA}{t}/run/guard"))]);
-            let denied = place(&file).unwrap();
-            let from = |root: &str| {
-                let root = place(Path::new(root)).unwrap_or_else(|why| panic!("{root}: {why}"));
-                on_another_road(&roads, &denied, &root)
-            };
-            for root in [DATA, "/System/Volumes", "/System"] {
-                assert_eq!(from(root), Ok(true), "{root}");
-            }
-            for root in ["/usr", "/System/Library", w.at("ws").as_str()] {
-                assert_eq!(from(root), Ok(false), "{root}");
-            }
-        } else {
-            eprintln!("{NOT_ON_DATA}");
-        }
-        assert!(other_roads(&t.join("nowhere")).is_err(), "nowhere");
-    }
-
-    // ---- A denied path spelled in other letters (ruling S1-R84, the second finding) ----
-
-    /// The folder on a path's chain that is a mount point is told by its identity, however
-    /// the path spells it, and the names below it are the path's road from the root.
-    #[test]
-    fn the_names_below_a_folder_are_found_on_a_chain_by_identity() {
-        let chain: Vec<(PathBuf, Id)> = [
-            ("/", (1, 2)),
-            ("/system", (1, 10)),
-            ("/system/volumes", (1, 11)),
-            ("/system/volumes/data", (1, 12)),
-            ("/system/volumes/data/usr", (1, 20)),
-            ("/system/volumes/data/usr/local", (1, 21)),
-        ]
-        .into_iter()
-        .map(|(at, id)| (PathBuf::from(at), id))
-        .collect();
-        let below = |folder: Id| names_below(&chain, folder).map(Path::to_path_buf);
-        assert_eq!(below((1, 12)), Some(PathBuf::from("usr/local")));
-        assert_eq!(below((1, 20)), Some(PathBuf::from("local")));
-        // The root has the whole path below it, and the path itself has no name.
-        assert_eq!(
-            below((1, 2)),
-            Some(PathBuf::from("system/volumes/data/usr/local"))
-        );
-        assert_eq!(below((1, 21)), Some(PathBuf::new()));
-        // A folder that is not on the chain: another inode, and the inode of another device.
-        assert_eq!(below((1, 99)), None);
-        assert_eq!(below((2, 12)), None);
-        assert_eq!(names_below(&[], (1, 2)), None);
-    }
+    // ---- A denied path spelled in other letters (ruling S1-R84, the second finding): its
+    // searches, now refused like any worker's search ----
 
     /// The data volume takes a name in any letter case, so the settings may spell its mount
-    /// point otherwise than the system does. The denied folder's road from the root is
-    /// found all the same, and a search from above it by that road is refused.
+    /// point otherwise than the system does. A search from above the denied folder by its
+    /// road from the root is refused, as any worker's search is.
     #[test]
-    fn a_denied_folder_spelled_through_the_data_volume_in_other_letters_has_its_road_from_the_root()
-    {
+    fn a_search_above_a_folder_denied_in_other_letters_is_refused_like_any_workers_search() {
         if let Some(why) = no_shared_folder() {
             eprintln!("{why}");
             return;
@@ -4201,18 +3432,18 @@ mod tests {
                 ] {
                     let facts = denying(&[denied.as_str()]);
                     let what = format!("/usr, with {denied} denied");
-                    refused_for_a_road(searched("/usr", &facts), &what);
-                    refused_for_a_road(searched_for("/usr", "local/**", &facts), &what);
+                    refused_as_a_search(searched("/usr", &facts), &what);
+                    refused_as_a_search(searched_for("/usr", "local/**", &facts), &what);
                 }
             }
         }
     }
 
-    /// A pin, not a test that failed first: with the shared folder denied by a spelling in
-    /// other letters, a search beside it passes as it did, and so does a Read of the folder
-    /// above it.
+    /// With the shared folder denied by a spelling in other letters, a search beside it passed
+    /// before the ruling on I1, and is refused now. A Read of the folder above it passes as
+    /// it did.
     #[test]
-    fn a_search_beside_a_denied_folder_spelled_in_other_letters_passes_as_it_did() {
+    fn a_search_beside_a_folder_denied_in_other_letters_is_refused_like_any_workers_search() {
         if let Some(why) = no_shared_folder() {
             eprintln!("{why}");
             return;
@@ -4232,88 +3463,15 @@ mod tests {
             "/Library",
         ] {
             let what = format!("{root}, with {denied} denied");
-            passes(searched(root, &facts), &what);
-            passes(searched_for(root, "**", &facts), &what);
+            refused_as_a_search(searched(root, &facts), &what);
+            refused_as_a_search(searched_for(root, "**", &facts), &what);
         }
         let what = format!("a Read of /usr, with {denied} denied");
         passes(read("/usr", &facts), &what);
     }
 
-    // ---- Another road to a mount point (ruling S1-R86) ----
-
-    /// A file system is mounted in a folder, and that folder is held by a file system
-    /// mounted in a folder too. The way up goes through each of those places and ends
-    /// below the root.
-    #[test]
-    fn the_mount_points_above_a_mount_point_are_found_up_to_the_root() {
-        // Made up: a volume is mounted in a folder of a disk, which is mounted in
-        // `/Volumes`, a folder of the data volume, which is mounted in a folder of the
-        // volume at the root.
-        let held_at = |folder: &Path| -> Result<Vec<PathBuf>, String> {
-            let at = match folder.to_str().unwrap() {
-                "/Volumes/disk/mnt" => "/Volumes/disk",
-                "/Volumes" => DATA,
-                "/System/Volumes" | "/srv" => "/",
-                "/Volumes/gone" => return Err("made up: the system doesn't say".to_string()),
-                other => panic!("asked where the file system of {other} is mounted"),
-            };
-            Ok(vec![PathBuf::from(at)])
-        };
-        let above = |mounts: &[&str]| {
-            let mounts: Vec<PathBuf> = mounts.iter().map(PathBuf::from).collect();
-            mount_points_above(&mounts, held_at)
-        };
-        let are = |mounts: &[&str]| Ok(mounts.iter().map(PathBuf::from).collect::<Vec<_>>());
-        assert_eq!(
-            above(&["/Volumes/disk/mnt/inner"]),
-            are(&["/Volumes/disk/mnt/inner", "/Volumes/disk", DATA])
-        );
-        assert_eq!(above(&["/Volumes/disk"]), are(&["/Volumes/disk", DATA]));
-        assert_eq!(above(&[DATA]), are(&[DATA]));
-        // Each of several, with what is above it.
-        assert_eq!(
-            above(&["/srv/copy", "/Volumes/disk"]),
-            are(&["/srv/copy", "/Volumes/disk", DATA])
-        );
-        // Where the system doesn't say what holds a folder, nothing is found.
-        assert!(above(&["/Volumes/gone/x"]).is_err(), "/Volumes/gone/x");
-        assert!(
-            above(&["/Volumes/disk", "/Volumes/gone/x"]).is_err(),
-            "/Volumes/gone/x after another"
-        );
-        // The root stands in no folder: nothing is above it, and it is left out.
-        assert_eq!(above(&["/"]), are(&[]));
-        assert_eq!(above(&[]), are(&[]));
-    }
-
-    /// The way up from a mount point ends at the root. One that doesn't end, or goes
-    /// through more mount points than `NESTED`, is an error, and the caller refuses the
-    /// search.
-    #[test]
-    fn a_way_up_through_mount_points_that_does_not_end_is_an_error() {
-        let start = [PathBuf::from("/a/x")];
-        // Made up: two file systems, each mounted in a folder of the other.
-        let ring = |folder: &Path| -> Result<Vec<PathBuf>, String> {
-            let at = if folder == Path::new("/a") {
-                "/b/y"
-            } else {
-                "/a/x"
-            };
-            Ok(vec![PathBuf::from(at)])
-        };
-        assert!(mount_points_above(&start, ring).is_err(), "a ring");
-        // One mounted in a folder of its own.
-        let own = |_: &Path| -> Result<Vec<PathBuf>, String> { Ok(vec![PathBuf::from("/a/x")]) };
-        assert!(mount_points_above(&start, own).is_err(), "its own folder");
-        // A straight way up, each folder the mount point of the file system that holds it:
-        // `NESTED` mount points are gone through, and one more is not.
-        let deep = |depth: usize| {
-            let at = PathBuf::from(format!("/{}", vec!["m"; depth].join("/")));
-            mount_points_above(&[at], |folder| Ok(vec![folder.to_path_buf()]))
-        };
-        assert_eq!(deep(NESTED).map(|found| found.len()), Ok(NESTED));
-        assert!(deep(NESTED + 1).is_err(), "one more than the most");
-    }
+    // ---- Searches by another road to a mount point (ruling S1-R86), now refused like any
+    // worker's search ----
 
     const NO_VOLUME: &str = "skipped: no volume is mounted in /Volumes that is found below \
                              /System/Volumes/Data/Volumes too";
@@ -4341,118 +3499,12 @@ mod tests {
         })
     }
 
-    /// With the mount points of a denied path's file system known, a search's root has a
-    /// second road to one when the folder the mount point stands in has another road, and
-    /// the root is on the chain of that road with the mount point's name below it.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_root_on_another_road_to_a_mount_point_has_a_second_road() {
-        let w = World::new();
-        let Some(t) = on_the_data_volume(&w) else {
-            eprintln!("{NOT_ON_DATA}");
-            return;
-        };
-        let root =
-            |path: &str| place(Path::new(path)).unwrap_or_else(|why| panic!("{path}: {why}"));
-        // Say a file system is mounted over `run`. The temp folder is on the data volume, so
-        // it is found below that volume's mount point too, and `run` in it.
-        let mounts = [PathBuf::from(format!("{t}/run"))];
-        let from = |path: &str| above_a_mount_point_by_another_road(&mounts, &root(path));
-        let by_data = format!("{DATA}{t}");
-        for path in [DATA, "/System/Volumes", "/System", by_data.as_str()] {
-            assert_eq!(from(path), Ok(true), "{path}");
-        }
-        // The root is beside that road, or below the mount point by it: no second road.
-        let below = format!("{by_data}/run/guard");
-        let beside = format!("{by_data}/ws");
-        for path in [
-            "/usr",
-            "/System/Library",
-            "/System/Volumes/Preboot",
-            "/System/Volumes/Data/usr",
-            w.at("ws").as_str(),
-            w.at("outside").as_str(),
-            w.at("run/guard").as_str(),
-            below.as_str(),
-            beside.as_str(),
-        ] {
-            assert_eq!(from(path), Ok(false), "{path}");
-        }
-        // A mount point that isn't where the system says, and one the guard can't place,
-        // tell it nothing: refused.
-        let ws = root(&w.at("ws"));
-        for unplaced in [
-            format!("{t}/nowhere"),
-            format!("{t}/run/gone/below"),
-            format!("{t}/ws/loop/x"),
-            "run".to_string(),
-        ] {
-            let mounts = [PathBuf::from(format!("{t}/run")), PathBuf::from(&unplaced)];
-            let got = above_a_mount_point_by_another_road(&mounts, &ws);
-            assert!(got.is_err(), "{unplaced} is a mount point");
-        }
-        // The data volume's own mount point stands in a folder of the volume at the root,
-        // which has one road. The root stands in no folder. And with no mount point there
-        // is no road.
-        for path in ["/System", "/System/Volumes", "/usr"] {
-            for mounts in [&[DATA][..], &["/"], &[]] {
-                let mounts: Vec<PathBuf> = mounts.iter().map(PathBuf::from).collect();
-                let got = above_a_mount_point_by_another_road(&mounts, &root(path));
-                assert_eq!(got, Ok(false), "{path}, with {mounts:?} the mount points");
-            }
-        }
-        // A volume macOS has mounted in `/Volumes`, a folder of the data volume.
-        let Some(volume) = a_volume_in_volumes() else {
-            eprintln!("{NO_VOLUME}");
-            return;
-        };
-        let mounts = [PathBuf::from(&volume)];
-        let from = |path: &str| above_a_mount_point_by_another_road(&mounts, &root(path));
-        for path in [DATA, "/System/Volumes", "/System"] {
-            assert_eq!(
-                from(path),
-                Ok(true),
-                "{path}, with {volume} the mount point"
-            );
-        }
-        for path in [
-            "/usr",
-            "/Library",
-            "/System/Library",
-            "/System/Volumes/Preboot",
-        ] {
-            assert_eq!(
-                from(path),
-                Ok(false),
-                "{path}, with {volume} the mount point"
-            );
-        }
-    }
-
-    /// A refusal of a search whose root is above the place a denied path's file system is
-    /// mounted, by another road than that place's own.
-    #[track_caller]
-    fn refused_above_a_mount(got: Decision, what: &str) {
-        match got {
-            Decision::Deny(refusal) if refusal.rule == "worker.read.denied" => {
-                assert!(
-                    refusal
-                        .reason
-                        .contains("is mounted below its path by another road"),
-                    "{what}: the reason is another: {}",
-                    refusal.reason
-                );
-            }
-            other => panic!("{what}: want worker.read.denied, got {other:?}"),
-        }
-    }
-
     /// `/Volumes` is a folder of the data volume, so a volume mounted in it is found below
     /// the data volume's mount point too. A search from that mount point, or from above it,
     /// reaches a denied path on such a volume by a road that is on no chain of the path,
-    /// nor of the place its volume is mounted.
+    /// nor of the place its volume is mounted. It is refused, as any worker's search is.
     #[test]
-    fn a_search_from_above_a_denied_folder_on_a_volume_in_volumes_is_refused() {
+    fn a_search_above_a_denied_folder_on_a_volume_in_volumes_is_refused_like_any_workers_search() {
         let Some(volume) = a_volume_in_volumes() else {
             eprintln!("{NO_VOLUME}");
             return;
@@ -4462,18 +3514,18 @@ mod tests {
             let facts = denying(&[denied.as_str()]);
             for root in [DATA, "/System/Volumes", "/System"] {
                 let what = format!("{root}, with {denied} denied");
-                refused_above_a_mount(searched(root, &facts), &what);
-                refused_above_a_mount(searched_for(root, "**", &facts), &what);
+                refused_as_a_search(searched(root, &facts), &what);
+                refused_as_a_search(searched_for(root, "**", &facts), &what);
             }
         }
     }
 
-    /// Pins, not tests that failed first: with a path on a volume in `/Volumes` denied, a
-    /// search beside every road to that volume passes as it did, on the system volume and
-    /// on the data volume, and so does a Read of a folder above the volume by its other
-    /// road: a Read is no search.
+    /// With a path on a volume in `/Volumes` denied, a search beside every road to that
+    /// volume passed before the ruling on I1, and is refused now, on the system volume and on
+    /// the data volume. A Read of a folder above the volume by its other road passes as it
+    /// did: a Read is no search.
     #[test]
-    fn a_search_beside_the_roads_to_a_volume_in_volumes_passes_as_it_did() {
+    fn a_search_beside_the_roads_to_a_volume_in_volumes_is_refused_like_any_workers_search() {
         let Some(volume) = a_volume_in_volumes() else {
             eprintln!("{NO_VOLUME}");
             return;
@@ -4493,8 +3545,8 @@ mod tests {
                 "/System/Volumes/Data/Library",
             ] {
                 let what = format!("{root}, with {denied} denied");
-                passes(searched(root, &facts), &what);
-                passes(searched_for(root, "**", &facts), &what);
+                refused_as_a_search(searched(root, &facts), &what);
+                refused_as_a_search(searched_for(root, "**", &facts), &what);
             }
             for path in [DATA, "/System/Volumes", "/System"] {
                 let what = format!("a Read of {path}, with {denied} denied");
@@ -4503,11 +3555,11 @@ mod tests {
         }
     }
 
-    /// Pins, not tests that failed first: a folder of `/System` beside the place the data
-    /// volume is mounted is searched as it was, with something denied in the temp folder,
+    /// A search of a folder of `/System` beside the place the data volume is mounted passed
+    /// before the ruling on I1, and is refused now, with something denied in the temp folder,
     /// on the system volume or on a volume in `/Volumes`.
     #[test]
-    fn a_search_of_a_folder_of_system_beside_its_volumes_passes_as_it_did() {
+    fn a_search_of_a_folder_of_system_beside_its_volumes_is_refused_like_any_workers_search() {
         if !Path::new("/System/Library").is_dir() {
             eprintln!("skipped: this system has no /System/Library");
             return;
@@ -4528,220 +3580,9 @@ mod tests {
                 "/System/leadhand-test-no-such-folder",
             ] {
                 let what = format!("{root}, with {:?} denied", facts.deny_read);
-                passes(searched(root, facts), &what);
+                refused_as_a_search(searched(root, facts), &what);
             }
         }
-    }
-
-    // ---- A mount point above a denied path's own (ruling S1-R87) ----
-
-    /// A file system is mounted in a folder that another file system holds. That one shows
-    /// whole below the place it is mounted, so a walk down from there, or from above it,
-    /// comes to the first, whatever name the folder has on the way. A search's root is a
-    /// place with a second road when a mount point on the way up is the root or lies below
-    /// it, and not when every one lies beside it or above it.
-    #[test]
-    fn a_mount_point_on_the_way_up_below_a_searchs_root_is_a_second_road() {
-        let w = World::new();
-        let t = fs::canonicalize(w.dir.path()).unwrap();
-        for folder in ["alias/vol", "alias/beside", "mnt/disk/else", "mnt/other"] {
-            fs::create_dir_all(t.join(folder)).unwrap();
-        }
-        symlink("../mnt", t.join("ws/tomnt")).unwrap();
-        // Made up: a denied path's file system is mounted at `alias/vol`. The folder `alias`
-        // is held by a disk mounted at `mnt/disk`, which shows it under a name of its own:
-        // no road to `alias/vol` can be spelled from the path of `alias`. The disk's mount
-        // point stands in a folder of the file system at the root.
-        let held_at = |folder: &Path| -> Result<Vec<PathBuf>, String> {
-            if folder == t.join("alias") {
-                Ok(vec![t.join("mnt/disk")])
-            } else if folder == t.join("mnt") {
-                Ok(vec![PathBuf::from("/")])
-            } else {
-                panic!("asked where the file system of {folder:?} is mounted")
-            }
-        };
-        let mounts = [t.join("alias/vol")];
-        let root = |rel: &str| place(&t.join(rel)).unwrap_or_else(|why| panic!("{rel}: {why}"));
-        let below = |rel: &str| mounted_below_on_the_way_up(&mounts, held_at, &root(rel));
-        // The disk's mount point is the root, or lies below it: refused, though the root is
-        // on no chain of `alias/vol`.
-        for rel in ["mnt/disk", "mnt", "ws/tomnt", "ws/tomnt/disk"] {
-            assert_eq!(below(rel), Ok(true), "{rel}");
-        }
-        // The denied path's own mount point, and the folders above both.
-        for rel in ["alias/vol", "alias"] {
-            assert_eq!(below(rel), Ok(true), "{rel}");
-        }
-        let above = place(&t).unwrap();
-        assert_eq!(
-            mounted_below_on_the_way_up(&mounts, held_at, &above),
-            Ok(true)
-        );
-        // The root is beside every mount point on the way up, or below one: passes.
-        for rel in [
-            "ws",
-            "outside",
-            "alias/beside",
-            "mnt/other",
-            "mnt/disk/else",
-            "mnt/new",
-        ] {
-            assert_eq!(below(rel), Ok(false), "{rel}");
-        }
-        // A mount point on the way up that isn't where the system says, or that the guard
-        // can't place, tells it nothing: refused.
-        let ws = root("ws");
-        for unplaced in [
-            t.join("mnt/gone"),
-            t.join("ws/loop/x"),
-            PathBuf::from("mnt/disk"),
-        ] {
-            let held_at = |folder: &Path| -> Result<Vec<PathBuf>, String> {
-                if folder == t.join("alias") {
-                    Ok(vec![unplaced.clone()])
-                } else {
-                    Ok(vec![PathBuf::from("/")])
-                }
-            };
-            let got = mounted_below_on_the_way_up(&mounts, held_at, &ws);
-            assert!(got.is_err(), "{unplaced:?} is a mount point on the way up");
-        }
-        // So does a way up the system doesn't tell, and one that doesn't end.
-        let unsaid = |_: &Path| -> Result<Vec<PathBuf>, String> {
-            Err("made up: the system doesn't say".to_string())
-        };
-        let got = mounted_below_on_the_way_up(&mounts, unsaid, &ws);
-        assert!(got.is_err(), "the system doesn't say");
-        let ring = |folder: &Path| -> Result<Vec<PathBuf>, String> {
-            if folder == t.join("alias") {
-                Ok(vec![t.join("mnt/disk")])
-            } else {
-                Ok(vec![t.join("alias/vol")])
-            }
-        };
-        let got = mounted_below_on_the_way_up(&mounts, ring, &ws);
-        assert!(got.is_err(), "a ring");
-    }
-
-    /// The same with the system asked. The temp folder is on the data volume, so a file
-    /// system mounted in it would have the data volume's mount point above its own: a
-    /// search's root has a second road when it is that place or is above it.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_root_at_or_above_the_mount_point_of_a_mount_points_folder_has_a_second_road() {
-        let w = World::new();
-        let Some(t) = on_the_data_volume(&w) else {
-            eprintln!("{NOT_ON_DATA}");
-            return;
-        };
-        let root =
-            |path: &str| place(Path::new(path)).unwrap_or_else(|why| panic!("{path}: {why}"));
-        // Say a file system is mounted over `run`.
-        let run = format!("{t}/run");
-        let mounts = [PathBuf::from(&run)];
-        let from = |path: &str| at_or_above_a_mount_point_on_the_way_up(&mounts, &root(path));
-        // The data volume holds the temp folder: its mount point, and the folders above it.
-        for path in [DATA, "/System/Volumes", "/System"] {
-            assert_eq!(from(path), Ok(true), "{path}");
-        }
-        // `run` itself and the folders above it.
-        for path in [run.as_str(), t.as_str(), "/"] {
-            assert_eq!(from(path), Ok(true), "{path}");
-        }
-        // The root is beside both mount points, or below one: no second road.
-        for path in [
-            "/usr",
-            "/System/Library",
-            "/System/Volumes/Preboot",
-            "/System/Volumes/Data/usr",
-            w.at("ws").as_str(),
-            w.at("outside").as_str(),
-            w.at("run/guard").as_str(),
-        ] {
-            assert_eq!(from(path), Ok(false), "{path}");
-        }
-        // A mount point that isn't where the system says, and one the guard can't place,
-        // tell it nothing: refused.
-        let ws = root(&w.at("ws"));
-        for unplaced in [
-            format!("{t}/nowhere"),
-            format!("{t}/ws/loop/x"),
-            "run".to_string(),
-        ] {
-            let mounts = [PathBuf::from(&run), PathBuf::from(&unplaced)];
-            let got = at_or_above_a_mount_point_on_the_way_up(&mounts, &ws);
-            assert!(got.is_err(), "{unplaced} is a mount point");
-        }
-        // The data volume's own mount point has the root's above it and no other, and the
-        // root has none.
-        for mounts in [&[DATA][..], &["/"], &[]] {
-            let mounts: Vec<PathBuf> = mounts.iter().map(PathBuf::from).collect();
-            let got = at_or_above_a_mount_point_on_the_way_up(&mounts, &root("/usr"));
-            assert_eq!(got, Ok(false), "/usr, with {mounts:?} the mount points");
-        }
-    }
-
-    /// A search is told which of the two the way up from a mount point has against it:
-    /// another road to a mount point, which is asked first, or a mount point at the
-    /// search's root or below it.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_search_is_told_what_the_way_up_from_a_mount_point_has_against_it() {
-        let w = World::new();
-        let Some(t) = on_the_data_volume(&w) else {
-            eprintln!("{NOT_ON_DATA}");
-            return;
-        };
-        let told = |mounts: &[&str], path: &str| {
-            let mounts: Vec<PathBuf> = mounts.iter().map(PathBuf::from).collect();
-            let root = place(Path::new(path)).unwrap_or_else(|why| panic!("{path}: {why}"));
-            road_by_the_way_up(&mounts, &root)
-        };
-        let reason = |mounts: &[&str], path: &str| match told(mounts, path) {
-            Ok(Some(why)) => why,
-            other => {
-                panic!("{path}, with {mounts:?} the mount points: want a reason, got {other:?}")
-            }
-        };
-        // Say a file system is mounted over `run`. The data volume's mount point and the
-        // folders above it are above `run` by the temp folder's other road, and that is
-        // said first.
-        let run = format!("{t}/run");
-        let run = [run.as_str()];
-        for path in [DATA, "/System/Volumes", "/System"] {
-            let why = reason(&run, path);
-            assert!(
-                why.contains("is mounted below its path by another road"),
-                "{path}: {why}"
-            );
-        }
-        // The data volume's mount point taken alone has no other road to it, and it is at
-        // these roots or below them. (For a denied path's own mount point `readable` has
-        // refused such a root before it asks this.)
-        for path in [DATA, "/System/Volumes", "/System"] {
-            let why = reason(&[DATA], path);
-            assert!(
-                why.contains("is mounted inside another file system"),
-                "{path}: {why}"
-            );
-        }
-        // Beside every mount point on the way up and every road to one: nothing.
-        let ws = w.at("ws");
-        for (mounts, path) in [
-            (&run[..], "/usr"),
-            (&run, "/System/Library"),
-            (&run, ws.as_str()),
-            (&[DATA], "/usr"),
-            (&[], DATA),
-        ] {
-            let what = format!("{path}, with {mounts:?} the mount points");
-            assert_eq!(told(mounts, path), Ok(None), "{what}");
-        }
-        // A mount point the guard can't place: an error, and the caller refuses.
-        let nowhere = format!("{t}/nowhere");
-        let got = told(&[nowhere.as_str()], DATA);
-        assert!(got.is_err(), "nowhere is a mount point");
     }
 
     // ---- The supervisor (spec 1.5) ----
@@ -5131,6 +3972,47 @@ mod tests {
         refused(agent(proxy, &facts), "supervisor.agent", "nothing issued");
     }
 
+    #[test]
+    fn supervisor_can_dispatch_an_issued_agent_in_the_background() {
+        let mut facts = facts();
+        facts.issued.dispatches = dispatches();
+        let input = json!({
+            "subagent_type": "leadhand:implementer",
+            "model": "sonnet",
+            "effort": "medium",
+            "description": "card 1 implement (attempt 1)",
+            "prompt": facts.issued.dispatches[0].message,
+            "run_in_background": true,
+        });
+        passes(
+            agent(input.clone(), &facts),
+            "the issued background dispatch",
+        );
+
+        for (key, value) in [
+            ("run_in_background", json!(false)),
+            ("run_in_background", json!("true")),
+            ("run_in_background", json!(1)),
+            ("run_in_background", Value::Null),
+            ("other", json!(true)),
+            ("subagent_type", json!("leadhand:other")),
+            ("model", json!("other")),
+            ("effort", json!("other")),
+            ("prompt", json!("other")),
+            ("description", json!(true)),
+        ] {
+            let mut changed = input.clone();
+            changed[key] = value;
+            refused(agent(changed, &facts), "supervisor.agent", key);
+        }
+        facts.issued.dispatches.clear();
+        refused(
+            agent(input, &facts),
+            "supervisor.agent",
+            "no issued dispatch",
+        );
+    }
+
     fn send(input: Value, facts: &Facts) -> Decision {
         decide(&call("SendMessage", input), &Who::Supervisor, facts)
     }
@@ -5223,6 +4105,78 @@ mod tests {
             "supervisor.send",
             "nothing issued",
         );
+    }
+
+    #[test]
+    fn resume_accepts_claudes_exact_preview_only_for_the_issued_worker_and_message() {
+        let mut facts = facts();
+        let worker = "a0000000000000003";
+        let prefix = "a".repeat(49);
+        let message = format!("{prefix}bc");
+        facts.issued.resumes = vec![IssuedResume {
+            worker: worker.to_string(),
+            message: message.clone(),
+        }];
+        let input = json!({
+            "to": worker, "message": message, "summary": "Resume the worker",
+            "recipient": worker, "type": "message", "recipient_kind": "agent",
+            "content": format!("{prefix}…"),
+        });
+        passes(send(input.clone(), &facts), "Claude's 50-character preview");
+        let mut exact = input.clone();
+        exact["content"] = json!(message);
+        passes(send(exact, &facts), "full content also matches");
+
+        for (key, value) in [
+            ("message", json!(format!("{prefix}de"))),
+            ("recipient", json!("a0000000000000004")),
+            ("content", json!(format!("{}…", "a".repeat(48)))),
+            ("content", json!(format!("{prefix}b…"))),
+            ("content", json!(format!("{prefix}..."))),
+            ("content", json!(format!("{prefix}…x"))),
+            ("content", json!(format!("{}…", "z".repeat(49)))),
+            ("content", json!(prefix)),
+        ] {
+            let mut changed = input.clone();
+            changed[key] = value;
+            refused(
+                send(changed, &facts),
+                "supervisor.send",
+                "invalid preview or identity",
+            );
+        }
+        let mut other = input;
+        other["to"] = json!("a0000000000000004");
+        other["recipient"] = other["to"].clone();
+        refused(
+            send(other, &facts),
+            "supervisor.send",
+            "worker was not issued",
+        );
+    }
+
+    #[test]
+    fn resume_preview_requires_a_long_message_and_an_ascii_prefix() {
+        let mut facts = facts();
+        let worker = "a0000000000000003";
+        for (prefix, tail) in [
+            ("a".repeat(49), "b"),
+            ("a".repeat(49), "é"),
+            (format!("é{}", "a".repeat(48)), "bc"),
+            (format!("é{}", "a".repeat(47)), "bcd"),
+        ] {
+            let message = format!("{prefix}{tail}");
+            facts.issued.resumes = vec![IssuedResume {
+                worker: worker.to_string(),
+                message: message.clone(),
+            }];
+            let input = json!({"to": worker, "message": message, "content": format!("{prefix}…")});
+            refused(
+                send(input, &facts),
+                "supervisor.send",
+                "no unambiguous preview",
+            );
+        }
     }
 
     /// What the supervisor is told for a Write of `path`.
@@ -5400,6 +4354,127 @@ mod tests {
         }
     }
 
+    /// A file of the package, by its path from the package's root.
+    fn package_file(rel: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// The tools a prompt names: each word written as `<Name> tool`, and each CamelCase word,
+    /// which is how Claude Code's multi-word tools are named.
+    fn tools_named(text: &str) -> std::collections::BTreeSet<String> {
+        let words: Vec<&str> = text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let mut out = std::collections::BTreeSet::new();
+        for (i, word) in words.iter().enumerate() {
+            let capital = word.starts_with(|c: char| c.is_ascii_uppercase());
+            let camel = capital
+                && word.chars().skip(1).any(|c| c.is_ascii_uppercase())
+                && word.chars().any(|c| c.is_ascii_lowercase())
+                && word.chars().all(|c| c.is_ascii_alphabetic());
+            if camel || (capital && words.get(i + 1) == Some(&"tool")) {
+                out.insert(word.to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_supervisors_agent_file_lists_exactly_supervisor_tools() {
+        // Spec 1.5 (F5 held): its `tools:` line is the constant, in unguarded launches too.
+        let file = include_str!("../../agents/supervisor.md");
+        let (front_matter, _) = file
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .expect("the supervisor's front matter");
+        let lines: Vec<&str> = front_matter
+            .lines()
+            .filter_map(|line| line.strip_prefix("tools: "))
+            .collect();
+        assert_eq!(lines.len(), 1, "{front_matter}");
+        let listed: Vec<&str> = lines[0].split(", ").collect();
+        assert_eq!(listed, SUPERVISOR_TOOLS);
+    }
+
+    #[test]
+    fn the_supervisors_prompt_names_no_tool_outside_supervisor_tools() {
+        // Its body, the run skill and the launch's first message.
+        let body = include_str!("../../agents/supervisor.md");
+        let skill = package_file("skills/run/SKILL.md");
+        let first = crate::launch::argv::first_message(Path::new("/r"), Path::new("/cli"));
+        let named = tools_named(&format!("{body}\n{skill}\n{}", first.to_string_lossy()));
+        // The check sees the tools the prompt does name.
+        for tool in ["Agent", "Bash", "SendMessage", "Skill", "TaskStop", "Write"] {
+            assert!(named.contains(tool), "{tool} not found in {named:?}");
+        }
+        let outside: Vec<&String> = named
+            .iter()
+            .filter(|t| !SUPERVISOR_TOOLS.contains(&t.as_str()))
+            .collect();
+        assert!(outside.is_empty(), "{outside:?}");
+        assert_eq!(
+            tools_named("the Edit tool, NotebookEdit and Read tool; Task 3"),
+            ["Edit", "NotebookEdit", "Read"].map(String::from).into()
+        );
+    }
+
+    #[test]
+    fn every_cli_call_of_the_run_skill_is_a_command_the_guard_approves() {
+        // Each `<cli> <command>` the run skill writes is one of SUPERVISOR_COMMANDS.
+        let skill = package_file("skills/run/SKILL.md");
+        let mut seen = Vec::new();
+        for (at, _) in skill.match_indices("<cli> ") {
+            let rest = &skill[at + "<cli> ".len()..];
+            let len = rest
+                .find(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+                .unwrap_or(rest.len());
+            if len > 0 {
+                seen.push(&rest[..len]);
+            }
+        }
+        assert!(seen.len() > 10, "{seen:?}");
+        for name in &seen {
+            assert!(SUPERVISOR_COMMANDS.contains(name), "<cli> {name}");
+        }
+        assert!(!seen.contains(&"acknowledge"), "{seen:?}");
+    }
+
+    #[test]
+    fn every_supervisor_tool_has_its_own_rule_and_no_other_tool_passes() {
+        // The agent file's `tools:` is SUPERVISOR_TOOLS
+        // (`the_supervisors_agent_file_lists_exactly_supervisor_tools`): each of them
+        // is decided by its own arm, never by the fall-through, whatever its input; a tool
+        // outside the list is refused before any arm sees it.
+        let w = World::new();
+        let decide_for =
+            |tool: &str, input: Value| decide(&call(tool, input), &Who::Supervisor, &w.facts);
+        let no_rule = |tool: &str| format!("the guard has no rule for the supervisor's {tool:?}");
+        for tool in SUPERVISOR_TOOLS {
+            for input in [json!({}), json!({"command": "ls", "x": 1})] {
+                let what = format!("{tool} {input}");
+                match decide_for(tool, input) {
+                    Decision::Deny(r) => {
+                        assert_ne!(r.rule, rule::SUPERVISOR_TOOL, "{what}: {r:?}");
+                        assert_ne!(r.reason, no_rule(tool), "{what}");
+                    }
+                    other => assert_eq!(other, Decision::Pass, "{what}"),
+                }
+            }
+        }
+        let names: HashSet<&str> = SUPERVISOR_TOOLS.into_iter().collect();
+        assert_eq!(names.len(), SUPERVISOR_TOOLS.len(), "{SUPERVISOR_TOOLS:?}");
+        for tool in ["Edit", "Monitor", "SubagentHandback", "bash"] {
+            let got = decide_for(tool, json!({}));
+            let want = Decision::Deny(Refusal {
+                rule: "supervisor.tool",
+                reason: format!("the run skill has no use for the tool {tool:?}"),
+            });
+            assert_eq!(got, want, "{tool}");
+        }
+    }
+
     /// A recorded hook input (`tests/fixtures/guard/hook-input/<name>.json`), parsed.
     fn parsed(name: &str) -> HookInput {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -5494,14 +4569,10 @@ mod tests {
         }];
         passes(decide(&agent, &who, &facts), "issued");
 
-        // What every worker calls to hand its reply back is on no agent file's list.
+        // What every worker calls to hand its reply back passes, though no agent file lists it.
         let (handback, who) = recorded_as("worker-pre-handback", "leadhand:implementer");
         assert_eq!(handback.tool, "SubagentHandback");
-        refused(
-            decide(&handback, &who, &w.facts),
-            "worker.tool",
-            "the handback",
-        );
+        passes(decide(&handback, &who, &w.facts), "the handback");
     }
 
     /// A reason is shown to the caller and logged, so what it quotes of the call carries no
@@ -5574,6 +4645,406 @@ mod tests {
                 "supervisor.write",
                 "supervisor.skill",
             ]
+        );
+    }
+
+    // ---- The rules adjusted to real workers (design F, D11) ----
+
+    /// Every worker hands its reply back with `SubagentHandback`, which no agent file lists:
+    /// with the keys the saved input shows, each holding what it holds there, and no other.
+    #[test]
+    fn every_worker_hands_back_with_the_keys_the_saved_input_shows() {
+        let w = World::new();
+        for agent in Agent::ALL {
+            let (handback, who) = recorded_as("worker-pre-handback", agent.agent_type());
+            assert_eq!(who, Who::Worker(agent));
+            let keys: Vec<&str> = handback.input.keys().map(String::as_str).collect();
+            assert_eq!(keys, ["message"]);
+            passes(decide(&handback, &who, &w.facts), agent.agent_type());
+            let mut said = handback.clone();
+            said.input["message"] = json!("Report: /w s/.leadhand/1/c1-a1-implement-1/r.md");
+            passes(decide(&said, &who, &w.facts), "another message");
+            for (key, value) in [
+                ("summary", json!("done")),
+                ("command", json!("git push")),
+                ("file_path", json!("/tmp/x")),
+                ("Message", json!("done")),
+                ("message ", json!("done")),
+                ("", json!(null)),
+            ] {
+                let mut more = handback.clone();
+                more.input.insert(key.to_string(), value);
+                let what = format!("{agent:?} with {key:?}");
+                refused(decide(&more, &who, &w.facts), "worker.tool", &what);
+            }
+            for message in [
+                json!(null),
+                json!(7),
+                json!(["done"]),
+                json!({"text": "done"}),
+            ] {
+                let mut odd = handback.clone();
+                odd.input["message"] = message.clone();
+                let what = format!("{agent:?} with the message {message}");
+                refused(decide(&odd, &who, &w.facts), "worker.tool", &what);
+            }
+            let mut none = handback.clone();
+            none.input.remove("message");
+            refused(
+                decide(&none, &who, &w.facts),
+                "worker.tool",
+                &format!("{agent:?} with no message"),
+            );
+        }
+    }
+
+    /// What a scout is told for a Grep and for a Glob from the working folder `cwd`, with
+    /// `path` as their path or with none, which are the same.
+    #[track_caller]
+    fn searched_from(cwd: Option<&str>, path: Option<&str>, facts: &Facts) -> Decision {
+        let who = worker(Agent::Scout);
+        let mut grep = json!({"pattern": "x", "output_mode": "files_with_matches"});
+        let mut glob = json!({"pattern": "**/*.rs"});
+        if let Some(path) = path {
+            grep["path"] = json!(path);
+            glob["path"] = json!(path);
+        }
+        let (mut grep, mut glob) = (call("Grep", grep), call("Glob", glob));
+        grep.cwd = cwd.map(str::to_string);
+        glob.cwd = cwd.map(str::to_string);
+        let got = decide(&grep, &who, facts);
+        assert_eq!(decide(&glob, &who, facts), got, "{cwd:?} {path:?}");
+        got
+    }
+
+    /// A Grep or a Glob with no `path`, or with a relative one, is refused from any working
+    /// folder, as any worker's search is. A Read's path is still absolute.
+    #[test]
+    fn a_search_with_no_path_or_a_relative_one_is_refused_like_any_workers_search() {
+        let w = World::new();
+        // No path, from a working folder in the workspace, by any name.
+        for rel in ["ws", "ws/src", "ws/inner", "wslink", "ws//src/."] {
+            refused_as_a_search(searched_from(Some(&w.at(rel)), None, &w.facts), rel);
+        }
+        // A working folder out of the workspace, through a link out of it, not there, given
+        // as no absolute path, or not given at all.
+        let outside: Vec<Option<String>> = vec![
+            Some(w.at("outside")),
+            Some(w.at("run")),
+            Some(w.at("run/guard")),
+            Some(w.at("ws/link")),
+            Some(w.at("ws/peek")),
+            Some(w.at("ws/dangling")),
+            Some(w.at("ws/nothing")),
+            Some(w.at("ws/../outside")),
+            Some("/dev/fd".to_string()),
+            Some("ws".to_string()),
+            Some(String::new()),
+            None,
+        ];
+        for cwd in &outside {
+            let got = searched_from(cwd.as_deref(), None, &w.facts);
+            refused_as_a_search(got, &format!("{cwd:?}"));
+        }
+        // A relative path, from a working folder in the workspace.
+        let ws = w.at("ws");
+        for path in ["src", ".", "inner", "src/new", "link"] {
+            refused_as_a_search(searched_from(Some(&ws), Some(path), &w.facts), path);
+        }
+        // The same answer, reason and all, as for the path spelled from the root.
+        for path in ["peek", "peekrun/guard", "../run/guard", "src/../../outside"] {
+            let got = searched_from(Some(&ws), Some(path), &w.facts);
+            let absolute = searched_from(None, Some(&format!("{ws}/{path}")), &w.facts);
+            assert_eq!(got, absolute, "{path}");
+            refused_as_a_search(got, path);
+        }
+        // A leading `~` is a home folder to the tool.
+        for path in ["~", "~/x", "~root"] {
+            refused_as_a_search(searched_from(Some(&ws), Some(path), &w.facts), path);
+        }
+        // A relative path, from a working folder that isn't in the workspace.
+        for cwd in &outside {
+            let got = searched_from(cwd.as_deref(), Some("src"), &w.facts);
+            refused_as_a_search(got, &format!("src from {cwd:?}"));
+        }
+        // An absolute path, whatever the working folder.
+        let other = w.at("outside");
+        for cwd in [Some(other.as_str()), Some(ws.as_str()), None] {
+            refused_as_a_search(
+                searched_from(cwd, Some(&w.at("ws/src")), &w.facts),
+                &format!("ws/src from {cwd:?}"),
+            );
+        }
+        // A Read's path is absolute, as before.
+        let mut relative = call("Read", json!({"file_path": "src/a.rs"}));
+        relative.cwd = Some(ws.clone());
+        refused(
+            decide(&relative, &worker(Agent::Scout), &w.facts),
+            "worker.read.denied",
+            "a Read of src/a.rs",
+        );
+    }
+
+    /// `/dev/null` and the standard streams hold nothing a worker may not see or write, and
+    /// pass for a Read, a Write and an Edit by those names. The rest of `/dev` and `/proc`
+    /// stays refused (rulings S1-R80 and S1-R81), and so does any other spelling of the four.
+    /// A search of any of them is refused, as any worker's search is.
+    #[test]
+    fn the_devices_that_hold_nothing_pass_for_every_file_tool_but_a_search() {
+        let w = World::new();
+        let t = w.dir.path();
+        symlink("/dev/null", t.join("ws/null")).unwrap();
+        symlink("/dev/stdout", t.join("ws/out")).unwrap();
+        for facts in &denied_or_not(&w) {
+            for device in ["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"] {
+                passes(read(device, facts), device);
+                refused_as_a_search(searched(device, facts), device);
+                passes(written(device, facts), device);
+            }
+            for (path, folder) in [
+                ("/dev/tty", "/dev"),
+                ("/dev/disk0", "/dev"),
+                ("/proc/self/mem", "/proc"),
+                // Another spelling, and a descriptor's own name.
+                ("/dev//null", "/dev"),
+                ("//dev/null", "/dev"),
+                ("/dev/./stdin", "/dev"),
+                ("/DEV/null", "/dev"),
+                ("/dev/Null", "/dev"),
+                ("/dev/null/", "/dev"),
+                ("/dev/fd/0", "/dev"),
+                ("/dev/fd/1", "/dev"),
+                ("/proc/self/fd/1", "/proc"),
+            ] {
+                refused_in(read(path, facts), folder, path);
+                refused_as_a_search(searched(path, facts), path);
+                write_refused_in(written(path, facts), folder, path);
+            }
+            // A link to one of the four.
+            for rel in ["ws/null", "ws/out"] {
+                refused_in(read(&w.at(rel), facts), "/dev", rel);
+                refused_as_a_search(searched(&w.at(rel), facts), rel);
+                write_refused_in(written(&w.at(rel), facts), "/dev", rel);
+            }
+        }
+    }
+
+    /// A pin, not a test that failed first: spec 1.4's rule against writing another role's
+    /// output was never built, and design F drops it. A worker writes its own report file in
+    /// the workspace, and nothing in the run directory, by the path rule alone.
+    #[test]
+    fn a_worker_writes_its_report_in_the_workspace_and_nothing_in_the_run() {
+        let w = World::new();
+        for rel in [
+            "ws/.leadhand/1/c1-a1-implement-1/report.md",
+            "ws/.leadhand/run/run-a1-verify-1/report.md",
+        ] {
+            passes(written(&w.at(rel), &w.facts), rel);
+        }
+        for rel in [
+            "run/deck.md",
+            "run/new.md",
+            "run/guard/stamp",
+            "run/workers/c1-a1-implement-1/report.md",
+            "ws/peekrun/deck.md",
+        ] {
+            refused(written(&w.at(rel), &w.facts), "worker.write.path", rel);
+        }
+    }
+
+    /// The publish rule reads `git` past its global options before the subcommand and a quoted
+    /// or escaped command word, and refuses an alias given on the command line, in git's
+    /// options or in its environment.
+    #[test]
+    fn git_is_read_as_the_publish_hook_reads_it() {
+        let facts = facts();
+        for command in [
+            "git -C x push",
+            "git -c alias.p=push p",
+            "git --config-env=alias.p=VAR p",
+            "GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+            "g\"i\"t push",
+            "\\git push",
+            "git --namespace=n push",
+            "git --attr-source=x push",
+            // An alias in git's environment, in any case and by any road.
+            "GIT_CONFIG_PARAMETERS=\"'ALIAS.p=push'\" git p",
+            "GIT_CONFIG_PARAMETERS=\"'core.pager=cat' 'alias.p=push'\" git p",
+            "GIT_CONFIG_PARAMETERS+=\" 'alias.p=push'\" git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=Alias.P GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=c \
+             GIT_CONFIG_KEY_1=alias.p GIT_CONFIG_VALUE_1=push git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=al''ias.p GIT_CONFIG_VALUE_0=push git p",
+            "env GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p",
+            "export GIT_CONFIG_PARAMETERS=\"'alias.p=push'\"; git p",
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push\ngit p",
+            "cd /x && GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p origin",
+            "sh -c \"GIT_CONFIG_PARAMETERS=\\\"'alias.p=push'\\\" git p\"",
+            "sh -c 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p # x'",
+            "git commit -F - <<EOF\n$(GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p)\nEOF",
+            // A value only a shell can tell.
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$KEY GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=\"${KEY}\" GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_PARAMETERS=\"$(cat params)\" git p",
+            "GIT_CONFIG_PARAMETERS=`cat params` git p",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=ali{,a}s.p GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=al?as.p GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=al[i]as.p GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=~/k GIT_CONFIG_VALUE_0=push git p",
+            // A name only a shell can tell.
+            "env GIT_CONFIG_PARAMETERS{,}=\"'alias.p=push'\" git p",
+            "env GIT_CONFIG_{KEY,X}_0=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            "env GIT_CONFIG_KEY_?=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_{KEY_0,X-}=alias.p GIT_CONFIG_VALUE_0=push git p",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0{,.}=alias.p GIT_CONFIG_VALUE_0=push git p",
+            "sh -c 'cd . && env GIT_CONFIG_{KEY,X}_0=alias.p GIT_CONFIG_COUNT=1 \
+             GIT_CONFIG_VALUE_0=push git p # x'",
+            // By the other commands that set a variable for git.
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_{KEY_0,X-}=alias.p GIT_CONFIG_VALUE_0=push; git p",
+            "declare -x GIT_CONFIG_{KEY_0,X-}=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push; git p",
+            "nice env GIT_CONFIG_{KEY_0,X-}=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            "/usr/bin/env GIT_CONFIG_KEY_0{,.}=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            "sh -c 'cd . && export GIT_CONFIG_{KEY,X}_0=alias.p GIT_CONFIG_COUNT=1 \
+             GIT_CONFIG_VALUE_0=push; git p # x'",
+            // A subscript in what `env` is given is a pattern a file may match.
+            "env GIT_CONFIG_KEY_[0]=alias.p GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=push git p",
+            // Set a part at a time, as zsh appends to a value and sets a part of it.
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=ali GIT_CONFIG_KEY_0+=as.p GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=Xlias.p GIT_CONFIG_KEY_0[1]=a GIT_CONFIG_VALUE_0=push \
+             git p",
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=Xlias.p GIT_CONFIG_VALUE_0=push; \
+             export GIT_CONFIG_KEY_0[1]=a; git p",
+            // Read roughly: a value a blank parts is kept whole.
+            "sh -c \"cd . && GIT_CONFIG_PARAMETERS=\\\"'core.pager=cat' 'alias.p=push'\\\" git p # x\"",
+            "sh -c 'cd . && GIT_CONFIG_PARAMETERS=\"a.b=c ALIAS.p=push\" git p # x'",
+            // A setting of git's own `-c` that only a shell can tell.
+            "git -c {alias.p=push,} p",
+            "X=alias.p=push; git -c \"$X\" p",
+            "git -c `cat setting` p",
+            "git -c al?as.p=push p",
+            "git --config-env=\"$X\" p",
+            "git --config-env {alias.p=V,} p",
+        ] {
+            for agent in [Agent::Implementer, Agent::Codex] {
+                refused(
+                    bash(agent, command, &facts),
+                    "worker.bash.publish",
+                    &format!("{agent:?}: {command}"),
+                );
+            }
+        }
+        for command in [
+            "git status",
+            "git -C x diff",
+            "git -c core.pager=cat log",
+            "GIT_PAGER=cat git log",
+            "GIT_CONFIG_PARAMETERS=\"'core.pager=cat'\" git log",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git log",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=$PAGER git log",
+            "git -c 'user.name=A B' commit -m x",
+            "git -c core.sshCommand='ssh -i k' fetch",
+            "env {A,B}=1 make",
+        ] {
+            passes(bash(Agent::Implementer, command, &facts), command);
+        }
+    }
+
+    /// Design F (D11): a here-document is read. Its body, quoted or not, is checked as a
+    /// quoted word is, since a shell may run it (`sh <<EOF`); an unquoted one's substitutions
+    /// are commands of the call.
+    #[test]
+    fn a_here_document_is_read_and_its_body_checked() {
+        let facts = facts();
+        for command in [
+            "cat <<'EOF' > notes.md\n# Notes\n\nIt's $(done), `x`.\nEOF",
+            "git commit -F - <<'EOF'\nFix the parser\n\nIt reads `x` as data.\nEOF",
+            "git commit -m \"$(cat <<'EOF'\nFix the parser\n\nIt reads $(x) as data.\nEOF\n)\"",
+            "cat <<EOF\nThe head is $(git rev-parse HEAD).\nEOF",
+            "cat <<EOF | wc -l\nx\nEOF",
+        ] {
+            passes(bash(Agent::Implementer, command, &facts), command);
+        }
+        for command in [
+            "sh <<'EOF'\ngit push\nEOF",
+            "bash <<EOF\ngh pr create\nEOF",
+            "cat <<'EOF' | sh\ncd /x && git push origin\nEOF",
+            "cat <<EOF\n$(gh pr create)\nEOF",
+            "cat <<EOF\n`git push`\nEOF",
+            "git commit -m \"$(cat <<EOF\nx $(git push)\nEOF\n)\"",
+            // A line a backslash joins to the next, as a shell joins it.
+            "sh <<'EOF'\ngit \\\npush\nEOF",
+            "sh -c 'git \\\npush'",
+            // A backslash that is itself quoted joins nothing: the next line is a command.
+            "sh -c 'echo \\\\\ngit push # x'",
+            "sh <<'EOF'\necho \\\\\ngit push # x\nEOF",
+            // A mention, refused as one in a quoted word is.
+            "git commit -F - <<'EOF'\nthen git push\nEOF",
+        ] {
+            refused(
+                bash(Agent::Implementer, command, &facts),
+                "worker.bash.publish",
+                command,
+            );
+        }
+        refused(
+            bash(
+                Agent::Implementer,
+                "cat <<'EOF'\n/opt/lh/bin/leadhand next\nEOF",
+                &facts,
+            ),
+            "worker.bash.cli",
+            "the CLI in a body",
+        );
+        for command in ["cat <<EOF\nx", "cat <<'EOF'\nx\nEO", "cat <<EOF\n$(a\nEOF"] {
+            refused(
+                bash(Agent::Implementer, command, &facts),
+                "worker.bash.split",
+                command,
+            );
+        }
+    }
+
+    /// A name only a shell can tell is taken for one of git's only where a variable is set: in
+    /// an assignment before a command word, and in what `env`, `export` and the like are
+    /// given. Elsewhere a word with an `=` in it is program text, a URL or a pattern.
+    #[test]
+    fn a_word_with_an_equals_sign_sets_nothing_for_git_unless_it_is_a_setting() {
+        let facts = facts();
+        for command in [
+            "jq --arg v x '.[] | select(.a==$v)' f.json",
+            "jq --arg n x '.items[0].name = $n' f.json",
+            "curl -s \"https://example.com/x?page=$N\"",
+            "grep -E '^[a-z_]+=\\$' f",
+            "sed -n 's/^\\(.*\\)=\\(.*\\)$/\\1/p' f",
+            "awk '$1==\"x\" {print $2}' f",
+            "awk 'BEGIN{FS=\"=\"} {print $1}' f",
+            // An array element, which no shell exports, set before a command word.
+            "printf '%s\\n' \"a[1]=$b\"",
+        ] {
+            passes(bash(Agent::Implementer, command, &facts), command);
+        }
+        // The refusal names the word, so a worker can tell what to change.
+        let command = "env GIT_CONFIG_{KEY_0,X-}=alias.p GIT_CONFIG_COUNT=1 \
+                       GIT_CONFIG_VALUE_0=push git p";
+        match bash(Agent::Implementer, command, &facts) {
+            Decision::Deny(refusal) if refusal.rule == "worker.bash.publish" => assert!(
+                refusal.reason.contains("\"GIT_CONFIG_{KEY_0,X-}=alias.p\""),
+                "{}",
+                refusal.reason
+            ),
+            other => panic!("{command}: {other:?}"),
+        }
+        // What it names of the call is escaped, as every reason's quote is.
+        let command = "env \"GIT_CONFIG_{KEY_0,X-}=alias.p\u{1b}[31m\u{202e}\" git p";
+        let Decision::Deny(refusal) = bash(Agent::Implementer, command, &facts) else {
+            panic!("{command:?}");
+        };
+        let unsafe_char = |c: char| c.is_control() || c == '\u{202e}';
+        assert!(
+            !refusal.reason.contains(unsafe_char),
+            "{:?}",
+            refusal.reason
         );
     }
 }

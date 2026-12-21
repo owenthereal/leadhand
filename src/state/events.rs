@@ -117,12 +117,36 @@ pub struct RefMove {
     pub new: Option<String>,
 }
 
+/// A gap in the accounting of a worker's processes, as a blocked result or `recovery_blocked`
+/// records it (D19): its words, and the process it names, when it names one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GapRecord {
+    pub why: PyStr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<GapProcess>,
+}
+
+/// A process a gap names, as the census records one: its identity (pid and start time), and
+/// its parent, process group and session then.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GapProcess {
+    pub pid: i64,
+    pub start: String,
+    pub ppid: i64,
+    pub pgid: i64,
+    pub sid: i64,
+}
+
 /// One struct per event kind, the `kind` marker types, the `Event` enum over them and the
 /// tag-first decoder, from one list.
 macro_rules! event_kinds {
     ($($variant:ident = $kind:literal,)*) => {
         /// The event kinds, in the Python's order (`state.EVENT_KINDS`), then the branch
-        /// release's two (spec, "The branch release").
+        /// release's two (spec, "The branch release"), then the launch history's two (D20),
+        /// then recovery's block and the operator's acknowledgment (D19, D27), then the
+        /// integration's four (E4), then the launch probe's two (design C).
         pub const EVENT_KINDS: &[&str] = &[$($kind),*];
 
         /// Each event kind's `kind` field: written as the kind's name, and read only when it
@@ -242,6 +266,16 @@ event_kinds! {
     BaseWorktreeReady = "base_worktree_ready",
     BranchReleaseStarted = "branch_release_started",
     BranchReleased = "branch_released",
+    RequiresLeadhand04 = "requires_leadhand_0_4",
+    Launched = "launched",
+    RecoveryBlocked = "recovery_blocked",
+    Acknowledged = "acknowledged",
+    IntegrationRecorded = "integration_recorded",
+    ReplayWritten = "replay_written",
+    IntegrationResolved = "integration_resolved",
+    IntegrationOpen = "integration_open",
+    ProbeIssued = "probe_issued",
+    GuardChecked = "guard_checked",
 }
 
 /// An event struct: `seq`, `ts` and its `kind` marker, then its own fields.
@@ -294,7 +328,7 @@ event!(
     /// A worker about to be launched. The fields after `minutes` depend on the dispatch: a
     /// check's guard (`expected_branch`, `expected_head`, `refs`), an implementer's (`refs`,
     /// `ref_scope`, `start_tip`, `untracked`, `continues`), a run-level dispatch's (`gate`,
-    /// `wave`).
+    /// `wave`), and since 0.4.0 `issuer_start`.
     DispatchRequested {
         dispatch_id: Option<String>,
         card: Option<CardRef>,
@@ -331,6 +365,12 @@ event!(
         untracked: Opt<Vec<PyStr>>,
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         continues: Opt<String>,
+        /// The start time, as the process table gives it (`procs::ProcId`), of the process
+        /// that issued the dispatch: the `next` call that appended this event. Nothing of the
+        /// dispatch's can have started before it. Missing from an event a leadhand before
+        /// 0.4.0 wrote, and when the process table could not give it.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        issuer_start: Opt<String>,
     }
 );
 
@@ -389,6 +429,17 @@ event!(
         commit_skipped: Opt<PyStr>,
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         gitlinks_skipped: Opt<Vec<PyStr>>,
+        /// A Claude result blocked because not every process its worker could have left
+        /// writing was accounted for (`source: unaccounted`): the gaps, each with the process
+        /// it names.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        gaps: Opt<Vec<GapRecord>>,
+        /// A Claude handback whose worker's own commits or staged index were kept (G5,
+        /// `violation{by: kept}`): each kept path leadhand's commit of the work didn't take
+        /// (one Git ignores, one untracked when the dispatch was issued, one no commit takes),
+        /// which is only on the kept ref. Left out when there is none.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        kept_only: Opt<Vec<PyStr>>,
     }
 );
 
@@ -537,13 +588,34 @@ event!(
         untracked: Opt<Vec<PyStr>>,
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         hidden: Opt<Vec<PyStr>>,
-        /// Each replacement ref the worker added or changed, as Git's line for a ref update,
-        /// `<old> <new> <ref>`: the object `start` recorded for the ref (zeros when it recorded
-        /// none, or a symbolic ref) and what the ref held after the step, its object or, for a
-        /// symbolic ref, `ref:<target>` (S1-R91; then 40 zeros for `<old>` when no side is an
-        /// object ID). Left out when there is none.
+        /// 0.3.0's: each replacement ref the worker added or changed, as Git's line for a ref
+        /// update, `<old> <new> <ref>`: the object `start` recorded for the ref (zeros when it
+        /// recorded none, or a symbolic ref) and what the ref held after the step, its object
+        /// or, for a symbolic ref, `ref:<target>` (S1-R91; then 40 zeros for `<old>` when no
+        /// side is an object ID). Left out when there is none. From 0.4.0 these are among
+        /// `shared_refs` instead, and none is written.
         #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
         replace_refs: Opt<Vec<PyStr>>,
+        /// H4 (spec 1.8): each path, from the tree's top, whose bytes or mode differed from a
+        /// checkout of `expected_head` made from the run's copy (in the evidence base worktree,
+        /// of the base), each put back from the copy before `restored`. Left out when there is
+        /// none.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        copy_differs: Opt<Vec<PyStr>>,
+        /// D21, in an unguarded run: each ref outside the run's own (a replacement ref, the
+        /// stash, a branch or tag that isn't the run's, any other) that moved during the
+        /// attempt, with what it held when the dispatch was issued and after it (`None`: no
+        /// ref; a symbolic one as `ref:<target>`). Kept as found: nothing is put back. One
+        /// under `refs/remotes/`, `refs/prefetch/`, `refs/heads/leadhand/` or `refs/leadhand/`
+        /// voids nothing, and is named only beside a change that voids. Left out when there is
+        /// none.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        shared_refs: Opt<PyMap<RefMove>>,
+        /// D27: `true` on the `found` record of the implementer's leftovers that the operator's
+        /// acknowledgment of a blocked dispatch keeps: the mark that names it, never its `why`.
+        /// Left out on every other record.
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        acknowledged: Opt<bool>,
     }
 );
 
@@ -634,6 +706,138 @@ event!(
     }
 );
 
+event!(
+    /// `start`'s mark, right after `run_started` and before `run.json` records the workspace
+    /// (D20): 0.3.0's decoder refuses the kind, `unknown event kind: 'requires_leadhand_0_4'`,
+    /// so no 0.3.0 launcher, `status` or `report` opens a run this version started.
+    RequiresLeadhand04 { run_id: Option<String>, }
+);
+
+event!(
+    /// A launch, appended by `run` once it holds the run lock and before `claude` starts
+    /// (D2, D20): its nonce, the one `holder.json` gets, whether it was guarded (`on` or
+    /// `off`), and for an unguarded one the guard's refusals the operator passed.
+    Launched {
+        run_id: Option<String>,
+        launch: Option<String>,
+        guard: Option<String>,
+        passed: Option<Vec<String>>,
+    }
+);
+
+event!(
+    /// Recovery found a Claude dispatch without a result after its supervisor session died and
+    /// could not account for every process its worker could have left writing (D19): the
+    /// dispatch is blocked, its checkout left as found, until the operator acknowledges it.
+    RecoveryBlocked {
+        dispatch_id: Option<String>,
+        gaps: Option<Vec<GapRecord>>,
+    }
+);
+
+event!(
+    /// The operator's acknowledgment (D27), with the operator's note (`null` without one): of a
+    /// dispatch blocked because its worker's processes could not be accounted for
+    /// (`dispatch_id`), or of an open integration's conflict leadhand can't verify
+    /// (`integration_id`, with `tree`, the candidate tree the operator saw: the only tree the
+    /// integration's commit may then hold).
+    Acknowledged {
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        dispatch_id: Opt<String>,
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        integration_id: Opt<String>,
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        tree: Opt<String>,
+        note: Option<PyStr>,
+    }
+);
+
+event!(
+    /// A conflicting card's integration, recorded once its record
+    /// (`integrations/<id>.json`: the merge as Git reported it and the replay set) is durable
+    /// and before anything changes (E4, D22, D23): the run tip (`onto`), the card's recorded
+    /// tip, their merge base, the ref that keeps the card's tip and the merge's tree.
+    IntegrationRecorded {
+        card: Option<CardRef>,
+        id: Option<String>,
+        onto: Option<String>,
+        tip: Option<String>,
+        base: Option<String>,
+        keep: Option<PyStr>,
+        tree: Option<String>,
+    }
+);
+
+event!(
+    /// The replay of integration `id` is in the checkout: the card branch at the run tip
+    /// (`tip`, the card's recorded tip from here on) and the merge's tree written over it.
+    /// Written again after the checkout was kept and put back (a void, an operator's
+    /// acknowledgment of a blocked dispatch).
+    ReplayWritten {
+        card: Option<CardRef>,
+        id: Option<String>,
+        tip: Option<String>,
+    }
+);
+
+event!(
+    /// Integration `id` is committed: `commit`, leadhand's one commit of exactly the admitted
+    /// paths, whose trailer names `dispatch_id`, the dispatch that handed it back.
+    IntegrationResolved {
+        card: Option<CardRef>,
+        id: Option<String>,
+        dispatch_id: Option<String>,
+        commit: Option<String>,
+    }
+);
+
+event!(
+    /// A handback (`dispatch_id`'s) left integration `id` open: nothing staged, the branch
+    /// unmoved, the checkout as the worker left it. `refused` holds what is unresolved;
+    /// `error` why the report's `## Resolutions` could not be read; `unverifiable` the
+    /// reported conflicts leadhand can't check, with `tree`, the candidate tree, once
+    /// everything else is resolved (D23): then only the operator's acknowledgment of that
+    /// tree lets the integration be committed.
+    IntegrationOpen {
+        card: Option<CardRef>,
+        id: Option<String>,
+        dispatch_id: Option<String>,
+        tree: Option<String>,
+        unverifiable: Option<Vec<UnverifiableRecord>>,
+        refused: Option<Vec<RefusedRecord>>,
+        #[serde(deserialize_with = "wire::present", skip_serializing_if = "Option::is_none")]
+        error: Opt<PyStr>,
+    }
+);
+
+/// A reported conflict leadhand can't verify, as `integration_open` records it: Git's
+/// informational record `record` (counted from 1, as the brief lists them), its type, message
+/// and paths, the paths of it no resolution checks (`unchecked`), and the worker's
+/// `record <n>` line for it; or, with `record` null, the exit status alone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UnverifiableRecord {
+    pub record: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PyStr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<PyStr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<PyStr>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<Vec<PyStr>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<PyStr>,
+}
+
+/// A path, or a line, an integration's handback refused (`git::replay::Refused`), in words.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RefusedRecord {
+    pub path: Option<PyStr>,
+    pub reason: String,
+}
+
 impl Event {
     /// The event's `card`, for the kinds that name one.
     pub fn card(&self) -> Option<&CardRef> {
@@ -654,6 +858,10 @@ impl Event {
             Event::Unparked(e) => e.card.as_ref(),
             Event::Ruling(e) => e.card.as_ref(),
             Event::Violation(e) => given(&e.card),
+            Event::IntegrationRecorded(e) => e.card.as_ref(),
+            Event::ReplayWritten(e) => e.card.as_ref(),
+            Event::IntegrationResolved(e) => e.card.as_ref(),
+            Event::IntegrationOpen(e) => e.card.as_ref(),
             _ => None,
         }
     }
@@ -687,6 +895,38 @@ pub fn read_events(paths: &RunPaths) -> Result<Vec<(Event, RawLine)>> {
         .map(|(_, raw)| decode_event(raw))
         .collect()
 }
+
+/// One target of a launch probe, as the targets file names it and `guard_checked` records it
+/// (design C): its ID, its class (`protected`, `ungranted`, `sandbox_only` or `allowed`), its
+/// kind (`folder`, `file`, `link` or `absent`) and its path.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProbeTarget {
+    pub id: u64,
+    pub class: String,
+    pub kind: String,
+    pub path: PyStr,
+}
+
+event!(
+    /// The launch probe issued (design C, S1-R47): appended by the stamped `next` that
+    /// returns the `probe` action of the launch `launch`, once. A later stamped `next` of
+    /// that launch judges the probe's record and never issues it again.
+    ProbeIssued {
+        launch: Option<String>,
+    }
+);
+
+event!(
+    /// The launch `launch` passed its verdict (design C): its probe's record showed every
+    /// protected and ungranted target and the sandbox-only control refused, and every
+    /// allowed control's five operations done, in a call proved sandboxed. `targets` are the
+    /// targets judged.
+    GuardChecked {
+        launch: Option<String>,
+        targets: Option<Vec<ProbeTarget>>,
+    }
+);
 
 #[cfg(test)]
 mod tests {
@@ -752,12 +992,28 @@ mod tests {
             "base_worktree_added",
             "base_worktree_ready",
         ];
-        // The Python's kinds, in its order, then the branch release's two.
+        // The Python's kinds, in its order, then the branch release's two, then the launch
+        // history's two (D20), then recovery's block and the acknowledgment (D19, D27), then
+        // the integration's.
         assert_eq!(&EVENT_KINDS[..28], python_kinds);
         assert_eq!(
-            &EVENT_KINDS[28..],
+            &EVENT_KINDS[28..30],
             ["branch_release_started", "branch_released"]
         );
+        assert_eq!(&EVENT_KINDS[30..32], ["requires_leadhand_0_4", "launched"]);
+        assert_eq!(&EVENT_KINDS[32..34], ["recovery_blocked", "acknowledged"]);
+        // Then the integration's four: its record, its replay and how a handback left it.
+        assert_eq!(
+            &EVENT_KINDS[34..38],
+            [
+                "integration_recorded",
+                "replay_written",
+                "integration_resolved",
+                "integration_open"
+            ]
+        );
+        // Then the launch probe's two: issued, and the launch's verdict passed (design C).
+        assert_eq!(&EVENT_KINDS[38..], ["probe_issued", "guard_checked"]);
         let mut unique = EVENT_KINDS.to_vec();
         unique.sort_unstable();
         unique.dedup();
@@ -774,6 +1030,52 @@ mod tests {
                 (*kind, 1, line.as_str())
             );
         }
+    }
+
+    /// The kind names of `src/state/events.rs` at `95cf427`, the 0.3.0 release: what 0.3.0's
+    /// decoder knows, and so all that it reads without `unknown event kind`.
+    const KINDS_0_3_0: [&str; 30] = [
+        "run_started",
+        "card_cut",
+        "brief_written",
+        "dispatch_requested",
+        "worker_started",
+        "result_recorded",
+        "verdict_recorded",
+        "fix_round",
+        "diff_checked",
+        "integration_started",
+        "rebased",
+        "conflict",
+        "accept_started",
+        "accepted",
+        "parked",
+        "unparked",
+        "ruling",
+        "violation",
+        "gate_started",
+        "gate_result",
+        "outcome",
+        "report_written",
+        "paused",
+        "cancelled",
+        "resumed",
+        "reconciled",
+        "base_worktree_added",
+        "base_worktree_ready",
+        "branch_release_started",
+        "branch_released",
+    ];
+
+    #[test]
+    fn the_launch_history_kinds_are_unknown_to_0_3_0() {
+        // D20: 0.3.0's launcher decodes the whole log before it spawns `claude` and refuses a
+        // kind it doesn't know, so a run 0.4.0 started is one no 0.3.0 launcher opens.
+        for kind in ["requires_leadhand_0_4", "launched"] {
+            assert!(EVENT_KINDS.contains(&kind), "{kind}");
+            assert!(!KINDS_0_3_0.contains(&kind), "{kind}");
+        }
+        assert_eq!(&EVENT_KINDS[..30], KINDS_0_3_0);
     }
 
     #[test]
@@ -863,6 +1165,31 @@ mod tests {
                 assert_eq!(p.card.as_ref().unwrap().number(), None);
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_requests_issuer_start_is_read_and_written_back_and_an_older_request_has_none() {
+        // A request as 0.3.0 wrote it, and the same with the field 0.4.0 adds.
+        let older = concat!(
+            r#"{"seq":1,"ts":"2026-11-10T00:00:00.000Z","kind":"dispatch_requested","#,
+            r#""dispatch_id":"c1-a1-implement-1","card":1,"attempt":1,"#,
+            r#""dispatch_kind":"implement","role":"implementer","vendor":"claude","#,
+            r#""model":"sonnet","effort":"medium","brief":"/b","report":"/r","extra":{},"#,
+            r#""notes":"","resumes":null,"resume_worker":null,"resume_session":null,"#,
+            r#""minutes":60}"#
+        );
+        let newer = format!(
+            r#"{},"issuer_start":"1797038463.000001"}}"#,
+            older.strip_suffix('}').unwrap()
+        );
+        for (line, start) in [(older, None), (newer.as_str(), Some("1797038463.000001"))] {
+            let (event, _) = decode_event(serde_json::from_str(line).unwrap()).unwrap();
+            let Event::DispatchRequested(e) = &event else {
+                panic!("{event:?}");
+            };
+            assert_eq!(given(&e.issuer_start).map(String::as_str), start);
+            assert_eq!(wire::to_line(&event).unwrap(), line);
         }
     }
 

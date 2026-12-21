@@ -140,8 +140,10 @@ impl Failure {
         }
     }
 
-    /// An I/O error on `path`, as `Error::io` words it, with the path kept.
+    /// An I/O error on `path`, as `Error::io` words it, with the path kept: a file of the
+    /// run a call acts on as the call named the run (`paths::shown`).
     pub fn io(path: &Path, err: std::io::Error) -> Failure {
+        let path = crate::paths::shown(path);
         let head = match err.raw_os_error() {
             Some(n) => {
                 let text = err.to_string();

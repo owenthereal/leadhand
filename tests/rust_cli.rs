@@ -249,7 +249,7 @@ mod version {
         let tmp = TempRoot::new("lh rust cli ");
         let env = Env::new(&tmp);
         let r = cli(&os_args!["version"], &env, &tmp).ok();
-        assert_eq!(r.stdout_text(), "leadhand 0.3.0\n", "{r}");
+        assert_eq!(r.stdout_text(), "leadhand 0.4.0\n", "{r}");
         assert_eq!(r.stderr_text(), "", "{r}");
         let package = format!("leadhand {}\n", env!("CARGO_PKG_VERSION"));
         assert_eq!(r.stdout, package.as_bytes(), "{package}");
@@ -370,7 +370,7 @@ mod release_build {
     use crate::common::supervisor::{FakeSupervisor, run_dir};
     use crate::common::{Env, TIMEOUT, TempRoot, cli, jv, patch_env, py_str, run_argv};
 
-    pub(super) const HOOKS: [&str; 15] = [
+    pub(super) const HOOKS: [&str; 22] = [
         "LEADHAND_TESTING",
         "LEADHAND_CRASH_AT",
         "LEADHAND_CRASH_LOG",
@@ -386,6 +386,13 @@ mod release_build {
         "LEADHAND_TEST_FOREGROUND_WAIT",
         "LEADHAND_TEST_PROC_TABLE",
         "LEADHAND_TEST_SUBREAPER",
+        "LEADHAND_TEST_COVERAGE",
+        "LEADHAND_TEST_MERGE_RECORD",
+        "LEADHAND_TEST_PLATFORM",
+        "LEADHAND_TEST_MANAGED_DIR",
+        "LEADHAND_TEST_GUARD_PANIC",
+        "LEADHAND_TEST_RUN_AT",
+        "LEADHAND_TEST_RUN_PROGRAM",
     ];
 
     /// The crash points `next` itself passes: the rest are a runner's
@@ -503,7 +510,17 @@ mod release_build {
             .set("LEADHAND_TEST_CLI", "/x/router")
             .set("LEADHAND_TEST_FOREGROUND_WAIT", "1")
             .set("LEADHAND_TEST_PROC_TABLE", "unreadable")
-            .set("LEADHAND_TEST_SUBREAPER", "fails");
+            .set("LEADHAND_TEST_SUBREAPER", "fails")
+            .set("LEADHAND_TEST_COVERAGE", "none")
+            .set("LEADHAND_TEST_MERGE_RECORD", "/x/merge record.json")
+            .set("LEADHAND_TEST_PLATFORM", "linux")
+            .set("LEADHAND_TEST_MANAGED_DIR", "/x/managed")
+            .set("LEADHAND_TEST_GUARD_PANIC", "1")
+            // A point the driven run's `next` passes (the base worktree's add, as for
+            // after_base_worktree_add), and a program that isn't there: a build that ran it
+            // would fail there.
+            .set("LEADHAND_TEST_RUN_AT", "before_base_worktree_add")
+            .set("LEADHAND_TEST_RUN_PROGRAM", tmp.join("run point program"));
         let unset: Vec<&str> = HOOKS
             .iter()
             .copied()
@@ -518,7 +535,7 @@ mod release_build {
         };
         let plain_out = run_release(&os_args!["version"], &plain);
         let hooked_out = run_release(&os_args!["version"], &hooked);
-        assert_eq!(plain_out.stdout_text(), "leadhand 0.3.0\n", "{plain_out}");
+        assert_eq!(plain_out.stdout_text(), "leadhand 0.4.0\n", "{plain_out}");
         assert_eq!(
             (hooked_out.code, &hooked_out.stdout, &hooked_out.stderr),
             (plain_out.code, &plain_out.stdout, &plain_out.stderr),
@@ -870,7 +887,7 @@ mod release_build_commands {
         let env = w.env.with("LEADHAND_TEST_CLI", ROUTER);
         assert_eq!(env.get("LEADHAND_TESTING"), Some(OsStr::new("1")));
         let r = run_release(
-            &os_args!["run", w.run_dir],
+            &os_args!["run", w.run_dir, "--unguarded"],
             &env,
             &w.elsewhere,
             Duration::from_secs(60),
@@ -972,7 +989,7 @@ mod release_build_commands {
         let env = w.env.with(hook.0, hook.1);
         assert_eq!(env.get("LEADHAND_TESTING"), Some(OsStr::new("1")));
         let r = run_release(
-            &os_args!["run", w.run_dir],
+            &os_args!["run", w.run_dir, "--unguarded"],
             &env,
             &w.elsewhere,
             Duration::from_secs(60),
@@ -1070,7 +1087,14 @@ mod release_build_commands {
                     .set("LEADHAND_TEST_CLI", ROUTER)
                     .set("LEADHAND_TEST_FOREGROUND_WAIT", "1")
                     .set("LEADHAND_TEST_PROC_TABLE", "unreadable")
-                    .set("LEADHAND_TEST_SUBREAPER", "fails");
+                    .set("LEADHAND_TEST_SUBREAPER", "fails")
+                    .set("LEADHAND_TEST_COVERAGE", "none")
+                    .set("LEADHAND_TEST_MERGE_RECORD", "/x/merge record.json")
+                    .set("LEADHAND_TEST_PLATFORM", "linux")
+                    .set("LEADHAND_TEST_MANAGED_DIR", "/x/managed")
+                    .set("LEADHAND_TEST_GUARD_PANIC", "1")
+                    .set("LEADHAND_TEST_RUN_AT", "before_base_worktree_add")
+                    .set("LEADHAND_TEST_RUN_PROGRAM", w.tmp.join("run point program"));
                 let unset: Vec<&str> = HOOKS.into_iter().filter(|k| env.get(k).is_none()).collect();
                 assert_eq!(unset, Vec::<&str>::new());
             }

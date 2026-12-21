@@ -169,29 +169,66 @@ impl RunArg {
 }
 
 /// A run ID: 12 lowercase hex digits (`secrets.token_hex(6)`).
-fn is_run_id(text: &str) -> bool {
+pub(crate) fn is_run_id(text: &str) -> bool {
     text.len() == 12 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The run directory `command` (`status`, `report`, …) is about, as `selection` finds it,
+/// taken (`Selection::take`).
+#[cfg(test)]
+pub fn select_run(command: &str, arg: Option<&OsStr>, cwd: &Path) -> Result<PathBuf> {
+    selection(command, &[], arg, cwd).take()
+}
+
+/// The run a command is about, found from what it was given before anything is said of it:
+/// the caller check reads the run (`dir`) before the command takes it (`take`).
+pub struct Selection {
+    run: Result<PathBuf>,
+    /// `<docs_dir>/runs`, when the worktree's run record was there but named none of the
+    /// worktree's runs.
+    ignored: Option<PathBuf>,
+}
+
+impl Selection {
+    /// The run found, if one was.
+    pub fn dir(&self) -> Option<&Path> {
+        self.run.as_deref().ok()
+    }
+
+    /// The selection with the run found taken to the real folder `cli::run` resolved it to
+    /// once (`paths::resolve`, `paths::reached`): the folder the command acts on.
+    pub fn reached(self) -> Selection {
+        Selection {
+            run: self.run.map(|dir| crate::paths::reached(&dir).into_owned()),
+            ..self
+        }
+    }
+
+    /// The run, or why none was found; a run record that was ignored is said first, on
+    /// standard error.
+    pub fn take(self) -> Result<PathBuf> {
+        if let Some(runs) = &self.ignored {
+            let mut line =
+                b"leadhand: ignored this worktree's run record: it isn't under ".to_vec();
+            line.extend_from_slice(runs.as_os_str().as_bytes());
+            line.push(b'\n');
+            let mut err = std::io::stderr().lock();
+            err.write_all(&crate::display::shown_bytes(&line))?;
+            err.flush()?;
+        }
+        self.run
+    }
 }
 
 /// The run directory `command` (`status`, `report`, …) is about, from what it was given and
 /// the current directory `cwd`. Path forms are returned as given (relative to `cwd`); runs
-/// found otherwise as the absolute paths under `docs_dir`.
+/// found otherwise as the absolute paths under `docs_dir`. Each candidate's command, when
+/// several runs match, is `<cli> <command> <run dir> <after…>` (`unpark`'s `--card` and
+/// `--note`), so it works as printed.
 ///
 /// The sketch's `select_run(arg, cwd)` takes `command` too, so the candidates it lists are
 /// each that command's own line.
-pub fn select_run(command: &str, arg: Option<&OsStr>, cwd: &Path) -> Result<PathBuf> {
-    select_run_with(command, &[], arg, cwd)
-}
-
-/// `select_run` for a command whose candidates' lines need the rest of what was typed:
-/// each candidate's command is `<cli> <command> <run dir> <after…>` (`unpark`'s `--card` and
-/// `--note`), so it works as printed.
-pub fn select_run_with(
-    command: &str,
-    after: &[OsString],
-    arg: Option<&OsStr>,
-    cwd: &Path,
-) -> Result<PathBuf> {
+pub fn selection(command: &str, after: &[OsString], arg: Option<&OsStr>, cwd: &Path) -> Selection {
     let command = Command {
         name: command,
         after,
@@ -199,20 +236,21 @@ pub fn select_run_with(
     let Some(arg) = arg else {
         return from_cwd(&command, cwd);
     };
+    Selection {
+        run: run_named(&command, arg, cwd),
+        ignored: None,
+    }
+}
+
+/// The run `arg` names, from the current directory `cwd`.
+fn run_named(command: &Command, arg: &OsStr, cwd: &Path) -> Result<PathBuf> {
     match RunArg::parse(arg, cwd) {
         RunArg::Dir(dir) => Ok(dir),
         RunArg::Deck(deck) => Ok(match deck.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
             _ => PathBuf::from("."),
         }),
-        RunArg::Id(id) => {
-            let runs = runs_dir_for(cwd, arg)?;
-            let found: Vec<Run> = list_runs(&runs)
-                .into_iter()
-                .filter(|r| r.meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(&id))
-                .collect();
-            one_named(&command, arg, &runs, found)
-        }
+        RunArg::Id(id) => by_id(command, arg, &id, cwd),
         RunArg::Name(name) => {
             let runs = runs_dir_for(cwd, arg)?;
             let all = list_runs(&runs);
@@ -234,9 +272,61 @@ pub fn select_run_with(
             } else {
                 by_dir
             };
-            one_named(&command, arg, &runs, found)
+            one_named(command, arg, &runs, found)
         }
     }
+}
+
+/// The run with the ID `id`, typed as `arg`, among the runs of the repository the current
+/// directory `cwd` is in.
+fn by_id(command: &Command, arg: &OsStr, id: &str, cwd: &Path) -> Result<PathBuf> {
+    let runs = runs_dir_for(cwd, arg)?;
+    let found: Vec<Run> = list_runs(&runs)
+        .into_iter()
+        .filter(|r| r.meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(id))
+        .collect();
+    one_named(command, arg, &runs, found)
+}
+
+/// The run with the ID `id` among the runs of the repository the current directory `cwd` is
+/// in, found as a run named by its ID is (`selection`), saying nothing: `None` when `id` is no
+/// run ID, `cwd` is in no repository or no run there has it. An error when the runs can't be
+/// looked for (a `.worktrees` folder whose parent is not a main working tree, a configuration
+/// that can't be loaded, a runs folder or a `run.json` there that can't be read), or more than
+/// one has it and not one alone is unfinished. A `run.json` that reads but is no run's is
+/// none, as `selection` takes it.
+pub fn run_with_id(id: &str, cwd: &Path) -> Result<Option<PathBuf>> {
+    if !is_run_id(id) {
+        return Ok(None);
+    }
+    let top = match cwd_top(cwd) {
+        Ok(top) => top,
+        Err(None) => return Ok(None),
+        Err(Some(why)) => return Err(why.into()),
+    };
+    let runs = runs_dir(&top)?;
+    let found: Vec<Run> = runs_in(&runs)?
+        .into_iter()
+        .filter(|(_, meta)| meta.as_ref().and_then(|m| m.run_id.as_deref()) == Some(id))
+        .map(|(dir, meta)| Run { dir, meta })
+        .collect();
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let dirs: Vec<String> = found.iter().map(|r| r.dir.display().to_string()).collect();
+    let command = Command {
+        name: "",
+        after: &[],
+    };
+    one_named(&command, OsStr::new(id), &runs, found)
+        .map(Some)
+        .map_err(|_| {
+            Error::msg(format!(
+                "{} runs have the ID {id}, and not one alone is unfinished: {}",
+                dirs.len(),
+                dirs.join(", ")
+            ))
+        })
 }
 
 /// The command a candidate's line runs: its name, then the run, then what follows it.
@@ -297,33 +387,39 @@ fn runs_dir_for(cwd: &Path, arg: &OsStr) -> Result<PathBuf> {
     runs_dir(&top)
 }
 
-/// `<docs_dir>/runs` for the repository whose main working tree is `top`.
-fn runs_dir(top: &Path) -> Result<PathBuf> {
+/// `<docs_dir>/runs` for the repository whose main working tree is `top`, by its live files.
+pub(crate) fn runs_dir(top: &Path) -> Result<PathBuf> {
     let config = config::load_config(top)?;
     Ok(config::docs_dir_for(&config, top).join("runs"))
 }
 
-/// The run from the current directory `cwd` (spec 1.9's five rules): a record that was there
-/// but named none of the worktree's runs is said to be ignored, on standard error.
-fn from_cwd(command: &Command, cwd: &Path) -> Result<PathBuf> {
-    let top = cwd_top(cwd).map_err(|why| {
-        let why = why.map_or_else(
-            || "it is not in a Git repository (name the run directory)".to_string(),
-            |why| why.to_string(),
-        );
-        Error::msg(format!("no run found from {}: {why}", cwd.display()))
-    })?;
-    let runs = runs_dir(&top)?;
+/// The run from the current directory `cwd` (spec 1.9's five rules), and the runs folder
+/// when a record that was there named none of the worktree's runs (`Selection::take` says it
+/// was ignored).
+fn from_cwd(command: &Command, cwd: &Path) -> Selection {
+    let found = cwd_top(cwd)
+        .map_err(|why| {
+            let why = why.map_or_else(
+                || "it is not in a Git repository (name the run directory)".to_string(),
+                |why| why.to_string(),
+            );
+            Error::msg(format!("no run found from {}: {why}", cwd.display()))
+        })
+        .and_then(|top| Ok((runs_dir(&top)?, top)));
+    let (runs, top) = match found {
+        Ok(found) => found,
+        Err(e) => {
+            return Selection {
+                run: Err(e),
+                ignored: None,
+            };
+        }
+    };
     let selected = select_from(command, &real_path(cwd), &top, &runs, list_runs(&runs));
-    if selected.ignored_record {
-        let mut line = b"leadhand: ignored this worktree's run record: it isn't under ".to_vec();
-        line.extend_from_slice(runs.as_os_str().as_bytes());
-        line.push(b'\n');
-        let mut err = std::io::stderr().lock();
-        err.write_all(&crate::display::shown_bytes(&line))?;
-        err.flush()?;
+    Selection {
+        run: selected.run,
+        ignored: selected.ignored_record.then_some(runs),
     }
-    selected.run
 }
 
 /// What the selection from the current directory found: the run, or why there is none, and
@@ -618,6 +714,55 @@ fn list_runs(runs: &Path) -> Vec<Run> {
         .collect();
     out.sort_by(|a, b| a.dir.cmp(&b.dir));
     out
+}
+
+/// The runs under the runs folder `runs`, as `list_runs` finds them, each with its `run.json`
+/// when that reads as a run's (`None` when it reads but isn't one), read strictly: an error
+/// when the folder, an entry in it or a `run.json` there can't be read, which `list_runs`
+/// takes for no run. None when the folder doesn't exist.
+pub fn runs_in(runs: &Path) -> Result<Vec<(PathBuf, Option<RunMeta>)>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let entries = match std::fs::read_dir(runs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io(runs, e)),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let dir = entry.map_err(|e| Error::io(runs, e))?.path();
+        let run_json = run_paths(&dir).run_json;
+        match std::fs::metadata(&run_json) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+            Err(e) => return Err(Error::io(&run_json, e)),
+        }
+        let bytes = std::fs::read(&run_json).map_err(|e| Error::io(&run_json, e))?;
+        found.push((dir, serde_json::from_slice::<RunMeta>(&bytes).ok()));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
+/// The main working tree of the repository `path` is in, found with no Git, for the caller
+/// check: under a `.worktrees` folder, rule 1's (`repo_above_worktrees`); anywhere else, the
+/// nearest folder, `path`'s own or one above it, symlinks resolved, holding a `.git` folder or
+/// file, looked at without following a symlink. `None` when there is none, or under a
+/// `.worktrees` folder whose parent is not a main working tree. It can miss what Git would
+/// find (`GIT_DIR`, a layout it doesn't know): a linked worktree outside `.worktrees` is taken
+/// for a repository of its own.
+pub fn repo_by_walk(path: &Path) -> Option<PathBuf> {
+    let path = real_path(path);
+    match above_worktrees(&path) {
+        Ok(Some(top)) => return Some(top),
+        Ok(None) => {}
+        Err(_) => return None,
+    }
+    path.ancestors()
+        .find(|dir| {
+            std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir() || m.is_file())
+        })
+        .map(Path::to_path_buf)
 }
 
 /// Whether the run at `root` is unfinished: no outcome since its last relaunch, or a blocked
@@ -922,6 +1067,42 @@ mod tests {
                 parent.display()
             );
             assert!(e.message.contains(&want), "{path:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn repo_by_walk_is_rule_1s_repository_else_the_nearest_folder_holding_a_git() {
+        let l = Layout::new();
+        let (ws, _) = l.worktree("x");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::create_dir_all(l.repo.join("src/deep")).unwrap();
+        for path in [
+            l.repo.clone(),
+            l.repo.join("src/deep"),
+            ws.clone(),
+            ws.join("sub"),
+        ] {
+            assert_eq!(repo_by_walk(&path), Some(l.repo.clone()), "{path:?}");
+        }
+        // A `.git` file, a submodule's say, is a repository of its own.
+        let module = l.repo.join("src/module");
+        fs::create_dir_all(module.join("lib")).unwrap();
+        fs::write(module.join(".git"), "gitdir: ../../.git/modules/module\n").unwrap();
+        assert_eq!(repo_by_walk(&module.join("lib")), Some(module.clone()));
+        // A `.git` symlink is passed by, as no `.git` at all.
+        let linked = l.repo.join("src/linked");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(&l.common, linked.join(".git")).unwrap();
+        assert_eq!(repo_by_walk(&linked), Some(l.repo.clone()));
+        // A path given through a symlink is resolved first.
+        let link = l.root.join("ws link");
+        std::os::unix::fs::symlink(&ws, &link).unwrap();
+        assert_eq!(repo_by_walk(&link.join("sub")), Some(l.repo.clone()));
+        // In no repository, and under a `.worktrees` folder of a folder that is not one.
+        let plain = l.root.join("plain");
+        fs::create_dir_all(plain.join(".worktrees/x")).unwrap();
+        for path in [l.root.clone(), plain.clone(), plain.join(".worktrees/x")] {
+            assert_eq!(repo_by_walk(&path), None, "{path:?}");
         }
     }
 

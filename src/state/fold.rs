@@ -249,6 +249,18 @@ pub fn fold_cards(events: &[Event], cards: &[u32]) -> BTreeMap<u32, CardState> {
                 card.verdict = None;
                 card.findings = None;
             }
+            Event::ReplayWritten(w) => {
+                // The card branch is at the run tip, the card's change in the checkout.
+                if w.tip.is_some() {
+                    card.tip = w.tip.clone();
+                }
+            }
+            Event::IntegrationResolved(r) => {
+                // The integration's one commit, on the run tip.
+                if r.commit.is_some() {
+                    card.tip = r.commit.clone();
+                }
+            }
             Event::AcceptStarted(a) => {
                 card.state = CardStage::Accepting;
                 card.accept_target = a.target.clone();

@@ -19,11 +19,13 @@ use rustix::fs::{FlockOperation, OFlags, flock};
 use rustix::io::Errno;
 
 use super::cards::{Log, Run, card_summary, os, short_sha};
+use super::next::guard::{ProbeState, probe_state};
 use super::next::{Ending, RunState, head_problem, waiting_on_decisions};
 use super::protocol::{Action, DoneAction};
 use super::record::cancel_codex;
 use super::release::release;
 use super::shell::holding;
+use super::violations::copy_check;
 use crate::cli::human::shell_quote;
 use crate::config::docs_dir_for;
 use crate::dispatch::field;
@@ -31,6 +33,8 @@ use crate::error::{Error, Kind, Result};
 use crate::git::cards::{is_ancestor, ref_sha};
 use crate::git::workspace::head;
 use crate::git::{Copy, OBJECTS_CHANGED};
+use crate::launch::history;
+use crate::paths::shown_absolute;
 use crate::pytext::{path_text, pure_path, py_fixed, py_isspace, py_split, py_splitlines};
 use crate::state::events::{self, Outcome};
 use crate::state::outcome::decide_failed;
@@ -87,6 +91,24 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
         match holding(run, &commits) {
             Ok(held) => copy = Some(held),
             Err(e) => failure = Some(copy_failure(&e).ok_or(e)?),
+        }
+    }
+    // H4: the head the outcome records is its checkout in the workspace, put back before the
+    // outcome is recorded. Not while a Claude handback stays unaccounted: its worker may
+    // still be writing, and the checkout stays exactly as it was found (D19). Nor while a
+    // card's integration is open with its replay there (E4): the card branch is at the run
+    // tip, and what differs from it is the card's change and its resolution, in no commit.
+    let unaccounted = log.unaccounted_handbacks().next().is_some();
+    let integrating = cards.keys().any(|n| {
+        log.open_integration(*n)
+            .and_then(|i| i.id.as_deref())
+            .is_some_and(|id| !log.needs_replay(id))
+    });
+    let kept = unaccounted || integrating;
+    if let (Some(tip), None, true, false) = (&run_tip, &failure, run.ws.is_dir(), kept) {
+        let why = PyStr::from("recording the outcome");
+        if let Err(e) = copy_check(run, &run.ws, tip, false, &why) {
+            failure = Some(copy_failure(&e).ok_or(e)?);
         }
     }
     let mut unreconciled = ending
@@ -163,6 +185,10 @@ pub(super) fn end(st: &RunState, ending: &Ending) -> Result<()> {
     if failure.is_none() {
         reasons.extend(why);
     }
+    // A dispatch blocked until the operator acknowledges it: the command that does (D27).
+    for d in log.unaccounted_handbacks() {
+        reasons.push(super::acknowledge::acknowledge_reason(&run.root, d.id()));
+    }
     append_event(
         &run.paths,
         Event::Outcome(events::Outcome {
@@ -203,19 +229,21 @@ pub(super) fn stop_codex_runners(st: &RunState) -> Result<()> {
 /// After an outcome (`_wrap_up`), once per outcome: the branch release (a terminal outcome),
 /// the handoff (a blocked run; a resumed blocked run's earlier handoff no longer applies to
 /// any other), `report.md`, the `runs.md` line, then `report_written`. Then, at every call, the
-/// removal of the run's copy (`remove_copy`), and the `done` action (`_done_action`).
+/// removal of the run's copy (`remove_copy`), and the `done` action (`_done_action`), its
+/// reasons as shown after the operator's acknowledgments (`acknowledge::shown_reasons`).
 /// Repeat-safe: after a crash part way, the release is finished first, then the rest is written
-/// again.
+/// again. An acknowledgment after the outcome opens it again (`Log::wrap_up_since`).
 pub fn wrap_up(run: &Run) -> Result<Action> {
     let log = Log::read(&run.paths)?;
     let ended = log
         .ended()
         .cloned()
         .ok_or_else(|| Error::msg("the run has no outcome"))?;
+    let since = log.wrap_up_since(&ended);
     let written = log
         .events
         .iter()
-        .any(|e| matches!(e, Event::ReportWritten(r) if r.seq > ended.seq));
+        .any(|e| matches!(e, Event::ReportWritten(r) if r.seq > since));
     if !written {
         release(run, &log, &ended)?;
         if ended.outcome.as_deref() == Some("blocked") {
@@ -233,25 +261,25 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
         append_event(
             &run.paths,
             Event::ReportWritten(events::ReportWritten {
-                report: Some(path_text(&path)),
+                report: Some(path_text(&shown_absolute(&path))),
                 outcome: ended.outcome.clone(),
                 outcome_seq: Some(i64::try_from(ended.seq).unwrap_or(i64::MAX)),
                 ..events::ReportWritten::default()
             }),
         )?;
     }
-    remove_copy(run, &ended)?;
+    remove_copy(run, &log, &ended)?;
     let log = Log::read(&run.paths)?;
     let cards = log.cards(&run.numbers());
     let report = run
         .paths
         .report
         .is_file()
-        .then(|| path_text(&run.paths.report));
+        .then(|| path_text(&shown_absolute(&run.paths.report)));
     Ok(Action::Done(DoneAction {
         outcome: ended.outcome.clone(),
         qualifier: ended.qualifier.clone().unwrap_or_default(),
-        reasons: ended.reasons.clone().unwrap_or_default(),
+        reasons: super::acknowledge::shown_reasons(&log.events, &ended, &run.root),
         report,
         cards: card_summary(run, &cards)?,
         card_loop_only: false,
@@ -260,17 +288,27 @@ pub fn wrap_up(run: &Run) -> Result<Action> {
 
 /// After `report_written`, leadhand's own copy of the run's commits (`git::copy`) is removed
 /// once the run has ended complete, failed or cancelled; a blocked run keeps it, to resume with.
-/// Two-phase and repeat-safe: the copy leaves its path in one rename and is then deleted, and
-/// every wrap-up finishes a removal a crash interrupted. A run with no copy (one that recorded
-/// no Git common folder, started before leadhand kept copies, or whose copy is gone) has
-/// nothing removed and nothing said.
-fn remove_copy(run: &Run, ended: &Outcome) -> Result<()> {
+/// So does any run while a dispatch is blocked until the operator acknowledges it (D19, as the
+/// release keeps its checkout): the acknowledgment compares a check's workspace with it (H4),
+/// and the wrap-up it opens again removes it (`log`, read after the acknowledgment). And so
+/// does one while an integration is open with a conflict leadhand can't verify, until the
+/// operator acknowledges its tree: the candidate is computed in the copy (D23). Two-phase
+/// and repeat-safe: the copy leaves its path in one rename and is then deleted, and every
+/// wrap-up finishes a removal a crash interrupted. A run with no copy (one that recorded no Git
+/// common folder, started before leadhand kept copies, or whose copy is gone) has nothing
+/// removed and nothing said.
+fn remove_copy(run: &Run, log: &Log, ended: &Outcome) -> Result<()> {
     let cancelled = ended.qualifier.as_deref() == Some("cancelled");
     let over = match ended.outcome.as_deref() {
         Some("complete" | "failed") => true,
         Some("incomplete") => cancelled,
         _ => false,
     };
+    // An integration that waits on the operator's acknowledgment has its candidate tree
+    // computed in the copy.
+    let over = over
+        && log.unaccounted_handbacks().next().is_none()
+        && super::cards::waiting_integrations(&log.events).is_empty();
     let common = field::<PyStr>(&run.meta, "git_common");
     match (over, common, run.run_id.as_deref()) {
         (true, Some(common), Some(run_id)) => Copy::remove_at(Path::new(&common.to_os()?), run_id),
@@ -293,7 +331,7 @@ fn write_handoff(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
     let last = log.dispatches().max_by_key(|d| d.seq());
     let qualifier = ended.qualifier.clone().unwrap_or_default();
     let cli = PyStr::from_os(&shell_quote(crate::testing::self_path().as_os_str()));
-    let root = PyStr::from_os(&shell_quote(run.root.as_os_str()));
+    let root = PyStr::from_os(&shell_quote(shown_absolute(&run.root).as_os_str()));
     let head_text = match ended.head.clone().filter(|h| !h.is_empty()) {
         Some(h) => h,
         None => head(&run.git()?, &run.run_ref().to_os()?)?,
@@ -339,11 +377,13 @@ fn write_handoff(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
         },
     ];
     lines.extend([PyStr::default(), "## Why".into(), PyStr::default()]);
-    let reasons = ended
-        .reasons
-        .clone()
-        .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| vec!["no reason recorded".into()]);
+    let reasons = Some(super::acknowledge::shown_reasons(
+        &log.events,
+        ended,
+        &run.root,
+    ))
+    .filter(|r| !r.is_empty())
+    .unwrap_or_else(|| vec!["no reason recorded".into()]);
     for r in &reasons {
         lines.push(join(&[&"- ".into(), r]));
     }
@@ -353,7 +393,7 @@ fn write_handoff(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
         PyStr::default(),
         join(&[
             &"1. Read the report: ".into(),
-            &path_text(&run.paths.report),
+            &path_text(&shown_absolute(&run.paths.report)),
         ]),
         join(&[
             &"2. Settle what the reasons above name: a decision (record it in the decisions file \
@@ -380,6 +420,21 @@ fn write_handoff(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
                 .into(),
         ]),
     ]);
+    // A failed launch proof is one of the guard's own refusals (D20), so it ends with the line
+    // that launches the run unguarded, as `launch-line --unguarded` prints it (A-I2): the run
+    // ended before its guarded launch's verdict passed, on the judge's reasons.
+    if probe_state(&log.events) == ProbeState::Ended
+        && reasons.iter().any(|r| r.starts_with("the launch probe: "))
+    {
+        let line = crate::launch::launch_line(&run.root, None, history::GuardMode::Off)?;
+        lines.push(join(&[
+            &"4. To launch it without the run guard, as leadhand 0.3.0 launched every run \
+               (attended use only): `"
+                .into(),
+            &PyStr::from_os(&line),
+            &"`".into(),
+        ]));
+    }
     let mut text = PyStr::join(&lines, "\n");
     text.push_str("\n");
     write_file_atomic(
@@ -410,7 +465,7 @@ fn record_run_line(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
     let usd = crate::status::usage_summary(&snap, &default_sessions_dir(), Some(Meter::default()))
         .estimated_usd;
     let qualifier = ended.qualifier.clone().unwrap_or_default();
-    let outcome = format!(
+    let mut outcome = format!(
         "{}{}",
         ended.outcome.as_deref().unwrap_or("None"),
         if qualifier.is_empty() {
@@ -419,8 +474,12 @@ fn record_run_line(run: &Run, ended: &Outcome, log: &Log) -> Result<()> {
             format!(" ({qualifier})")
         }
     );
+    if history::shown_mode(&log.events) == Some(history::GuardMode::Off) {
+        // D2: an unguarded run says so on its line, as status and the report show it.
+        outcome += ", unguarded";
+    }
     // The file is UTF-8, as the Python writes it: a run directory whose name is not fails here.
-    let root = path_text(&run.root);
+    let root = path_text(&shown_absolute(&run.root));
     let run_cell = format!(
         "| {} |",
         md_cell(&crate::display::shown(root.encode_utf8()?))

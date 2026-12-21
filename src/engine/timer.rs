@@ -56,7 +56,7 @@ pub fn timer(run_dir: &Path, dispatch_id: &PyStr) -> Result<Timer> {
     if !paths.run_json.is_file() {
         return Err(Error::msg(format!(
             "not a run directory (no run.json): {}",
-            paths.root.display()
+            crate::paths::shown_absolute(&paths.root).display()
         )));
     }
     let id = std::str::from_utf8(dispatch_id.as_wtf8()).ok();

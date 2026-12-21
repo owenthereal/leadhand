@@ -27,7 +27,9 @@ use super::protocol::RUN_CHECK_KINDS;
 use super::shell::{
     Guard, NewDispatch, append_request, check_out, checked_commits, fast_forward_run, holding,
 };
-use super::violations::{ensure_clean, run_id};
+use super::violations::{
+    copy_check, copy_check_before_check, ensure_clean, put_back_from_copy, run_id,
+};
 use crate::briefs_write::{BriefSpec, write_brief};
 use crate::error::{Error, Result};
 use crate::git::Git;
@@ -63,6 +65,7 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
         holding(run, &checked_commits(&r.extra))?;
     }
     check_out(st, None, &branch)?;
+    crate::git::stage::refuse_tracked_scratch(&run.git()?)?;
     let mut guard = Guard::default();
     if check {
         let why = PyStr::from(format!("before {} {}", r.kind, r.dispatch_id));
@@ -71,6 +74,9 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
         let expected_head = head(&git, &branch_ref(&branch)?)?;
         // The head the gate examines, the final head, is taken before it runs (C32).
         holding(run, &[&expected_head])?;
+        // H4: the workspace the check is given is that head's checkout.
+        crate::testing::run_point("before_run_check_compare");
+        copy_check_before_check(run, &run.ws, &expected_head, false, &why)?;
         let snap = ref_snapshot(&git, &run.branch, run_id(run)?)?;
         guard.expected_branch = Some(Some(branch.clone()));
         guard.expected_head = Some(Some(expected_head));
@@ -88,7 +94,7 @@ pub(super) fn request_run(st: &RunState, r: &RunRequest) -> Result<()> {
     }
     let mut extra = r.extra.clone();
     if r.kind == "evidence" {
-        let path = base_worktree(run)?;
+        let path = base_worktree(run, &[])?;
         *extra.entry(&PyStr::from("base_worktree"), || None) = Some(path_text(&path));
     }
     let cards: Vec<String> = r.cards.iter().map(u32::to_string).collect();
@@ -328,6 +334,9 @@ pub(super) fn accept_fix(
     if started {
         two_phase_resume(&run.paths, act, "after_fast_forward", done)?;
     } else {
+        // H4: the tip accepted is its checkout in the workspace.
+        let why = PyStr::from(format!("accepting the fix wave's tip {target}"));
+        copy_check(run, &run.ws, target, false, &why)?;
         let intent = Event::AcceptStarted(events::AcceptStarted {
             card: Some(final_card()),
             wave: Some(wave),
@@ -353,7 +362,8 @@ pub(super) fn accept_fix(
 /// The run's evidence base worktree, `<repo>/.worktrees/<workspace name>--base`
 /// (`_base_worktree_path`).
 pub(crate) fn base_worktree_path(run: &Run) -> PathBuf {
-    let name = run.root.file_name().unwrap_or_default();
+    let root = crate::paths::shown_absolute(&run.root);
+    let name = root.file_name().unwrap_or_default();
     crate::git::workspace::base_worktree_path(&run.repo, &run.ws, name)
 }
 
@@ -374,8 +384,10 @@ pub(super) fn base_worktree_at(run: &Run, d: &Dispatch) -> PathBuf {
 
 /// Puts the evidence base worktree back exactly, creating it when missing (`_base_worktree`,
 /// R60): `git::base_worktree::prepare`, with this run's crash window read from its events
-/// and `base_worktree_added` and `base_worktree_ready` recorded when due.
-pub(super) fn base_worktree(run: &Run) -> Result<PathBuf> {
+/// and `base_worktree_added` and `base_worktree_ready` recorded when due. Only the paths
+/// the evidence worker's violation lists under `copy_differs` are put back from the copy
+/// before the comparison, so any new differences are recorded separately.
+pub(super) fn base_worktree(run: &Run, listed: &[PyStr]) -> Result<PathBuf> {
     let path = base_worktree_path(run);
     let shown = path_text(&path);
     let log = Log::read(&run.paths)?;
@@ -395,7 +407,7 @@ pub(super) fn base_worktree(run: &Run) -> Result<PathBuf> {
         run_dir: &run.root,
         crash_window: added > ready,
     };
-    prepare(&b, &mut |step| {
+    let path = prepare(&b, &mut |step| {
         let event = match step {
             Record::Added => Event::BaseWorktreeAdded(events::BaseWorktreeAdded {
                 path: Some(shown.clone()),
@@ -407,7 +419,24 @@ pub(super) fn base_worktree(run: &Run) -> Result<PathBuf> {
             }),
         };
         append_event(&run.paths, event).map(drop)
-    })
+    })?;
+    // The reset leaves as it is a file Git reads as unchanged, which is what H4 found at the
+    // evidence handback: it is put back here, as that violation's restore.
+    if !listed.is_empty() {
+        put_back_from_copy(run, &path, &run.base_sha, true, Some(listed))?;
+    }
+    // H4: the reset left the base's checkout, compared whole, ignored files included; a HEAD
+    // the reset didn't leave at the base is an error (this is before an evidence worker is
+    // given the tree, and before `restore_base` records `restored`).
+    crate::testing::run_point("before_evidence_compare");
+    copy_check_before_check(
+        run,
+        &path,
+        &run.base_sha,
+        true,
+        &PyStr::from("after the evidence reset"),
+    )?;
+    Ok(path)
 }
 
 fn seq(e: &Event) -> i64 {

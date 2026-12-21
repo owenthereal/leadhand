@@ -77,7 +77,7 @@ impl Run {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(Error::msg(format!(
                     "not a run directory (no run.json): {}",
-                    root.display()
+                    crate::paths::shown_absolute(&root).display()
                 )));
             }
             Err(e) => return Err(Error::io(&paths.run_json, e)),
@@ -373,9 +373,46 @@ impl Log {
         self.ix.iter().map(|&ix| self.view(ix))
     }
 
+    /// The dispatches whose Claude handback was blocked, at a handback or in recovery: not every
+    /// process their worker could have left writing was accounted for
+    /// (`handback::UNACCOUNTED_SOURCE`, design D19). Each stays blocked until the operator
+    /// acknowledges it (`acknowledged`, D27).
+    pub fn unaccounted_handbacks(&self) -> impl Iterator<Item = Dispatch<'_>> + '_ {
+        unaccounted_results(&self.events)
+            .into_iter()
+            .filter_map(|r| self.dispatch(r.dispatch_id.as_deref()))
+    }
+
+    /// Whether the operator acknowledged dispatch `id` (D27).
+    pub fn acknowledged(&self, id: &str) -> bool {
+        acknowledged_dispatches(&self.events).contains(id)
+    }
+
+    /// Whether `d`'s result is one the step after it treats as an interruption: its worker died
+    /// with an earlier session and left no report, or the operator acknowledged it after its
+    /// block (D27), which costs the attempt and never the work.
+    pub fn interrupted(&self, d: &Dispatch) -> bool {
+        d.result
+            .is_some_and(|r| given(&r.interrupted).copied().unwrap_or(false))
+            || self.acknowledged(d.id())
+    }
+
     /// Each deck card's state (`state.fold_cards`).
     pub fn cards(&self, numbers: &[u32]) -> BTreeMap<u32, CardState> {
         fold_cards(&self.events, numbers)
+    }
+
+    /// Where the wrap-up of the outcome `ended` counts its records from: the outcome, or the
+    /// last acknowledgment after it (D27), which opens it again: the branch release it skipped
+    /// while the dispatch was unaccounted for, the handoff and the report are made again.
+    pub fn wrap_up_since(&self, ended: &Outcome) -> u64 {
+        self.events
+            .iter()
+            .filter(|e| matches!(e, Event::Acknowledged(_)))
+            .map(Event::seq)
+            .filter(|seq| *seq > ended.seq)
+            .max()
+            .unwrap_or(ended.seq)
     }
 
     /// The outcome event that ended the run, unless a later `resumed` reopened it
@@ -452,9 +489,132 @@ impl Log {
         last
     }
 
-    /// The violations recorded, other than an implementer's leftovers (`_by(e) != "implementer"`).
+    /// The violations recorded, other than an implementer's leftovers (`_by(e) != "implementer"`),
+    /// a difference from the run's copy no dispatch is charged with (`unattributed`, H4) and a
+    /// Claude worker's own Git change kept at its handback (`kept`, G5): none of those voids.
     pub fn check_violations(&self) -> impl Iterator<Item = &events::Violation> {
-        self.violations().filter(|v| by(v) != "implementer")
+        self.violations().filter(|v| {
+            !matches!(
+                by(v),
+                "implementer" | super::violations::UNATTRIBUTED | super::violations::KEPT
+            )
+        })
+    }
+
+    /// The integrate dispatch `d` is, or that `d` answers or continues, through any chain
+    /// (`_integrate_origin`).
+    pub fn integrate_origin<'l>(&'l self, d: Option<Dispatch<'l>>) -> Option<Dispatch<'l>> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut d = d;
+        while let Some(x) = d {
+            if seen.contains(x.id()) {
+                break;
+            }
+            if x.kind() == "integrate" {
+                return Some(x);
+            }
+            if !matches!(x.kind(), "answer" | "continue") {
+                return None;
+            }
+            seen.insert(x.id().to_string());
+            let next = given(&x.req.continues)
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .or_else(|| x.req.resumes.clone().filter(|s| !s.is_empty()))
+                .unwrap_or_default();
+            d = self.dispatch(Some(&next));
+        }
+        None
+    }
+
+    /// The last integration recorded for card `card` (E4), open or resolved.
+    pub fn integration(&self, card: u32) -> Option<&events::IntegrationRecorded> {
+        self.events.iter().rev().find_map(|e| match e {
+            Event::IntegrationRecorded(i) if is_card(i.card.as_ref(), card) => Some(i),
+            _ => None,
+        })
+    }
+
+    /// The integration open for card `card`: the last one recorded for it, unless it is
+    /// resolved.
+    pub fn open_integration(&self, card: u32) -> Option<&events::IntegrationRecorded> {
+        let last = self.integration(card)?;
+        self.integration_resolved(last.id.as_deref()?)
+            .is_none()
+            .then_some(last)
+    }
+
+    /// The integration dispatch `d` works on: the one recorded for its card that was open when
+    /// `d`, an implementer-side dispatch, was requested. So an integrate, and an answer or a
+    /// continuation of one, and any other implementer-side step requested while it is open.
+    pub fn integration_of(&self, d: &Dispatch) -> Option<&events::IntegrationRecorded> {
+        if !super::protocol::IMPLEMENTER_KINDS.contains(&d.kind()) {
+            return None;
+        }
+        let card = d.req.card.as_ref()?;
+        let last = self.events.iter().rev().find_map(|e| match e {
+            Event::IntegrationRecorded(i) if i.card.as_ref() == Some(card) && i.seq < d.seq() => {
+                Some(i)
+            }
+            _ => None,
+        })?;
+        let resolved_before = self
+            .integration_resolved(last.id.as_deref()?)
+            .is_some_and(|r| r.seq < d.seq());
+        (!resolved_before).then_some(last)
+    }
+
+    /// The `integration_resolved` of integration `id`.
+    pub fn integration_resolved(&self, id: &str) -> Option<&events::IntegrationResolved> {
+        integration_resolved(&self.events, id)
+    }
+
+    /// What the last handback of integration `id` left open (`integration_open`).
+    pub fn integration_left_open(&self, id: &str) -> Option<&events::IntegrationOpen> {
+        integration_left_open(&self.events, id)
+    }
+
+    /// The unverifiable conflict integration `id` waits on (`integration_unverifiable`).
+    pub fn integration_unverifiable(&self, id: &str) -> Option<&events::IntegrationOpen> {
+        integration_unverifiable(&self.events, id)
+    }
+
+    /// The operator's acknowledgment of the tree integration `id` waits on
+    /// (`integration_acknowledged`).
+    pub fn integration_acknowledged(&self, id: &str) -> Option<&events::Acknowledged> {
+        integration_acknowledged(&self.events, id)
+    }
+
+    /// Whether the replay of integration `id` has to be written (again): it never was, or
+    /// its card's checkout was kept and put back since. That is a violation of the card's own
+    /// `restored` (a void, an operation or leftovers cleared: `puts_back`), or the operator's
+    /// acknowledgment of a blocked dispatch of the integration (ruling 4), which puts the
+    /// checkout back at the run tip whether or not it found anything to save. A worker's own
+    /// commits kept at its handback (`kept`, G5) leave the files as they are, and what another
+    /// card's violation put back was not this checkout.
+    pub fn needs_replay(&self, id: &str) -> bool {
+        let events = &self.events;
+        let written = events.iter().rev().find_map(|e| match e {
+            Event::ReplayWritten(w) if w.id.as_deref() == Some(id) => Some((w.seq, &w.card)),
+            _ => None,
+        });
+        let Some((written, card)) = written else {
+            return true;
+        };
+        events
+            .iter()
+            .filter(|e| e.seq() > written)
+            .any(|e| match e {
+                Event::Violation(v) => {
+                    v.stage.as_deref() == Some("restored")
+                        && card.as_ref().is_some_and(|c| puts_back(events, v, c))
+                }
+                Event::Acknowledged(a) => self
+                    .dispatch(given(&a.dispatch_id).map(String::as_str))
+                    .and_then(|d| self.integration_of(&d))
+                    .is_some_and(|i| i.id.as_deref() == Some(id)),
+                _ => false,
+            })
     }
 
     /// Every violation event.
@@ -589,6 +749,194 @@ impl Log {
             .iter()
             .any(|e| matches!(e, Event::Paused(p) if p.seq > since))
     }
+}
+
+/// The `integration_resolved` of integration `id`.
+pub fn integration_resolved<'e>(
+    events: &'e [Event],
+    id: &str,
+) -> Option<&'e events::IntegrationResolved> {
+    events.iter().find_map(|e| match e {
+        Event::IntegrationResolved(r) if r.id.as_deref() == Some(id) => Some(r),
+        _ => None,
+    })
+}
+
+/// What the last handback of integration `id` left open (`integration_open`).
+pub fn integration_left_open<'e>(
+    events: &'e [Event],
+    id: &str,
+) -> Option<&'e events::IntegrationOpen> {
+    events.iter().rev().find_map(|e| match e {
+        Event::IntegrationOpen(o) if o.id.as_deref() == Some(id) => Some(o),
+        _ => None,
+    })
+}
+
+/// The unverifiable conflict integration `id` waits on (D23): its last `integration_open`,
+/// when it is the last word on the integration, nothing in it is refused or unreadable, and it
+/// holds a conflict leadhand can't verify, with the candidate tree. It waits on the operator
+/// whatever status the worker of that handback reported, and it is the one state in which
+/// `acknowledge --integration` is taken, `status` shows the command, and the commit of the
+/// acknowledged tree is the engine's next step (`next::step`).
+pub fn integration_unverifiable<'e>(
+    events: &'e [Event],
+    id: &str,
+) -> Option<&'e events::IntegrationOpen> {
+    if integration_resolved(events, id).is_some() {
+        return None;
+    }
+    let open = integration_left_open(events, id)?;
+    let waits = open.tree.is_some()
+        && open.unverifiable.as_ref().is_some_and(|u| !u.is_empty())
+        && open.refused.as_ref().is_none_or(|r| r.is_empty())
+        && given(&open.error).is_none();
+    // A dispatch of the card requested since, or the replay written again, makes it stale:
+    // that handback, not this one, is the integration's state. So does a violation of the
+    // card's own found since: the checkout the tree was computed from is put back, and the
+    // replay is due again (`Log::needs_replay`).
+    let stale = events.iter().any(|e| {
+        e.seq() > open.seq
+            && match e {
+                Event::DispatchRequested(d) => d.card == open.card,
+                Event::ReplayWritten(w) => w.id.as_deref() == Some(id),
+                Event::Violation(v) => open
+                    .card
+                    .as_ref()
+                    .is_some_and(|card| puts_back(events, v, card)),
+                _ => false,
+            }
+    });
+    (waits && !stale).then_some(open)
+}
+
+/// Whether violation `v` keeps and puts back the checkout `card` works in: any but a worker's
+/// own commits kept at its handback (`kept`, G5, which leaves the files as they are), when it
+/// is the card's own. It is when it names the card, a dispatch of the card, or the card's
+/// branch as the one the workspace was put back on; a record that names none of them (the
+/// `restored` of an implementer's leftovers) is the card's when its `found` record is.
+fn puts_back(events: &[Event], v: &events::Violation, card: &CardRef) -> bool {
+    if by(v) == super::violations::KEPT {
+        return false;
+    }
+    let names = |v: &events::Violation| -> Option<bool> {
+        if let Some(named) = given(&v.card) {
+            return Some(named == card);
+        }
+        let dispatch = [&v.dispatch_id, &v.after_dispatch]
+            .into_iter()
+            .find_map(|id| given(id).filter(|id| !id.is_empty()));
+        if let Some(id) = dispatch {
+            return Some(events.iter().any(|e| {
+                matches!(e, Event::DispatchRequested(d)
+                    if d.dispatch_id.as_deref() == Some(id.as_str())
+                        && d.card.as_ref() == Some(card))
+            }));
+        }
+        let branch = given(&v.expected_branch).filter(|b| !b.is_empty())?;
+        Some(events.iter().any(|e| {
+            matches!(e, Event::CardCut(k)
+                if k.card.as_ref() == Some(card) && k.branch.as_ref() == Some(branch))
+        }))
+    };
+    names(v)
+        .or_else(|| {
+            events.iter().find_map(|e| match e {
+                Event::Violation(f)
+                    if f.stage.as_deref() == Some("found") && by(f) == by(v) && f.n == v.n =>
+                {
+                    names(f)
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// The operator's acknowledgment integration `id` waits on (D27): the last one recorded for it
+/// after its last `integration_open`. The tree it names was the candidate when it was given;
+/// the commit computes the candidate again and is made only at that tree
+/// (`integrate::commit_acknowledged`).
+pub fn integration_acknowledged<'e>(
+    events: &'e [Event],
+    id: &str,
+) -> Option<&'e events::Acknowledged> {
+    let open = integration_unverifiable(events, id)?;
+    events.iter().rev().find_map(|e| match e {
+        Event::Acknowledged(a)
+            if a.seq > open.seq && given(&a.integration_id).map(String::as_str) == Some(id) =>
+        {
+            Some(a)
+        }
+        _ => None,
+    })
+}
+
+/// The integrations that wait on the operator's acknowledgment (D23, D27), in the order they
+/// were recorded: each with the handback that left it open with a conflict leadhand can't
+/// verify, the tree it names not acknowledged yet.
+pub fn waiting_integrations(
+    events: &[Event],
+) -> Vec<(&events::IntegrationRecorded, &events::IntegrationOpen)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::IntegrationRecorded(i) => Some(i),
+            _ => None,
+        })
+        .filter_map(|i| {
+            let id = i.id.as_deref()?;
+            let open = integration_unverifiable(events, id)?;
+            integration_acknowledged(events, id)
+                .is_none()
+                .then_some((i, open))
+        })
+        .collect()
+}
+
+/// The results of the dispatches whose Claude handback was blocked and not acknowledged yet
+/// (`Log::unaccounted_handbacks`), in the order the dispatches were first requested: each
+/// dispatch's first result after its request, with `source` `unaccounted`, of a dispatch the
+/// operator has not acknowledged (D19, D27).
+pub fn unaccounted_results(events: &[Event]) -> Vec<&ResultRecorded> {
+    let acknowledged = acknowledged_dispatches(events);
+    let mut order: Vec<&Option<String>> = Vec::new();
+    let mut first: HashMap<&Option<String>, Option<&ResultRecorded>> = HashMap::new();
+    for e in events {
+        match e {
+            Event::DispatchRequested(d) if !first.contains_key(&d.dispatch_id) => {
+                first.insert(&d.dispatch_id, None);
+                order.push(&d.dispatch_id);
+            }
+            Event::ResultRecorded(r) => {
+                if let Some(slot @ None) = first.get_mut(&r.dispatch_id) {
+                    *slot = Some(r);
+                }
+            }
+            _ => {}
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|id| first[id])
+        .filter(|r| {
+            r.source.as_deref() == Some(super::handback::UNACCOUNTED_SOURCE)
+                && r.dispatch_id
+                    .as_deref()
+                    .is_none_or(|id| !acknowledged.contains(id))
+        })
+        .collect()
+}
+
+/// The dispatches the operator acknowledged after their block (`acknowledged`, D27).
+pub fn acknowledged_dispatches(events: &[Event]) -> HashSet<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Acknowledged(a) => given(&a.dispatch_id).map(String::as_str),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Who a violation was by (`_by`: `by`, else `check`).

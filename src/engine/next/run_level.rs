@@ -12,7 +12,7 @@ use crate::engine::cards::{
     Dispatch, accepted_cards, final_branch, final_card, is_final, report_copy,
 };
 use crate::engine::protocol::{VIOLATION_CAP, voided_notes};
-use crate::engine::violations::replace_ref_names;
+use crate::engine::violations::outside_ref_names;
 use crate::state::events::{self, given};
 use crate::state::{Blocked, Event};
 use crate::wire::{PyMap, PyStr};
@@ -27,7 +27,8 @@ pub(super) fn after_run_result(
     let r = d.result.expect("after_run_result is called with a result");
     let req = d.req;
     let accepted = accepted_cards(st.run, &st.cards)?;
-    let interrupted = given(&r.interrupted).copied().unwrap_or(false);
+    // An interruption, or a block the operator acknowledged (D27): the step runs again.
+    let interrupted = st.log.interrupted(d);
     if given(&req.gate).is_some_and(|g| !g.is_empty()) {
         let recorded =
             st.log.events.iter().any(
@@ -331,12 +332,12 @@ fn after_void(st: &RunState, d: &Dispatch, accepted: &[&Card]) -> Step<Decision>
             .collect();
         paths.sort();
         paths.dedup();
-        // The replacement refs a worker added or changed are named with the refs it moved.
+        // The refs outside the run a worker moved are named with the run's own it moved.
         let mut refs: Vec<PyStr> = count
             .iter()
             .flat_map(|v| given(&v.refs).into_iter().flat_map(|r| r.0.iter()))
             .map(|(name, _)| name.clone())
-            .chain(count.iter().flat_map(|v| replace_ref_names(v)))
+            .chain(count.iter().flat_map(|v| outside_ref_names(v)))
             .collect();
         refs.sort();
         refs.dedup();
@@ -414,9 +415,8 @@ fn worker_failed(st: &RunState, d: &Dispatch, accepted: &[&Card]) -> Step<Decisi
                     && given(&x.req.wave) == given(&req.wave)
                     && given(&x.req.gate) == given(&req.gate)
                     && given(&x.req.expected_head) == given(&req.expected_head)
-                    && x.result.is_some_and(|xr| {
-                        xr.seq > since && !given(&xr.interrupted).copied().unwrap_or(false)
-                    })
+                    && x.result.is_some_and(|xr| xr.seq > since)
+                    && !st.log.interrupted(x)
                     && !voided.contains(x.id())
                     && !usable(x)
             })

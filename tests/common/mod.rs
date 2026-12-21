@@ -570,6 +570,11 @@ pub struct TempRoot {
 
 impl TempRoot {
     pub fn new(prefix: &str) -> TempRoot {
+        TempRoot::new_in(prefix, &std::env::temp_dir())
+    }
+
+    /// `new`, in the folder `dir`.
+    pub fn new_in(prefix: &str, dir: &Path) -> TempRoot {
         let prefix = if prefix.contains(' ') {
             prefix.to_string()
         } else {
@@ -577,7 +582,7 @@ impl TempRoot {
         };
         let dir = tempfile::Builder::new()
             .prefix(&prefix)
-            .tempdir()
+            .tempdir_in(dir)
             .unwrap_or_else(|e| panic!("making a temp root {prefix:?}: {e}"));
         TempRoot { dir }
     }
@@ -598,6 +603,21 @@ impl Deref for TempRoot {
 impl AsRef<Path> for TempRoot {
     fn as_ref(&self) -> &Path {
         self.path()
+    }
+}
+
+/// The folder a guarded launch's world is made in (`launch_world::World::guarded`): the
+/// system's temporary folder, unless that lies in Claude Code's own (`/tmp/claude-<uid>`,
+/// where a Claude Code session's sandbox points TMPDIR), which Claude Code's sandbox lets every
+/// command write, so a guarded launch would refuse every run there: then `/tmp`.
+pub fn guarded_temp_dir() -> PathBuf {
+    let tmp = std::env::temp_dir();
+    let own =
+        realpath(Path::new("/tmp")).join(format!("claude-{}", rustix::process::getuid().as_raw()));
+    if realpath(&tmp).starts_with(&own) {
+        PathBuf::from("/tmp")
+    } else {
+        tmp
     }
 }
 

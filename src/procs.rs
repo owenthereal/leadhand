@@ -58,7 +58,7 @@ pub(crate) fn session_presence(pid: i32, start: &str, sid: i32) -> Presence {
         sid,
         getpid().as_raw_pid(),
         &sys::proc_lookup,
-        &|pid| rustix::process::getsid(Some(pid)),
+        &sys::session_id,
     )
 }
 
@@ -188,6 +188,13 @@ impl Source<'_> {
     fn table(&self) -> Option<Vec<ProcInfo>> {
         if self.reads_me() { (self.all)() } else { None }
     }
+}
+
+/// Whether the process `pid` runs the file `file` (its device and inode): what the kernel
+/// records of the process's executable (`sys::exe_file`), never what its arguments say.
+/// `None` when that cannot be read.
+pub fn runs_file(pid: i32, file: (u64, u64)) -> Option<bool> {
+    Some(sys::exe_file(pid)? == file)
 }
 
 /// Every live process below `root` in the ppid tree, not `root` itself (`procs.descendants`);
@@ -375,6 +382,11 @@ pub enum NoSweep {
 /// them could signal anything; that failure is said once per process on stderr,
 /// `note_failed_self_check`).
 pub fn tagged(entry: &str) -> Result<(Vec<ProcInfo>, Vec<i32>), NoSweep> {
+    tagged_bytes(entry.as_bytes())
+}
+
+/// `tagged`, for an entry given as bytes: a path in its value need not be UTF-8.
+pub fn tagged_bytes(entry: &[u8]) -> Result<(Vec<ProcInfo>, Vec<i32>), NoSweep> {
     tagged_in(
         entry,
         getuid().as_raw(),
@@ -388,7 +400,7 @@ pub fn tagged(entry: &str) -> Result<(Vec<ProcInfo>, Vec<i32>), NoSweep> {
 /// `failed_check` deciding whether the reader's answer for `IMPOSSIBLE_ENTRY` in this
 /// process's environment is a failed self-check.
 fn tagged_in(
-    entry: &str,
+    entry: impl AsRef<[u8]>,
     uid: u32,
     source: &Source,
     env_has: &dyn Fn(i32, &[u8]) -> Option<bool>,
@@ -406,7 +418,7 @@ fn tagged_in(
         if info.zombie || info.pid == 0 || info.pid == me || info.uid != uid {
             continue;
         }
-        match env_has(info.pid, entry.as_bytes()) {
+        match env_has(info.pid, entry.as_ref()) {
             Some(true) => found.push(info),
             Some(false) => {}
             // Still there with the same start time: alive, and unreadable. Otherwise gone.
@@ -549,6 +561,21 @@ pub(crate) mod tests {
             .unwrap()
             .as_nanos();
         format!("LEADHAND_TEST_TAG=t-{}-{n}-{nanos}", me())
+    }
+
+    #[test]
+    fn a_process_runs_the_file_the_kernel_says_it_runs() {
+        let own = sys::exe_file(me()).expect("this process's file reads");
+        assert_eq!(runs_file(me(), own), Some(true));
+        let kid = sleeper(false);
+        let theirs = sys::exe_file(kid.pid()).expect("a child's file reads");
+        assert_eq!(runs_file(kid.pid(), theirs), Some(true));
+        assert_eq!(runs_file(kid.pid(), own), Some(false));
+        assert_eq!(runs_file(me(), theirs), Some(false));
+        // A process that is gone runs nothing that can be read.
+        let pid = kid.pid();
+        drop(kid);
+        assert_eq!(runs_file(pid, theirs), None);
     }
 
     #[test]
@@ -1471,6 +1498,27 @@ pub(crate) mod tests {
         let mut child = child;
         child.0.wait().unwrap();
         assert!(eventually(|| tagged(&tag).unwrap().0.is_empty()));
+    }
+
+    #[test]
+    fn a_tag_sweep_matches_an_entry_that_is_not_utf_8_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt;
+
+        // A value that is a path can hold bytes that are no UTF-8.
+        let text = unique_tag();
+        let (name, unique) = text.split_once('=').unwrap();
+        let value = [unique.as_bytes(), b"-\xff\xfe"].concat();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .env(name, std::ffi::OsStr::from_bytes(&value));
+        let kid = Kid(cmd.spawn().expect("spawn sleep"));
+        let entry = [name.as_bytes(), b"=", value.as_slice()].concat();
+        let (found, _) = tagged_bytes(&entry).unwrap();
+        assert_eq!(pids(&found), [kid.pid()]);
+        // The text those bytes would be shown as is another entry, which nothing carries.
+        let shown = String::from_utf8_lossy(&entry).into_owned();
+        assert_eq!(tagged(&shown).unwrap().0, vec![]);
     }
 
     #[test]

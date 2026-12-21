@@ -123,7 +123,7 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
     let Some(lock) = take_runner_lock(wd)? else {
         eprintln!(
             "leadhand: another runner owns {}",
-            crate::display::shown(&wd.display().to_string())
+            crate::display::shown(&crate::paths::shown_absolute(wd).display().to_string())
         );
         return Ok(3);
     };
@@ -132,8 +132,12 @@ pub fn run_runner_with(worker_dir: &Path, commits: &dyn Commits) -> Result<u8> {
     if load_result(wd)?.is_some() {
         return Ok(0);
     }
-    let req = read_request(wd)?
-        .ok_or_else(|| Error::msg(format!("no request.json in {}", wd.display())))?;
+    let req = read_request(wd)?.ok_or_else(|| {
+        Error::msg(format!(
+            "no request.json in {}",
+            crate::paths::shown_absolute(wd).display()
+        ))
+    })?;
     let started_at = utc_now();
     let generation = generation_of(wd)?;
     let run_id = run_id_of(&req.run_dir)?;
@@ -310,13 +314,15 @@ fn prepare(wd: &Path, req: &DispatchRequest, run_id: &str, tag: &str) -> Result<
     {
         return Err(Error::io(&gh, e));
     }
+    let child_wd = crate::paths::worker_argument(wd);
+    let gh = child_wd.join(GH_DIR);
     let parent: Env = std::env::vars_os().collect();
     let env = worker_env(&parent, run_id, &gh, tag);
     let overrides = codex_overrides(&parent, run_id, &gh, tag);
     let tree = crate::git::Tree::load(&req.run_dir, &req.cwd)?;
     let git_common = tree.common;
     let extra = evidence_dirs(req)?;
-    let argv = codex_argv_parts(req, &wd.join(LAST), &git_common, &overrides, &extra)?;
+    let argv = codex_argv_parts(req, &child_wd.join(LAST), &git_common, &overrides, &extra)?;
     // S2-R33: sent as `worker_prompt(...).encode("utf-8")`, strictly.
     let prompt = worker_prompt(&req.role, &req.brief, &req.report)?;
     let prompt = PyStr::from_os(&prompt).encode_utf8()?.as_bytes().to_vec();
@@ -872,6 +878,69 @@ mod tests {
                     .collect(),
                 Err(_) => Vec::new(),
             }
+        }
+    }
+
+    /// The runner keeps the system's /tmp spelling. A link below it can move after
+    /// preparation but before Codex writes, so the worker must get the real folder then.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn codex_worker_paths_keep_tmp_but_never_follow_a_moved_run_link() {
+        use std::os::unix::fs::symlink;
+
+        let w = World::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tmp.path().join("checked run");
+        let other = tmp.path().join("other run");
+        let link = tmp.path().join("run link");
+        let worker = "workers/d1";
+        fs::create_dir_all(run.join(worker)).unwrap();
+        fs::create_dir_all(other.join(worker)).unwrap();
+        fs::copy(w.run.join("run.json"), run.join("run.json")).unwrap();
+        symlink(&run, &link).unwrap();
+        let real = run.canonicalize().unwrap();
+        for (name, expected) in [
+            (&link, &real),
+            (&run.join("../checked run"), &real),
+            (&real, &real),
+            (&run, &run),
+        ] {
+            let (checked, _resolved) = crate::paths::resolve(name, |_| panic!()).unwrap();
+            let mut req = w.request();
+            req.run_dir = checked;
+            let wd = req.run_dir.join(worker);
+            let prepared = prepare(&wd, &req, &w.run_id, "d1").unwrap();
+            let argv = prepared.argv.unwrap();
+            let gh = &prepared.env[OsStr::new("GH_CONFIG_DIR")];
+            if name == &link {
+                fs::remove_file(&link).unwrap();
+                symlink(&other, &link).unwrap();
+                let out = Command::new(fake_codex())
+                    .args(&argv[1..])
+                    .current_dir(&w.ws)
+                    .env_clear()
+                    .envs(w.env("ready"))
+                    .env("GH_CONFIG_DIR", gh)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{}", shown(&out));
+                assert_eq!(fs::read_dir(other.join(worker)).unwrap().count(), 0);
+                assert!(
+                    fs::read_to_string(wd.join(LAST))
+                        .unwrap()
+                        .starts_with("Status: READY")
+                );
+                let log = fs::read_to_string(w.log()).unwrap();
+                let start: serde_json::Value =
+                    serde_json::from_str(log.lines().next().unwrap()).unwrap();
+                assert_eq!(
+                    start["policy_set"]["GH_CONFIG_DIR"],
+                    start["env"]["GH_CONFIG_DIR"]
+                );
+            }
+            let output = argv.iter().position(|a| a == "-o").unwrap() + 1;
+            assert_eq!(argv[output], expected.join(worker).join(LAST).as_os_str());
+            assert_eq!(gh, expected.join(worker).join(GH_DIR).as_os_str());
         }
     }
 

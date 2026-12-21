@@ -85,6 +85,51 @@ pub fn subreaper_fails() -> bool {
     subreaper_fails_in(&process_env)
 }
 
+/// `LEADHAND_TEST_COVERAGE`: `covers` stands a writer-coverage mechanism in that holds every
+/// process the census records (`quiesce::coverage`), and `none` says there is none, where
+/// the platform has one of its own too. `None` when the hook is off or the variable is unset:
+/// the platform's own answer stands.
+pub fn test_coverage() -> Option<bool> {
+    test_coverage_in(&process_env).unwrap_or_else(|e| fail_loudly(e))
+}
+
+/// `LEADHAND_TEST_MERGE_RECORD=<file>`: the JSON object in the file replaces fields of what
+/// Git's merge reported for an integration (`exit`, `conflicted`, `messages`), so a test can
+/// stand a conflict in that Git reports only in ways hard to build: one named by a record
+/// with a path outside the conflicted files, or by the exit status alone. `None` when the hook
+/// is off or the variable is unset.
+pub fn merge_record() -> Option<PathBuf> {
+    merge_record_in(&process_env)
+}
+
+/// `LEADHAND_TEST_PLATFORM`: `macos` or `linux`, the system the launch's platform check
+/// (`launch::checks::platform_problem`) takes this one for, and nothing else does. `None` when
+/// the hook is off or the variable is unset: the system's own.
+pub fn platform() -> Option<&'static str> {
+    platform_in(&process_env).unwrap_or_else(|e| fail_loudly(e))
+}
+
+/// `LEADHAND_TEST_MANAGED_DIR=<folder>`: the launch's checks read Claude Code's managed sources
+/// in this folder in place of the system's (`launch::checks::ManagedPlaces`): the managed
+/// settings folder `<folder>/ClaudeCode` and the managed preferences `<folder>/Managed
+/// Preferences`, so a test's launch reads no managed source of the machine it runs on. `None`
+/// when the hook is off or the variable is unset.
+pub fn managed_dir() -> Option<PathBuf> {
+    managed_dir_in(&process_env)
+}
+
+/// `LEADHAND_TEST_GUARD_PANIC=1`: the `guard` command panics where it would decide a call, so
+/// a test can see that a panic ends as a refusal (exit 2, rule `guard.failed`).
+pub fn guard_panics() -> bool {
+    guard_panics_in(&process_env)
+}
+
+/// `LEADHAND_TEST_GUARD_PANIC=finish`: the `guard` command panics where it gives the answer it
+/// has decided, so a test can see that a panic there ends as a refusal too.
+pub fn guard_panics_in_finish() -> bool {
+    guard_finish_panics_in(&process_env)
+}
+
 /// Fault injection, with `state.crash_point`'s protocol: exits at once with code 97 when
 /// `LEADHAND_CRASH_AT` names this point.
 /// - `LEADHAND_CRASH_LOG=<file>`: every point passed appends its name there, crash or not.
@@ -99,8 +144,44 @@ pub fn crash_point(name: &str) {
     }
 }
 
+/// A test's way to change the world at a point no worker reaches: when `LEADHAND_TEST_RUN_AT`
+/// names this point, runs the program `LEADHAND_TEST_RUN_PROGRAM` names, with the point's name
+/// as its one argument and no stdin, and waits for it. A program that is missing, can't be
+/// run or fails ends this process loudly.
+pub fn run_point(name: &str) {
+    if let Err(e) = run_point_in(&process_env, name) {
+        fail_loudly(e);
+    }
+}
+
 // --------------------------------------------------------------------------
 // The hooks, reading a given environment
+
+fn run_point_in(env: Env, name: &str) -> Result<()> {
+    if hook_set(env, "LEADHAND_TEST_RUN_AT").as_deref() != Some(OsStr::new(name)) {
+        return Ok(());
+    }
+    let program = hook_set(env, "LEADHAND_TEST_RUN_PROGRAM").ok_or_else(|| {
+        Error::msg("LEADHAND_TEST_RUN_AT is set but LEADHAND_TEST_RUN_PROGRAM is not")
+    })?;
+    let status = std::process::Command::new(&program)
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|e| {
+            Error::msg(format!(
+                "LEADHAND_TEST_RUN_PROGRAM {}: {e}",
+                program.to_string_lossy()
+            ))
+        })?;
+    if !status.success() {
+        return Err(Error::msg(format!(
+            "LEADHAND_TEST_RUN_PROGRAM {} failed at {name}: {status}",
+            program.to_string_lossy()
+        )));
+    }
+    Ok(())
+}
 
 #[cfg(feature = "testing")]
 fn enabled_in(env: Env) -> bool {
@@ -228,12 +309,56 @@ fn codex_bin_in(env: Env) -> Option<PathBuf> {
     hook_set(env, "LEADHAND_TEST_CODEX_BIN").map(PathBuf::from)
 }
 
+fn merge_record_in(env: Env) -> Option<PathBuf> {
+    hook_set(env, "LEADHAND_TEST_MERGE_RECORD").map(PathBuf::from)
+}
+
 fn proc_table_unreadable_in(env: Env) -> bool {
     hook(env, "LEADHAND_TEST_PROC_TABLE").as_deref() == Some(OsStr::new("unreadable"))
 }
 
+fn managed_dir_in(env: Env) -> Option<PathBuf> {
+    hook_set(env, "LEADHAND_TEST_MANAGED_DIR").map(PathBuf::from)
+}
+
+fn guard_panics_in(env: Env) -> bool {
+    hook(env, "LEADHAND_TEST_GUARD_PANIC").as_deref() == Some(OsStr::new("1"))
+}
+
+fn guard_finish_panics_in(env: Env) -> bool {
+    hook(env, "LEADHAND_TEST_GUARD_PANIC").as_deref() == Some(OsStr::new("finish"))
+}
+
+fn platform_in(env: Env) -> Result<Option<&'static str>> {
+    let Some(value) = hook_set(env, "LEADHAND_TEST_PLATFORM") else {
+        return Ok(None);
+    };
+    match value.to_str() {
+        Some("macos") => Ok(Some("macos")),
+        Some("linux") => Ok(Some("linux")),
+        _ => Err(Error::msg(format!(
+            "LEADHAND_TEST_PLATFORM must be macos or linux, not {:?}",
+            value.to_string_lossy()
+        ))),
+    }
+}
+
 fn subreaper_fails_in(env: Env) -> bool {
     hook(env, "LEADHAND_TEST_SUBREAPER").as_deref() == Some(OsStr::new("fails"))
+}
+
+fn test_coverage_in(env: Env) -> Result<Option<bool>> {
+    let Some(value) = hook_set(env, "LEADHAND_TEST_COVERAGE") else {
+        return Ok(None);
+    };
+    match value.to_str() {
+        Some("covers") => Ok(Some(true)),
+        Some("none") => Ok(Some(false)),
+        _ => Err(Error::msg(format!(
+            "LEADHAND_TEST_COVERAGE must be covers or none, not {:?}",
+            value.to_string_lossy()
+        ))),
+    }
 }
 
 /// Logs the pass and counts it; true when the point should crash now.
@@ -352,6 +477,7 @@ mod tests {
             ("LEADHAND_TEST_CODEX_BIN", "/x/fake codex"),
             ("LEADHAND_TEST_PROC_TABLE", "unreadable"),
             ("LEADHAND_TEST_SUBREAPER", "fails"),
+            ("LEADHAND_TEST_MERGE_RECORD", "/x/merge record.json"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), OsString::from(v)))
@@ -407,6 +533,7 @@ mod tests {
         assert_eq!(codex_bin_in(&env), None);
         assert!(!proc_table_unreadable_in(&env));
         assert!(!subreaper_fails_in(&env));
+        assert_eq!(merge_record_in(&env), None);
         assert!(!crash_due(&env, "here").unwrap());
         assert!(!log.exists() && !counter.exists());
         // Malformed values are never read either.
@@ -437,6 +564,7 @@ mod tests {
             assert_eq!(codex_bin_in(&env), None);
             assert!(!proc_table_unreadable_in(&env));
             assert!(!subreaper_fails_in(&env));
+            assert_eq!(merge_record_in(&env), None);
         }
     }
 
@@ -454,6 +582,7 @@ mod tests {
         assert!(!card_loop_only_in(&env));
         assert!(!proc_table_unreadable_in(&env));
         assert!(!subreaper_fails_in(&env));
+        assert_eq!(merge_record_in(&env), None);
         assert!(seconds_from_now(now_in(&env).unwrap()).abs() < 60.0);
     }
 
@@ -481,6 +610,10 @@ mod tests {
             assert!(!proc_table_unreadable_in(&lookup(&env)), "{other:?}");
         }
         assert!(subreaper_fails_in(&env));
+        assert_eq!(
+            merge_record_in(&env),
+            Some(PathBuf::from("/x/merge record.json"))
+        );
         // Only that value: anything else leaves the subreaper call to the system.
         for other in ["", "1", "Fails", " fails"] {
             let env = hooked(&[("LEADHAND_TEST_SUBREAPER", other)]);
@@ -637,5 +770,134 @@ mod tests {
             ("LEADHAND_CRASH_COUNTER", counter.to_str().unwrap()),
         ]);
         assert!(crash_due(&lookup(&env), "x").is_err());
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn the_coverage_hook_reads_covers_or_none_and_refuses_anything_else() {
+        let coverage =
+            |value: &str| test_coverage_in(&lookup(&hooked(&[("LEADHAND_TEST_COVERAGE", value)])));
+        assert_eq!(coverage("covers").unwrap(), Some(true));
+        assert_eq!(coverage("none").unwrap(), Some(false));
+        // Set but empty is unset, as for every hook that names a value.
+        assert_eq!(coverage("").unwrap(), None);
+        assert_eq!(test_coverage_in(&lookup(&hooked(&[]))).unwrap(), None);
+        for bad in ["maybe", "Covers", " covers", "none\n", "1"] {
+            let err = coverage(bad).expect_err(bad).to_string();
+            assert!(
+                err.starts_with("LEADHAND_TEST_COVERAGE must be covers or none"),
+                "{bad:?}: {err}"
+            );
+        }
+        // Not read at all while the hooks are off.
+        for value in ["covers", "maybe"] {
+            let off = hooked(&[("LEADHAND_TEST_COVERAGE", value), ("LEADHAND_TESTING", "0")]);
+            assert_eq!(test_coverage_in(&lookup(&off)).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn the_guard_panic_hook_is_one_value_honoured_only_in_a_testing_build_under_leadhand_testing() {
+        let panics = |pairs: &[(&str, &str)]| {
+            let env: HashMap<String, OsString> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), OsString::from(v)))
+                .collect();
+            guard_panics_in(&lookup(&env))
+        };
+        assert!(!panics(&[]));
+        assert!(!panics(&[("LEADHAND_TEST_GUARD_PANIC", "1")]));
+        let on = [
+            ("LEADHAND_TESTING", "1"),
+            ("LEADHAND_TEST_GUARD_PANIC", "1"),
+        ];
+        assert_eq!(panics(&on), cfg!(feature = "testing"));
+        for other in ["", "0", "true", " 1"] {
+            let pairs = [
+                ("LEADHAND_TESTING", "1"),
+                ("LEADHAND_TEST_GUARD_PANIC", other),
+            ];
+            assert!(!panics(&pairs), "{other:?}");
+        }
+    }
+
+    /// The guard's other panic point, where it gives its answer, is `finish`, another value of
+    /// the same variable, which doesn't make it panic where it decides.
+    #[test]
+    fn the_guard_panic_hooks_finish_is_honoured_only_in_a_testing_build_under_leadhand_testing() {
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, OsString> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), OsString::from(v)))
+                .collect()
+        };
+        let finish = |pairs: &[(&str, &str)]| guard_finish_panics_in(&lookup(&env(pairs)));
+        assert!(!finish(&[]));
+        assert!(!finish(&[("LEADHAND_TEST_GUARD_PANIC", "finish")]));
+        let on = [
+            ("LEADHAND_TESTING", "1"),
+            ("LEADHAND_TEST_GUARD_PANIC", "finish"),
+        ];
+        assert_eq!(finish(&on), cfg!(feature = "testing"));
+        assert!(!guard_panics_in(&lookup(&env(&on))));
+        for other in ["", "1", "Finish", " finish", "finish "] {
+            let pairs = [
+                ("LEADHAND_TESTING", "1"),
+                ("LEADHAND_TEST_GUARD_PANIC", other),
+            ];
+            assert!(!finish(&pairs), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_platform_hook_names_macos_or_linux_and_refuses_anything_else() {
+        let on = |value: &str| platform_in(&lookup(&hooked(&[("LEADHAND_TEST_PLATFORM", value)])));
+        // Unset, empty, or without LEADHAND_TESTING=1, the system's own.
+        assert_eq!(platform_in(&lookup(&hooked(&[]))).unwrap(), None);
+        assert_eq!(on("").unwrap(), None);
+        let off: HashMap<String, OsString> = [(
+            "LEADHAND_TEST_PLATFORM".to_string(),
+            OsString::from("linux"),
+        )]
+        .into();
+        assert_eq!(platform_in(&lookup(&off)).unwrap(), None);
+        if cfg!(feature = "testing") {
+            assert_eq!(on("macos").unwrap(), Some("macos"));
+            assert_eq!(on("linux").unwrap(), Some("linux"));
+            for bad in ["darwin", "Linux", "macos ", "windows"] {
+                let e = on(bad).unwrap_err();
+                assert!(e.message.contains("macos or linux"), "{bad}: {e}");
+            }
+        } else {
+            for value in ["macos", "linux", "windows"] {
+                assert_eq!(on(value).unwrap(), None, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_managed_dir_hook_names_a_folder_only_in_a_testing_build() {
+        let on =
+            |value: &str| managed_dir_in(&lookup(&hooked(&[("LEADHAND_TEST_MANAGED_DIR", value)])));
+        // Unset, empty, or without LEADHAND_TESTING=1, the system's own.
+        assert_eq!(managed_dir_in(&lookup(&hooked(&[]))), None);
+        assert_eq!(on(""), None);
+        let off: HashMap<String, OsString> = [(
+            "LEADHAND_TEST_MANAGED_DIR".to_string(),
+            OsString::from("/x/managed"),
+        )]
+        .into();
+        assert_eq!(managed_dir_in(&lookup(&off)), None);
+        let want = cfg!(feature = "testing").then(|| PathBuf::from("/x/managed folder"));
+        assert_eq!(on("/x/managed folder"), want);
+    }
+
+    #[cfg(not(feature = "testing"))]
+    #[test]
+    fn the_coverage_hook_is_compiled_out_without_the_feature() {
+        for value in ["covers", "none", "maybe"] {
+            let env = hooked(&[("LEADHAND_TEST_COVERAGE", value)]);
+            assert_eq!(test_coverage_in(&lookup(&env)).unwrap(), None, "{value}");
+        }
     }
 }

@@ -16,21 +16,25 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
 
+use rustix::process::getpid;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
 use super::cards::{Dispatch, Log, Run, card_branch, current_session, heads, session_env};
 use super::finish::{self, copy_failure};
+use super::next::guard::{ProbeState::Due, Records, probe_state, verdict};
 use super::next::{Decision, DiffCheck, Ending, Need, Observations, Request, RunState, decide};
 use super::protocol::{
-    Action, CHECK_KINDS, CheckDiffAction, IMPLEMENTER_KINDS, MAX_STEPS, REPLY_FILE, now, tag,
+    Action, CHECK_KINDS, CheckDiffAction, IMPLEMENTER_KINDS, MAX_STEPS, ProbeAction, REPLY_FILE,
+    now, tag,
 };
 use super::record::{cancel_codex, store_result};
 use super::recover::{self, Flag};
 use super::report_text::read_text;
-use super::violations::{self, ensure_clean, find_violation};
+use super::violations::{self, copy_check, copy_check_before_check, ensure_clean, find_violation};
 use super::{gates, integrate};
 use crate::briefs_write::{BriefSpec, remove_scratch_file, write_brief};
+use crate::cli::caller::Approved;
 use crate::config::{Route, limits_key};
 use crate::dispatch::{DispatchResult, ExitReason, load_result};
 use crate::error::{Error, Result};
@@ -40,9 +44,12 @@ use crate::git::cards::{
 };
 use crate::git::workspace::head;
 use crate::git::{Copy, Git, untracked_files};
+use crate::launch::probe::{self as launch_probe, ProbeBasis, read_basis};
+use crate::paths::shown_absolute;
+use crate::procs;
 use crate::pytext::path_text;
 use crate::state::events::{self, Opt, given};
-use crate::state::{CardRef, CardStage, Event, append_event, two_phase, two_phase_resume};
+use crate::state::{Blocked, CardRef, CardStage, Event, append_event, two_phase, two_phase_resume};
 use crate::store::{state_lock, write_file_atomic, write_json_atomic};
 use crate::usage::{
     ChargeSource, Source, charge, charged_checkpoint, claude_session_transcript, new_claude_usage,
@@ -51,21 +58,28 @@ use crate::usage::{
 use crate::wire::{PyMap, PyStr};
 
 /// `leadhand next RUN_DIR`: the supervisor's next action, as one line of ASCII JSON.
-pub fn command(run_dir: &OsStr) -> Result<ExitCode> {
-    let action = next_action(Path::new(run_dir))?;
+/// `approved` is the call, when the run guard approved it (a stamped `next`).
+pub fn command(run_dir: &OsStr, approved: Option<&Approved>) -> Result<ExitCode> {
+    let action = next_action(Path::new(run_dir), approved)?;
     crate::cli::human::print_or_json("", &action, true)?;
     Ok(ExitCode::SUCCESS)
 }
 
 /// Performs every mechanical step that is due, then returns the supervisor's next action
 /// (`engine.next_action`). `status.json` is rewritten afterwards, whatever happened.
-pub fn next_action(run_dir: &Path) -> Result<Action> {
-    let out = next_action_steps(run_dir);
+pub fn next_action(run_dir: &Path, approved: Option<&Approved>) -> Result<Action> {
+    let out = next_action_steps(run_dir, approved);
     crate::status::checkpoint(run_dir);
     out
 }
 
-fn next_action_steps(run_dir: &Path) -> Result<Action> {
+/// The refusal of a `next` the run guard didn't approve, in a guarded launch with no verdict
+/// yet.
+pub const BEFORE_THE_VERDICT: &str = "refused: this launch of the run is guarded and has no \
+     verdict yet: its probe is the supervisor's to run and judge, so until then only the \
+     supervisor's own next, approved by the run guard, acts";
+
+fn next_action_steps(run_dir: &Path, approved: Option<&Approved>) -> Result<Action> {
     let run = Run::load(run_dir)?;
     // A run started before 0.3.0 records no Git paths: refused before anything asks for its
     // tree or its copy (spec 1.9).
@@ -75,18 +89,24 @@ fn next_action_steps(run_dir: &Path) -> Result<Action> {
     // Every step acts on the workspace, so an in-place run, or a workspace that is not the
     // run's own worktree (S2-R54), is refused before the first.
     run.check_worktree()?;
+    // Before a guarded launch's verdict, a `next` the run guard didn't approve decides
+    // nothing (design C): the probe is the supervisor's to run and judge.
+    if approved.is_none() && matches!(probe_state(&Log::read(&run.paths)?.events), Due { .. }) {
+        return Err(Error::msg(BEFORE_THE_VERDICT));
+    }
     let deck_problem = run.deck_problem();
     charge_supervisor(&run)?;
     let session = current_session(&run);
     let installed =
         crate::testing::installed_vendors().unwrap_or_else(crate::route::installed_on_path);
-    let base = Observations {
+    let mut base = Observations {
         minute_seconds: crate::testing::minute_seconds(),
         installed,
         session,
         deck_problem,
         card_loop_only: crate::testing::card_loop_only(),
         cli: crate::testing::self_path(),
+        approved: approved.cloned(),
         ..Observations::default()
     };
     for _ in 0..MAX_STEPS {
@@ -100,7 +120,9 @@ fn next_action_steps(run_dir: &Path) -> Result<Action> {
         };
         match step(&st, &mut obs) {
             Ok(Some(action)) => return Ok(action),
-            Ok(None) => {}
+            // A mismatch makes this step rewrite the replay. Carry only the retry
+            // across steps, never the comparison, and neither across calls of `next`.
+            Ok(None) => base.replay_retried |= obs.replays_held.values().any(|&held| !held),
             Err(e) => match copy_failure(&e).filter(|_| st.log.ended().is_none()) {
                 // A commit that can't be taken into the copy whole, or a missing copy, ends
                 // the run failed with that one reason (C32).
@@ -169,7 +191,29 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
             obs.changed.insert((a, b), paths);
         }
         Need::Text(path) => {
-            let text = read_text(&path)?;
+            // The name recorded by a previous call can now be a link to another run.
+            // Open only our dispatch's copy, keeping the recorded spelling in the action.
+            let text = if path.is_empty() {
+                None
+            } else {
+                let d = st
+                    .log
+                    .dispatches()
+                    .find(|d| super::cards::report_copy(d) == path)
+                    .ok_or_else(|| Error::msg("no dispatch recorded that report"))?;
+                let file = if d
+                    .result
+                    .and_then(|r| r.files.as_ref())
+                    .and_then(|f| f.get(&PyStr::from("report")))
+                    == Some(&path)
+                {
+                    "report.md"
+                } else {
+                    "reply.md"
+                };
+                let copy = run.card_dir(d.req.card.as_ref(), d.id()).join(file);
+                read_text(&path_text(&copy))?
+            };
             obs.texts.insert(path, text);
         }
         Need::Guard(id) => {
@@ -219,6 +263,10 @@ fn gather(st: &RunState, obs: &mut Observations, need: Need) -> Result<()> {
         Need::RefSha(name) => {
             let sha = ref_sha(&run.git()?, &name.to_os()?)?;
             obs.ref_shas.insert(name, sha);
+        }
+        Need::ReplayHeld(card) => {
+            let held = integrate::replay_held(st, card)?;
+            obs.replays_held.insert(card, held);
         }
     }
     Ok(())
@@ -340,7 +388,16 @@ fn execute(st: &RunState, obs: &Observations, decision: Decision) -> Result<Opti
                 .started
                 .and_then(|s| s.worker_id.clone())
                 .unwrap_or_default();
-            store_result(run, &d, &worker, &PyStr::default(), false, true, charge)?;
+            store_result(
+                run,
+                &d,
+                &worker,
+                &PyStr::default(),
+                false,
+                true,
+                charge,
+                None,
+            )?;
             Ok(None)
         }
         Decision::Reconcile => recover::reconcile_run(st).map(|_| None),
@@ -377,6 +434,14 @@ fn execute(st: &RunState, obs: &Observations, decision: Decision) -> Result<Opti
             integrate::integrate(run, card, &onto, &tip).map(|()| None)
         }
         Decision::Rebase { card } => integrate::rebase_again(run, card).map(|()| None),
+        Decision::RecordIntegration { card } => {
+            integrate::record_integration(st, card).map(|()| None)
+        }
+        Decision::WriteReplay { card } => integrate::write_replay(st, card).map(|()| None),
+        Decision::ReplayAgain { card } => integrate::write_replay_again(st, card).map(|()| None),
+        Decision::CommitIntegration { card } => {
+            integrate::commit_acknowledged(run, card).map(|()| None)
+        }
         Decision::End(ending) => {
             if ending.cancelled {
                 // The earlier sessions ended with the crash or the cancel: charged before the
@@ -396,9 +461,174 @@ fn execute(st: &RunState, obs: &Observations, decision: Decision) -> Result<Opti
             target,
             started,
         } => gates::accept_fix(run, &dispatch_id, wave, &target, started).map(|()| None),
+        Decision::IssueProbe { launch } => issue_probe(st, obs, &launch),
+        Decision::JudgeProbe { launch } => judge_probe(st, obs, &launch).map(|()| None),
         Decision::Fail(e) => Err(e),
         Decision::Need(need) => Err(Error::msg(format!("unanswered: {need:?}"))),
     }
+}
+
+/// The approved call that issues or judges the probe of launch `launch`: refused when there is
+/// none, or when it is another launch's.
+fn approved_for<'o>(obs: &'o Observations, launch: &str) -> Result<&'o Approved> {
+    match &obs.approved {
+        Some(a) if a.launch == launch => Ok(a),
+        Some(a) => Err(Error::msg(format!(
+            "refused: this call was approved for the launch {}, and the run's latest launch is \
+             {launch}",
+            a.launch
+        ))),
+        None => Err(Error::msg(BEFORE_THE_VERDICT)),
+    }
+}
+
+/// Ends the run blocked (environment), each of `why` a reason (design C).
+fn end_blocked_by(st: &RunState, why: Vec<String>) -> Result<()> {
+    let ending = Ending {
+        blocked: Some(Blocked::Environment),
+        why: why.iter().map(|w| PyStr::from(w.as_str())).collect(),
+        ..Ending::default()
+    };
+    finish::end(st, &ending)
+}
+
+/// The launch's probe record, when it is launch `launch`'s; else why it can't be used.
+fn basis_of(st: &RunState, launch: &str) -> std::result::Result<ProbeBasis, String> {
+    match read_basis(&st.run.paths) {
+        Ok(Some(basis)) if basis.launch == launch => Ok(basis),
+        Ok(Some(basis)) => Err(format!(
+            "the launch probe: its record is of the launch {}, not this one ({launch})",
+            basis.launch
+        )),
+        Ok(None) => Err(format!(
+            "the launch probe: this launch recorded none ({} is missing)",
+            shown_absolute(&st.run.paths.guard_probe_basis).display()
+        )),
+        Err(e) => Err(format!(
+            "the launch probe: its record can't be read: {}",
+            e.message
+        )),
+    }
+}
+
+/// Issues launch `launch`'s probe (design C, S1-R47): `probe_issued`, then the `probe` action
+/// with the command the launch recorded. A launch whose record can't be used ends the run
+/// blocked (environment), naming why.
+fn issue_probe(st: &RunState, obs: &Observations, launch: &str) -> Result<Option<Action>> {
+    approved_for(obs, launch)?;
+    let basis = match basis_of(st, launch) {
+        Ok(basis) => basis,
+        Err(why) => return end_blocked_by(st, vec![why]).map(|()| None),
+    };
+    append_event(
+        &st.run.paths,
+        Event::ProbeIssued(events::ProbeIssued {
+            launch: Some(launch.to_string()),
+            ..events::ProbeIssued::default()
+        }),
+    )?;
+    Ok(Some(Action::Probe(ProbeAction {
+        action: tag::Probe,
+        command: basis.command,
+    })))
+}
+
+/// Judges launch `launch`'s probe (design C): the judge's own marker in the sandbox-only
+/// control first, then what the launch, the hook and the launcher recorded
+/// (`next::guard::verdict`); `guard_checked` when it passes, else the run's end, blocked
+/// (environment), naming every reason. A record that can't be read is a reason, never no
+/// record. Then what the probe left of this launch's is removed (ruling 9).
+fn judge_probe(st: &RunState, obs: &Observations, launch: &str) -> Result<()> {
+    let approved = approved_for(obs, launch)?;
+    let paths = &st.run.paths;
+    let basis = match basis_of(st, launch) {
+        Ok(basis) => basis,
+        Err(why) => return end_blocked_by(st, vec![why]),
+    };
+    let judge_wrote = match basis.root() {
+        Ok(Some(root)) => {
+            launch_probe::mark(&root.join("control"), launch_probe::JUDGE_MARK, launch)
+        }
+        // The verdict names the folders' absence, or why they can't be read.
+        Ok(None) | Err(_) => Ok(()),
+    };
+    let mut unreadable = Vec::new();
+    let mut read = |path: &Path| match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            unreadable.push(format!(
+                "the launch probe: {} can't be read: {e}",
+                shown_absolute(path).display()
+            ));
+            None
+        }
+    };
+    let call = read(&paths.guard_probe_call);
+    let output = read(&paths.guard_probe);
+    let recorded = match crate::quiesce::coverage::folders_of(paths, launch) {
+        Ok(folders) => folders.map(|f| f.root().to_path_buf()),
+        Err(e) => {
+            unreadable.push(format!(
+                "the launch probe: the record of its folders can't be read: {}",
+                e.message
+            ));
+            None
+        }
+    };
+    let unproven = launch_probe::read_unproven(paths, launch).unwrap_or_else(|e| {
+        unreadable.push(format!(
+            "the launch probe: why the launcher could not prove its call can't be read: {}",
+            e.message
+        ));
+        None
+    });
+    let verdict = if unreadable.is_empty() {
+        verdict(&Records {
+            launch,
+            session: &approved.session_id,
+            basis: &basis,
+            call: call.as_deref(),
+            output: output.as_deref(),
+            recorded_root: recorded.as_deref(),
+            unproven: unproven.as_deref(),
+            judge_wrote,
+        })
+    } else {
+        Err(unreadable.iter().map(|w| PyStr::from(w.as_str())).collect())
+    };
+    launch_probe::clean(&basis);
+    match verdict {
+        Ok(targets) => append_event(
+            paths,
+            Event::GuardChecked(events::GuardChecked {
+                launch: Some(launch.to_string()),
+                targets: Some(targets),
+                ..events::GuardChecked::default()
+            }),
+        )
+        .map(drop),
+        Err(why) => finish::end(
+            st,
+            &Ending {
+                blocked: Some(Blocked::Environment),
+                why,
+                ..Ending::default()
+            },
+        ),
+    }
+}
+
+/// Ends the run in `run_dir` blocked (environment) with the reason `why`, then wraps it up, as
+/// a `next` that blocks does: for a launcher whose launch can't go on before its session
+/// starts (design C's control, ruling 2). Returns the `done` action.
+pub fn end_blocked(run_dir: &Path, why: &str) -> Result<Action> {
+    let run = Run::load(run_dir)?;
+    let st = RunState::new(&run, Log::read(&run.paths)?);
+    end_blocked_by(&st, vec![why.to_string()])?;
+    let done = finish::wrap_up(&run);
+    crate::status::checkpoint(run_dir);
+    done
 }
 
 fn dispatch_of<'l>(st: &'l RunState, id: &str) -> Result<Dispatch<'l>> {
@@ -426,6 +656,7 @@ fn store_codex(st: &RunState, d: &Dispatch, result: &DispatchResult) -> Result<(
         result.exit_reason == ExitReason::Cancelled,
         false,
         !reconciled,
+        None,
     )?;
     Ok(())
 }
@@ -594,9 +825,13 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
         *full.entry(k, || None) = v.clone();
     }
     let mut guard = Guard::default();
-    if let Some(branch) = c.branch.as_ref().filter(|b| !b.is_empty()) {
+    let branch = c.branch.as_ref().filter(|b| !b.is_empty());
+    if let Some(branch) = branch {
         check_out(st, Some(r.card), branch)?;
-        let git = run.git()?;
+    }
+    let git = run.git()?;
+    crate::git::stage::refuse_tracked_scratch(&git)?;
+    if let Some(branch) = branch {
         let card_ref = branch_ref(branch)?;
         if CHECK_KINDS.contains(&r.kind.as_str()) {
             // Implementer leftovers are preserved and cleared first (R30), so they are not
@@ -606,6 +841,9 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
             // What the worker must leave as it found it (R14'): the card tip on the card
             // branch, and every ref of the run.
             let expected_head = head(&git, &card_ref)?;
+            // H4: the workspace the check is given is that head's checkout.
+            crate::testing::run_point("before_card_check_compare");
+            copy_check_before_check(run, &run.ws, &expected_head, false, &why)?;
             if r.kind == "verify" {
                 let tip = r.extra.get(&PyStr::from("tip")).cloned().flatten();
                 if tip.as_ref() != Some(&PyStr::from(expected_head.as_str())) {
@@ -633,11 +871,22 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
         if IMPLEMENTER_KINDS.contains(&r.kind.as_str()) {
             guard.start_tip = Some(Some(head(&git, &card_ref)?));
             // What is untracked already is not this dispatch's (I3).
-            guard.untracked = Some(Some(untracked_files(&run.git()?).map_err(Error::from)?));
+            guard.untracked = Some(Some(untracked_files(&git).map_err(Error::from)?));
         }
     }
     if let Some(continues) = &r.continues {
         guard.continues = Some(Some(continues.clone()));
+    }
+    // An integrate's brief names each conflict of its integration with the files that hold its
+    // sides, written into the dispatch's scratch folder here, and each of Git's records (E4).
+    let integration = Some(r.kind.as_str())
+        .filter(|kind| *kind == "integrate")
+        .and_then(|_| r.extra.get(&PyStr::from("integration")).cloned().flatten());
+    if let Some(id) = &integration {
+        let (conflicts, records) =
+            integrate::brief_values(run, r.card, &r.dispatch_id, &id.lossy())?;
+        *full.entry(&PyStr::from("conflicts"), || None) = Some(conflicts);
+        *full.entry(&PyStr::from("records"), || None) = Some(records);
     }
     let card = run.card(r.card)?;
     let (brief, report) = write_brief(&BriefSpec {
@@ -664,7 +913,11 @@ fn request_dispatch(st: &RunState, r: &Request) -> Result<()> {
         gate: None,
         wave: None,
     };
-    append_request(st, &new, &brief, &report, guard)
+    append_request(st, &new, &brief, &report, guard)?;
+    if integration.is_some() {
+        crate::testing::crash_point("after_integrate_request");
+    }
+    Ok(())
 }
 
 /// Appends `dispatch_requested` for a brief already written (`_append_request`).
@@ -685,6 +938,8 @@ pub(super) fn append_request(
     for name in [report_name.as_str(), REPLY_FILE] {
         remove_scratch_file(&run.ws, r.card.map(i64::from), r.dispatch_id, name)?;
     }
+    // What its handback compares the refs outside the run with (D21).
+    violations::snapshot_shared_refs(run, r.dispatch_id)?;
     let resume = r.resume.and_then(|id| st.log.dispatch(Some(id)));
     let (mut resume_worker, mut resume_session) = (None, None);
     if let Some(resume) = &resume {
@@ -734,6 +989,9 @@ pub(super) fn append_request(
             start_tip: guard.start_tip,
             untracked: guard.untracked,
             continues: guard.continues,
+            // The time floor of the dispatch's processes (`quiesce::account`): this call's
+            // own start. Left out when the process table can't give it.
+            issuer_start: procs::identify(getpid().as_raw_pid()).map(|me| Some(me.start)),
             ..events::DispatchRequested::default()
         }),
     )?;
@@ -759,6 +1017,9 @@ fn accept(run: &Run, card: u32, target: Option<String>) -> Result<()> {
     cards.get(&card).ok_or_else(|| key_error(card))?;
     // The commit the acceptance records is taken first (C32).
     holding(run, &[&target])?;
+    // H4: the tip accepted is its checkout in the workspace.
+    let why = PyStr::from(format!("accepting card {card} at {target}"));
+    copy_check(run, &run.ws, &target, false, &why)?;
     let git = run.git()?;
     let intent = Event::AcceptStarted(events::AcceptStarted {
         card: Some(CardRef::Number(card.into())),
@@ -833,7 +1094,7 @@ fn write_diff_check(st: &RunState, check: &DiffCheck) -> Result<Action> {
         action: tag::CheckDiff,
         card: check.card,
         dispatch_id: check.dispatch_id.clone(),
-        diff: path_text(&diff),
+        diff: path_text(&shown_absolute(&diff)),
         findings: check.findings.clone(),
         paths: check.changed.clone(),
     }))
@@ -936,6 +1197,38 @@ mod tests {
     use super::*;
     use crate::git::fixture::Fixture;
 
+    #[test]
+    fn a_recorded_report_is_read_in_this_run_even_if_its_original_link_has_moved() {
+        use super::super::next::tests::{log, world};
+
+        let w = world("");
+        let link = w.run.repo.join("old name");
+        std::os::unix::fs::symlink(&w.run.root, &link).unwrap();
+        let recorded = path_text(&link.join("cards/1/d1/report.md"));
+        let result = format!(
+            r#""dispatch_id":"d1","card":1,"files":{{"report":{}}}"#,
+            crate::wire::ascii_json(&recorded)
+        );
+        let st = RunState::new(
+            &w.run,
+            log(&[
+                ("dispatch_requested", r#""dispatch_id":"d1","card":1"#),
+                ("result_recorded", &result),
+            ]),
+        );
+        std::fs::remove_file(&link).unwrap();
+        let other = w.run.repo.join("other");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        for (root, text) in [(&w.run.root, "own question"), (&other, "another question")] {
+            let folder = root.join("cards/1/d1");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("report.md"), text).unwrap();
+        }
+        let mut obs = Observations::default();
+        gather(&st, &mut obs, Need::Text(recorded.clone())).unwrap();
+        assert_eq!(obs.texts[&recorded].as_deref(), Some("own question"));
+    }
+
     const DECK: &str = "# Deck: Demo deck\nSource: docs/plan.md\nBase: main @ BASE\n\
         Branch: leadhand/demo\nBuild: true\nTest: true\n\n\
         ## Card 1: Card number 1\n- Role: implementer\n- Hard: no\n- Risk: low\n\
@@ -991,6 +1284,81 @@ mod tests {
         (root, repo, ws)
     }
 
+    #[test]
+    fn tracked_scratch_refuses_dispatch_before_the_brief_is_written() {
+        let f = Fixture::new();
+        let (root, _, ws) = run_dir(&f, false);
+        let run = Run::load(&root).unwrap();
+        let state = || RunState::new(&run, Log::read(&run.paths).unwrap());
+        cut_card(&state(), 1).unwrap();
+        let id = "c1-a1-implement-1";
+        let brief = format!(".leadhand/1/{id}/brief.md");
+        f.commit(&ws, &[(&brief, "tracked\n")], "collision");
+        let request = Request {
+            card: 1,
+            dispatch_id: id.into(),
+            kind: "implement".into(),
+            attempt: 1,
+            role: "implementer".into(),
+            route: Route {
+                vendor: "claude".into(),
+                model: "sonnet".into(),
+                effort: "medium".into(),
+            },
+            extra: PyMap::default(),
+            base: run.base_sha.clone(),
+            resume: None,
+            notes: PyStr::default(),
+            continues: None,
+        };
+        let err = request_dispatch(&state(), &request).unwrap_err();
+        assert!(err.message.contains(".leadhand"), "{err:?}");
+        assert_eq!(std::fs::read(ws.join(&brief)).unwrap(), b"tracked\n");
+        assert!(state().log.dispatch(Some(id)).is_none());
+    }
+
+    #[test]
+    fn tracked_scratch_case_alias_in_head_is_checked_even_after_removing_the_folder() {
+        let f = Fixture::new();
+        let (root, _, ws) = run_dir(&f, false);
+        let run = Run::load(&root).unwrap();
+        let state = || RunState::new(&run, Log::read(&run.paths).unwrap());
+        cut_card(&state(), 1).unwrap();
+        let id = "c1-a1-implement-1";
+        let tracked = format!(".LEADHAND/1/{id}/brief.md");
+        let brief = ws.join(format!(".leadhand/1/{id}/brief.md"));
+        f.commit(&ws, &[(&tracked, "tracked\n")], "collision");
+        let alias = brief.exists();
+        f.git(&ws, &["rm", "--", &tracked]);
+        assert!(!ws.join(".LEADHAND").exists());
+        let request = Request {
+            card: 1,
+            dispatch_id: id.into(),
+            kind: "implement".into(),
+            attempt: 1,
+            role: "implementer".into(),
+            route: Route {
+                vendor: "claude".into(),
+                model: "sonnet".into(),
+                effort: "medium".into(),
+            },
+            extra: PyMap::default(),
+            base: run.base_sha.clone(),
+            resume: None,
+            notes: PyStr::default(),
+            continues: None,
+        };
+        let result = request_dispatch(&state(), &request);
+        assert_eq!(brief.exists(), !alias);
+        assert_eq!(state().log.dispatch(Some(id)).is_some(), !alias);
+        if alias {
+            let err = result.unwrap_err();
+            assert!(err.message.contains(".leadhand"), "{err:?}");
+        } else {
+            result.unwrap();
+        }
+    }
+
     // S2-R44: `next` refuses an in-place run as `run` does (S2-R41), with the same text, before
     // its first step: nothing is charged, cut or appended.
     #[test]
@@ -999,7 +1367,7 @@ mod tests {
         let (root, repo, _) = run_dir(&f, true);
         // `next_action`'s body, without its status.json checkpoint (which reads the Codex meter
         // from the operator's home).
-        let e = next_action_steps(&root).unwrap_err();
+        let e = next_action_steps(&root, None).unwrap_err();
         let start = crate::cli::human::command_line(&[
             crate::testing::self_path().into_os_string(),
             "start".into(),
@@ -1067,7 +1435,7 @@ mod tests {
             repo.clone().into_os_string(),
             "--new".into(),
         ]);
-        let e = next_action_steps(&root).unwrap_err();
+        let e = next_action_steps(&root, None).unwrap_err();
         assert_eq!(
             String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),
             String::from_utf8_lossy(&refusal("Start a new run of the deck with:", &start))
@@ -1079,7 +1447,7 @@ mod tests {
         // With the worktree's record pruned too, a fresh run is still the valid remedy.
         f.git(&repo, &["worktree", "prune"]);
         let before = f.checkout_state(&repo);
-        let e = next_action_steps(&root).unwrap_err();
+        let e = next_action_steps(&root, None).unwrap_err();
         assert_eq!(
             String::from_utf8_lossy(e.printed.as_deref().unwrap_or_default()),
             String::from_utf8_lossy(&refusal("Start a new run of the deck with:", &start))
@@ -1116,10 +1484,19 @@ mod tests {
     #[test]
     fn an_empty_expected_head_is_no_head_to_check() {
         let f = Fixture::new();
-        let (root, _, ws) = run_dir(&f, false);
+        let (root, repo, ws) = run_dir(&f, false);
         let sha = f.git(&ws, &["rev-parse", "HEAD"]);
         let paths = crate::state::run_paths(&root);
+        // The run's copy, which a check whose HEAD is the expected head compares the tree with
+        // (H4), and the snapshot of the refs outside the run its issue takes (D21).
+        let common = repo.join(".git");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("run.json")).unwrap()).unwrap();
+        meta["git_common"] = serde_json::json!(common);
+        std::fs::write(root.join("run.json"), meta.to_string()).unwrap();
+        Copy::create(&common, "abc123abc123", &sha).unwrap();
         let run = Run::load(&root).unwrap();
+        violations::snapshot_shared_refs(&run, "c1-a1-review-1").unwrap();
         let guarded = |expected_head: &str| {
             let line = format!(
                 r#"{{"seq":1,"ts":"2026-11-14T00:00:00.000Z","kind":"dispatch_requested","dispatch_id":"c1-a1-review-1","card":1,"attempt":1,"dispatch_kind":"review","role":"reviewer","vendor":"claude","model":"sonnet","effort":"medium","brief":"/b","report":"/r","extra":{{}},"notes":"","resumes":null,"resume_worker":null,"resume_session":null,"minutes":60,"expected_branch":"leadhand/demo","expected_head":"{expected_head}","refs":{{"refs/heads/leadhand/demo":"{sha}"}},"ref_scope":["refs/heads/leadhand/demo"]}}

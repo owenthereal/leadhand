@@ -44,6 +44,9 @@ pub struct CommitOutcome {
     pub commit_skipped: Option<PyStr>,
     pub commit_error: Option<PyStr>,
     pub gitlinks_skipped: Option<Vec<PyStr>>,
+    /// The tree that was staged, when a commit to be made only at a given tree found another
+    /// staged (`commit::commit_dispatch_at`): unstaged again, and nothing committed.
+    pub staged_tree: Option<String>,
 }
 
 /// The runner's commit of a commit kind's work (R39), supplied by the caller: called only for

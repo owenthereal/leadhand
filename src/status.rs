@@ -25,6 +25,8 @@ use crate::engine::start::RefsAtStart;
 use crate::error::{Error, Failure, Result};
 use crate::git::cards::{changed_paths, outside_refs};
 use crate::git::{Copy as RunCopy, Git, Tree};
+use crate::launch::history::{self, GuardMode};
+use crate::paths::{shown, shown_absolute};
 use crate::pytext::{pure_path, py_fixed};
 use crate::runsel;
 use crate::state::events::{self, given};
@@ -215,8 +217,61 @@ pub struct Snapshot {
     pub events: Vec<Event>,
     pub attempts: Vec<AttemptRecord>,
     pub charges: Vec<Charge>,
+    /// The run guard's refusals, as `guard/denials.jsonl` logs them (C11), in order.
+    pub denials: Vec<Denial>,
     pub cards: BTreeMap<u32, CardState>,
     pub problems: Vec<PyStr>,
+}
+
+/// One refusal of the run guard's, as its line in `guard/denials.jsonl` gives it: the rule
+/// and the reason; the rest of the line is the hook's record alone.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Denial {
+    pub rule: PyStr,
+    pub reason: PyStr,
+}
+
+/// The run guard's refusals by rule, in the order each rule first refused a call: how many,
+/// and the first one's reason.
+pub fn denials_by_rule(denials: &[Denial]) -> PyMap<(u64, PyStr)> {
+    let mut out: PyMap<(u64, PyStr)> = PyMap::default();
+    for d in denials {
+        out.entry(&d.rule, || {
+            // Older hooks appended the literal assignment. A report can outlive the
+            // protected refusal log, so keep just its explanation.
+            let reason = if d.rule.as_wtf8() == crate::guard::rule::WORKER_BASH_PUBLISH.as_bytes()
+                && d.reason.starts_with(crate::guard::rules::ENV_ALIAS)
+            {
+                crate::guard::rules::ENV_ALIAS.into()
+            } else {
+                d.reason.clone()
+            };
+            (0, reason)
+        })
+        .0 += 1;
+    }
+    out
+}
+
+/// `status`'s attention line that counts the run guard's refusals, by rule; `None` without
+/// one.
+pub fn denials_line(denials: &[Denial]) -> Option<PyStr> {
+    if denials.is_empty() {
+        return None;
+    }
+    let calls = if denials.len() == 1 { "call" } else { "calls" };
+    let mut line = PyStr::from(format!(
+        "The run guard refused {} {calls}; guard/denials.jsonl has each, by rule: ",
+        denials.len()
+    ));
+    for (i, (rule, (count, _))) in denials_by_rule(denials).0.iter().enumerate() {
+        if i > 0 {
+            line.push_str(", ");
+        }
+        line.push(rule);
+        line.push_str(&format!(" {count}"));
+    }
+    Some(line)
 }
 
 impl Snapshot {
@@ -246,6 +301,12 @@ pub fn load(run_dir: &Path) -> Snapshot {
     let events = read_event_log(&paths, &mut problems);
     let attempts = read_log(&paths, &paths.attempts, "attempt log", &mut problems);
     let charges = read_charge_log(&paths, &mut problems);
+    let denials = read_log(
+        &paths,
+        &paths.guard_denials,
+        "the run guard's refusal log",
+        &mut problems,
+    );
     let (title, numbers, titles) = match deck::parse_deck(&paths.deck) {
         Ok(deck) => (
             PyStr::from(deck.title.as_str()),
@@ -266,7 +327,7 @@ pub fn load(run_dir: &Path) -> Snapshot {
             numbers.sort_unstable();
             numbers.dedup();
             problems.push(cat("deck is missing or unreadable: ", &failure.text));
-            let name = PyStr::from_os(root.file_name().unwrap_or_default());
+            let name = PyStr::from_os(shown(&root).file_name().unwrap_or_default());
             (name, numbers, BTreeMap::new())
         }
     };
@@ -281,6 +342,7 @@ pub fn load(run_dir: &Path) -> Snapshot {
         events,
         attempts,
         charges,
+        denials,
         cards,
         problems,
     }
@@ -418,10 +480,18 @@ pub struct Status {
     pub run_id: String,
     pub deck: PyStr,
     pub state: String,
+    /// The run's launch mode as `history::shown_mode` gives it (D2): `off` for a run a leadhand
+    /// before 0.4.0 started, and once any launch was unguarded (D17); else `on` once a launch is
+    /// recorded. Left out while a marked run has no launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<String>,
     pub headline: PyStr,
     pub activity: String,
     pub progress: Progress,
     pub attention: Vec<PyStr>,
+    /// The run guard's refusals, counted by rule (C11). Left out when it refused nothing.
+    #[serde(default, skip_serializing_if = "PyMap::is_empty")]
+    pub denials: PyMap<u64>,
     pub cards: Vec<CardRow>,
     pub usage: StatusUsage,
     pub updated_at: String,
@@ -474,24 +544,212 @@ pub fn violation_lines(events: &[Event]) -> Vec<PyStr> {
             .r#ref
             .iter()
             .chain(given(&v.preserved).into_iter().flat_map(PyMap::values));
-        let place = refs
-            .find(|r| !r.is_empty())
-            .cloned()
-            .unwrap_or_else(|| "no ref recorded".into());
+        let found = refs.find(|r| !r.is_empty()).cloned();
+        let moved = shared_ref_moves(v);
+        let place = found.clone().unwrap_or_else(|| "no ref recorded".into());
         let dispatch = [given(&v.dispatch_id), given(&v.after_dispatch)]
             .into_iter()
             .flatten()
             .find(|d| !d.is_empty())
             .map_or("unknown", String::as_str);
-        line.push_str(&format!(
-            " (dispatch {dispatch}): its changes were preserved at "
-        ));
+        // What a blocked dispatch's worker left, saved when the operator acknowledged it
+        // (D27), known by its mark: never committed.
+        if crate::engine::violations::is_acknowledged_save(v) {
+            let mut line = PyStr::from(format!("Edits of the {who} worker of dispatch {dispatch}"));
+            if let Some(card) = given(&v.card) {
+                line.push_str(" on card ");
+                line.push(&card.text());
+            }
+            line.push_str(", whose block the operator acknowledged: saved at ");
+            line.push(&place);
+            line.push_str(", never committed — next: inspect ");
+            line.push(&place);
+            out.push(line);
+            continue;
+        }
+        // H4 where no dispatch hands the tree back (spec 1.8): put back from the run's copy,
+        // never kept, voiding nothing.
+        if v.by.as_deref() == Some(crate::engine::violations::UNATTRIBUTED) {
+            out.push(unattributed_line(v));
+            continue;
+        }
+        // A Claude worker's own Git changes, kept at its handback (G5), void nothing.
+        let kept = v.by.as_deref() == Some(crate::engine::violations::KEPT);
+        line.push_str(&format!(" (dispatch {dispatch}): "));
+        if found.is_none() && !moved.is_empty() {
+            // Only refs outside the run moved (D21): nothing of the workspace was kept.
+            line.push_str(
+                "refs outside the run moved during its attempt, each kept as found — next: \
+                 check whether you intended them",
+            );
+            out.push(listed_under(line, moved));
+            continue;
+        }
+        line.push_str(if kept {
+            "its own commits and staged changes were kept at "
+        } else {
+            "its changes were preserved at "
+        });
         line.push(&place);
+        // What of it leadhand's commit didn't take is only on the kept ref (B-M5).
+        let left = if kept {
+            kept_only(events, v)
+        } else {
+            Vec::new()
+        };
+        if kept {
+            line.push_str(" and undone; the attempt went on, its work re-committed by leadhand");
+        }
+        if !left.is_empty() {
+            line.push_str(
+                " but for each path below, which leadhand's commit didn't take and is kept only \
+                 there",
+            );
+        }
         line.push_str(" — next: inspect ");
         line.push(&place);
+        if !moved.is_empty() {
+            line.push_str(
+                "; refs outside the run moved during its attempt too, each kept as found: check \
+                 whether you intended them",
+            );
+        }
+        let mut items = left;
+        items.extend(moved);
+        out.push(listed_under(line, items));
+    }
+    out
+}
+
+/// The paths of a kept record (`by: kept`, G5) that leadhand's commit didn't take, as the
+/// result of its dispatch names them (`kept_only`).
+fn kept_only(events: &[Event], v: &events::Violation) -> Vec<PyStr> {
+    let Some(id) = given(&v.dispatch_id) else {
+        return Vec::new();
+    };
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::ResultRecorded(r) if r.dispatch_id.as_ref() == Some(id) => {
+                Some(given(&r.kept_only).cloned().unwrap_or_default())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// The line of a tree that wasn't its commit's checkout where no dispatch handed it back (H4,
+/// `by: unattributed`, `violations::copy_check`): the tree, why it was compared, that each path
+/// is put back from the run's copy with nothing kept and no attempt voided, and what may have
+/// written it, then the paths, each on a line of its own.
+fn unattributed_line(v: &events::Violation) -> PyStr {
+    let mut line = PyStr::from("A change no worker is charged with");
+    if let Some(why) = given(&v.why).filter(|w| !w.is_empty()) {
+        line.push_str(" (");
+        line.push(why);
+        line.push_str(")");
+    }
+    line.push_str(": ");
+    match given(&v.base_worktree).filter(|p| !p.is_empty()) {
+        Some(path) => {
+            line.push_str("the evidence base worktree ");
+            line.push(path);
+        }
+        None => line.push_str("the run's worktree"),
+    }
+    let commit = given(&v.expected_head)
+        .filter(|h| !h.is_empty())
+        .map_or_else(|| "its commit".to_string(), |h| short_sha(h));
+    line.push_str(&format!(
+        " wasn't {commit}'s checkout; each path below is put back from leadhand's copy, nothing \
+         kept, no attempt voided — next: find what wrote it (a worker's change Git doesn't show, \
+         a process outside the run, or a filter or line-ending conversion in the repository's \
+         attributes)"
+    ));
+    listed_under(line, given(&v.copy_differs).cloned().unwrap_or_default())
+}
+
+/// Each ref outside the run that a `found` record names in `shared_refs` (D21), as
+/// `<name>: <its move>`, one that voids nothing so marked (`violations::voids_nothing`).
+fn shared_ref_moves(v: &events::Violation) -> Vec<PyStr> {
+    let side = |sha: &str| match sha.strip_prefix("ref:") {
+        Some(target) => format!("a symbolic ref to {target}"),
+        None => short_sha(sha),
+    };
+    let Some(moves) = given(&v.shared_refs) else {
+        return Vec::new();
+    };
+    moves
+        .0
+        .iter()
+        .map(|(name, m)| {
+            let mut line = name.clone();
+            line.push_str(&match (m.old.as_deref(), m.new.as_deref()) {
+                (None, Some(new)) => format!(": appeared at {}", side(new)),
+                (Some(old), None) => format!(": gone (was at {})", side(old)),
+                (Some(old), Some(new)) => format!(": moved from {} to {}", side(old), side(new)),
+                (None, None) => ": changed".to_string(),
+            });
+            if crate::engine::violations::voids_nothing(name) {
+                line.push_str(" (voids nothing)");
+            }
+            line
+        })
+        .collect()
+}
+
+/// `line`, then each of `items` on a line of its own under it.
+fn listed_under(mut line: PyStr, items: Vec<PyStr>) -> PyStr {
+    for item in items {
+        line.push_str("\n  - ");
+        line.push(&item);
+    }
+    line
+}
+
+/// A line for each dispatch blocked because its worker's processes could not be accounted for,
+/// at its handback or in recovery (D19), and not acknowledged yet (the rule the run's ending
+/// keeps, `cards::unaccounted_results`): its ID, why, and the command that lets it go on (D27),
+/// for the run at `root`.
+pub fn blocked_lines(events: &[Event], root: &Path) -> Vec<PyStr> {
+    let mut out = Vec::new();
+    for r in crate::engine::cards::unaccounted_results(events) {
+        let id = r.dispatch_id.as_deref().unwrap_or_default();
+        let mut line = crate::engine::acknowledge::blocked_reason(id, given(&r.commit_error));
+        line.push_str(" — next, once nothing of its worker's runs: ");
+        line.push(&PyStr::from_os(&crate::engine::acknowledge::command_line(
+            root, id,
+        )));
         out.push(line);
     }
     out
+}
+
+/// For each integration that waits on the operator's acknowledgment (D23, D27), its ID and its
+/// lines (`acknowledge::integration_reasons`): its card blocked (decision needed), Git's
+/// records leadhand can't verify the resolution of with the worker's lines for them, the tree
+/// leadhand would commit, and the command that acknowledges it, for the run at `root`.
+fn integration_lines(
+    events: &[Event],
+    root: &Path,
+) -> std::result::Result<Vec<(String, Vec<PyStr>)>, Failure> {
+    let waiting = crate::engine::cards::waiting_integrations(events);
+    if waiting.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = std::path::absolute(root).map_err(|e| Failure::io(root, e))?;
+    let root = pure_path(root.as_os_str());
+    let cli = testing::self_path();
+    Ok(waiting
+        .into_iter()
+        .map(|(integ, open)| {
+            (
+                integ.id.clone().unwrap_or_default(),
+                crate::engine::acknowledge::integration_reasons(&root, &cli, integ, open),
+            )
+        })
+        .collect())
 }
 
 /// The run branch tip as recorded: the last accepted commit, else the base.
@@ -543,12 +801,7 @@ fn outside_changes(snap: &Snapshot) -> Vec<PyStr> {
 
 /// `sentence`, then each item on a line of its own under it.
 fn listed(sentence: &str, items: Vec<PyStr>) -> PyStr {
-    let mut out = PyStr::from(sentence);
-    for item in items {
-        out.push_str("\n  - ");
-        out.push(&item);
-    }
-    out
+    listed_under(PyStr::from(sentence), items)
 }
 
 /// `<what> could not be read: <why>`, as the run directory's unreadable files are reported;
@@ -790,7 +1043,7 @@ pub fn build_status(
         let root = std::path::absolute(&snap.root).map_err(|e| Failure::io(&snap.root, e))?;
         let root = pure_path(root.as_os_str());
         let cli = human::shell_quote(testing::self_path().as_os_str());
-        let dir = human::shell_quote(root.as_os_str());
+        let dir = human::shell_quote(shown_absolute(&root).as_os_str());
         for n in &parked {
             let mut line = park_line(&cards[n]);
             line.push(&PyStr::from_os_parts(&[
@@ -807,6 +1060,12 @@ pub fn build_status(
     }
     attention.extend(violation_lines(&snap.events));
     attention.extend(outside_changes(snap));
+    attention.extend(denials_line(&snap.denials));
+    if outcome.is_none() {
+        // A run that hasn't ended yet: its outcome will name them as well.
+        let root = std::path::absolute(&snap.root).map_err(|e| Failure::io(&snap.root, e))?;
+        attention.extend(blocked_lines(&snap.events, &pure_path(root.as_os_str())));
+    }
 
     let progress = format!("{accepted} of {total} accepted");
     let mut state = "running".to_string();
@@ -828,9 +1087,12 @@ pub fn build_status(
                 format!(" ({qualifier})")
             };
         headline = format!("{label} · {progress}").into();
-        for reason in o.reasons.iter().flatten() {
-            if !is_park_reason(reason) {
-                attention.push(reason.clone());
+        // As shown after the operator's acknowledgments: never the command that made one.
+        let root = std::path::absolute(&snap.root).map_err(|e| Failure::io(&snap.root, e))?;
+        let root = pure_path(root.as_os_str());
+        for reason in crate::engine::acknowledge::shown_reasons(&snap.events, o, &root) {
+            if !is_park_reason(&reason) {
+                attention.push(reason);
             }
         }
     } else if !parked.is_empty() && active.is_empty() {
@@ -857,6 +1119,17 @@ pub fn build_status(
     {
         headline = steering;
     }
+    // An integration left open with a conflict leadhand can't verify (D23): the outcome it
+    // blocked names it; any other state of the run has it named here.
+    let waiting = integration_lines(&snap.events, &snap.root)?;
+    for (id, lines) in waiting {
+        let named = attention
+            .iter()
+            .any(|line| line.lossy().starts_with(&format!("integration {id} ")));
+        if !named {
+            attention.extend(lines);
+        }
+    }
     attention.extend(snap.problems.iter().cloned());
 
     let rows = cards
@@ -881,10 +1154,18 @@ pub fn build_status(
         run_id: snap.meta.run_id.clone().unwrap_or_default(),
         deck: snap.title.clone(),
         state,
+        guard: history::shown_mode(&snap.events).map(|mode| mode.as_str().to_string()),
         headline,
         activity: activity_text,
         progress: Progress { accepted, total },
         attention,
+        denials: PyMap(
+            denials_by_rule(&snap.denials)
+                .0
+                .into_iter()
+                .map(|(rule, (count, _))| (rule, count))
+                .collect(),
+        ),
         cards: rows,
         usage: StatusUsage {
             estimated_usd: summary.estimated_usd,
@@ -920,7 +1201,12 @@ fn capitalize(s: &str) -> String {
 
 /// The text `status` prints (`status.render_status`), without its final newline.
 pub fn render_status(s: &Status) -> PyStr {
-    let mut lines: Vec<PyStr> = vec![s.headline.clone()];
+    let mut headline = s.headline.clone();
+    if s.guard.as_deref() == Some(GuardMode::Off.as_str()) {
+        // Beside the run's state while the run is unguarded (D2).
+        headline.push_str(" · guard: off");
+    }
+    let mut lines: Vec<PyStr> = vec![headline];
     lines.extend(s.attention.iter().cloned());
     for c in &s.cards {
         let mut line = PyStr::from(format!("Card {}: {} · {}", c.number, c.title, c.state));
@@ -1053,18 +1339,17 @@ fn checked_run_dir(root: &Path) -> Result<()> {
     if !paths.run_json.is_file() && !paths.events.is_file() {
         return Err(Error::msg(format!(
             "not a run directory: {}",
-            pure_path(root.as_os_str()).display()
+            pure_path(shown(root).as_os_str()).display()
         )));
     }
     Ok(())
 }
 
 /// `leadhand status [RUN] [--json]`: the run's headline, attention items, cards and usage;
-/// with `--json`, the same as one JSON object (`status.json`'s shape). The run is found as
-/// `runsel::select_run` finds it.
-pub fn command(arg: Option<&OsStr>, json: bool) -> Result<ExitCode> {
-    let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
-    let root = runsel::select_run("status", arg, &cwd)?;
+/// with `--json`, the same as one JSON object (`status.json`'s shape). The run is the one
+/// `runsel::selection` found.
+pub fn command(run: runsel::Selection, json: bool) -> Result<ExitCode> {
+    let root = run.take()?;
     checked_run_dir(&root)?;
     let s = status_or_rebuilt(&load(&root), &usage::default_sessions_dir())?;
     let mut out = std::io::stdout().lock();
@@ -1248,6 +1533,147 @@ mod tests {
                 "Violation by a implementer worker (dispatch c2-a1-implement-1): its changes \
                  were preserved at refs/leadhand/r/leftovers/1 — next: inspect \
                  refs/leadhand/r/leftovers/1",
+            ]
+        );
+    }
+
+    // G5: a worker's own Git changes, kept and undone at its handback, void nothing: the line
+    // says the attempt went on, its work committed again by leadhand.
+    #[test]
+    fn a_kept_line_says_the_attempt_went_on_with_its_work_re_committed() {
+        let dir = run_dir();
+        let root = dir.path();
+        write_events(
+            root,
+            &[
+                r#""kind":"violation","stage":"found","by":"kept","dispatch_id":"c1-a1-implement-1","card":1,"dispatch_kind":"implement","n":1,"ref":"refs/leadhand/r/violations/kept-1""#,
+                r#""kind":"violation","stage":"restored","by":"kept","dispatch_id":"c1-a1-implement-1","card":1,"n":1,"ref":"refs/leadhand/r/violations/kept-1""#,
+            ],
+        );
+        let lines: Vec<String> = violation_lines(&load(root).events)
+            .iter()
+            .map(|l| l.lossy().into_owned())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Violation by a implement worker on card 1 (dispatch c1-a1-implement-1): its own \
+                 commits and staged changes were kept at refs/leadhand/r/violations/kept-1 and \
+                 undone; the attempt went on, its work re-committed by leadhand — next: inspect \
+                 refs/leadhand/r/violations/kept-1",
+            ]
+        );
+    }
+
+    /// H4 (spec 1.8): a tree that wasn't its commit's checkout where no dispatch handed it back
+    /// is recorded `by: unattributed`, put back from the run's copy and never kept. Its line
+    /// says so, naming the tree, why it was compared and each path, and what to look for; it
+    /// names no ref, since none was kept.
+    #[test]
+    fn an_unattributed_line_names_the_tree_and_the_paths_put_back() {
+        let dir = run_dir();
+        let root = dir.path();
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        write_events(
+            root,
+            &[
+                &format!(
+                    r#""kind":"violation","stage":"found","by":"unattributed","n":1,"expected_head":"{head}","why":"before review c1-a1-review-1","copy_differs":["README.md","src/a b.py"]"#
+                ),
+                &format!(
+                    r#""kind":"violation","stage":"restored","by":"unattributed","n":1,"expected_head":"{head}","copy_differs":["README.md","src/a b.py"]"#
+                ),
+                &format!(
+                    r#""kind":"violation","stage":"found","by":"unattributed","n":2,"expected_head":"{head}","base_worktree":"/runs/r/base","why":"after the evidence reset","copy_differs":["README.md"]"#
+                ),
+            ],
+        );
+        let lines: Vec<String> = violation_lines(&load(root).events)
+            .iter()
+            .map(|l| l.lossy().into_owned())
+            .collect();
+        let done = "each path below is put back from leadhand's copy, nothing kept, no attempt \
+                    voided — next: find what wrote it (a worker's change Git doesn't show, a \
+                    process outside the run, or a filter or line-ending conversion in the \
+                    repository's attributes)";
+        assert_eq!(
+            lines,
+            [
+                format!(
+                    "A change no worker is charged with (before review c1-a1-review-1): the \
+                     run's worktree wasn't 0123456789ab's checkout; {done}\n  - README.md\n  - \
+                     src/a b.py"
+                ),
+                format!(
+                    "A change no worker is charged with (after the evidence reset): the \
+                     evidence base worktree /runs/r/base wasn't 0123456789ab's checkout; \
+                     {done}\n  - README.md"
+                ),
+            ]
+        );
+    }
+
+    /// B-M5: a kept path leadhand's commit didn't take, as the dispatch's result names it
+    /// (`kept_only`), is listed under the line, which says the work was committed again but
+    /// for it.
+    #[test]
+    fn a_kept_line_names_each_kept_path_leadhands_commit_did_not_take() {
+        let dir = run_dir();
+        let root = dir.path();
+        write_events(
+            root,
+            &[
+                r#""kind":"violation","stage":"found","by":"kept","dispatch_id":"c1-a1-implement-1","card":1,"dispatch_kind":"implement","n":1,"ref":"refs/leadhand/r/violations/kept-1","paths":["fixture.log","src/a.txt"]"#,
+                r#""kind":"violation","stage":"restored","by":"kept","dispatch_id":"c1-a1-implement-1","card":1,"n":1,"ref":"refs/leadhand/r/violations/kept-1""#,
+                r#""kind":"result_recorded","dispatch_id":"c1-a1-implement-1","card":1,"attempt":1,"dispatch_kind":"implement","status":"READY","committed":"cccccccccccccccccccccccccccccccccccccccc","kept_only":["fixture.log"]"#,
+            ],
+        );
+        let lines: Vec<String> = violation_lines(&load(root).events)
+            .iter()
+            .map(|l| l.lossy().into_owned())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Violation by a implement worker on card 1 (dispatch c1-a1-implement-1): its own \
+                 commits and staged changes were kept at refs/leadhand/r/violations/kept-1 and \
+                 undone; the attempt went on, its work re-committed by leadhand but for each \
+                 path below, which leadhand's commit didn't take and is kept only there — next: \
+                 inspect refs/leadhand/r/violations/kept-1\n  - fixture.log",
+            ]
+        );
+    }
+
+    /// M4: the save an acknowledgment made is named by its mark, `acknowledged`, never by its
+    /// words: a record with the mark and other words is the acknowledgment's, and one with the
+    /// acknowledgment's words and no mark is an implementer's leftovers.
+    #[test]
+    fn an_acknowledgments_save_is_named_by_its_mark_not_its_words() {
+        let dir = run_dir();
+        let root = dir.path();
+        let why = crate::engine::acknowledge::WHY;
+        write_events(
+            root,
+            &[
+                r#""kind":"violation","stage":"found","by":"implementer","dispatch_id":"c1-a1-implement-1","card":1,"dispatch_kind":"implement","n":1,"ref":"refs/leadhand/r/leftovers/1","acknowledged":true,"why":"other words""#,
+                &format!(
+                    r#""kind":"violation","stage":"found","by":"implementer","n":2,"ref":"refs/leadhand/r/leftovers/2","after_dispatch":"c2-a1-implement-1","why":"{why}""#
+                ),
+            ],
+        );
+        let lines: Vec<String> = violation_lines(&load(root).events)
+            .iter()
+            .map(|l| l.lossy().into_owned())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Edits of the implement worker of dispatch c1-a1-implement-1 on card 1, whose \
+                 block the operator acknowledged: saved at refs/leadhand/r/leftovers/1, never \
+                 committed — next: inspect refs/leadhand/r/leftovers/1",
+                "Violation by a implementer worker (dispatch c2-a1-implement-1): its changes \
+                 were preserved at refs/leadhand/r/leftovers/2 — next: inspect \
+                 refs/leadhand/r/leftovers/2",
             ]
         );
     }

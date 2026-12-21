@@ -12,10 +12,11 @@ The accepted cards:
 $card_list
 
 For each "Done when" behavior, find the test that checks it, run it in the base
-worktree and on the branch, and record both results and the test counts. A test
-the base does not have may be copied into the base worktree as a new, untracked
-file to run it there; never change a tracked file in either tree. Write your
-report (`Result:` first line, then `## Checks`, `## Evidence` and `## Holds`)
-to the report file.
+worktree and on the branch, and record both results and the test counts. For a
+test the base does not have, copy it with Bash (`cp`) into the base worktree
+named above, as a new, untracked file, and run it there. Write nothing else in
+the base worktree, and never its Git entry (`.git`); never change a tracked file
+in either tree. Write your report (`Result:` first line, then `## Checks`,
+`## Evidence` and `## Holds`) to the report file.
 
 $context

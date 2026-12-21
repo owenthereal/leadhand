@@ -649,9 +649,86 @@ mod start {
             let copy = folder.join(&run_id);
             assert_eq!(in_copy(&copy, &["cat-file", "-t", &w.base]), "commit");
             let events = fs::read_to_string(root.join("events.jsonl")).unwrap();
-            assert_eq!(events.lines().count(), 1, "{crash}: {events}");
+            assert_eq!(events.lines().count(), 2, "{crash}: {events}");
+            let kinds: Vec<String> = history(&root).into_iter().map(|(k, _, _)| k).collect();
+            assert_eq!(
+                kinds,
+                ["run_started", "requires_leadhand_0_4"],
+                "{crash}: {events}"
+            );
             let next = w.cli(&os_args!["next", root]);
             assert_eq!(next.json()["action"], "dispatch", "{crash}: {next}");
         }
+    }
+
+    /// The kinds, seqs and run IDs of the run's events.
+    #[track_caller]
+    fn history(root: &Path) -> Vec<(String, i64, Json)> {
+        common::read_jsonl(&root.join("events.jsonl"))
+            .iter()
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap().to_string(),
+                    e["seq"].as_i64().unwrap(),
+                    e["run_id"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_start_marks_the_run_for_leadhand_0_4_right_after_run_started() {
+        // D20: the mark is 0.3.0's `unknown event kind`, so no 0.3.0 launcher opens the run.
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let root = w.start();
+        let run_id = Json::from(
+            read_json(&root.join("run.json"))["run_id"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_eq!(
+            history(&root),
+            [
+                ("run_started".to_string(), 1, run_id.clone()),
+                ("requires_leadhand_0_4".to_string(), 2, run_id),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_start_interrupted_after_the_mark_leaves_a_run_no_launcher_takes() {
+        // The mark comes before run.json records the workspace, which is when a launcher can
+        // first take the run: interrupted between the two, it has none, and no `run` takes it.
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        let root = interrupted_start(&w, "after_requires_leadhand_0_4");
+        let meta = read_json(&root.join("run.json"));
+        assert_eq!(meta["initializing"], Json::from(true), "{meta}");
+        assert_eq!(meta["workspace"], Json::Null, "{meta}");
+        let kinds =
+            |root: &Path| -> Vec<String> { history(root).into_iter().map(|e| e.0).collect() };
+        assert_eq!(kinds(&root), ["run_started", "requires_leadhand_0_4"]);
+        for flags in [&[][..], &["--unguarded"][..]] {
+            let mut args = vec![OsStr::new("run"), root.as_os_str()];
+            args.extend(flags.iter().map(OsStr::new));
+            let r = w.cli(&args);
+            assert_eq!(r.code, 1, "{flags:?}: {r}");
+            assert!(
+                r.stderr_text()
+                    .contains("error: run.json: workspace is not an existing absolute directory"),
+                "{flags:?}: {r}"
+            );
+            assert_eq!(kinds(&root), ["run_started", "requires_leadhand_0_4"]);
+        }
+        // A repeated start completes the same run, keeping its one mark.
+        assert_eq!(w.start(), root);
+        let meta = read_json(&root.join("run.json"));
+        assert!(meta.get("initializing").is_none(), "{meta}");
+        assert!(
+            common::supervisor::os_path(&meta["workspace"]).is_dir(),
+            "{meta}"
+        );
+        assert_eq!(kinds(&root), ["run_started", "requires_leadhand_0_4"]);
+        let next = w.cli(&os_args!["next", root]);
+        assert_eq!(next.json()["action"], "dispatch", "{next}");
     }
 }

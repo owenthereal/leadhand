@@ -83,6 +83,11 @@ pub const REPORT_KINDS: [&str; 2] = ["review", "rereview"];
 pub const CONTRACT_POINTER: &str =
     "Your worker contract and report format are in your instructions.";
 
+/// What every brief whose work is an integration's says of Git and of the report's
+/// `## Resolutions` section: the integrate brief, and an answer or continue brief whose origin
+/// is an integration (`templates/resolutions.md`; E4).
+pub const RESOLUTIONS: &str = include_str!("../templates/resolutions.md");
+
 /// The `test_first` settings (`briefs.TEST_FIRST`).
 pub const TEST_FIRST: [&str; 3] = ["when-cheap", "always", "off"];
 
@@ -219,6 +224,20 @@ pub fn write_scratch_file(
 ) -> Result<PathBuf> {
     let dir = open_scratch(ws, card, dispatch_id, true)?.expect("a creating walk makes the folder");
     dir.write_file(OsStr::new(name), text.encode_utf8()?.as_bytes())?;
+    Ok(scratch_dir(ws, card, dispatch_id)?.join(name))
+}
+
+/// `write_scratch_file` for bytes that needn't be text: one side of a conflicted path, for an
+/// integrate worker to read.
+pub fn write_scratch_bytes(
+    ws: &Path,
+    card: Option<i64>,
+    dispatch_id: &str,
+    name: &str,
+    data: &[u8],
+) -> Result<PathBuf> {
+    let dir = open_scratch(ws, card, dispatch_id, true)?.expect("a creating walk makes the folder");
+    dir.write_file(OsStr::new(name), data)?;
     Ok(scratch_dir(ws, card, dispatch_id)?.join(name))
 }
 
@@ -473,7 +492,7 @@ fn render_context(c: &Context) -> PyStr {
         "".into(),
     ];
     let mut deck_line = PyStr::from("- Deck: ");
-    deck_line.push(&path_text(&c.deck.path));
+    deck_line.push(&path_text(&crate::paths::shown_absolute(&c.deck.path)));
     lines.push(deck_line);
     if !c.deck.source.is_empty() {
         lines.push(format!("- Plan: {}", c.deck.source).into());
@@ -679,6 +698,14 @@ fn write_brief_from(spec: &BriefSpec, template: &str) -> Result<(PathBuf, PathBu
             non_empty_or(&spec.deck.test, "(none given; skip it)").into(),
         ),
         ("ruling_quoted".to_string(), ruling_quoted),
+        (
+            "resolutions".to_string(),
+            rstrip_newlines(&RESOLUTIONS.into()),
+        ),
+        (
+            "records".to_string(),
+            value_or(extra, "records", "(none recorded)".into()),
+        ),
         (
             "implementer_report_line".to_string(),
             value_or(

@@ -1095,3 +1095,132 @@ mod outside_changes {
         fs::rename(&aside, &copy).unwrap();
     }
 }
+
+mod guard {
+    use super::*;
+
+    /// A `launched` event's fields, guarded or not (D2).
+    fn launch(nonce: char, guard: &str) -> [(&'static str, Json); 3] {
+        let passed: &[&str] = if guard == "on" {
+            &[]
+        } else {
+            &["guard_not_built"]
+        };
+        [
+            ("launch", Json::from(nonce.to_string().repeat(32))),
+            ("guard", Json::from(guard)),
+            ("passed", Json::from(passed)),
+        ]
+    }
+
+    /// `status --json`'s object.
+    #[track_caller]
+    fn status_json(d: &RunDir) -> Json {
+        let parent = d.root.parent().unwrap();
+        common::cli(&os_args!["status", d.root, "--json"], &d.env, parent)
+            .ok()
+            .json()
+    }
+
+    #[test]
+    fn test_status_shows_guard_off_beside_the_state_while_the_run_is_unguarded() {
+        let w = RunDir::with_cards(1);
+        let running = "Running · Waiting for the supervisor · 0 of 1 accepted";
+        // No launch yet: nothing to say, and no `guard` in the object.
+        assert_eq!(status(&w, None)[0], running);
+        assert_eq!(status_json(&w).get("guard"), None);
+        // Guarded launches.
+        w.ev("launched", launch('a', "on"));
+        assert_eq!(status(&w, None)[0], running);
+        assert_eq!(status_json(&w)["guard"], "on");
+        // An unguarded launch, and from then on (D17), a guarded one after it included.
+        w.ev("launched", launch('b', "off"));
+        assert_eq!(status(&w, None)[0], format!("{running} · guard: off"));
+        assert_eq!(status_json(&w)["guard"], "off");
+        w.ev("launched", launch('c', "on"));
+        assert_eq!(status(&w, None)[0], format!("{running} · guard: off"));
+        assert_eq!(status_json(&w)["guard"], "off");
+        // The headline itself stays the run's state.
+        assert_eq!(status_json(&w)["headline"], running);
+    }
+
+    /// Writes `guard/denials.jsonl` as the guard's hook logs its refusals (C11): three calls
+    /// refused, two under `worker.bash.publish` (the first one's reason holding an escape) and
+    /// one under `worker.tool`.
+    pub(crate) fn three_denials(root: &std::path::Path) {
+        let guard = root.join("guard");
+        std::fs::create_dir_all(&guard).unwrap();
+        let line = |rule: &str, reason: &str| {
+            Json::object([
+                ("at", Json::from(1.5)),
+                ("who", Json::from("worker")),
+                ("agent_type", Json::from("leadhand:implementer")),
+                ("agent_id", Json::from("a1")),
+                ("tool", Json::from("Bash")),
+                ("rule", Json::from(rule)),
+                ("reason", Json::from(reason)),
+                ("input", Json::from("{\"command\":\"git push\"}")),
+            ])
+        };
+        let lines = [
+            line("worker.bash.publish", "git push publishes \x1b[31mwork"),
+            line("worker.tool", "a worker may not call Grep"),
+            line("worker.bash.publish", "gh publishes work"),
+        ];
+        let text: String = lines
+            .iter()
+            .map(|l| format!("{}\n", common::json::dumps(l)))
+            .collect();
+        std::fs::write(guard.join("denials.jsonl"), text).unwrap();
+    }
+
+    /// The attention line that counts `three_denials`'s refusals.
+    pub(crate) const THREE_DENIALS: &str = "The run guard refused 3 calls; guard/denials.jsonl \
+                                            has each, by rule: worker.bash.publish 2, \
+                                            worker.tool 1";
+
+    #[test]
+    fn test_status_counts_the_guards_refusals_under_attention_and_json_has_them_by_rule() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on"));
+        three_denials(&w.root);
+        let lines = status(&w, None);
+        assert!(lines.iter().any(|l| l == THREE_DENIALS), "{lines:?}");
+        let s = status_json(&w);
+        assert_json_eq!(
+            s["denials"],
+            common::jv(r#"{"worker.bash.publish": 2, "worker.tool": 1}"#),
+            "{s}"
+        );
+        assert!(
+            s["attention"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == THREE_DENIALS),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn test_a_run_the_guard_refused_nothing_has_no_denials_in_its_status() {
+        let w = RunDir::with_cards(1);
+        w.ev("launched", launch('a', "on"));
+        let s = status_json(&w);
+        assert_eq!(s.get("denials"), None, "{s}");
+        assert!(
+            !status(&w, None).iter().any(|l| l.contains("run guard")),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn test_a_run_started_before_0_4_shows_guard_off_from_the_start() {
+        // No mark: no launch of it was ever guarded (D20), launched or not.
+        let w = RunDir::started_before_0_4(1);
+        let running = "Running · Waiting for the supervisor · 0 of 1 accepted";
+        assert_eq!(status(&w, None)[0], format!("{running} · guard: off"));
+        assert_eq!(status_json(&w)["guard"], "off");
+        assert_eq!(status_json(&w)["headline"], running);
+    }
+}

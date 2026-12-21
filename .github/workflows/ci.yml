@@ -81,6 +81,17 @@ jobs:
       - run: cargo test --locked --features testing
         if: ${{ !cancelled() && steps.debug_build.outcome == 'success' && steps.release_build.outcome == 'success' }}
         timeout-minutes: 45
+      # The one unit test that starts sandboxes of its own, which no sandbox allows: every other
+      # run leaves it ignored, and this step runs it by name. A name that matches no test passes
+      # with nothing run, so the step also checks that the one test ran. macOS only: the test is
+      # compiled only there.
+      - name: cargo test, the test that starts sandboxes of its own (macOS)
+        run: |
+          set -o pipefail
+          cargo test --locked --features testing --lib -- --ignored --exact quiesce::coverage::tests::the_real_sandbox_tells_a_launchs_processes_from_every_other_sessions | tee "$RUNNER_TEMP/real-sandbox.txt"
+          grep -q '^test result: .* 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/real-sandbox.txt"
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.debug_build.outcome == 'success' && steps.release_build.outcome == 'success' }}
+        timeout-minutes: 15
       # Without the feature: checks that the test hooks are compiled out.
       - run: cargo test --locked --lib
         if: ${{ !cancelled() && steps.debug_build.outcome == 'success' && steps.release_build.outcome == 'success' }}

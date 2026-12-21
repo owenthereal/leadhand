@@ -330,8 +330,9 @@ impl Default for ChargeOpts<'_> {
 pub const RATE_LIMIT_TS: &str = "2026-01-02T03:04:05.000Z";
 pub const RATE_LIMIT_NAME: &str = "rollout-2026-01-02-abc.jsonl";
 
-/// A synthetic run directory: `<tmp>/run dir`, with run.json, a deck of `cards` cards and a
-/// `run_started` event. The temp root is removed when it is dropped.
+/// A synthetic run directory: `<tmp>/run dir`, with run.json, a deck of `cards` cards, a
+/// `run_started` event and the `requires_leadhand_0_4` mark `start` appends after it. The temp
+/// root is removed when it is dropped.
 pub struct RunDir {
     pub root: PathBuf,
     pub env: Env,
@@ -350,6 +351,15 @@ impl RunDir {
     /// A run directory with `cards` cards (`RunDir(test, cards=n)`).
     #[track_caller]
     pub fn with_cards(cards: i64) -> RunDir {
+        let r = RunDir::started_before_0_4(cards);
+        r.ev("requires_leadhand_0_4", [("run_id", Json::from("abc123"))]);
+        r
+    }
+
+    /// A run directory with `cards` cards as a leadhand before 0.4.0 started it: `run_started`
+    /// alone, without the mark.
+    #[track_caller]
+    pub fn started_before_0_4(cards: i64) -> RunDir {
         let tmp = TempRoot::new("lh status ");
         let root = tmp.join("run dir");
         fs::create_dir(&root).unwrap_or_else(|e| panic!("making {}: {e}", root.display()));

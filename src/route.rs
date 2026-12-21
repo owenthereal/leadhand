@@ -289,6 +289,75 @@ pub fn resolve(config: &Config, req: &RouteRequest) -> Result<Resolution, RouteE
     })
 }
 
+/// The worker roles a run resolves a route for (`next`'s card dispatches and its gates), each
+/// with the role its escalation can take it to: a Hard card, high risk or the security review,
+/// and an implementer's attempt 3 or later.
+pub const RUN_ROLES: [(&str, Option<&str>); 4] = [
+    ("implementer", Some("implementer_hard")),
+    ("reviewer", Some("reviewer_hard")),
+    ("final_reviewer", None),
+    ("verifier", None),
+];
+
+/// How a role of a run can come to a vendor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// The role's own routes in the run's configuration.
+    Own,
+    /// The routes of the role its escalation takes it to.
+    Escalation(&'static str),
+    /// Card `n`'s `Route:` pin, which its implementer's first two attempts take.
+    Pin(u32),
+}
+
+/// A role of a run, and one way it can come to a vendor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleRoute {
+    pub role: &'static str,
+    pub via: Via,
+}
+
+/// Every way a run with the configuration `config` and the cards `cards` can resolve a worker
+/// role to `vendor`, whatever is installed: in `RUN_ROLES` order, each role's own routes, then
+/// its escalation's, then, for the implementer, each card's pin.
+pub fn routes_to(config: &Config, cards: &[Card], vendor: &str) -> Vec<RoleRoute> {
+    let routes = |key: &str| {
+        config
+            .role(key)
+            .is_some_and(|spec| spec.route(vendor).is_some())
+    };
+    let mut out = Vec::new();
+    for (role, escalation) in RUN_ROLES {
+        if routes(role) {
+            out.push(RoleRoute {
+                role,
+                via: Via::Own,
+            });
+        }
+        if let Some(to) = escalation.filter(|to| routes(to)) {
+            out.push(RoleRoute {
+                role,
+                via: Via::Escalation(to),
+            });
+        }
+        if IMPLEMENTER_ROLES.contains(&role) {
+            for card in cards {
+                if card
+                    .route_pin
+                    .as_ref()
+                    .is_some_and(|pin| pin.vendor == vendor)
+                {
+                    out.push(RoleRoute {
+                        role,
+                        via: Via::Pin(card.number),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The vendors whose CLI is on `PATH` (`shutil.which`), in `VENDORS` order.
 pub fn installed_on_path() -> Vec<String> {
     VENDORS
@@ -333,6 +402,75 @@ mod tests {
         assert_eq!(shift_effort("low", -2, false), "low");
         assert_eq!(shift_effort("max", 0, false), "xhigh");
         assert_eq!(shift_effort("medium", 1, false), "high");
+    }
+
+    /// The configuration of a repository with no file of its own and the user file `user`, and
+    /// the cards of a deck whose card 2 is pinned to `pin`.
+    fn run_of(user: &str, pin: &str) -> (Config, Vec<Card>) {
+        let dir = tempfile::tempdir().unwrap();
+        let user_file = dir.path().join("config.toml");
+        std::fs::write(&user_file, user).unwrap();
+        let config = crate::config::load_config_from(dir.path(), &user_file).unwrap();
+        let mut deck = String::from(
+            "# Deck: T\nSource: s\nBase: main @ abc1234\nBranch: b\nBuild: make build\n\
+             Test: make test\n\n## Requirements\n- R1 Thing \u{2192} cards 1, 2\n",
+        );
+        for n in [1, 2] {
+            deck += &format!(
+                "\n## Card {n}: Title {n}\n- Covers: R1\n- Role: implementer\n- Hard: no\n\
+                 - Risk: low\n- Depends on: none\n- Source: plan\n- Allowed paths: src/\n\
+                 - Out of scope: nothing\n- Done when: tests pass\n- Stop if: stuck\n"
+            );
+            if n == 2 && !pin.is_empty() {
+                deck += &format!("- Route: {pin}\n");
+            }
+        }
+        let path = dir.path().join("deck.md");
+        std::fs::write(&path, deck).unwrap();
+        let cards = crate::deck::parse_deck(&path).unwrap().cards;
+        assert_eq!(cards[1].route_pin.is_some(), !pin.is_empty());
+        (config, cards)
+    }
+
+    fn role(role: &'static str, via: Via) -> RoleRoute {
+        RoleRoute { role, via }
+    }
+
+    #[test]
+    fn every_role_the_default_preset_routes_to_codex_is_named_with_how() {
+        let (config, cards) = run_of("", "");
+        assert_eq!(
+            routes_to(&config, &cards, "codex"),
+            [
+                role("implementer", Via::Own),
+                role("implementer", Via::Escalation("implementer_hard")),
+                role("reviewer", Via::Own),
+                role("reviewer", Via::Escalation("reviewer_hard")),
+                role("final_reviewer", Via::Own),
+                role("verifier", Via::Own),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_claude_only_preset_routes_nothing_to_codex_but_a_pin_or_a_route_of_ones_own() {
+        let only = "preset = \"claude-only\"\n";
+        let (config, cards) = run_of(only, "");
+        assert_eq!(routes_to(&config, &cards, "codex"), []);
+        // Every role the run dispatches can run on Claude.
+        assert_eq!(routes_to(&config, &cards, "claude").len(), 6);
+        let (config, cards) = run_of(only, "codex gpt-6.1-terra high");
+        assert_eq!(
+            routes_to(&config, &cards, "codex"),
+            [role("implementer", Via::Pin(2))]
+        );
+        // A Codex route the user file adds to the preset's, here the escalation's alone.
+        let user = format!("{only}[roles.reviewer_hard]\ncodex = \"gpt-6.1-sol high\"\n");
+        let (config, cards) = run_of(&user, "claude opus high");
+        assert_eq!(
+            routes_to(&config, &cards, "codex"),
+            [role("reviewer", Via::Escalation("reviewer_hard"))]
+        );
     }
 
     #[test]

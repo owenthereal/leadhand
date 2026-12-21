@@ -7,7 +7,8 @@
 //! Every call here runs in the run's own worktree, never in the operator's checkout (bug class
 //! 1), and writes only:
 //! - the index flags that hide an edit (assume-unchanged, skip-worktree), cleared, and a sparse
-//!   checkout a worker turned on there, turned off again (R64);
+//!   checkout a worker turned on there, turned off again (R64); and skip-worktree marked again
+//!   on a path that sparse checkout took out of the worktree, for a commit to leave out;
 //! - the ref a violation or a leftover is kept on (`refs/leadhand/<run id>/…`) and its siblings
 //!   `<ref>-branch` and `<ref>-autostash`; never `refs/stash`, and never through a symbolic
 //!   ref (S1-R94);
@@ -16,9 +17,9 @@
 //!   cleared, and the untracked files a leftover kept, removed.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::OpenOptions;
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -64,6 +65,19 @@ pub fn hidden_index_entries(git: &Git) -> Result<Vec<Vec<u8>>> {
 /// the workspace after this. A sparse checkout a worker turned on is turned off again. The
 /// paths cleared.
 pub fn unhide_index_entries(git: &Git) -> Result<Vec<PyStr>> {
+    let hidden = clear_index_marks(git)?;
+    if !hidden.is_empty() && is_sparse(git) {
+        // With the flags already cleared it changes no file, so the edits stay visible.
+        let (top, _) = top_and_prefix(git)?;
+        git.in_dir(&top)?
+            .run(&[os("sparse-checkout"), os("disable")])?;
+    }
+    Ok(hidden)
+}
+
+/// Clear the marks in the selected index alone. A candidate inspection must
+/// never run `sparse-checkout disable`, even with GIT_INDEX_FILE set.
+pub(crate) fn clear_index_marks(git: &Git) -> Result<Vec<PyStr>> {
     let hidden = hidden_index_entries(git)?;
     if !hidden.is_empty() {
         let (top, _) = top_and_prefix(git)?;
@@ -80,12 +94,61 @@ pub fn unhide_index_entries(git: &Git) -> Result<Vec<PyStr>> {
                 &paths,
             )?;
         }
-        if is_sparse(&top) {
-            // With the flags already cleared it changes no file, so the edits stay visible.
-            top.run(&[os("sparse-checkout"), os("disable")])?;
-        }
     }
     Ok(hidden.iter().map(|p| text(p)).collect())
+}
+
+/// The tracked paths a sparse checkout took out of the worktree: marked skip-worktree (`S`, or
+/// `s` when assume-unchanged as well, in `git ls-files -v`) and absent from it. Named from the
+/// checkout's top. A path whose presence can't be read is an error, never absent.
+pub fn sparse_removed_entries(git: &Git) -> Result<Vec<Vec<u8>>> {
+    let out = git.run(&[
+        os("ls-files"),
+        os("-v"),
+        os("-z"),
+        os("--full-name"),
+        os("--"),
+        os(":/"),
+    ])?;
+    let (top, _) = top_and_prefix(git)?;
+    let mut removed = Vec::new();
+    for entry in split_nul(trim_newlines(&out)) {
+        let (Some(b'S' | b's'), Some(path)) = (entry.first(), entry.get(2..)) else {
+            continue;
+        };
+        let at = top.join(OsStr::from_bytes(path));
+        match std::fs::symlink_metadata(&at) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => removed.push(path.to_vec()),
+            Err(e) => return Err(Error::io(&at, e)),
+        }
+    }
+    Ok(removed)
+}
+
+/// Marks `paths` (named from the checkout's top) skip-worktree again: what a sparse checkout
+/// took out of the worktree, once `unhide_index_entries` has cleared it, so that no commit
+/// takes the absence for a deletion, and it is found as the worker left it.
+pub fn hide_again(git: &Git, paths: &[Vec<u8>]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let (top, _) = top_and_prefix(git)?;
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p);
+        input.push(0);
+    }
+    git.in_dir(&top)?.run_input(
+        &[
+            os("update-index"),
+            os("--skip-worktree"),
+            os("-z"),
+            os("--stdin"),
+        ],
+        &input,
+    )?;
+    Ok(())
 }
 
 /// `is_sparse`: whether the checkout is sparse (`core.sparseCheckout`, as that worktree sees
@@ -367,6 +430,46 @@ pub fn preserve_and_restore(
     Ok(saved)
 }
 
+/// The commit to keep on a fresh G5 ref: HEAD, or a stash with HEAD as its first parent,
+/// the index on its second and the tracked files in its tree. The handback records this ID
+/// before creating the ref, so a retry knows exactly which commit belongs there.
+pub fn snapshot_for_keep(git: &Git, ref_name: &PyStr) -> Result<String> {
+    let ref_os = ref_name.to_os()?;
+    refuse_symbolic_at(git, &ref_os, None)?;
+    if let Some(held) = direct_value(git, &ref_os)? {
+        return Err(Error::msg(format!(
+            "{} already holds {held}; leadhand needs an unused ref to keep the worker's changes",
+            ref_name.shown()
+        )));
+    }
+    let mut stash: Vec<&OsStr> = NO_SIGN.iter().map(|a| os(a)).collect();
+    stash.extend([os("stash"), os("create"), os("leadhand: kept workspace")]);
+    match git.run(&stash)?.trim_ascii() {
+        b"" => head(git, os("HEAD")),
+        sha => Ok(String::from_utf8_lossy(sha).into_owned()),
+    }
+}
+
+/// Compare the tracked files of a possible G5 save with the checkout. Use the save's
+/// index in isolation so a staged addition, now untracked after a reset, is compared too.
+pub fn saved_files_match(git: &Git, saved: &str) -> Result<bool> {
+    let scratch = ScratchIndex::beside(&git_path(git, "index")?)?;
+    let env = [("GIT_INDEX_FILE", scratch.0.as_os_str())];
+    git.run_env(&[os("read-tree"), os(saved)], &env)?;
+    Ok(git
+        .run_env(
+            &[
+                os("diff"),
+                os("--name-only"),
+                os("-z"),
+                os("--no-ext-diff"),
+                os("--"),
+            ],
+            &env,
+        )?
+        .is_empty())
+}
+
 /// `<ref><suffix>`, as Git takes it.
 fn sibling(ref_name: &PyStr, suffix: &str) -> Result<OsString> {
     let mut name = ref_name.to_os()?;
@@ -492,10 +595,7 @@ fn snapshot_untracked(top: &Git, saved: &str, paths: &[PyStr]) -> Result<String>
 /// Commits the tracked working tree of a workspace whose index has conflicts, through a copy
 /// of the index so the real one is untouched (`gitops._snapshot_conflicted`).
 fn snapshot_conflicted(git: &Git) -> Result<String> {
-    let index = git_path(git, "index")?;
-    let scratch = ScratchIndex::beside(&index)?;
-    let data = std::fs::read(&index).map_err(|e| Error::io(&index, e))?;
-    std::fs::write(&scratch.0, &data).map_err(|e| Error::io(&scratch.0, e))?;
+    let scratch = ScratchIndex::copy(git)?;
     let env = [("GIT_INDEX_FILE", scratch.0.as_os_str())];
     git.run_env(&[os("add"), os("--update")], &env)?;
     let tree = sha_of(&git.run_env(&[os("write-tree")], &env)?);
@@ -556,12 +656,28 @@ pub fn lexists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-/// A scratch index file beside the real one, made empty and exclusive as `tempfile.mkstemp`
-/// makes it (`leadhand-index.<unique>`, mode 0600), and removed when dropped.
-struct ScratchIndex(PathBuf);
+/// A scratch index and its Git lock live in a fresh private directory beside the
+/// real index. No existing entry is opened for writing or removed.
+pub(super) struct ScratchIndex(PathBuf);
 
 impl ScratchIndex {
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(super) fn copy(git: &Git) -> Result<Self> {
+        let index = git_path(git, "index")?;
+        let mut source = File::open(&index).map_err(|e| Error::io(&index, e))?;
+        let (scratch, mut file) = Self::create(&index)?;
+        std::io::copy(&mut source, &mut file).map_err(|e| Error::io(&scratch.0, e))?;
+        Ok(scratch)
+    }
+
     fn beside(index: &Path) -> Result<ScratchIndex> {
+        Self::create(index).map(|(scratch, _)| scratch)
+    }
+
+    fn create(index: &Path) -> Result<(Self, File)> {
         static TAKEN: AtomicU64 = AtomicU64::new(0);
         let dir = crate::store::parent(index);
         let mut last = None;
@@ -574,13 +690,20 @@ impl ScratchIndex {
                 "leadhand-index.{}{nanos:08x}{n:x}",
                 std::process::id()
             ));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
-                Ok(_) => return Ok(ScratchIndex(path)),
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    let file = path.join("index");
+                    let opened = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&file)
+                        .map_err(|e| {
+                            let _ = std::fs::remove_dir(&path);
+                            Error::io(&file, e)
+                        })?;
+                    return Ok((ScratchIndex(file), opened));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(path),
                 Err(e) => return Err(Error::io(&path, e)),
             }
@@ -596,6 +719,7 @@ impl ScratchIndex {
 impl Drop for ScratchIndex {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir(crate::store::parent(&self.0));
     }
 }
 

@@ -170,11 +170,11 @@ fn sorted_cards(events: &[Json]) -> Vec<i64> {
     cards
 }
 
-/// `run RUN_DIR` with the fake `claude` on PATH, which must succeed.
+/// `run RUN_DIR --unguarded` with the fake `claude` on PATH, which must succeed.
 #[track_caller]
 fn relaunch(w: &FakeSupervisor) {
     w.cli_with(
-        &os_args!["run", run_dir(w)],
+        &os_args!["run", run_dir(w), "--unguarded"],
         CliOpts {
             env: relaunch_env(w),
             ..CliOpts::default()
@@ -861,7 +861,7 @@ mod evidence {
         assert_eq!(w.branch_tip(RUN), head);
         assert!(!w.paths().handoff.exists()); // the blocked run's handoff is gone
         assert_eq!(runs_lines(&w).len(), 1);
-        assert!(runs_lines(&w)[0].contains("| complete |"));
+        assert!(runs_lines(&w)[0].contains("| complete, unguarded |"));
     }
 
     #[test]
@@ -910,7 +910,11 @@ mod evidence {
             .collect();
         let [ours] = <[usize; 1]>::try_from(ours)
             .unwrap_or_else(|o| panic!("expected one line of this run: {o:?} in {all:#?}"));
-        assert!(all[ours].contains("| complete |"), "{}", all[ours]);
+        assert!(
+            all[ours].contains("| complete, unguarded |"),
+            "{}",
+            all[ours]
+        );
         let theirs = all
             .iter()
             .position(|l| l == other)
@@ -1082,27 +1086,39 @@ mod security {
     fn test_a_gitlink_committed_at_dot_claude_requires_the_security_gate_and_is_named() {
         const SENTENCE: &str =
             "These files, which agents or tools take instructions from, changed:";
-        // The implementer rewrites README.md as it is (no change), then commits one inert
-        // gitlink at `.claude`: an index entry of mode 160000 naming the base commit, with no
-        // `.gitmodules` and nothing cloned. The run's only change.
-        let mut step = tampering(|_, ws, _| {
-            let base = run_git(ws, &["rev-parse", "HEAD"]);
-            let entry = format!("160000,{base},.claude");
-            run_git(ws, &["update-index", "--add", "--cacheinfo", &entry]);
-            run_git(
-                ws,
-                &[
+        // The implementer, a Codex worker (a Claude one has its own commit kept and undone,
+        // G5, and leadhand never commits a gitlink), rewrites README.md as it is (no change),
+        // then commits one inert gitlink at `.claude`: an index entry of mode 160000 naming the
+        // base commit, with no `.gitmodules` and nothing cloned. The run's only change.
+        let mut w = codex_world(
+            &[card_with(
+                1,
+                CardOpts {
+                    route: Some(CODEX_CARD),
+                    ..CardOpts::default()
+                },
+            )],
+            Options {
+                gates: true,
+                ..Options::default()
+            },
+        );
+        let entry = format!("160000,{},.claude", w.base);
+        let command = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let step = Step {
+            git: vec![
+                command(&["update-index", "--add", "--cacheinfo", &entry]),
+                command(&[
                     "-c",
                     "core.hooksPath=/dev/null",
                     "commit",
                     "--quiet",
                     "-m",
                     "gitlink",
-                ],
-            );
-        });
-        step.files = files(&[("README.md", "hello\n")]).files;
-        let mut w = gated(&[card(1)]);
+                ]),
+            ],
+            ..files(&[("README.md", "hello\n")])
+        };
         w.start();
         w.script(1, "implement", [step]);
         w.run();
@@ -1310,7 +1326,7 @@ mod guards {
             done["reasons"]
         );
         assert_eq!(w.branch_tip(RUN), w.base);
-        assert!(runs_lines(&w)[0].contains("| failed |"));
+        assert!(runs_lines(&w)[0].contains("| failed, unguarded |"));
     }
 
     #[test]

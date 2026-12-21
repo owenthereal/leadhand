@@ -21,7 +21,7 @@ The plugin's `bin/leadhand` runs the leadhand binary; Claude Code puts it on the
 
 ## Status
 
-Status: under construction. For attended runs on fixture and trial repos only until the run guard lands.
+Status: under construction, for attended runs only. Guarded runs: on macOS, when no worker role can resolve to Codex, by its routes, by an escalation or by a card's `Route:` pin (`docs/compatibility.md`, "What the run guard holds, and what it doesn't"). Codex routes and Linux run only unguarded (`leadhand run --unguarded`), attended and on fixture and trial repos only, until their evidence lands.
 
 Not supported in this version (`leadhand check` reports an error and `leadhand start` refuses):
 

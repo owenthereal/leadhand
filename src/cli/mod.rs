@@ -1,12 +1,15 @@
-//! The command line: all seventeen subcommands, with the Python's flags, positional
-//! arguments and defaults (contract item 1), parsed by clap (usage errors exit 2, deliberate
-//! change 4); the one caller-check entry point; and how a command's result becomes output
-//! and an exit code.
+//! The command line: all seventeen subcommands of the Python's, with its flags, positional
+//! arguments and defaults (contract item 1), then `acknowledge` (D27) and the run guard's hidden
+//! hook, `guard` (spec 1.3), parsed by clap (usage errors exit 2, deliberate change 4); the one
+//! caller-check entry point, with the guarded run's check in `caller` (spec 1.6); and how a
+//! command's result becomes output and an exit code.
 //!
 //! The commands a person types (`run`, `start`, `status`, `pause`, `cancel`, `unpark`,
-//! `report`, `check`, `launch-line`, `version`) carry a one-line purpose and an example in
-//! their help. Long flags may be abbreviated to any unambiguous prefix, as argparse allows.
+//! `report`, `check`, `launch-line`, `version`, `acknowledge`) carry a one-line purpose and an
+//! example in their help. Long flags may be abbreviated to any unambiguous prefix, as argparse
+//! allows.
 
+pub mod caller;
 pub mod human;
 
 use std::ffi::{OsStr, OsString};
@@ -33,9 +36,16 @@ use crate::{config, deck};
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+    /// The token the run guard's hook adds to a CLI call it approves (spec 1.6), as
+    /// `--guard-token TOKEN` after the call's own arguments. Every command accepts it so that
+    /// a call the hook rewrote parses; inside a guarded run the caller check takes the call's
+    /// stamp with it (`caller::check`), and nothing else is given it.
+    #[arg(long, global = true, hide = true, value_name = "TOKEN")]
+    pub guard_token: Option<OsString>,
 }
 
-/// The subcommands, in the Python's order.
+/// The subcommands, in the Python's order, then `acknowledge`, then the run guard's hook,
+/// `guard`.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(
@@ -161,6 +171,8 @@ pub enum Command {
         run_dir: Option<OsString>,
         #[arg(long, help = "load the leadhand plugin from this directory")]
         plugin_dir: Option<OsString>,
+        #[arg(long, help = UNGUARDED_HELP)]
+        unguarded: bool,
         #[arg(long = "print", hide = true)]
         print_mode: bool,
     },
@@ -174,6 +186,8 @@ pub enum Command {
         run_dir: Option<OsString>,
         #[arg(long, help = "load the leadhand plugin from this directory")]
         plugin_dir: Option<OsString>,
+        #[arg(long, help = "print the line that launches the run unguarded")]
+        unguarded: bool,
         #[arg(long, help = "print the line as one JSON object")]
         json: bool,
     },
@@ -199,12 +213,76 @@ pub enum Command {
         #[arg(long, help = "print the report's path as one JSON object")]
         json: bool,
     },
+
+    #[command(
+        about = "let a dispatch blocked because its worker's processes could not be accounted \
+                 for go on, once nothing of its worker's runs: its edits are saved, never \
+                 committed, and the step is issued again; or, with --integration and --tree, \
+                 let an integration whose conflict leadhand can't verify be committed at \
+                 exactly the tree status shows for it",
+        after_help = "Example:\n  leadhand acknowledge ~/.leadhand/myapp/runs/2026-11-10-retry-uploads \
+                      --dispatch c2-a1-implement-1 --note 'its terminal was closed'"
+    )]
+    Acknowledge {
+        #[arg(help = ACKNOWLEDGE_RUN_HELP)]
+        run_dir: OsString,
+        #[arg(
+            long,
+            required_unless_present = "integration",
+            conflicts_with = "integration",
+            help = "the ID of the blocked dispatch, as status names it"
+        )]
+        dispatch: Option<String>,
+        #[arg(
+            long,
+            requires = "tree",
+            help = "the ID of the integration left open with a conflict leadhand can't \
+                    verify, as status names it; with --tree"
+        )]
+        integration: Option<String>,
+        #[arg(
+            long,
+            requires = "integration",
+            conflicts_with = "dispatch",
+            help = "with --integration: the tree leadhand would commit, as status shows it; \
+                    only that tree is committed"
+        )]
+        tree: Option<String>,
+        #[arg(
+            long,
+            help = "why the operator knows nothing of its worker's runs, or why the tree is \
+                    right; - reads stdin"
+        )]
+        note: Option<OsString>,
+    },
+
+    /// The run guard's hook (spec 1.3): Claude Code runs it for the tool calls of a guarded
+    /// session, with the call on standard input.
+    #[command(hide = true)]
+    Guard,
 }
 
 /// How the commands that find a run take it (spec, "Commands you type").
 const RUN_HELP: &str = "the run: its directory, its deck.md, its run ID, its directory's name or \
                         its slug; default: the run whose worktree holds the current directory, \
                         else the only unfinished run of this repository";
+
+/// How `acknowledge` takes the run: always named, in any of the ways `status` takes one.
+const ACKNOWLEDGE_RUN_HELP: &str = "the run: its directory, its deck.md, its run ID, its \
+                                    directory's name or its slug";
+
+/// `run --unguarded` (D1).
+const UNGUARDED_HELP: &str = "launch without the run guard, as 0.3.0 launched every run \
+                              (attended use only)";
+
+/// The launch mode `--unguarded` asks for.
+fn guard_mode(unguarded: bool) -> crate::launch::history::GuardMode {
+    if unguarded {
+        crate::launch::history::GuardMode::Off
+    } else {
+        crate::launch::history::GuardMode::On
+    }
+}
 
 #[derive(Debug, Args)]
 pub struct DispatchArgs {
@@ -337,10 +415,15 @@ pub(crate) fn resolve_caller_in(env: &dyn Fn(&str) -> Option<OsString>) -> Resul
 // --------------------------------------------------------------------------
 // Running a command
 
-/// Parses the command line, resolves the caller, checks it (`recorded_caller`), runs the
-/// command and prints its error.
-pub fn main() -> ExitCode {
-    let (command, _) = match parse(std::env::args_os()) {
+/// Parses the command line `argv`, resolves the caller, runs the command once the caller is
+/// checked against the run it acts on (`caller::check`, then, as 0.3.0 did, `recorded_caller`)
+/// and prints its error. Started by its second name (`leadhand-probe`), the binary only probes
+/// (`guard::probe`): no command, no caller check.
+pub fn main(argv: Vec<OsString>) -> ExitCode {
+    if crate::guard::probe::started_as_probe(&argv) {
+        return crate::guard::probe::main(&argv);
+    }
+    let (cli, _) = match parse_cli(argv.clone()) {
         Ok(parsed) => parsed,
         Err(e) => {
             // Help goes to stdout with exit 0; a usage error to stderr with exit 2.
@@ -354,8 +437,20 @@ pub fn main() -> ExitCode {
             return ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2));
         }
     };
+    let Cli {
+        command,
+        guard_token,
+    } = cli;
     let caller = resolve_caller();
-    match recorded_caller(&command, &caller).and_then(|()| run(command, &caller)) {
+    let gate: &Gate = &|kind, run| {
+        let pass = match caller::check(kind, run, &argv, guard_token.as_deref(), &caller)? {
+            caller::Pass::AsBefore => recorded_caller(kind, &caller).map(|()| None),
+            caller::Pass::Approved(approved) => Ok(Some(approved)),
+        }?;
+        crate::testing::run_point("after_the_caller_check");
+        Ok(pass)
+    };
+    match run(command, &caller, gate) {
         Ok(code) => code,
         Err(e) => report(&e, &mut std::io::stdout(), &mut std::io::stderr().lock()),
     }
@@ -366,33 +461,89 @@ pub fn main() -> ExitCode {
 /// session, and acts only when it is a command of the session the launcher recorded
 /// (`launch::lock::recorded_session`); a run directory set but empty is a cleared anchor, and
 /// refused. `version` is exempt, and so is `dispatch-runner`, which is detached from the
-/// session and proves its start another way.
-fn recorded_caller(command: &Command, caller: &Result<Caller>) -> Result<()> {
-    if matches!(command, Command::Version | Command::DispatchRunner { .. }) {
+/// session and proves its start another way, and `guard`, which checks the session itself and
+/// refuses as a hook does, with exit 2.
+fn recorded_caller(kind: caller::Kind, caller: &Result<Caller>) -> Result<()> {
+    if matches!(kind, caller::Kind::Anywhere | caller::Kind::Runner(_)) {
         return Ok(());
     }
     let caller = caller.as_ref().map_err(Clone::clone)?;
     if let Some(dir) = &caller.run_dir {
         let me = rustix::process::getpid().as_raw_pid();
-        crate::launch::lock::recorded_session(&crate::state::run_paths(dir), me)?;
+        let dir = crate::paths::reached(dir);
+        crate::launch::lock::recorded_session(&crate::state::run_paths(&dir), me)?;
     }
     Ok(())
 }
 
 /// The parsed command and its name as typed (the subcommand clap matched).
+#[cfg(test)]
 fn parse(
     argv: impl IntoIterator<Item = impl Into<OsString> + Clone>,
 ) -> std::result::Result<(Command, String), clap::Error> {
+    parse_cli(argv).map(|(cli, name)| (cli.command, name))
+}
+
+/// `parse`, with the global flags.
+fn parse_cli(
+    argv: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+) -> std::result::Result<(Cli, String), clap::Error> {
     let matches = Cli::command().try_get_matches_from(argv)?;
     let name = matches.subcommand_name().unwrap_or_default().to_owned();
     let cli = Cli::from_arg_matches(&matches)?;
-    Ok((cli.command, name))
+    Ok((cli, name))
 }
 
-fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
+/// The caller check of a command of the kind given, acting on the run given (`None` when it
+/// acts on none that can be found): `Ok` when the command may go on, with the call the run
+/// guard approved, if it is one.
+type Gate<'a> = dyn Fn(caller::Kind<'_>, Option<&Path>) -> Result<Option<caller::Approved>> + 'a;
+
+/// Runs `command` once `gate` lets it act on the run it acts on, found as the command finds
+/// it (spec 1.6: the run the caller check judges is the run the command acts on). A command
+/// that selects its run (`runsel::selection`, `launch::Target`) is handed the run the check
+/// judged; one that names its run by a path is checked against the folder its own first step
+/// makes of that path, by the same function: `py_absolute` for `next`, `record` and `timer`,
+/// the real folder for `dispatch` and `stop-dispatch`,
+/// `dispatch::caller::worker_run` for `dispatch-runner`; and `start` against the run of its
+/// deck it would resume or replace, with the repository it starts its run in
+/// (`engine::start::start_target`). A working folder that can't be read, when the run is
+/// found from it, ends the call before the check, with the error the command gives.
+///
+/// For stamped calls, runners and `acknowledge`, resolve the run folder before the check (D-I1).
+/// Both the check and the command act on that folder, even if the original name is a link
+/// that now points elsewhere. Keep that name for messages and records (`paths::shown`).
+fn run(command: Command, caller: &Result<Caller>, gate: &Gate) -> Result<ExitCode> {
+    use crate::engine::cards::py_absolute;
+    use crate::runsel::selection;
+    use caller::Kind;
+    // Failure to resolve is final. Keep the command's own missing-directory diagnostic.
+    let missing: fn(&Path, &Path) -> String = match command {
+        Command::Status { .. } => |name, _| format!("not a run directory: {}", name.display()),
+        Command::Report { .. } => {
+            |name, _| format!("not a run directory (no run.json): {}", name.display())
+        }
+        Command::Dispatch(_) | Command::StopDispatch { .. } | Command::DispatchRunner { .. } => {
+            |name, _| {
+                format!(
+                    "refused: {} is not a run directory (no run.json with a run_id)",
+                    name.display()
+                )
+            }
+        }
+        _ => |_, abs| format!("not a run directory (no run.json): {}", abs.display()),
+    };
+    let resolve = |name: &Path| crate::paths::resolve(name, |abs| Error::msg(missing(name, abs)));
+    let cwd = || std::env::current_dir().map_err(|e| Error::io(Path::new("."), e));
     match command {
-        Command::Version => version(),
-        Command::Check { deck, repo, json } => check(&deck, &repo, json),
+        Command::Version => {
+            gate(Kind::Anywhere, None)?;
+            version()
+        }
+        Command::Check { deck, repo, json } => {
+            gate(Kind::NoRun, None)?;
+            check(&deck, &repo, json)
+        }
         Command::Route {
             deck,
             card,
@@ -401,58 +552,166 @@ fn run(command: Command, caller: &Result<Caller>) -> Result<ExitCode> {
             last_vendor,
             repo,
             installed,
-        } => route(RouteArgs {
-            deck: &deck,
-            card,
-            role: &role,
-            attempt,
-            last_vendor,
-            repo: &repo,
-            installed: installed.as_deref(),
-        }),
+        } => {
+            gate(Kind::NoRun, None)?;
+            route(RouteArgs {
+                deck: &deck,
+                card,
+                role: &role,
+                attempt,
+                last_vendor,
+                repo: &repo,
+                installed: installed.as_deref(),
+            })
+        }
         // An empty run argument is none at all, as the Python's `if args.run_dir` reads it.
         Command::Status { run_dir, json } => {
-            crate::status::command(run_dir.as_deref().filter(|d| !d.is_empty()), json)
+            let arg = run_dir.as_deref().filter(|d| !d.is_empty());
+            let run = selection("status", &[], arg, &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
+            gate(Kind::Stamped, run.dir())?;
+            crate::status::command(run.reached(), json)
         }
-        Command::Report { run_dir, json } => crate::report::command(run_dir.as_deref(), json),
+        Command::Report { run_dir, json } => {
+            let run = selection("report", &[], run_dir.as_deref(), &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
+            gate(Kind::Stamped, run.dir())?;
+            crate::report::command(run.reached(), json)
+        }
         Command::Start {
             deck,
             repo,
             new,
             json,
-        } => crate::engine::start::command(&deck, &repo, new, json),
-        Command::Next { run_dir } => crate::engine::shell::command(&run_dir),
-        Command::Record(args) => crate::engine::record::command(args),
-        Command::Timer { run_dir, dispatch } => crate::engine::timer::command(&run_dir, &dispatch),
-        Command::Dispatch(args) => crate::dispatch::cmd::dispatch_command(&args, caller),
+        } => {
+            let (top, found) =
+                crate::engine::start::start_target(Path::new(&deck), Path::new(&repo));
+            gate(Kind::Never("start", top.as_deref()), found.as_deref())?;
+            crate::engine::start::command(&deck, &repo, new, json)
+        }
+        Command::Next { run_dir } => {
+            let named = py_absolute(Path::new(&run_dir))?;
+            let (run, _resolved) = resolve(&named)?;
+            let approved = gate(Kind::Stamped, Some(&named))?;
+            crate::engine::shell::command(run.as_os_str(), approved.as_ref())
+        }
+        Command::Record(mut args) => {
+            let named = py_absolute(Path::new(&args.run_dir))?;
+            let (run, _resolved) = resolve(&named)?;
+            gate(Kind::Stamped, Some(&named))?;
+            args.run_dir = run.into_os_string();
+            crate::engine::record::command(args)
+        }
+        Command::Timer { run_dir, dispatch } => {
+            let named = py_absolute(Path::new(&run_dir))?;
+            let (run, _resolved) = resolve(&named)?;
+            gate(Kind::Stamped, Some(&named))?;
+            crate::engine::timer::command(run.as_os_str(), &dispatch)
+        }
+        Command::Dispatch(args) => {
+            let (run, _resolved) = resolve(&crate::pytext::pure_path(&args.run))?;
+            gate(Kind::Stamped, Some(&run))?;
+            crate::dispatch::cmd::dispatch_command(&args, caller)
+        }
         Command::StopDispatch { run_dir, dispatch } => {
+            let (run, _resolved) = resolve(&crate::pytext::pure_path(&run_dir))?;
+            gate(Kind::Stamped, Some(&run))?;
             crate::dispatch::cmd::stop_command(&run_dir, &dispatch, caller)
         }
         Command::DispatchRunner { worker_dir } => {
+            // A folder that isn't a worker folder is refused by the runner, in its own words.
+            let found = crate::dispatch::caller::worker_run(Path::new(&worker_dir)).ok();
+            let (worker, run) = found.as_ref().map(|(wd, run)| (wd, run)).unzip();
+            let resolved = run.map(|dir| resolve(dir)).transpose()?;
+            let worker = worker
+                .zip(resolved.as_ref())
+                .map(|(wd, (real, _))| real.join("workers").join(crate::paths::py_name(wd)));
+            gate(Kind::Runner(worker.as_deref()), run.map(PathBuf::as_path))?;
             crate::dispatch::cmd::runner_command(&worker_dir, caller)
         }
         Command::Run {
             run_dir,
             plugin_dir,
+            unguarded,
             print_mode,
-        } => crate::launch::run_command(run_dir.as_deref(), plugin_dir.as_deref(), print_mode),
+        } => {
+            let target = crate::launch::Target::of("run", run_dir.as_deref(), &cwd()?);
+            gate(Kind::Never("run", None), target.dir().as_deref())?;
+            crate::launch::run_command(
+                target,
+                plugin_dir.as_deref(),
+                guard_mode(unguarded),
+                print_mode,
+            )
+        }
         Command::LaunchLine {
             run_dir,
             plugin_dir,
+            unguarded,
             json,
-        } => crate::launch::launch_line_command(run_dir.as_deref(), plugin_dir.as_deref(), json),
+        } => {
+            let target = crate::launch::Target::of("launch-line", run_dir.as_deref(), &cwd()?);
+            gate(Kind::Never("launch-line", None), target.dir().as_deref())?;
+            crate::launch::launch_line_command(
+                target,
+                plugin_dir.as_deref(),
+                guard_mode(unguarded),
+                json,
+            )
+        }
         Command::Pause { run_dir, json } => {
-            crate::engine::control::pause_command(run_dir.as_deref(), json)
+            let run = selection("pause", &[], run_dir.as_deref(), &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
+            gate(Kind::Stamped, run.dir())?;
+            crate::engine::control::pause_command(run.reached(), json)
         }
         Command::Cancel { run_dir, json } => {
-            crate::engine::control::cancel_command(run_dir.as_deref(), json)
+            let run = selection("cancel", &[], run_dir.as_deref(), &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
+            gate(Kind::Stamped, run.dir())?;
+            crate::engine::control::cancel_command(run.reached(), json)
         }
         Command::Unpark {
             run_dir,
             card,
             note,
             json,
-        } => crate::engine::control::unpark_command(run_dir.as_deref(), card, &note, json),
+        } => {
+            let after = crate::engine::control::unpark_after(card, &note);
+            let run = selection("unpark", &after, run_dir.as_deref(), &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
+            gate(Kind::Stamped, run.dir())?;
+            crate::engine::control::unpark_command(run.reached(), card, &note, json)
+        }
+        Command::Acknowledge {
+            run_dir,
+            dispatch,
+            integration,
+            tree,
+            note,
+        } => {
+            use crate::engine::acknowledge::{Target, command};
+            // The parser lets through exactly one of a dispatch and an integration with its
+            // tree.
+            let target = match (&dispatch, &integration, &tree) {
+                (Some(id), None, None) => Target::Dispatch(id),
+                (None, Some(id), Some(tree)) => Target::Integration { id, tree },
+                _ => {
+                    return Err(Error::msg(
+                        "acknowledge takes --dispatch ID, or --integration ID with --tree TREE",
+                    ));
+                }
+            };
+            let after = target.after(note.as_deref());
+            let run = selection("acknowledge", &after, Some(&run_dir), &cwd()?);
+            let _resolved = run.dir().map(resolve).transpose()?;
+            gate(Kind::Operator, run.dir())?;
+            command(run.reached(), target, note.as_deref())
+        }
+        Command::Guard => {
+            gate(Kind::Anywhere, None)?;
+            Ok(crate::guard::cmd::command())
+        }
     }
 }
 
@@ -737,7 +996,94 @@ mod tests {
     fn the_seventeen_python_commands_in_order() {
         let cli = Cli::command();
         let names: Vec<&str> = cli.get_subcommands().map(|c| c.get_name()).collect();
-        assert_eq!(names, PYTHON_COMMANDS);
+        assert_eq!(names[..17], PYTHON_COMMANDS);
+        assert_eq!(names[17..], ["acknowledge", "guard"]);
+    }
+
+    #[test]
+    fn acknowledge_has_a_purpose_an_example_and_takes_its_run_dispatch_and_note() {
+        let text = help("acknowledge");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            !lines[0].is_empty() && !lines[0].starts_with("Usage:"),
+            "{text}"
+        );
+        let at = lines
+            .iter()
+            .position(|l| *l == "Example:")
+            .unwrap_or_else(|| panic!("no example:\n{text}"));
+        let words = shell_words(lines[at + 1].trim());
+        let args: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
+        assert_eq!(parse_ok(&args).1, "acknowledge", "{text}");
+        match parse_ok(&["acknowledge", "/r", "--dispatch", "c1-a1-implement-1"]).0 {
+            Command::Acknowledge {
+                run_dir,
+                dispatch,
+                integration: None,
+                tree: None,
+                note: None,
+            } => assert_eq!(
+                (run_dir, dispatch.as_deref()),
+                (os("/r"), Some("c1-a1-implement-1"))
+            ),
+            other => panic!("{other:?}"),
+        }
+        match parse_ok(&["acknowledge", "/r", "--dispatch", "d", "--note", "-"]).0 {
+            Command::Acknowledge { note, .. } => assert_eq!(note, Some(os("-"))),
+            other => panic!("{other:?}"),
+        }
+        // The run is always named, and so is what is acknowledged: a dispatch, or an
+        // integration with its tree.
+        for args in [
+            &["acknowledge", "/r"][..],
+            &["acknowledge", "--dispatch", "d"],
+        ] {
+            assert_eq!(usage_error(args).exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn acknowledge_takes_an_integration_with_its_tree_in_place_of_a_dispatch() {
+        match parse_ok(&[
+            "acknowledge",
+            "/r",
+            "--integration",
+            "c1-i1",
+            "--tree",
+            "abc",
+        ])
+        .0
+        {
+            Command::Acknowledge {
+                run_dir,
+                dispatch: None,
+                integration,
+                tree,
+                note: None,
+            } => assert_eq!(
+                (run_dir, integration.as_deref(), tree.as_deref()),
+                (os("/r"), Some("c1-i1"), Some("abc"))
+            ),
+            other => panic!("{other:?}"),
+        }
+        // Exactly one of the two is named; the tree goes with the integration, and only it.
+        for args in [
+            &["acknowledge", "/r", "--integration", "c1-i1"][..],
+            &["acknowledge", "/r", "--tree", "abc"],
+            &["acknowledge", "/r", "--dispatch", "d", "--tree", "abc"],
+            &[
+                "acknowledge",
+                "/r",
+                "--dispatch",
+                "d",
+                "--integration",
+                "c1-i1",
+                "--tree",
+                "abc",
+            ],
+        ] {
+            assert_eq!(usage_error(args).exit_code(), 2, "{args:?}");
+        }
     }
 
     #[test]
@@ -793,9 +1139,22 @@ mod tests {
         match parse_ok(&["run", "/r"]).0 {
             Command::Run {
                 plugin_dir,
+                unguarded,
                 print_mode,
                 ..
-            } => assert_eq!((plugin_dir, print_mode), (None, false)),
+            } => assert_eq!((plugin_dir, unguarded, print_mode), (None, false, false)),
+            other => panic!("{other:?}"),
+        }
+        match parse_ok(&["run", "/r", "--unguarded"]).0 {
+            Command::Run { unguarded, .. } => assert!(unguarded),
+            other => panic!("{other:?}"),
+        }
+        match parse_ok(&["launch-line", "/r"]).0 {
+            Command::LaunchLine { unguarded, .. } => assert!(!unguarded),
+            other => panic!("{other:?}"),
+        }
+        match parse_ok(&["launch-line", "--unguarded", "/r"]).0 {
+            Command::LaunchLine { unguarded, .. } => assert!(unguarded),
             other => panic!("{other:?}"),
         }
     }
@@ -999,6 +1358,24 @@ mod tests {
     }
 
     #[test]
+    fn the_guard_hook_and_its_token_flag_parse_and_stay_out_of_help() {
+        assert!(matches!(parse_ok(&["guard"]).0, Command::Guard));
+        // The token goes after a command's own arguments, as the hook rewrites a call.
+        let next = parse_ok(&["next", "/r", "--guard-token", "ab12"]).0;
+        assert!(matches!(next, Command::Next { .. }), "{next:?}");
+        let version = parse_ok(&["version", "--guard-token", "ab12"]).0;
+        assert!(matches!(version, Command::Version), "{version:?}");
+        let mut cli = Cli::command();
+        let top = cli.render_help().to_string();
+        assert!(
+            !top.lines().any(|l| l.trim_start().starts_with("guard")),
+            "{top}"
+        );
+        assert!(!top.contains("--guard-token"), "{top}");
+        assert!(!help("next").contains("--guard-token"));
+    }
+
+    #[test]
     fn help_names_every_flag_and_record_kind() {
         let record = help("record");
         for word in [
@@ -1094,16 +1471,148 @@ mod tests {
             run_dir: None,
             run_id: None,
         });
-        let e = run(command, &caller).unwrap_err();
+        let e = run(command, &caller, &|_, _| Ok(None)).unwrap_err();
         assert_eq!(
             (e.message.as_str(), e.exit),
             ("not a run directory (no run.json): /no/such/run dir", 1)
         );
     }
 
+    /// The run each command's caller check is given (`cli::run`'s `gate`), which the command
+    /// then acts on: the folder its arguments give, found as the command finds it. A command
+    /// that names no run that can be found is given none.
+    #[test]
+    fn the_run_a_call_is_checked_against_is_the_one_its_command_acts_on() {
+        let tmp = tempfile::Builder::new()
+            .prefix("lh cli ")
+            .tempdir()
+            .unwrap();
+        let dir = tmp.path().join("run");
+        std::fs::create_dir_all(dir.join("workers/c1-a1-implement-1")).unwrap();
+        std::fs::write(dir.join("run.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("deck.md"), "# Deck\n").unwrap();
+        let name = dir.to_str().unwrap();
+        let at = Some(dir.clone());
+        let real = Some(crate::pytext::real_path(&dir));
+        let deck = format!("{name}/deck.md");
+        let worker = format!("{name}/workers/c1-a1-implement-1");
+        let elsewhere = format!("{name}/cards/c1-a1-implement-1");
+        let dispatch = [
+            "dispatch",
+            "--run",
+            name,
+            "--dispatch-id",
+            "d1",
+            "--attempt",
+            "1",
+            "--role",
+            "implementer",
+            "--model",
+            "m",
+            "--effort",
+            "e",
+            "--brief",
+            "b",
+            "--report",
+            "r",
+            "--cwd",
+            "c",
+        ];
+        let cases: Vec<(Vec<&str>, Option<PathBuf>)> = vec![
+            (vec!["next", name], at.clone()),
+            (vec!["timer", name, "--dispatch", "d1"], at.clone()),
+            (
+                vec!["stop-dispatch", name, "--dispatch", "d1"],
+                real.clone(),
+            ),
+            (vec!["record", name, "park", "--card", "1"], at.clone()),
+            (dispatch.to_vec(), real.clone()),
+            (vec!["dispatch-runner", &worker], at.clone()),
+            (vec!["dispatch-runner", &elsewhere], None),
+            (vec!["status", name], at.clone()),
+            (vec!["status", &deck], at.clone()),
+            (vec!["report", name], at.clone()),
+            (vec!["pause", name], at.clone()),
+            (vec!["cancel", &deck], at.clone()),
+            (
+                vec!["unpark", name, "--card", "1", "--note", "n"],
+                at.clone(),
+            ),
+            (vec!["acknowledge", name, "--dispatch", "d1"], at.clone()),
+            (vec!["run", &deck], at.clone()),
+            (vec!["launch-line", name], at.clone()),
+            (vec!["start", &deck], None),
+            (vec!["check", &deck], None),
+        ];
+        let caller = Ok(Caller {
+            run_dir: None,
+            run_id: None,
+        });
+        let given_for = |args: &[&str]| {
+            let given = std::cell::RefCell::new(None);
+            let gate = |_: caller::Kind, run: Option<&Path>| {
+                given.replace(Some(run.map(Path::to_path_buf)));
+                Err(Error::msg("checked"))
+            };
+            let e = run(parse_ok(args).0, &caller, &gate).unwrap_err();
+            assert_eq!(e.message, "checked", "{args:?}");
+            given.into_inner().expect("the gate was given a run")
+        };
+        for (args, want) in cases {
+            assert_eq!(given_for(&args), want, "{args:?}");
+        }
+        // An empty run is no run named: the one found from the current directory, as for a
+        // `status` that names none.
+        assert_eq!(given_for(&["status", ""]), given_for(&["status"]));
+        // The same folder named by a relative path, from the current directory: each command
+        // is given it as that command spells it.
+        let here = std::env::current_dir().unwrap();
+        let up = "../".repeat(here.components().count() - 1);
+        let rel = format!("{up}{}", name.trim_start_matches('/'));
+        let rel_deck = format!("{rel}/deck.md");
+        let rel_worker = format!("{rel}/workers/c1-a1-implement-1");
+        let rel_elsewhere = format!("{rel}/cards/c1-a1-implement-1");
+        let joined = Some(here.join(&rel));
+        let as_typed = Some(PathBuf::from(&rel));
+        let mut rel_dispatch = dispatch;
+        rel_dispatch[2] = &rel;
+        let cases: Vec<(Vec<&str>, Option<PathBuf>)> = vec![
+            (vec!["next", &rel], joined.clone()),
+            (vec!["timer", &rel, "--dispatch", "d1"], joined.clone()),
+            (
+                vec!["stop-dispatch", &rel, "--dispatch", "d1"],
+                real.clone(),
+            ),
+            (vec!["record", &rel, "park", "--card", "1"], joined.clone()),
+            (rel_dispatch.to_vec(), real.clone()),
+            (vec!["dispatch-runner", &rel_worker], at.clone()),
+            (vec!["dispatch-runner", &rel_elsewhere], None),
+            (vec!["status", &rel], as_typed.clone()),
+            (vec!["status", &rel_deck], as_typed.clone()),
+            (vec!["report", &rel], as_typed.clone()),
+            (vec!["pause", &rel], as_typed.clone()),
+            (vec!["cancel", &rel_deck], as_typed.clone()),
+            (
+                vec!["unpark", &rel, "--card", "1", "--note", "n"],
+                as_typed.clone(),
+            ),
+            (
+                vec!["acknowledge", &rel, "--dispatch", "d1"],
+                as_typed.clone(),
+            ),
+            (vec!["run", &rel_deck], at.clone()),
+            (vec!["launch-line", &rel], at.clone()),
+            (vec!["start", &rel_deck], None),
+            (vec!["check", &rel_deck], None),
+        ];
+        for (args, want) in cases {
+            assert_eq!(given_for(&args), want, "{args:?}");
+        }
+    }
+
     #[test]
     fn version_is_the_release_version() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.4.0");
     }
 
     fn caller(vars: &[(&str, &str)]) -> Result<Caller> {

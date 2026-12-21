@@ -27,12 +27,13 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::json::Json;
 use common::launch_world::{
-    AGENT, FIRST_MESSAGE_END, LOGGING_TOOL, RunOpts, SPACES_WARNING_TAIL, WAIT, World,
+    AGENT, FIRST_MESSAGE_END, LOGGING_TOOL, RunOpts, SPACES_WARNING_TAIL, SUPERVISOR_ROUTE, WAIT,
+    World,
 };
 use common::{names_bin, names_bin_between, os_vec, path_str, realpath, shlex_join, str_vec};
 
@@ -934,7 +935,7 @@ mod ownership {
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0]["run_id"], w.run_id.as_str());
         let mut want = kinds.clone();
-        want.push("resumed".to_string());
+        want.extend(["launched".to_string(), "resumed".to_string()]);
         assert_eq!(w.kinds(), want);
     }
 
@@ -944,7 +945,10 @@ mod ownership {
         let r = w.run(&[]);
         assert_eq!(r.code, 0, "{r}");
         assert_eq!(w.starts().len(), 1);
-        assert_eq!(w.kinds(), ["run_started"]);
+        assert_eq!(
+            w.kinds(),
+            ["run_started", "requires_leadhand_0_4", "launched"]
+        );
     }
 
     /// Covers R7: the recorded start time is the process table's, read without `ps`.
@@ -1402,5 +1406,1203 @@ mod keep_awake {
         assert_eq!(r.code, 0, "{r}");
         assert_eq!(w.starts().len(), 1);
         assert!(!w.keep_awake_log.exists());
+    }
+}
+
+// --------------------------------------------------------------------------
+// Guarded and unguarded launches, and the launch history (D1, D2, D17, D20)
+
+mod launch_history {
+    use std::ffi::OsStr;
+
+    use super::*;
+    use common::json;
+    use common::supervisor::GUARDED_LAUNCH;
+    use common::{Out, lines, read_json, shlex_split, write_text};
+
+    /// `run TARGET`, guarded: no `--unguarded`.
+    #[track_caller]
+    fn guarded(w: &World) -> Out {
+        w.run_with(
+            &[],
+            RunOpts {
+                guarded: true,
+                ..RunOpts::default()
+            },
+        )
+    }
+
+    /// A refusal's shell line, as its words.
+    #[track_caller]
+    fn words(line: &str) -> Vec<String> {
+        shlex_split(line).unwrap_or_else(|| panic!("not a shell line: {line}"))
+    }
+
+    /// The words, after the binary, of the line that launches the world's run unguarded,
+    /// keeping `plugin`, the plugin folder the refused launch was given (A-M2).
+    fn unguarded_line(w: &World, plugin: Option<&Path>) -> Vec<String> {
+        let mut line = str_vec(&["run", path_str(&w.run_dir)]);
+        if let Some(dir) = plugin {
+            line.extend(str_vec(&["--plugin-dir", path_str(dir)]));
+        }
+        line.push("--unguarded".to_string());
+        line
+    }
+
+    /// The words, after the binary, of the line that starts a new run of the world's deck.
+    fn new_run_line(w: &World) -> Vec<String> {
+        let meta = w.sup.meta();
+        str_vec(&[
+            "start",
+            meta["deck_source"].as_str().unwrap(),
+            "--repo",
+            meta["repo"].as_str().unwrap(),
+            "--new",
+        ])
+    }
+
+    /// What a refused launch must leave as it was: the run's event kinds and the supervisors
+    /// started.
+    fn before(w: &World) -> (Vec<String>, usize) {
+        (w.kinds(), w.starts().len())
+    }
+
+    /// The guard's own refusal (D20): exit 1, no supervisor started and no event appended
+    /// since `before`, `error: …` first, then the line that launches the run unguarded and,
+    /// when `start_new`, the one that starts a new run of its deck, last. Returns the stderr
+    /// lines.
+    #[track_caller]
+    fn assert_guard_refusal(
+        w: &World,
+        r: &Out,
+        before: &(Vec<String>, usize),
+        start_new: bool,
+    ) -> Vec<String> {
+        assert_guard_refusal_given(w, r, before, start_new, None)
+    }
+
+    /// `assert_guard_refusal` of a launch given the plugin folder `plugin`, which the line
+    /// that launches the run unguarded keeps.
+    #[track_caller]
+    fn assert_guard_refusal_given(
+        w: &World,
+        r: &Out,
+        before: &(Vec<String>, usize),
+        start_new: bool,
+        plugin: Option<&Path>,
+    ) -> Vec<String> {
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(w.starts().len(), before.1, "{r}");
+        assert_eq!(w.kinds(), before.0, "{r}");
+        let stderr = lines(&r.stderr_text());
+        assert!(stderr[0].starts_with("error: "), "{r}");
+        let commands: Vec<Vec<String>> = stderr
+            .iter()
+            .filter(|l| shlex_split(l).is_some_and(|w| w.first().is_some_and(names_bin)))
+            .map(|l| words(l))
+            .collect();
+        let mut want = vec![unguarded_line(w, plugin)];
+        if start_new {
+            want.push(new_run_line(w));
+        }
+        let got: Vec<Vec<String>> = commands.iter().map(|c| c[1..].to_vec()).collect();
+        assert_eq!(got, want, "{r}");
+        assert_eq!(
+            words(stderr.last().unwrap())[1..],
+            *want.last().unwrap(),
+            "{r}"
+        );
+        stderr
+    }
+
+    /// A refusal 0.3.0 already makes: it never offers `--unguarded`.
+    #[track_caller]
+    fn assert_never_unguarded(r: &Out) {
+        assert_eq!(r.code, 1, "{r}");
+        assert!(!r.stderr_text().contains("--unguarded"), "{r}");
+    }
+
+    /// A launch's `launched` and `resumed` are appended under one hold of the run's state lock,
+    /// so no other writer's event (an operator's `unpark`, a runner's) lands between them: at
+    /// the point between the two, a command that takes the state lock waits until both are
+    /// written.
+    #[test]
+    fn test_nothing_lands_between_a_launchs_launched_and_resumed() {
+        let w = World::new();
+        assert_eq!(w.run(&[]).code, 0);
+        w.progress();
+        let probe = w.tmp.join("probe.sh");
+        let done = w.tmp.join("probe-done");
+        let seen = w.tmp.join("probe-seen");
+        let q = |p: &Path| format!("'{}'", p.display());
+        common::write_executable(
+            &probe,
+            format!(
+                "#!/bin/sh\n\
+                 ( {bin} unpark {run} --card 1 --note probe >/dev/null 2>&1; : > {done} ) &\n\
+                 i=0\n\
+                 while [ $i -lt 40 ]; do\n\
+                 \x20 if [ -e {done} ]; then echo ran > {seen}; exit 0; fi\n\
+                 \x20 /bin/sleep 0.05; i=$((i+1))\n\
+                 done\n\
+                 echo waited > {seen}\n",
+                bin = q(&common::bin()),
+                run = q(&w.run_dir),
+                done = q(&done),
+                seen = q(&seen),
+            ),
+        );
+        let probe_text = path_str(&probe);
+        let r = w.run_with(
+            &[],
+            RunOpts {
+                env: &[
+                    ("LEADHAND_TEST_RUN_AT", "between_launched_and_resumed"),
+                    ("LEADHAND_TEST_RUN_PROGRAM", probe_text),
+                ],
+                ..RunOpts::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{r}");
+        // The command that takes the state lock was still waiting for it two seconds on.
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "waited\n", "{r}");
+        let kinds = w.kinds();
+        let last = kinds.iter().rposition(|k| k == "launched").unwrap();
+        assert_eq!(kinds[last..last + 2], ["launched", "resumed"], "{kinds:?}");
+    }
+
+    #[test]
+    fn test_every_launch_appends_launched_with_its_nonce_before_claude_starts() {
+        let w = World::guardable();
+        let seeing = RunOpts {
+            env: &[("FAKE_CLAUDE_EVENTS", "1")],
+            ..RunOpts::default()
+        };
+        assert_eq!(w.run_with(&[], seeing).code, 0);
+        let first_holder = w.holder();
+        w.progress();
+        let seeing = RunOpts {
+            env: &[("FAKE_CLAUDE_EVENTS", "1")],
+            ..RunOpts::default()
+        };
+        assert_eq!(w.run_with(&[], seeing).code, 0);
+        let launched = w.events("launched");
+        assert_eq!(launched.len(), 2, "{launched:?}");
+        let starts = w.starts();
+        assert_eq!(starts.len(), 2);
+        // Each `claude` found its launch's event already written: the first launch's last,
+        // a relaunch's followed only by `resumed`.
+        let seen = |n: usize| -> Vec<Json> { starts[n].rec["events"].as_array().unwrap().to_vec() };
+        let kinds = |events: &[Json]| -> Vec<String> {
+            events
+                .iter()
+                .map(|e| e["kind"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let first = seen(0);
+        assert_eq!(
+            kinds(&first),
+            ["run_started", "requires_leadhand_0_4", "launched"]
+        );
+        assert_eq!(first.last().unwrap(), &launched[0]);
+        let second = seen(1);
+        assert_eq!(kinds(&second[second.len() - 2..]), ["launched", "resumed"]);
+        assert_eq!(&second[second.len() - 2], &launched[1]);
+        // The nonce each records is the one holder.json got, new at each launch.
+        assert_eq!(launched[0]["launch"], first_holder["launch"]);
+        assert_eq!(launched[1]["launch"], w.holder()["launch"]);
+        assert_ne!(launched[0]["launch"], launched[1]["launch"]);
+        for e in &launched {
+            assert_eq!(e["run_id"], w.run_id.as_str(), "{e}");
+            assert_eq!(e["guard"], "off", "{e}");
+        }
+        // What a guarded launch would have refused, and the operator passed: nothing at
+        // first, then the unguarded launch before.
+        assert_eq!(launched[0]["passed"], Json::Arr(Vec::new()));
+        assert_eq!(launched[1]["passed"], Json::from(&["unguarded_launch"][..]));
+    }
+
+    /// A-M3: a guarded launch too appends its `launched`, `guard: on` with the nonce
+    /// holder.json gets, before `claude` starts: the first launch's last, and a relaunch's,
+    /// once its supervisor worked, followed only by `resumed`.
+    #[test]
+    fn test_every_guarded_launch_appends_launched_with_its_nonce_before_claude_starts() {
+        let w = World::guarded();
+        let seeing = || RunOpts {
+            guarded: true,
+            env: &[("FAKE_CLAUDE_EVENTS", "1")],
+            ..RunOpts::default()
+        };
+        let kinds = |events: &[Json]| -> Vec<String> {
+            events
+                .iter()
+                .map(|e| e["kind"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let r = w.run_with(&[], seeing());
+        assert_eq!(r.code, 0, "{r}");
+        let first_holder = w.holder();
+        let starts = w.starts();
+        assert_eq!(starts.len(), 1, "{r}");
+        let first = starts[0].rec["events"].as_array().unwrap().to_vec();
+        assert_eq!(
+            kinds(&first),
+            ["run_started", "requires_leadhand_0_4", "launched"]
+        );
+        let launched = first.last().unwrap();
+        assert_eq!(launched["launch"], first_holder["launch"], "{launched}");
+        assert_eq!(launched["guard"], "on", "{launched}");
+        assert_eq!(launched["run_id"], w.run_id.as_str(), "{launched}");
+        assert_eq!(launched["passed"], Json::Arr(Vec::new()), "{launched}");
+        // Its supervisor worked: the launch's probe was issued and passed.
+        let launch = || ("launch", first_holder["launch"].clone());
+        common::rundir::append_event(&w.run_dir, "probe_issued", [launch()]);
+        common::rundir::append_event(
+            &w.run_dir,
+            "guard_checked",
+            [launch(), ("targets", Json::Arr(Vec::new()))],
+        );
+        let r = w.run_with(&[], seeing());
+        assert_eq!(r.code, 0, "{r}");
+        let starts = w.starts();
+        assert_eq!(starts.len(), 2, "{r}");
+        let second = starts[1].rec["events"].as_array().unwrap().to_vec();
+        assert_eq!(kinds(&second[second.len() - 2..]), ["launched", "resumed"]);
+        let relaunched = &second[second.len() - 2];
+        assert_eq!(relaunched["launch"], w.holder()["launch"], "{relaunched}");
+        assert_ne!(relaunched["launch"], first_holder["launch"], "{relaunched}");
+        assert_eq!(relaunched["guard"], "on", "{relaunched}");
+        assert_eq!(w.events("launched").len(), 2);
+    }
+
+    #[test]
+    fn test_a_launch_that_cannot_append_its_event_never_starts_claude() {
+        let w = World::new();
+        // A last line with no integer seq: no event can follow it.
+        let mut log = fs::read(&w.paths.events).unwrap();
+        log.extend_from_slice(b"{\"ts\":\"t\",\"kind\":\"paused\"}\n");
+        fs::write(&w.paths.events, &log).unwrap();
+        let r = w.run(&[]);
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.stderr_text().contains("no integer seq"), "{r}");
+        assert!(w.starts().is_empty(), "{r}");
+        assert!(!w.paths.holder.exists());
+        assert_eq!(fs::read(&w.paths.events).unwrap(), log);
+    }
+
+    /// A guarded launch of a fresh run takes it: its session starts, and the supervisor's first
+    /// stamped `next` returns the launch probe, the command the launch recorded (design C).
+    #[test]
+    fn test_a_guarded_launch_of_a_fresh_run_starts_its_session_with_the_probe_first() {
+        let w = World::guardable();
+        let was = before(&w);
+        assert_eq!(was.0, ["run_started", "requires_leadhand_0_4"]);
+        let r = guarded(&w);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), 1, "{r}");
+        assert_eq!(
+            w.kinds(),
+            ["run_started", "requires_leadhand_0_4", "launched"],
+            "{r}"
+        );
+        assert!(w.paths.holder.exists());
+        let session = w.guarded_session();
+        let next = [OsStr::new("next"), w.run_dir.as_os_str()];
+        let probe = session.stamped(&next).ok().json();
+        let basis = read_json(&w.run_dir.join("guard/probe-basis.json"));
+        assert_eq!(probe["action"], "probe", "{probe}");
+        assert_eq!(probe["command"], basis["command"], "{probe}");
+        assert_eq!(w.kinds().last().map(String::as_str), Some("probe_issued"));
+    }
+
+    #[test]
+    fn test_a_guarded_launch_refuses_a_run_0_3_0_started() {
+        // No mark: nothing shows how it ran. Then `--unguarded` finishes it as 0.3.0 ran it.
+        let w = World::guardable();
+        let log = fs::read_to_string(&w.paths.events).unwrap();
+        let first = log.lines().next().unwrap();
+        fs::write(&w.paths.events, format!("{first}\n")).unwrap();
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, true);
+        assert!(stderr[0].contains("before 0.4.0"), "{r}");
+        assert_eq!(w.run(&[]).code, 0);
+        let launched = w.events("launched");
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0]["passed"], Json::from(&["no_mark"][..]));
+    }
+
+    #[test]
+    fn test_a_guarded_launch_refuses_work_before_the_first_launch() {
+        // A supervisor's session wrote work, and no event records the launch that started it.
+        let w = World::new();
+        w.progress();
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, true);
+        assert!(stderr[0].contains("before the run's first launch"), "{r}");
+    }
+
+    #[test]
+    fn test_a_guarded_launch_refuses_a_holder_naming_a_launch_no_event_records() {
+        let mut w = World::guardable();
+        w.sup.guarded();
+        let nonce = "f".repeat(32);
+        w.write_holder(&Json::object([
+            ("run_id", Json::from(w.run_id.as_str())),
+            ("launch", Json::from(nonce.as_str())),
+        ]));
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, true);
+        assert!(stderr[0].contains(&nonce), "{r}");
+        // The nonce of the guarded launch the world recorded is one a launch carries: the
+        // launch takes the run.
+        w.write_holder(&w.holder_with("launch", Json::from(GUARDED_LAUNCH)));
+        let r = guarded(&w);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), was.1 + 1, "{r}");
+        assert_eq!(w.events("launched").len(), 2, "{r}");
+    }
+
+    #[test]
+    fn test_a_guarded_run_relaunched_unguarded_is_unguarded_from_then_on() {
+        let mut w = World::guardable();
+        w.sup.guarded();
+        // Admitted: its whole history is guarded, and the launch takes it.
+        let r = guarded(&w);
+        assert_eq!(r.code, 0, "{r}");
+        // `--unguarded` is accepted while attended, guarded run or not.
+        assert_eq!(w.run(&[]).code, 0);
+        let launched = w.events("launched");
+        let guards: Vec<&Json> = launched.iter().map(|e| &e["guard"]).collect();
+        assert_eq!(
+            guards,
+            [&Json::from("on"), &Json::from("on"), &Json::from("off")]
+        );
+        assert_eq!(launched[2]["passed"], Json::Arr(Vec::new()));
+        let status = |args: &[&OsStr]| {
+            let mut argv = vec![OsStr::new("status"), w.run_dir.as_os_str()];
+            argv.extend_from_slice(args);
+            common::cli(&argv, &w.env, &w.elsewhere).ok()
+        };
+        let text = status(&[]).stdout_text();
+        let headline = text.lines().next().unwrap();
+        assert!(headline.ends_with(" · guard: off"), "{text}");
+        assert_eq!(status(&[OsStr::new("--json")]).json()["guard"], "off");
+        // A guarded launch then refuses it, with both ways on.
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, true);
+        let seq = launched[2]["seq"].as_i64().unwrap();
+        assert!(
+            stderr[0].contains(&format!("an unguarded launch (event {seq})")),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn test_a_run_started_before_0_3_0_gets_a_new_run_alone_in_both_modes() {
+        let w = World::new();
+        let path = &w.paths.run_json;
+        let Json::Obj(entries) = read_json(path) else {
+            panic!("run.json is not an object")
+        };
+        let kept: Vec<(Vec<u8>, Json)> = entries
+            .into_iter()
+            .filter(|(key, _)| key != b"git_common")
+            .collect();
+        write_text(path, json::dumps(&Json::Obj(kept)));
+        for r in [guarded(&w), w.run(&[])] {
+            assert_never_unguarded(&r);
+            let stderr = lines(&r.stderr_text());
+            assert!(stderr[0].contains("before 0.3.0"), "{r}");
+            assert_eq!(words(stderr.last().unwrap())[1..], new_run_line(&w), "{r}");
+            assert!(w.starts().is_empty());
+        }
+    }
+
+    // -- A guarded launch that its history admits and its checks pass (spec 1.2, design B,
+    // D10, D24).
+
+    /// A made-up leadhand plugin folder, `<dir>/plugin` with its manifest.
+    fn made_plugin(dir: &Path) -> PathBuf {
+        let plugin = dir.join("plugin");
+        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+        write_text(&plugin.join(".claude-plugin/plugin.json"), "{}\n");
+        plugin
+    }
+
+    /// `run TARGET --plugin-dir PLUGIN`, guarded, with `env` over the world's.
+    #[track_caller]
+    fn guarded_with(w: &World, plugin: &Path, env: &[(&str, &str)]) -> Out {
+        w.run_with(
+            &[OsStr::new("--plugin-dir"), plugin.as_os_str()],
+            RunOpts {
+                guarded: true,
+                env,
+                ..RunOpts::default()
+            },
+        )
+    }
+
+    /// Writes the operator's Claude Code user settings (`$CLAUDE_CONFIG_DIR/settings.json`).
+    fn user_settings(w: &World, text: &str) {
+        let dir = PathBuf::from(w.env.get("CLAUDE_CONFIG_DIR").unwrap());
+        fs::create_dir_all(&dir).unwrap();
+        write_text(&dir.join("settings.json"), text);
+    }
+
+    fn settings_file(w: &World) -> PathBuf {
+        w.run_dir.join("guard/settings.json")
+    }
+
+    /// The guarded argv: no settings sources and strict MCP, the plugin by its folder, the
+    /// launch's settings file, then 0.3.0's. The settings' exclusion and every hook command
+    /// hold the CLI the first message names; they grant the workspace, the evidence base
+    /// worktree's folder (made, empty) and, on macOS, the launch's sandbox folder, each by its
+    /// real path. `launched` records the guarded launch, which passed no refusal. On stderr,
+    /// the guarded launch's warning alone, of what the guard holds.
+    #[test]
+    fn test_a_guarded_launch_runs_claude_on_its_own_settings_file_alone() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let r = guarded_with(&w, &plugin, &[]);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(
+            r.stderr_text(),
+            "leadhand: guarded, attended use only: keep this session in view. The session runs \
+             on the run's own settings alone, its Bash commands (all but the leadhand CLI's) in \
+             the sandbox those settings set, and the run guard's hook answers each tool call \
+             before it runs. docs/compatibility.md says what the guard holds and what it \
+             doesn't.\n",
+            "{r}"
+        );
+        let argv = w.argv(1);
+        claude_ok(&w, &argv[0]);
+        let file = settings_file(&w);
+        let last = argv.last().unwrap().as_str();
+        assert_eq!(
+            argv[1..],
+            str_vec(&[
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--plugin-dir",
+                path_str(&plugin),
+                "--settings",
+                path_str(&file),
+                "--agent",
+                AGENT,
+                "--model",
+                "sonnet",
+                "--effort",
+                "low",
+                "--permission-mode",
+                "auto",
+                last
+            ])
+        );
+        assert!(first_message_ok(last, &w.run_dir), "{last}");
+        let cli = last
+            .strip_prefix(&format!(
+                "Run the leadhand deck in {}. leadhand CLI: ",
+                w.run_dir.display()
+            ))
+            .and_then(|rest| rest.strip_suffix(FIRST_MESSAGE_END))
+            .unwrap();
+        let settings = read_json(&file);
+        assert_eq!(
+            settings["sandbox"]["excludedCommands"],
+            Json::from(&[format!("{cli} *")][..])
+        );
+        for (event, matcher) in [
+            ("PreToolUse", "*"),
+            ("PostToolUse", "Bash|Read|Write|Edit"),
+            ("PostToolUseFailure", "Bash|Read|Write|Edit"),
+            ("PermissionDenied", "*"),
+        ] {
+            let entry = &settings["hooks"][event][0];
+            assert_eq!(entry["matcher"], matcher, "{event}");
+            assert_eq!(
+                entry["hooks"][0]["command"],
+                format!("{cli} guard").as_str()
+            );
+        }
+        let base = common::engine::base_wt(&w.sup);
+        let launched = w.events("launched");
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0]["guard"], "on");
+        assert_eq!(launched[0]["passed"], Json::Arr(Vec::new()));
+        let mut grants = vec![
+            path_str(&realpath(&w.workspace)).to_string(),
+            path_str(&realpath(&base)).to_string(),
+        ];
+        if cfg!(target_os = "macos") {
+            let nonce = launched[0]["launch"].as_str().unwrap();
+            let granted = realpath(&w.tmp)
+                .join("state/leadhand/sandbox")
+                .join(&w.run_id)
+                .join(nonce)
+                .join("granted");
+            assert!(granted.is_dir());
+            grants.push(path_str(&granted).to_string());
+        }
+        let allow: Vec<&str> = settings["sandbox"]["filesystem"]["allowWrite"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g.as_str().unwrap())
+            .collect();
+        assert_eq!(allow, grants);
+        let deny_read = settings["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap();
+        let guard = realpath(&w.run_dir).join("guard");
+        assert!(
+            deny_read.contains(&Json::from(path_str(&guard))),
+            "{deny_read:?}"
+        );
+    }
+
+    /// Before `claude` starts, beside its settings file, a guarded launch records what it
+    /// verified the managed policy against, for the hook's check at each call: Claude Code's
+    /// folder as the session has it (here the carried `env`'s, over the operator's), the
+    /// session's home and working folder, and the folders the settings grant; readable by the
+    /// owner alone.
+    #[test]
+    fn test_a_guarded_launch_records_what_it_verified_the_managed_policy_against() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let carried = w.tmp.join("carried claude");
+        fs::create_dir_all(&carried).unwrap();
+        let env = format!(
+            r#"{{"env": {{"CLAUDE_CONFIG_DIR": "{}"}}}}"#,
+            path_str(&carried)
+        );
+        user_settings(&w, &env);
+        let file = w.run_dir.join("guard/policy-basis.json");
+        let look = json::dumps(&Json::Arr(vec![Json::from(path_str(&file))]));
+        let r = guarded_with(&w, &plugin, &[("FAKE_CLAUDE_LOOK", look.as_str())]);
+        assert_eq!(r.code, 0, "{r}");
+        let looked = w.starts()[0].rec["looked"].as_array().unwrap().to_vec();
+        assert_eq!(looked[0]["kind"], "file", "{looked:?}");
+        assert_eq!(looked[0]["mode"], Json::from(0o600), "{looked:?}");
+        let record = read_json(&file);
+        assert_eq!(record.keys(), ["claude_dir", "home", "workspace", "grants"]);
+        assert_eq!(record["claude_dir"], path_str(&carried));
+        assert_eq!(record["home"], w.env.get_str("HOME"));
+        assert_eq!(record["workspace"], path_str(&realpath(&w.workspace)));
+        let settings = read_json(&settings_file(&w));
+        assert!(
+            record["grants"] == settings["sandbox"]["filesystem"]["allowWrite"],
+            "{record:?}"
+        );
+    }
+
+    /// `claude` runs with the guard's variables (spec 1.2) over the operator's own and their
+    /// user settings' `env`, which never reaches the settings file; Git's signing is turned
+    /// off after the entries the operator's environment already has.
+    #[test]
+    fn test_a_guarded_launchs_claude_gets_the_guards_environment_over_the_operators() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        user_settings(
+            &w,
+            r#"{"env": {"FROM_SETTINGS": "the operator's value",
+                "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "5"}}"#,
+        );
+        let env = [
+            ("FAKE_CLAUDE_ENVIRON", "1"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "leadhand.test"),
+            ("GIT_CONFIG_VALUE_0", "kept"),
+        ];
+        let r = guarded_with(&w, &plugin, &env);
+        assert_eq!(r.code, 0, "{r}");
+        let environ = w.starts()[0].rec["environ"].clone();
+        for (name, value) in [
+            ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_CONFIG_COUNT", "3"),
+            ("GIT_CONFIG_KEY_0", "leadhand.test"),
+            ("GIT_CONFIG_VALUE_0", "kept"),
+            ("GIT_CONFIG_KEY_1", "commit.gpgsign"),
+            ("GIT_CONFIG_VALUE_1", "false"),
+            ("GIT_CONFIG_KEY_2", "tag.gpgsign"),
+            ("GIT_CONFIG_VALUE_2", "false"),
+            ("FROM_SETTINGS", "the operator's value"),
+            ("LEADHAND_RUN_ID", w.run_id.as_str()),
+            ("LEADHAND_RUN_DIR", path_str(&w.run_dir)),
+        ] {
+            assert_eq!(environ[name], value, "{name}");
+        }
+        let text = fs::read_to_string(settings_file(&w)).unwrap();
+        assert!(!text.contains("FROM_SETTINGS"), "{text}");
+        assert!(!text.contains("the operator's value"), "{text}");
+    }
+
+    /// A guarded `claude` gets no signing socket (spec 1.2, C37), whether the operator's
+    /// environment names one or their user settings' `env` does; an unguarded one keeps
+    /// 0.3.0's environment (D1).
+    #[test]
+    fn test_a_guarded_launchs_claude_gets_no_signing_socket() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let sockets = ["SSH_AUTH_SOCK", "GPG_AGENT_INFO"];
+        let env = [
+            ("FAKE_CLAUDE_ENVIRON", "1"),
+            ("SSH_AUTH_SOCK", "/launcher/agent.sock"),
+            ("GPG_AGENT_INFO", "/launcher/S.gpg-agent:0:1"),
+        ];
+        for carried in [
+            "{}",
+            r#"{"env": {"SSH_AUTH_SOCK": "/carried/agent.sock",
+                "GPG_AGENT_INFO": "/carried/S.gpg-agent:0:1"}}"#,
+        ] {
+            user_settings(&w, carried);
+            let r = guarded_with(&w, &plugin, &env);
+            assert_eq!(r.code, 0, "{r}");
+            let environ = w.starts().last().unwrap().rec["environ"].clone();
+            for name in sockets {
+                assert!(
+                    environ.get(name).is_none(),
+                    "{carried}: {name} reached claude"
+                );
+            }
+        }
+        let r = w.run_with(
+            &[],
+            RunOpts {
+                env: &env,
+                ..RunOpts::default()
+            },
+        );
+        assert_eq!(r.code, 0, "{r}");
+        let environ = w.starts().last().unwrap().rec["environ"].clone();
+        assert_eq!(environ["SSH_AUTH_SOCK"], "/launcher/agent.sock");
+        assert_eq!(environ["GPG_AGENT_INFO"], "/launcher/S.gpg-agent:0:1");
+    }
+
+    /// With no `--plugin-dir`, the plugin is the folder the binary sits in; a binary that sits
+    /// in none fails before the launch is recorded.
+    #[test]
+    fn test_a_guarded_launch_given_no_plugin_dir_loads_the_plugin_the_binary_sits_in() {
+        let w = World::guarded();
+        // A CLI path a shell command must quote is refused, so not in the temp root's.
+        let dir = tempfile::Builder::new()
+            .prefix("lh-plugin-")
+            .tempdir_in(common::guarded_temp_dir())
+            .unwrap();
+        let plugin = made_plugin(dir.path());
+        let installed = plugin.join("bin/some-target/leadhand");
+        let loose = dir.path().join("loose/leadhand");
+        for bin in [&installed, &loose] {
+            fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            fs::copy(common::bin(), bin).unwrap();
+        }
+        let run = |bin: &Path| {
+            let argv = [bin.as_os_str(), OsStr::new("run"), w.run_dir.as_os_str()];
+            common::run_argv(&argv, &w.env, &w.elsewhere, None, Duration::from_secs(60))
+        };
+        let was = before(&w);
+        let r = run(&loose);
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(
+            r.stderr_text(),
+            "error: cannot find the leadhand plugin folder; pass --plugin-dir\n",
+            "{r}"
+        );
+        assert_eq!(before(&w), was);
+        let r = run(&installed);
+        assert_eq!(r.code, 0, "{r}");
+        let argv = w.argv(1);
+        assert_eq!(
+            argv[1..7],
+            str_vec(&[
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--plugin-dir",
+                path_str(&realpath(&plugin)),
+                "--settings",
+            ])
+        );
+    }
+
+    /// Before `claude` starts, the evidence base worktree's folder exists, empty, so the
+    /// settings grant it by its real path (D24); `guard/` is the owner's alone, the settings
+    /// file too, and `guard/stamps/` is empty, whatever an earlier launch left there.
+    #[test]
+    fn test_a_guarded_launch_makes_the_base_folder_and_empties_the_stamps_before_claude_starts() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let base = common::engine::base_wt(&w.sup);
+        let guard = w.run_dir.join("guard");
+        let stamps = guard.join("stamps");
+        fs::create_dir_all(stamps.join("a folder")).unwrap();
+        write_text(&stamps.join("a stamp"), "an earlier launch's\n");
+        assert!(!base.exists());
+        let paths = [&base, &stamps, &guard, &settings_file(&w)];
+        let look = json::dumps(&Json::Arr(
+            paths.iter().map(|p| Json::from(path_str(p))).collect(),
+        ));
+        let r = guarded_with(&w, &plugin, &[("FAKE_CLAUDE_LOOK", look.as_str())]);
+        assert_eq!(r.code, 0, "{r}");
+        let looked = w.starts()[0].rec["looked"].as_array().unwrap().to_vec();
+        let empty = Json::Arr(Vec::new());
+        assert_eq!(looked[0]["kind"], "folder", "{looked:?}");
+        assert_eq!(looked[0]["entries"], empty, "{looked:?}");
+        assert_eq!(looked[1]["kind"], "folder", "{looked:?}");
+        assert_eq!(looked[1]["entries"], empty, "{looked:?}");
+        assert_eq!(looked[2]["mode"], Json::from(0o700), "{looked:?}");
+        assert_eq!(looked[3]["kind"], "file", "{looked:?}");
+        assert_eq!(looked[3]["mode"], Json::from(0o600), "{looked:?}");
+    }
+
+    /// Spec 1.6, the whole path of a guarded session's CLI call: its `claude` gives the call to
+    /// the run guard's hook, which approves it and rewrites it to carry a token; run as
+    /// rewritten, the CLI's caller check takes the call's stamp, which leaves `guard/stamps/`
+    /// for `guard/used/`, beside the record of who took it: the CLI's process, and the shell
+    /// that ran it as its parent.
+    #[test]
+    fn test_a_guarded_sessions_cli_call_goes_through_the_hook_and_takes_its_stamp() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let words = ["status", path_str(&w.run_dir), "--json"];
+        let call = Json::Arr(words.iter().map(|&word| Json::from(word)).collect());
+        let calls = json::dumps(&Json::Arr(vec![call.clone()]));
+        let r = guarded_with(&w, &plugin, &[("FAKE_CLAUDE_CALLS", calls.as_str())]);
+        assert_eq!(r.code, 0, "{r}");
+        let made: Vec<Json> = w
+            .records()
+            .into_iter()
+            .filter(|rec| rec.get("call").is_some())
+            .collect();
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(made[0]["call"], call);
+        assert_eq!(made[0]["hook"]["code"], Json::from(0), "{}", made[0]);
+        let ran = &made[0]["ran"];
+        assert_eq!(ran["code"], Json::from(0), "{ran}");
+        assert!(ran["stdout"].as_str().unwrap().contains(&w.run_id), "{ran}");
+
+        let guard = w.run_dir.join("guard");
+        assert_eq!(fs::read_dir(guard.join("stamps")).unwrap().count(), 0);
+        let mut used: Vec<String> = fs::read_dir(guard.join("used"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        used.sort();
+        assert_eq!(used.len(), 2, "{used:?}");
+        let digest = used[0]
+            .strip_suffix(".by.json")
+            .unwrap_or_else(|| panic!("{used:?}"));
+        assert_eq!(used[1], format!("{digest}.json"), "{used:?}");
+        let by = read_json(&guard.join("used").join(&used[0]));
+        assert_eq!(by["parent_pid"], ran["shell"], "{by}");
+    }
+
+    /// D10: a carried denial of a folder above a grant refuses the launch, naming both, with
+    /// the guard's own way on; nothing is written.
+    #[test]
+    fn test_a_guarded_launch_refuses_a_carried_denial_of_a_folder_its_workers_must_write() {
+        let w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let repo = path_str(&w.repo);
+        user_settings(
+            &w,
+            &format!(r#"{{"sandbox": {{"filesystem": {{"denyWrite": ["{repo}"]}}}}}}"#),
+        );
+        let was = before(&w);
+        let r = guarded_with(&w, &plugin, &[]);
+        let stderr = assert_guard_refusal_given(&w, &r, &was, false, Some(&plugin));
+        assert!(stderr[0].contains(repo), "{r}");
+        assert!(stderr[0].contains(path_str(&realpath(&w.workspace))), "{r}");
+        assert!(!w.paths.holder.exists());
+        assert!(!w.run_dir.join("guard").exists());
+        assert!(!common::engine::base_wt(&w.sup).exists());
+    }
+
+    /// Ruling 2: the exclusion `<cli> *` is not established to match a quoted call, so a CLI
+    /// path a shell command must quote refuses the guarded launch, naming it.
+    #[test]
+    fn test_a_guarded_launch_refuses_a_cli_path_a_shell_command_must_quote() {
+        let mut w = World::guarded();
+        let plugin = made_plugin(&w.tmp);
+        let link = w.tmp.join("lead hand bin/leadhand");
+        fs::create_dir(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(common::bin(), &link).unwrap();
+        w.env.set("LEADHAND_TEST_CLI", &link);
+        let was = before(&w);
+        let r = guarded_with(&w, &plugin, &[]);
+        let stderr = assert_guard_refusal_given(&w, &r, &was, false, Some(&plugin));
+        assert!(stderr[0].contains(path_str(&link)), "{r}");
+        assert!(stderr[0].contains("a path without it"), "{r}");
+        assert!(!w.run_dir.join("guard").exists());
+    }
+
+    /// An unguarded launch is 0.3.0's (D1): no settings file, no base folder made.
+    #[test]
+    fn test_an_unguarded_launch_writes_no_guard_settings_and_makes_no_base_folder() {
+        let w = World::guarded();
+        assert_eq!(w.run(&[]).code, 0);
+        assert!(!w.run_dir.join("guard").exists());
+        assert!(!common::engine::base_wt(&w.sup).exists());
+    }
+
+    #[test]
+    fn test_a_sparse_repositorys_refusal_never_offers_unguarded() {
+        let w = World::new();
+        common::git::commit(&w.repo, &[("far/away.txt", "far\n")], "far");
+        common::git::run_git(
+            &w.repo,
+            &["sparse-checkout", "set", "--no-cone", "/README.md"],
+        );
+        for r in [guarded(&w), w.run(&[])] {
+            assert_never_unguarded(&r);
+            assert!(
+                r.stderr_text()
+                    .contains("sparse checkouts are not supported"),
+                "{r}"
+            );
+        }
+        assert!(w.starts().is_empty());
+    }
+
+    // -- The launch's refusals (spec 1.7, C40; D3, D14), in their order (ruling 4): the
+    // platform, the Codex routes, the session's planning (Task 14's refusals), Claude Code's
+    // version, the managed policy, the login. The world's fake `claude` answers
+    // `claude --version` and `claude auth status` as `FAKE_CLAUDE_VERSION`,
+    // `FAKE_CLAUDE_AUTH_STATUS` and `FAKE_CLAUDE_AUTH_EXIT` say.
+
+    /// The Codex route's refusal of a run of the default preset (D3), before the ways on.
+    const CODEX_REFUSAL: &str = "\
+error: this run can route workers to Codex, which the run guard doesn't hold yet. These of its roles can resolve to Codex:
+  implementer: its own routes, escalation to implementer_hard
+  reviewer: its own routes, escalation to reviewer_hard
+  final_reviewer: its own routes
+  verifier: its own routes
+To launch guarded, choose the claude-only preset: set preset = \"claude-only\" in leadhand's configuration file ($LEADHAND_CONFIG, else ~/.config/leadhand/config.toml) or in the repository's .leadhand.toml, with no Codex route of your own and no card's Route pinned to Codex. A run keeps the configuration it started with, so then start a new run of its deck.";
+
+    /// `claude auth status`'s answer for a Team subscription.
+    const TEAM_LOGIN: &str = r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "team"}"#;
+
+    /// A refusal's text: its stderr before the line that offers the unguarded launch.
+    #[track_caller]
+    fn refusal_text(r: &Out) -> String {
+        let text = r.stderr_text();
+        match text.split_once("\nTo launch it without the run guard,") {
+            Some((refusal, _)) => refusal.to_string(),
+            None => panic!("no guard refusal: {r}"),
+        }
+    }
+
+    /// Makes the world's system one a guarded launch refuses (D14): Linux, by the testing
+    /// hook on macOS, and the system itself elsewhere.
+    fn not_macos(w: &mut World) {
+        if cfg!(target_os = "macos") {
+            w.env.set("LEADHAND_TEST_PLATFORM", "linux");
+        } else {
+            w.env.remove("LEADHAND_TEST_PLATFORM");
+        }
+    }
+
+    /// A policy a server delivered, cached in the operator's Claude Code folder.
+    fn server_policy(w: &World) -> PathBuf {
+        let path =
+            PathBuf::from(w.env.get("CLAUDE_CONFIG_DIR").unwrap()).join("remote-settings.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_text(&path, "{}\n");
+        path
+    }
+
+    /// The world's managed settings folder (`LEADHAND_TEST_MANAGED_DIR`'s), which the launch
+    /// reads in place of the machine's.
+    fn managed_settings(w: &World, text: &str) -> PathBuf {
+        let dir = PathBuf::from(w.env.get("LEADHAND_TEST_MANAGED_DIR").unwrap()).join("ClaudeCode");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("managed-settings.json");
+        write_text(&path, text);
+        path
+    }
+
+    /// Nothing of the guarded session was made: no holder, no settings, no base folder.
+    #[track_caller]
+    fn assert_nothing_made(w: &World) {
+        assert!(!w.paths.holder.exists());
+        assert!(!w.run_dir.join("guard").exists());
+        assert!(!common::engine::base_wt(&w.sup).exists());
+    }
+
+    /// D3: a run of the default preset routes every worker role to Codex, so a guarded launch
+    /// refuses it, naming each role and how, with the claude-only preset and a new run as the
+    /// way on.
+    #[test]
+    fn test_a_guarded_launch_refuses_a_run_whose_roles_can_resolve_to_codex() {
+        let w = World::guardable_with(SUPERVISOR_ROUTE);
+        let was = before(&w);
+        let r = guarded(&w);
+        assert_guard_refusal(&w, &r, &was, true);
+        assert_eq!(refusal_text(&r), CODEX_REFUSAL, "{r}");
+        assert_nothing_made(&w);
+    }
+
+    /// D14: anywhere but macOS, a guarded launch is refused, even one the guard would take.
+    #[test]
+    fn test_a_guarded_launch_is_refused_anywhere_but_macos() {
+        let mut w = World::guarded();
+        not_macos(&mut w);
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0], "error: the run guard has not been observed on Linux yet",
+            "{r}"
+        );
+        assert_nothing_made(&w);
+    }
+
+    /// A-M2: a guarded launch given `--plugin-dir` and refused offers the unguarded launch with
+    /// that plugin folder kept, as `launch-line --unguarded` keeps one, so the run loads the
+    /// plugin the same way.
+    #[test]
+    fn test_a_guard_refusals_unguarded_line_keeps_the_plugin_dir_given() {
+        let mut w = World::guarded();
+        not_macos(&mut w);
+        let plugin = made_plugin(&w.tmp);
+        let was = before(&w);
+        let r = guarded_with(&w, &plugin, &[]);
+        assert_eq!(r.code, 1, "{r}");
+        assert_eq!(before(&w), was, "{r}");
+        let stderr = lines(&r.stderr_text());
+        assert_eq!(
+            stderr[0], "error: the run guard has not been observed on Linux yet",
+            "{r}"
+        );
+        assert_eq!(
+            words(stderr.last().unwrap())[1..],
+            str_vec(&[
+                "run",
+                path_str(&w.run_dir),
+                "--plugin-dir",
+                path_str(&plugin),
+                "--unguarded"
+            ]),
+            "{r}"
+        );
+    }
+
+    /// Ruling 4: each refusal is the first of those left, in the module's order; each names
+    /// only what it found, and with all of them gone the launch takes the run.
+    #[test]
+    fn test_a_guarded_launchs_refusals_come_in_their_order() {
+        // The session can't be planned: Claude Code's records would be kept where the guard
+        // can't tell (Task 14).
+        let unplanned = (
+            "CLAUDE_CODE_PROJECT_DIR_NAME",
+            "error: CLAUDE_CODE_PROJECT_DIR_NAME is set (work): where Claude Code then keeps this \
+             session's records is not established, so the session's commands could not be kept \
+             from reading them",
+        );
+        let mut w = World::guardable_with(SUPERVISOR_ROUTE);
+        not_macos(&mut w);
+        w.env
+            .set(unplanned.0, "work")
+            .set("FAKE_CLAUDE_VERSION", "2.1.321 (Claude Code)")
+            .set("FAKE_CLAUDE_AUTH_STATUS", TEAM_LOGIN);
+        server_policy(&w);
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0], "error: the run guard has not been observed on Linux yet",
+            "{r}"
+        );
+        w.env.set("LEADHAND_TEST_PLATFORM", "macos");
+        let r = guarded(&w);
+        assert_guard_refusal(&w, &r, &was, true);
+        assert_eq!(refusal_text(&r), CODEX_REFUSAL, "{r}");
+        // The rest, in a run of the claude-only preset.
+        let mut w = World::guardable();
+        w.env
+            .set(unplanned.0, "work")
+            .set("FAKE_CLAUDE_VERSION", "2.1.321 (Claude Code)")
+            .set("FAKE_CLAUDE_AUTH_STATUS", TEAM_LOGIN);
+        let policy = server_policy(&w);
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(stderr[0], unplanned.1, "{r}");
+        w.env.remove(unplanned.0);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: Claude Code 2.1.321 is older than 2.1.322, the oldest a guarded launch \
+             takes; update it with: claude update",
+            "{r}"
+        );
+        w.env.set("FAKE_CLAUDE_VERSION", "2.1.322 (Claude Code)");
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            format!(
+                "error: leadhand can't verify the managed policy: {} holds a policy a server \
+                 delivered, which can change while a session runs",
+                path_str(&policy)
+            ),
+            "{r}"
+        );
+        fs::remove_file(&policy).unwrap();
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: this login can receive managed settings from a server or a gateway: it is \
+             a claude.ai team subscription (subscriptionType \"team\"), whose organization's \
+             server can send managed settings",
+            "{r}"
+        );
+        w.env.remove("FAKE_CLAUDE_AUTH_STATUS");
+        let r = guarded(&w);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), was.1 + 1, "{r}");
+        assert_eq!(w.events("launched").len(), 1, "{r}");
+    }
+
+    /// A version or a login the launch can't tell is refused (ruling 6): `claude auth status`
+    /// failing leaves the login one leadhand can't place.
+    #[test]
+    fn test_a_guarded_launch_refuses_a_version_or_a_login_it_cant_tell() {
+        let mut w = World::guardable();
+        w.env
+            .set("FAKE_CLAUDE_VERSION", "Claude Code, some version");
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: cannot tell Claude Code's version: `claude --version` printed \
+             \"Claude Code, some version\"",
+            "{r}"
+        );
+        w.env
+            .remove("FAKE_CLAUDE_VERSION")
+            .set("FAKE_CLAUDE_AUTH_EXIT", "1");
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: cannot tell whether this login can receive managed settings: \
+             `claude auth status` failed (exit status: 1)",
+            "{r}"
+        );
+        w.env
+            .remove("FAKE_CLAUDE_AUTH_EXIT")
+            .set("FAKE_CLAUDE_AUTH_STATUS", r#"{"loggedIn": true}"#);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: cannot tell whether this login can receive managed settings: \
+             `claude auth status` gives no authMethod",
+            "{r}"
+        );
+        assert_nothing_made(&w);
+    }
+
+    /// Ruling 6: `claude auth status` runs in the environment the session gets, the operator's
+    /// carried `env` included, so the login it reports is the session's.
+    #[test]
+    fn test_a_guarded_launch_asks_for_the_login_the_session_gets() {
+        let w = World::guardable();
+        user_settings(
+            &w,
+            r#"{"env": {"FAKE_CLAUDE_AUTH_STATUS": "{\"loggedIn\": true, \"authMethod\": \"api_key\", \"apiProvider\": \"firstParty\"}"}}"#,
+        );
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            "error: this login can receive managed settings from a server or a gateway: it is \
+             an API key (authMethod \"api_key\")",
+            "{r}"
+        );
+    }
+
+    /// A managed settings file that sets what leadhand can't verify refuses the launch, naming
+    /// the file and the key; the launch reads the managed folder the testing hook names, so no
+    /// managed source of the machine the test runs on is read.
+    #[test]
+    fn test_a_guarded_launch_refuses_a_managed_settings_file_it_cant_verify() {
+        let w = World::guardable();
+        let path = managed_settings(&w, r#"{"sandbox": {"excludedCommands": ["make *"]}}"#);
+        let was = before(&w);
+        let r = guarded(&w);
+        let stderr = assert_guard_refusal(&w, &r, &was, false);
+        assert_eq!(
+            stderr[0],
+            format!(
+                "error: leadhand can't verify the managed policy: {} sets \
+                 sandbox.excludedCommands, which runs the commands it names outside the sandbox",
+                path_str(&path)
+            ),
+            "{r}"
+        );
+        assert_nothing_made(&w);
+    }
+
+    /// Ruling 5: an unguarded launch refuses none of them, and records in `passed` the ID of
+    /// each a guarded launch would have refused, in their order.
+    #[test]
+    fn test_an_unguarded_launch_records_each_refusal_a_guarded_launch_would_have_made() {
+        let mut w = World::guardable_with(SUPERVISOR_ROUTE);
+        not_macos(&mut w);
+        w.env
+            .set("FAKE_CLAUDE_VERSION", "2.1.321 (Claude Code)")
+            .set("FAKE_CLAUDE_AUTH_STATUS", TEAM_LOGIN);
+        server_policy(&w);
+        let r = w.run(&[]);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), 1);
+        let launched = w.events("launched");
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0]["guard"], "off");
+        assert_eq!(
+            launched[0]["passed"],
+            Json::from(
+                &[
+                    "unobserved_platform",
+                    "codex_routes",
+                    "claude_version",
+                    "managed_policy",
+                    "login"
+                ][..]
+            )
+        );
+    }
+
+    /// Ruling 5: a check an unguarded launch can't make never stops it, and is recorded as
+    /// one a guarded launch would have refused.
+    #[test]
+    fn test_an_unguarded_launch_records_a_check_it_cant_make_and_goes_on() {
+        let w = World::guardable();
+        let cant_tell = RunOpts {
+            env: &[
+                ("FAKE_CLAUDE_VERSION", "Claude Code, some version"),
+                ("FAKE_CLAUDE_AUTH_EXIT", "1"),
+            ],
+            ..RunOpts::default()
+        };
+        let r = w.run_with(&[], cant_tell);
+        assert_eq!(r.code, 0, "{r}");
+        assert_eq!(w.starts().len(), 1);
+        let launched = w.events("launched");
+        assert_eq!(
+            launched[0]["passed"],
+            Json::from(&["claude_version", "login"][..])
+        );
     }
 }

@@ -7,8 +7,9 @@
 //! dispatch's `reply_file`).
 //!
 //! - implement-type kinds (implement, fix, answer, continue, final_fix) write files in the
-//!   workspace, commit them on the checked-out branch (a card branch, or the final fix
-//!   branch) and write a report whose first line is the scripted `Status:`;
+//!   workspace and write a report whose first line is the scripted `Status:`; leadhand
+//!   commits the work at the handback (design E1). One that rebases (an integration's) still
+//!   commits its files on the checked-out branch itself;
 //! - review kinds (review, rereview, final_review, security) write `Verdict: ...` with
 //!   findings;
 //! - verify kinds (verify, evidence) write `Result: ...`;
@@ -19,19 +20,26 @@
 //! A step's `tamper(world, ws, action)` runs inside the worker before its report is written.
 //! A Claude worker's step may give `transcript`: `Some(Some(text))` is the text its
 //! transcript gets in place of the one usage record a worker appends by default (`None`:
-//! the key is absent); `Some(None)` (Python's `None`): the worker writes no transcript.
+//! the key is absent); `Some(None)` (Python's `None`): the worker writes no transcript, so
+//! there is none at its handback (the one its launch's prompt started is taken away).
 //!
 //! Steps are scripted per (card, kind): run-level dispatches have card `None`, and
 //! `(None, "fix_review")` is the review of a fix wave. By default the run is the card loop
 //! only (LEADHAND_TEST_CARD_LOOP_ONLY); `gates: true` runs the real end of run. `started`
 //! holds card dispatches, `run_started` run-level ones.
 //!
-//! Claude routes: the world records `started` with a fake agent ID, does the work, appends a
-//! usage record to that agent's fake transcript, writes the reply to the dispatch's reply
-//! file and records the result. Codex routes run the dispatch action's own command line (the
+//! Claude routes: the world records `started` with a fake agent ID and leaves what a launch
+//! would have left for the handback's accounting (`as_launched`: the holder, the prompt that
+//! opened the dispatch in the transcript; a guarded world stands the test coverage mechanism
+//! in, `LEADHAND_TEST_COVERAGE=covers`, and an unguarded one has none, by rule, as an
+//! unguarded launch has none), does the work, appends a usage record to
+//! that agent's fake transcript, writes the reply to the dispatch's reply file and records the
+//! result. Codex routes run the dispatch action's own command line (the
 //! `dispatch` line the proxy would run) with the fake `codex` (`Env::fakes`) on PATH.
 //!
-//! A step's `crash` of "before_commit" or "after_commit" makes the worker die at that point.
+//! A step's `crash` of "before_commit" or "after_commit" makes the worker die at that point;
+//! one that dies after its commit has committed its files itself, as an unguarded worker still
+//! can (G5).
 //! The same two points are the harness's own crash points (`crash_point`), which follow the
 //! CLI's LEADHAND_CRASH_* protocol, read from `env`: with LEADHAND_CRASH_AT naming one, the
 //! drive dies there with exit 97, as a crash of the session a Claude worker runs in would.
@@ -91,6 +99,8 @@ pub const PROJECT: &str = "-fake-project";
 pub const MAIN_SESSION: &str = "fake-main-session";
 /// gitfixture's identity already turns signing off.
 pub const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+/// The launch nonce of the guarded launch `FakeSupervisor::guarded` records.
+pub const GUARDED_LAUNCH: &str = "0123456789abcdef0123456789abcdef";
 
 // --------------------------------------------------------------------------
 // Cards
@@ -187,11 +197,12 @@ pub struct Step {
     pub findings: Option<Vec<String>>,
     /// A verify kind's `Result:` (default pass).
     pub result: Option<String>,
-    /// Rebase onto the run tip first (default: only for integrate).
+    /// Rebase onto the run tip first, as a worker that runs Git itself (default false: leadhand
+    /// replays a conflicting card, and the integrate worker runs no Git, E4).
     pub rebase: Option<bool>,
-    /// (path, text) to write and commit (None or empty: one default file).
+    /// (path, text) to write (None or empty: one default file).
     pub files: Option<Vec<(String, String)>>,
-    /// "before_commit" or "after_commit": the worker dies there.
+    /// "before_commit" or "after_commit": the worker dies there (after its own commit).
     pub crash: Option<String>,
     pub tamper: Option<Tamper>,
     /// Write the report (default true).
@@ -204,6 +215,13 @@ pub struct Step {
     pub sleep: Option<f64>,
     /// A Codex implementer commits its files (default true; false leaves it to the runner).
     pub commit: Option<bool>,
+    /// The Git commands a Codex implementer runs in its workspace after its files and its
+    /// commit, each the arguments after `git`.
+    pub git: Vec<Vec<OsString>>,
+    /// The lines of the report's `## Resolutions` section, each as written (`- edited: a`).
+    /// None: in an open integration, a READY step with no `files` keeps the card's side of
+    /// every conflicted path and says so; anywhere else, no section.
+    pub resolutions: Option<Vec<String>>,
 }
 
 // --------------------------------------------------------------------------
@@ -364,13 +382,15 @@ pub fn wait_timeout(p: &Proc, timeout: Duration) -> Option<i32> {
 // --------------------------------------------------------------------------
 // The world
 
-/// `FakeSupervisor`'s keyword arguments.
+/// `FakeSupervisor`'s keyword arguments; `temp_in` is the folder its temp root is made in
+/// (default the system's temporary folder).
 #[derive(Clone, Debug)]
 pub struct Options<'a> {
     pub config: &'a str,
     pub installed: &'a [&'a str],
     pub title: &'a str,
     pub gates: bool,
+    pub temp_in: Option<&'a Path>,
 }
 
 impl Default for Options<'_> {
@@ -380,6 +400,7 @@ impl Default for Options<'_> {
             installed: &["claude"],
             title: "Demo deck",
             gates: false,
+            temp_in: None,
         }
     }
 }
@@ -572,7 +593,10 @@ impl FakeSupervisor {
 
     #[track_caller]
     pub fn with_options(cards: &[String], o: Options) -> FakeSupervisor {
-        let root = TempRoot::new("lh engine ");
+        let root = match o.temp_in {
+            Some(dir) => TempRoot::new_in("lh engine ", dir),
+            None => TempRoot::new("lh engine "),
+        };
         let tmp = root.path().to_path_buf();
         let mut env = Env::with_options(&tmp, o.installed, o.config);
         env.set("FAKE_CODEX_LOG", tmp.join("codex log.jsonl"));
@@ -679,6 +703,52 @@ impl FakeSupervisor {
             }
         }
         panic!("leadhand start printed no `run: <dir>` line\n{r}");
+    }
+
+    /// Makes the run a guarded one whose launch passed its verdict: `guarded_unjudged`, then
+    /// `judged`, the only state in which a guarded launch's supervisor does any work. Returns
+    /// the `launched` event.
+    #[track_caller]
+    pub fn guarded(&mut self) -> Json {
+        let launched = self.guarded_unjudged();
+        self.judged();
+        launched
+    }
+
+    /// The probe of the world's guarded launch, issued and passed, as its supervisor's
+    /// stamped `next`s record it (design C): `probe_issued`, then `guard_checked`. Returns
+    /// the `guard_checked` event.
+    #[track_caller]
+    pub fn judged(&mut self) -> Json {
+        let root = self.paths().root;
+        let launch = || ("launch", Json::from(GUARDED_LAUNCH));
+        super::rundir::append_event(&root, "probe_issued", [launch()]);
+        super::rundir::append_event(
+            &root,
+            "guard_checked",
+            [launch(), ("targets", Json::Arr(Vec::new()))],
+        )
+    }
+
+    /// Makes the run a guarded one: appends a `launched` event with `guard: "on"`, as a
+    /// guarded launch would (D2), and stands the test coverage mechanism in for the sandbox's,
+    /// which a guarded launch has and this world doesn't (`LEADHAND_TEST_COVERAGE=covers`). A
+    /// world without it is unguarded, as 0.3.0's are, with no mechanism by rule. The launch has
+    /// no verdict yet: only its supervisor's stamped `next` acts, and issues its probe.
+    #[track_caller]
+    pub fn guarded_unjudged(&mut self) -> Json {
+        self.env.set("LEADHAND_TEST_COVERAGE", "covers");
+        let run_id = self.meta()["run_id"].clone();
+        super::rundir::append_event(
+            &self.paths().root,
+            "launched",
+            [
+                ("run_id", run_id),
+                ("launch", Json::from(GUARDED_LAUNCH)),
+                ("guard", Json::from("on")),
+                ("passed", Json::Arr(Vec::new())),
+            ],
+        )
     }
 
     /// Appends `steps` to the queue for (`card_number`, `kind`); `None` for run level.
@@ -902,7 +972,10 @@ impl FakeSupervisor {
         }
     }
 
-    /// Starts the dispatch's worker: records `started` with its agent ID.
+    /// Starts the dispatch's worker: records `started` with its agent ID, one no worker of
+    /// the run has had (as Claude Code's are), so each worker's transcript is its own. The
+    /// world's count alone can repeat one after a forked drive, whose launches this world never
+    /// saw; the run's events hold them.
     #[track_caller]
     pub fn launch(&mut self, a: &Json) -> String {
         if let Some(hook) = &self.before_launch {
@@ -912,7 +985,13 @@ impl FakeSupervisor {
         let worker = if truthy(resume) {
             text(&resume["worker_id"]).to_string()
         } else {
-            format!("agent{:04}", self.next_id())
+            let had: Vec<Json> = self.events("worker_started");
+            loop {
+                let id = format!("agent{:04}", self.next_id());
+                if !had.iter().any(|e| e["worker_id"] == id.as_str()) {
+                    break id;
+                }
+            }
         };
         let did = text(&a["dispatch_id"]).to_string();
         self.record(
@@ -924,6 +1003,7 @@ impl FakeSupervisor {
                 OsStr::new(&worker),
             ],
         );
+        self.as_launched(a, &worker);
         if a["card"].is_null() {
             self.run_started.push(a.clone());
         } else {
@@ -946,6 +1026,68 @@ impl FakeSupervisor {
             return Some(reply);
         }
         self.claude_worker(a, worker)
+    }
+
+    /// What a launch leaves for the handback's accounting (`quiesce::account`), as a real
+    /// launch would have left it, once each: the run's `holder.json`, and the prompt that
+    /// opened the dispatch's span in the Claude worker's transcript (the dispatch action's
+    /// message, as Claude Code records the prompt that started the worker, or one sent to a
+    /// resumed one).
+    ///
+    /// The holder names as the session's `claude` a process that has ended. The test process
+    /// can't stand in for a live one: `dispatch`'s caller check refuses every command from
+    /// outside a live supervisor's session (`dispatch::caller::check_holder`), and this world's
+    /// commands carry no session (`as_session` makes one, and writes its own holder).
+    #[track_caller]
+    pub fn as_launched(&self, a: &Json, worker: &str) {
+        let paths = self.paths();
+        if !paths.holder.exists() {
+            let mut ended = std::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("starting a process to name as the session's claude");
+            let pid = i32::try_from(ended.id()).expect("a pid");
+            let start = start_time(pid).expect("its start time");
+            drop(ended.stdin.take());
+            ended.wait().expect("its end");
+            let holder = Json::object([
+                ("run_id", self.meta()["run_id"].clone()),
+                ("launcher_pid", Json::from(pid)),
+                ("launcher_start", Json::from(start.as_str())),
+                ("supervisor_pid", Json::from(pid)),
+                ("supervisor_start", Json::from(start.as_str())),
+                ("started_at", Json::from("2026-11-10T00:00:00.000Z")),
+                ("launch", Json::from(GUARDED_LAUNCH)),
+            ]);
+            fs::write(&paths.holder, json::dumps_indent(&holder, 2) + "\n")
+                .unwrap_or_else(|e| panic!("writing {}: {e}", paths.holder.display()));
+        }
+        if a["agent"] == "leadhand:codex" {
+            return;
+        }
+        let mut prompt = vec![
+            ("type", Json::from("user")),
+            (
+                "message",
+                Json::object([
+                    ("role", Json::from("user")),
+                    ("content", a["message"].clone()),
+                ]),
+            ),
+        ];
+        if truthy(&a["resume"]) {
+            prompt.push((
+                "origin",
+                Json::object([("kind", Json::from("coordinator"))]),
+            ));
+        }
+        let line = format!("{}\n", json::dumps(&Json::object(prompt)));
+        let path = self.subagent_transcript(worker);
+        let held = fs::read(&path).unwrap_or_default();
+        if !String::from_utf8_lossy(&held).contains(line.as_str()) {
+            make_parent(&path);
+            append(&path, line.as_bytes());
+        }
     }
 
     // -- workers --------------------------------------------------------------
@@ -988,6 +1130,13 @@ impl FakeSupervisor {
                 out += "## Question\nWhich storage format should widgets use?\nOptions:\n\
                         - A: JSON\n- B: SQLite\nRecommendation: A, because it is simpler.\n";
             }
+            if let Some(lines) = step.resolutions.as_ref().filter(|l| !l.is_empty()) {
+                out += "## Resolutions\n";
+                for line in lines {
+                    out += line;
+                    out += "\n";
+                }
+            }
             return out + "## Concerns\nNone\n";
         }
         if REVIEW_KINDS.contains(&kind) {
@@ -1025,10 +1174,18 @@ impl FakeSupervisor {
 
     #[track_caller]
     pub fn claude_worker(&mut self, a: &Json, worker: &str) -> Option<String> {
-        let step = self.take(a);
+        self.as_launched(a, worker);
+        let mut step = self.take(a);
         let ws = self.workspace();
         let kind = text(&a["kind"]).to_string();
-        if step.rebase.unwrap_or(kind == "integrate") {
+        let rebases = step.rebase.unwrap_or(false);
+        // An integrate, or an answer or continuation, while the card's integration is open:
+        // the worker resolves the replay leadhand wrote, and says how in its report (E4).
+        let integration = match kind.as_str() {
+            "integrate" | "answer" | "continue" => self.open_integration(a),
+            _ => None,
+        };
+        if rebases {
             let branch = text(&self.meta()["branch"]).to_string();
             let run_tip = self.git(&ws, &["rev-parse", &format!("refs/heads/{branch}")]);
             let mut args: Vec<&str> = NO_HOOKS.to_vec();
@@ -1043,28 +1200,45 @@ impl FakeSupervisor {
             args.push(&run_tip);
             self.git(&ws, &args);
         }
-        if IMPLEMENTER_KINDS.contains(&kind.as_str()) {
-            let files = self.step_files(a, &step);
+        if IMPLEMENTER_KINDS.contains(&kind.as_str()) || integration.is_some() {
+            let files = match &integration {
+                Some(_) => step.files.clone().unwrap_or_default(),
+                None => self.step_files(a, &step),
+            };
             let pairs: Vec<(&str, &str)> = files
                 .iter()
                 .map(|(p, t)| (p.as_str(), t.as_str()))
                 .collect();
             git::write(&ws, &pairs);
+            if let Some(record) = &integration
+                && step.files.is_none()
+                && step.resolutions.is_none()
+                && step.status.as_deref().is_none_or(|s| s == "READY")
+            {
+                step.resolutions = Some(self.keep_card_sides(&ws, record));
+            }
             self.crash_point("before_commit");
             if step.crash.as_deref() == Some("before_commit") {
                 return None;
             }
-            let mut add = vec!["add", "--"];
-            add.extend(pairs.iter().map(|(p, _)| *p));
-            self.git(&ws, &add);
-            if !self
-                .git(&ws, &["diff", "--cached", "--name-only"])
-                .is_empty()
-            {
-                let message = format!("work for {}", self.work_label(a));
-                let mut args: Vec<&str> = NO_HOOKS.to_vec();
-                args.extend(["commit", "--quiet", "-m", &message]);
-                self.git(&ws, &args);
+            // A worker leaves its edits for leadhand to commit (E1). One that rebases (an
+            // integration's) still commits its own, and so does one scripted to die after its
+            // commit: a worker using Git itself, as an unguarded one still can (G5).
+            if rebases || step.crash.as_deref() == Some("after_commit") {
+                let mut add = vec!["add", "--"];
+                add.extend(pairs.iter().map(|(p, _)| *p));
+                if !pairs.is_empty() {
+                    self.git(&ws, &add);
+                }
+                if !self
+                    .git(&ws, &["diff", "--cached", "--name-only"])
+                    .is_empty()
+                {
+                    let message = format!("work for {}", self.work_label(a));
+                    let mut args: Vec<&str> = NO_HOOKS.to_vec();
+                    args.extend(["commit", "--quiet", "-m", &message]);
+                    self.git(&ws, &args);
+                }
             }
             self.crash_point("after_commit");
             if step.crash.as_deref() == Some("after_commit") {
@@ -1087,7 +1261,14 @@ impl FakeSupervisor {
                 let path = self.subagent_transcript(worker);
                 self.append_message(&path, "claude-sonnet-4");
             }
-            Some(None) => {}
+            Some(None) => {
+                let path = self.subagent_transcript(worker);
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("removing {}: {e}", path.display()),
+                }
+            }
             Some(Some(t)) => {
                 let path = self.subagent_transcript(worker);
                 make_parent(&path);
@@ -1102,6 +1283,71 @@ impl FakeSupervisor {
                 report.to_string_lossy()
             ),
         })
+    }
+
+    /// The record of the integration open for the dispatch's card (`integrations/<id>.json`):
+    /// the last one recorded for it, unless it is resolved.
+    pub fn open_integration(&self, a: &Json) -> Option<Json> {
+        let card = a["card"].as_i64()?;
+        let recorded = self.events("integration_recorded");
+        let last = recorded.iter().rev().find(|e| e["card"] == card)?;
+        let id = text(&last["id"]).to_string();
+        if self
+            .events("integration_resolved")
+            .iter()
+            .any(|e| e["id"] == id.as_str())
+        {
+            return None;
+        }
+        let path = self
+            .paths()
+            .root
+            .join("integrations")
+            .join(format!("{id}.json"));
+        Some(super::read_json(&path))
+    }
+
+    /// Resolves every conflicted path of the integration `record` by keeping the card's side
+    /// (its bytes, read from Git, or its absence); the `## Resolutions` lines that say so.
+    #[track_caller]
+    fn keep_card_sides(&self, ws: &Path, record: &Json) -> Vec<String> {
+        let mut paths: Vec<String> = Vec::new();
+        for e in record["merge"]["conflicted"]
+            .as_array()
+            .expect("conflicted")
+        {
+            let path = text(&e["path"]).to_string();
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        let mut lines = Vec::new();
+        for path in &paths {
+            let card = record["merge"]["conflicted"]
+                .as_array()
+                .expect("conflicted")
+                .iter()
+                .find(|e| text(&e["path"]) == path && e["stage"] == 3);
+            let at = ws.join(path);
+            match card {
+                Some(e) => {
+                    let out = Command::new("git")
+                        .current_dir(ws)
+                        .args(["cat-file", "blob", text(&e["object"])])
+                        .output()
+                        .expect("git cat-file");
+                    assert!(out.status.success(), "git cat-file blob for {path}");
+                    make_parent(&at);
+                    fs::write(&at, &out.stdout)
+                        .unwrap_or_else(|e| panic!("writing {}: {e}", at.display()));
+                }
+                None => {
+                    let _ = fs::remove_file(&at);
+                }
+            }
+            lines.push(format!("- kept card: {path}"));
+        }
+        lines
     }
 
     /// The label a worker's work is named by: the dispatch ID (or `work_label_fn`'s).
@@ -1188,6 +1434,13 @@ impl FakeSupervisor {
                         "message",
                         Json::from(format!("work for {}", self.work_label(a))),
                     ),
+                ]));
+            }
+            for args in &step.git {
+                let args = args.iter().map(|a| Json::Str(json::from_os(a.as_bytes())));
+                lines.push(Json::object([
+                    ("action", Json::from("git")),
+                    ("args", Json::Arr(args.collect())),
                 ]));
             }
         }

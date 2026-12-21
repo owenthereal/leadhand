@@ -419,7 +419,8 @@ pub fn supersede(wd: &Path) -> Result<()> {
 pub fn spawn_runner(wd: &Path) -> Result<Child> {
     let program = crate::testing::self_path();
     let mut cmd = Command::new(&program);
-    cmd.arg("dispatch-runner").arg(wd);
+    cmd.arg("dispatch-runner")
+        .arg(crate::paths::worker_argument(wd).as_ref());
     spawn_detached(wd, cmd)
 }
 

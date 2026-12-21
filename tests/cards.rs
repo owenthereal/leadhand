@@ -247,6 +247,40 @@ mod happy_path {
         assert_eq!(w.events("dispatch_requested").len(), 1);
     }
 
+    /// 0.4.0: a request records when the `next` call that issued it started, in the process
+    /// table's own format, so a process's start orders against it.
+    #[test]
+    fn a_requested_dispatch_records_the_start_of_the_next_call_that_issued_it() {
+        use leadhand::procs::started_before;
+
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let me = i32::try_from(std::process::id()).unwrap();
+        let test_started = common::start_time(me).expect("this process");
+        let a = w.next();
+        assert_eq!(a["action"], "dispatch", "{a}");
+        let requested = w.events("dispatch_requested");
+        assert_eq!(requested.len(), 1);
+        let issued = text(&requested[0]["issuer_start"]);
+        // The call started after this test did, and no later than a process started once
+        // it had returned (`cat`, which ends when its stdin closes, as it does if this test
+        // fails first).
+        assert_eq!(started_before(issued, &test_started), Some(false));
+        let mut later = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let later_started = common::start_time(i32::try_from(later.id()).unwrap());
+        drop(later.stdin.take());
+        later.wait().unwrap();
+        let later_started = later_started.expect("a live child");
+        assert_eq!(started_before(&later_started, issued), Some(false));
+        // Asked again, the same dispatch is repeated and nothing new is recorded.
+        w.next();
+        assert_eq!(w.events("dispatch_requested"), requested);
+    }
+
     #[test]
     fn test_started_dispatch_returns_wait_then_stop_worker_after_deadline() {
         let mut w = FakeSupervisor::new(&[card(1)]);
@@ -1134,7 +1168,10 @@ mod start {
             fs::read(first.join("deck.md")).unwrap(),
             fs::read(&w.deck_path).unwrap()
         );
-        assert_json_eq!(field(&w.events(None), "kind"), jv(r#"["run_started"]"#));
+        assert_json_eq!(
+            field(&w.events(None), "kind"),
+            jv(r#"["run_started", "requires_leadhand_0_4"]"#)
+        );
 
         let r = w
             .cli(&os_args!["start", w.deck_path, "--repo", w.repo])
@@ -1872,8 +1909,8 @@ mod by_risk {
         w.start();
         let a = w.next();
         let worker = w.launch(&a);
-        // The implementer writes a file but never commits it, and says READY.
-        git::write(&w.workspace(), &[("src/uncommitted.txt", "x\n")]);
+        // The implementer changes nothing and says READY (leadhand would commit a file it
+        // wrote, E1).
         result(&w, &a, &worker, "Status: READY\nReport: none", &[]);
         let nxt = w.next();
         let accepted = w.events("accepted");
@@ -1990,7 +2027,7 @@ mod decision_needed {
         .ok();
         w.parks.remove(&1).expect("card 1's park"); // Python's `del`: a KeyError when missing
         w.cli_with(
-            &os_args!["run", rd],
+            &os_args!["run", rd, "--unguarded"],
             CliOpts {
                 env: relaunch_env(&w),
                 ..CliOpts::default()
@@ -2704,7 +2741,7 @@ mod run_head_check {
 
 mod engine_side {
     use super::*;
-    use crate::common::engine::{CODEX_CARD, codex_world};
+    use crate::common::engine::{CARD1, CODEX_CARD, codex_world};
     use crate::common::supervisor::{CardOpts, Options, card, card_with};
 
     #[test]
@@ -2766,47 +2803,37 @@ mod engine_side {
             &["diff", "--name-only", &w.base, &format!("refs/heads/{run}")],
         ));
         assert_eq!(landed, ["src/card2/c2-a1-implement-1.txt"]);
-        // The file is kept on a leftovers ref, and gone from the workspace.
-        let by_implementer = |stage: &str| -> Vec<Json> {
-            w.events("violation")
-                .into_iter()
-                .filter(|e| {
-                    e.get("by").is_some_and(|b| b == "implementer")
-                        && e.get("stage").is_some_and(|s| s == stage)
-                })
-                .collect()
-        };
-        let found = by_implementer("found");
-        assert!(
-            found.iter().any(|e| e
-                .get("untracked")
-                .filter(|u| truthy(u))
-                .is_some_and(|u| json_in("src/card1/half-done.py", u))),
-            "{found:?}"
-        );
-        let restored = by_implementer("restored");
-        let kept: Vec<String> = restored
-            .iter()
-            .filter_map(|e| e.get("saved").filter(|s| truthy(s)))
-            .map(|s| text(s).to_string())
-            .collect();
-        let has_blob = |sha: &str| {
-            run_git_unchecked(
+        // The file is in leadhand's commit of card 1's work at its handback, whatever its
+        // status (D18), on card 1's branch; nothing is set aside as leftovers; and it is gone
+        // from the workspace.
+        let card1 = w.branch_tip(CARD1);
+        assert_eq!(
+            lines(&run_git(
                 &w.repo,
-                &["cat-file", "-t", &format!("{sha}:src/card1/half-done.py")],
-            ) == "blob"
-        };
-        assert!(kept.iter().any(|sha| has_blob(sha)), "{kept:?}");
-        let run_id = text(&w.meta()["run_id"]).to_string();
-        let leftovers = lines(&run_git(
+                &["rev-list", &format!("{}..{card1}", w.base)]
+            )),
+            [card1.as_str()]
+        );
+        let body = run_git(&w.repo, &["log", "-1", "--format=%B", &card1]);
+        assert!(
+            lines(&body).contains(&"Leadhand-Dispatch: c1-a1-implement-1".to_string()),
+            "{body}"
+        );
+        let mut committed = lines(&run_git(
             &w.repo,
-            &[
-                "for-each-ref",
-                "--format=%(objectname)",
-                &format!("refs/leadhand/{run_id}/leftovers/"),
-            ],
+            &["show", "--name-only", "--format=", "--no-renames", &card1],
         ));
-        assert!(leftovers.iter().any(|sha| has_blob(sha)), "{leftovers:?}");
+        committed.sort();
+        assert_eq!(
+            committed,
+            ["src/card1/c1-a1-implement-1.txt", "src/card1/half-done.py"]
+        );
+        let leftovers: Vec<Json> = w
+            .events("violation")
+            .into_iter()
+            .filter(|e| e.get("by").is_some_and(|b| b == "implementer"))
+            .collect();
+        assert_empty!(leftovers);
         assert!(!w.workspace().join("src/card1/half-done.py").exists());
     }
 
@@ -2843,14 +2870,14 @@ mod engine_side {
             "Status: SPENT (time limit)",
             &os_args!["--stopped"],
         );
-        assert!(event.get("partial_commit").is_some_and(truthy), "{event}");
+        assert!(event.get("committed").is_some_and(truthy), "{event}");
         let files = lines(&run_git(
             &w.repo,
             &[
                 "show",
                 "--name-only",
                 "--format=",
-                text(&event["partial_commit"]),
+                text(&event["committed"]),
             ],
         ));
         assert_eq!(files, ["src/card1/fix-partial.txt"]);
@@ -2911,6 +2938,310 @@ mod runner_side {
         assert_eq!(files, ["README.md", "src/new.py"]);
         assert!(w.ws.join("stray/left by another card.txt").exists());
         assert!(w.git(&["status", "--porcelain"]).contains("?? stray/"));
+    }
+}
+
+// --------------------------------------------------------------------------
+// E1, D18: leadhand commits a Claude worker's work at its handback, once every process the
+// worker could have left writing is accounted for (these worlds are unguarded: no mechanism by
+// rule, so what the census attributes), whatever the result's status; a read-only kind's never.
+
+mod leadhand_commits {
+    use super::*;
+    use crate::common::engine::{CARD1, requested};
+    use crate::common::supervisor::{CliOpts, Options, card};
+
+    /// The commits on `branch` after `from`, oldest first.
+    #[track_caller]
+    fn commits_after(w: &FakeSupervisor, from: &str, branch: &str) -> Vec<String> {
+        lines(&run_git(
+            &w.repo,
+            &[
+                "rev-list",
+                "--reverse",
+                &format!("{from}..refs/heads/{branch}"),
+            ],
+        ))
+    }
+
+    /// Asserts that card 1's branch has one commit after `start_tip`, leadhand's for `did`:
+    /// on top of `start_tip`, with the dispatch's trailer, changing exactly `files`, and that
+    /// `event` records it as the dispatch's commit and tip. Gives it.
+    #[track_caller]
+    fn one_leadhand_commit(
+        w: &FakeSupervisor,
+        event: &Json,
+        start_tip: &str,
+        did: &str,
+        files: &[&str],
+    ) -> String {
+        let made = commits_after(w, start_tip, CARD1);
+        assert_eq!(made.len(), 1, "{made:?}");
+        let sha = made[0].clone();
+        assert_eq!(event["committed"], sha.as_str(), "{event}");
+        assert_eq!(event["tip"], sha.as_str(), "{event}");
+        assert_eq!(
+            run_git(&w.repo, &["rev-parse", &format!("{sha}^")]),
+            start_tip
+        );
+        let body = run_git(&w.repo, &["log", "-1", "--format=%B", &sha]);
+        assert!(
+            lines(&body).contains(&format!("Leadhand-Dispatch: {did}")),
+            "{body}"
+        );
+        let mut changed = lines(&run_git(
+            &w.repo,
+            &["show", "--name-only", "--format=", "--no-renames", &sha],
+        ));
+        changed.sort();
+        assert_eq!(changed, files);
+        sha
+    }
+
+    /// The first dispatch (card 1's implement), started: it, its ID, the tip it started from
+    /// and its worker.
+    #[track_caller]
+    fn launched(w: &mut FakeSupervisor) -> (Json, String, String, String) {
+        let a = w.next();
+        assert_eq!(a["kind"], "implement", "{a}");
+        let did = text(&a["dispatch_id"]).to_string();
+        let start_tip = text(&requested(w, &did)["start_tip"]).to_string();
+        let worker = w.launch(&a);
+        (a, did, start_tip, worker)
+    }
+
+    #[test]
+    fn test_a_ready_implementers_edits_are_one_leadhand_commit_whatever_its_report_lists() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        // The report lists a commit the worker never made: leadhand takes no SHA from it.
+        let listed = "0123456789abcdef0123456789abcdef01234567";
+        w.script(
+            1,
+            "implement",
+            [custom_report(&format!(
+                "Status: READY\n## Summary\nThe widget, done.\n## Commits\n- {listed} the \
+                 widget\n## Tests\nfake: pass\n## Concerns\nNone\n"
+            ))],
+        );
+        let a = w.next();
+        let did = text(&a["dispatch_id"]).to_string();
+        let start_tip = text(&requested(&w, &did)["start_tip"]).to_string();
+        w.act(&a);
+        let event = common::one(w.events("result_recorded"));
+        assert_eq!(event["status"], "READY", "{event}");
+        let file = format!("src/card1/{did}.txt");
+        let sha = one_leadhand_commit(&w, &event, &start_tip, &did, &[file.as_str()]);
+        assert_ne!(sha, listed);
+        assert_eq!(
+            run_git(&w.repo, &["log", "-1", "--format=%s", &sha]),
+            "implement card 1: The widget, done."
+        );
+        assert_eq!(run_git(&w.workspace(), &["status", "--porcelain"]), "");
+        assert_eq!(w.next()["dispatch_id"], "c1-a1-review-1");
+    }
+
+    #[test]
+    fn test_a_worker_stopped_at_its_deadline_has_its_edits_committed() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let (a, did, start_tip, worker) = launched(&mut w);
+        git::write(&w.workspace(), &[("src/card1/half.txt", "half done\n")]);
+        w.advance(61.0 * 60.0);
+        assert_eq!(w.next()["action"], "stop_worker");
+        let event = result(
+            &w,
+            &a,
+            &worker,
+            "(the worker was stopped)",
+            &os_args!["--stopped"],
+        );
+        assert_eq!(event["status"], "SPENT", "{event}");
+        one_leadhand_commit(&w, &event, &start_tip, &did, &["src/card1/half.txt"]);
+        assert!(!event.get("partial_commit").is_some_and(truthy), "{event}");
+    }
+
+    #[test]
+    fn test_a_cancelled_workers_edits_are_committed() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.session("supervisor-1");
+        w.start();
+        let (a, did, start_tip, worker) = launched(&mut w);
+        git::write(&w.workspace(), &[("src/card1/half.txt", "half done\n")]);
+        w.cli(&os_args!["cancel", run_dir(&w)]).ok();
+        assert_eq!(w.next()["action"], "stop_worker");
+        let event = result(
+            &w,
+            &a,
+            &worker,
+            "Status: SPENT (time limit)",
+            &os_args!["--stopped"],
+        );
+        one_leadhand_commit(&w, &event, &start_tip, &did, &["src/card1/half.txt"]);
+        assert!(!event.get("partial_commit").is_some_and(truthy), "{event}");
+    }
+
+    #[test]
+    fn test_a_retry_after_a_crash_past_the_commit_makes_no_second_commit() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        let (a, did, start_tip, worker) = launched(&mut w);
+        let reply = w.perform(&a, &worker).expect("a reply");
+        let r = w.cli_with(
+            &os_args![
+                "record",
+                run_dir(&w),
+                "result",
+                "--dispatch",
+                &did,
+                "--worker",
+                &worker,
+                "--reply",
+                &reply
+            ],
+            CliOpts {
+                crash: Some("after_result_files"),
+                ..CliOpts::default()
+            },
+        );
+        assert_eq!(r.code, 97, "{r}");
+        let made = commits_after(&w, &start_tip, CARD1);
+        assert_eq!(made.len(), 1, "{made:?}");
+        let event = result(&w, &a, &worker, &reply, &[]);
+        let file = format!("src/card1/{did}.txt");
+        let sha = one_leadhand_commit(&w, &event, &start_tip, &did, &[file.as_str()]);
+        assert_eq!(sha, made[0]);
+        assert_eq!(w.events("result_recorded").len(), 1);
+    }
+
+    /// Acts until the next action is a dispatch of `kind`, on any card; gives it unacted.
+    #[track_caller]
+    fn drive_to_kind(w: &mut FakeSupervisor, kind: &str) -> Json {
+        for _ in 0..60 {
+            let a = w.next();
+            if a["action"] == "dispatch" && a["kind"] == kind {
+                return a;
+            }
+            assert!(a["action"] != "done", "no {kind} dispatch: {a}");
+            w.act(&a);
+        }
+        panic!("no {kind} dispatch");
+    }
+
+    /// A read-only kind's worker that changed a tracked file and left no transcript, so its
+    /// processes can't be accounted for: its result is blocked before its workspace is
+    /// compared, so no violation is recorded and the change stays where the worker left it;
+    /// nothing is committed, and the run ends blocked naming the dispatch.
+    #[track_caller]
+    fn read_only_unaccounted(kind: &str, gates: bool) {
+        let mut w = FakeSupervisor::with_options(
+            &[card(1)],
+            Options {
+                gates,
+                ..Options::default()
+            },
+        );
+        w.start();
+        let a = drive_to_kind(&mut w, kind);
+        let did = text(&a["dispatch_id"]).to_string();
+        w.script(
+            a["card"].as_i64(),
+            kind,
+            [Step {
+                tamper: Some(Box::new(|_w: &FakeSupervisor, ws: &Path, _a: &Json| {
+                    git::write(ws, &[("README.md", "a check's edit\n")]);
+                })),
+                transcript: Some(None),
+                ..Step::default()
+            }],
+        );
+        let refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
+        let tips = run_git(&w.repo, &refs);
+        w.act(&a);
+        assert_eq!(run_git(&w.repo, &refs), tips);
+        let event = common::one(
+            w.events("result_recorded")
+                .into_iter()
+                .filter(|e| e["dispatch_id"] == did.as_str())
+                .collect::<Vec<Json>>(),
+        );
+        assert_json_eq!(
+            pick(&event, &["status", "blocked_by", "source"]),
+            jv(r#"["BLOCKED", "environment", "unaccounted"]"#),
+            "{event}"
+        );
+        assert!(!event.get("committed").is_some_and(truthy), "{event}");
+        let done = w.next();
+        assert_json_eq!(
+            pick(&done, &["action", "outcome", "qualifier"]),
+            jv(r#"["done", "blocked", "environment"]"#),
+            "{done}"
+        );
+        let reasons = common::strs(&done["reasons"]);
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.starts_with(&format!("dispatch {did} is blocked: "))),
+            "{reasons:?}"
+        );
+        let violations = w.events("violation");
+        assert!(violations.is_empty(), "{violations:?}");
+        assert_eq!(
+            read_text(&w.workspace().join("README.md")),
+            "a check's edit\n"
+        );
+    }
+
+    #[test]
+    fn test_a_review_is_accounted_for_before_its_workspace_is_compared() {
+        read_only_unaccounted("review", false);
+    }
+
+    #[test]
+    fn test_a_final_review_is_accounted_for_before_its_workspace_is_compared() {
+        read_only_unaccounted("final_review", true);
+    }
+
+    #[test]
+    fn test_an_evidence_check_is_accounted_for_before_its_workspace_is_compared() {
+        read_only_unaccounted("evidence", true);
+    }
+
+    #[test]
+    fn test_a_verify_is_accounted_for_before_its_workspace_is_compared() {
+        read_only_unaccounted("verify", true);
+    }
+
+    #[test]
+    fn test_a_reviews_edit_is_never_committed() {
+        let mut w = FakeSupervisor::new(&[card(1)]);
+        w.start();
+        w.script(
+            1,
+            "review",
+            [Step {
+                tamper: Some(Box::new(|_w: &FakeSupervisor, ws: &Path, _a: &Json| {
+                    git::write(ws, &[("README.md", "a reviewer's edit\n")]);
+                })),
+                ..Step::default()
+            }],
+        );
+        let review = drive_to(&mut w, "review");
+        let tip = w.branch_tip(CARD1);
+        w.act(&review);
+        let event = common::one(
+            w.events("result_recorded")
+                .into_iter()
+                .filter(|e| e["dispatch_id"] == review["dispatch_id"])
+                .collect::<Vec<Json>>(),
+        );
+        assert!(!event.get("committed").is_some_and(truthy), "{event}");
+        assert_eq!(w.branch_tip(CARD1), tip);
+        // The check's own rule voids it, as before.
+        w.next();
+        let found = crate::common::engine::found(&w);
+        assert_json_eq!(field(&found, "dispatch_id"), jv(r#"["c1-a1-review-1"]"#));
+        assert_eq!(w.branch_tip(CARD1), tip);
     }
 }
 

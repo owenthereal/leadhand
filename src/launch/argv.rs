@@ -21,6 +21,11 @@ pub const PRINT_ARGS: [&str; 4] = ["-p", "--output-format", "stream-json", "--ve
 #[derive(Clone, Copy, Debug)]
 pub struct LaunchArgs<'a> {
     pub claude_bin: &'a OsStr,
+    /// A guarded launch's: no settings file of any scope loads (`--setting-sources ""`).
+    pub setting_sources_none: bool,
+    /// A guarded launch's: no MCP server loads but the session's own none
+    /// (`--strict-mcp-config`).
+    pub strict_mcp: bool,
     pub agent: &'a str,
     pub first_message: &'a OsStr,
     pub plugin_dir: Option<&'a Path>,
@@ -30,11 +35,18 @@ pub struct LaunchArgs<'a> {
     pub print_mode: bool,
 }
 
-/// The `claude` argv, in P1's order: `--plugin-dir` (when given), `--settings`, `--agent`,
-/// `--model` and `--effort` (when not empty), `--permission-mode auto`, the print flags (with
-/// `--print`), then the first message.
+/// The `claude` argv, in P1's order: a guarded launch's `--setting-sources ""` and
+/// `--strict-mcp-config`, `--plugin-dir` (when given), `--settings`, `--agent`, `--model` and
+/// `--effort` (when not empty), `--permission-mode auto`, the print flags (with `--print`),
+/// then the first message.
 pub fn launch_argv(a: &LaunchArgs) -> Vec<OsString> {
     let mut argv = vec![a.claude_bin.to_os_string()];
+    if a.setting_sources_none {
+        argv.extend(["--setting-sources".into(), OsString::new()]);
+    }
+    if a.strict_mcp {
+        argv.push("--strict-mcp-config".into());
+    }
     if let Some(dir) = a.plugin_dir {
         argv.extend(["--plugin-dir".into(), dir.as_os_str().to_os_string()]);
     }
@@ -104,6 +116,8 @@ mod tests {
     fn args<'a>(first_message: &'a OsStr, settings: &'a OsStr) -> LaunchArgs<'a> {
         LaunchArgs {
             claude_bin: OsStr::new("claude"),
+            setting_sources_none: false,
+            strict_mcp: false,
             agent: SUPERVISOR_AGENT,
             first_message,
             plugin_dir: None,
@@ -177,6 +191,47 @@ mod tests {
                 "leadhand:supervisor",
                 "--permission-mode",
                 "auto",
+                "go"
+            ]
+        );
+    }
+
+    /// A guarded launch's (spec 1.2): no settings sources (an empty argument) and strict MCP
+    /// first, then the plugin by its folder and the launch's settings file, then the rest as
+    /// 0.3.0's.
+    #[test]
+    fn a_guarded_argv_loads_no_settings_source_and_no_mcp_server() {
+        let (msg, settings) = (OsStr::new("go"), OsStr::new("/run/guard/settings.json"));
+        let guarded = LaunchArgs {
+            setting_sources_none: true,
+            strict_mcp: true,
+            plugin_dir: Some(Path::new("/p dir")),
+            print_mode: true,
+            ..args(msg, settings)
+        };
+        assert_eq!(
+            words(&launch_argv(&guarded)),
+            [
+                "claude",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--plugin-dir",
+                "/p dir",
+                "--settings",
+                "/run/guard/settings.json",
+                "--agent",
+                "leadhand:supervisor",
+                "--model",
+                "sonnet",
+                "--effort",
+                "low",
+                "--permission-mode",
+                "auto",
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
                 "go"
             ]
         );

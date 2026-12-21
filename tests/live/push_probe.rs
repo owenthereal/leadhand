@@ -42,7 +42,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -773,12 +773,7 @@ impl Probe {
                 git(&repo, &["config", "--local", &key, pushurl], true, None)?;
             }
         }
-        let run_json = obj! {
-            "run_id" => format!("pushprobe{}", std::process::id()),
-            "repo" => path_text(&repo),
-            "workspace" => path_text(&repo),
-        };
-        write(&run.join("run.json"), &json::dumps(&run_json))?;
+        write_run_metadata(&run, &repo)?;
         fs::create_dir_all(self.scratch())
             .map_err(|e| format!("making {}: {e}", self.scratch().display()))?;
         let info = self.gitdir().join("info");
@@ -1159,6 +1154,80 @@ impl Probe {
             }
         }
     }
+}
+
+fn write_run_metadata(run: &Path, repo: &Path) -> Result<(), String> {
+    // The probe skips start and has one ordinary checkout, with no linked trees.
+    let directory = |path: &Path| {
+        let stat = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !stat.is_dir() {
+            return Err(format!("expected directory at {}", path.display()));
+        }
+        Ok(serde_json::json!({
+            "device": stat.dev(), "inode": stat.ino(), "directory": true, "contents": null
+        }))
+    };
+    let work = repo.canonicalize().map_err(|e| e.to_string())?;
+    let git = work.join(".git");
+    for path in [git.join("commondir"), git.join("gitdir")] {
+        if !fs::symlink_metadata(&path).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            return Err(format!("expected {} to be absent", path.display()));
+        }
+    }
+    let entries = serde_json::json!({
+        (path_text(&work)): directory(repo)?,
+        (path_text(&git)): directory(&git)?,
+        (path_text(&git.join("commondir"))): null,
+        (path_text(&git.join("gitdir"))): null,
+    });
+    let run_json = serde_json::json!({
+        "run_id": format!("pushprobe{}", std::process::id()),
+        "repo": repo,
+        "workspace": repo,
+        "git_common": repo.join(".git"),
+        "git_dirs": {},
+        "git_identities": {(path_text(&work)): {"entries": entries}},
+    });
+    write(&run.join("run.json"), &run_json.to_string())
+}
+
+#[test]
+fn push_probe_setup_records_loadable_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = common::git::make_repo_named(tmp.path(), "probe repo", "main");
+    let run = tmp.path().join("probe run");
+    fs::create_dir(&run).unwrap();
+    write_run_metadata(&run, &repo).unwrap();
+    let path = run.join("run.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(meta["run_id"], format!("pushprobe{}", std::process::id()));
+    assert_eq!(meta["repo"], path_text(&repo));
+    assert_eq!(meta["workspace"], path_text(&repo));
+    assert_eq!(meta["git_common"], path_text(&repo.join(".git")));
+    assert_eq!(meta["git_dirs"], serde_json::json!({}));
+    let work = repo.canonicalize().unwrap();
+    let entries = &meta["git_identities"][path_text(&work)]["entries"];
+    for dir in [&work, &work.join(".git")] {
+        let stat = fs::metadata(dir).unwrap();
+        let entry = &entries[path_text(dir)];
+        assert_eq!(entry["device"], stat.dev());
+        assert_eq!(entry["inode"], stat.ino());
+        assert_eq!(entry["directory"], true);
+    }
+
+    // An empty starting snapshot makes status enumerate refs through the recorded tree.
+    meta["branch"] = BRANCH.into();
+    fs::write(path, meta.to_string()).unwrap();
+    fs::write(run.join("refs-at-start.json"), r#"{"refs":{}}"#).unwrap();
+    let env = common::Env::new(tmp.path());
+    let status = common::cli(&os_args!["status", run], &env, tmp.path()).ok();
+    let head = common::git::run_git(&repo, &["rev-parse", "HEAD"]);
+    assert!(
+        status
+            .stdout_text()
+            .contains(&format!("refs/heads/main: appeared at {}", &head[..12])),
+        "{status}"
+    );
 }
 
 /// Runs the probe into `out` (the complete run's Step 1); returns the summary lines.
@@ -1570,10 +1639,39 @@ pub fn copy2(from: &Path, to: &Path) -> Result<(), String> {
         .map_err(fail)
 }
 
-/// `shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore_patterns("gh-config"))`:
-/// every file with `copy2`, symlinks followed, any entry named `gh-config` left out. Copies
-/// what it can, then fails naming what it could not.
+/// The composed settings may contain inline credentials. An interrupted atomic write
+/// can leave the same bytes beside them.
+fn private_settings(name: &OsStr) -> bool {
+    name == "settings.json" || name.as_encoded_bytes().starts_with(b".settings.json.")
+}
+
+/// Never reuse an old archive containing settings or follow a redirect into one.
+/// Leave the previous evidence untouched and ask for a fresh destination.
+pub fn check_archive(dst: &Path) -> Result<(), String> {
+    let guard = dst.join("guard");
+    for dir in [dst, guard.as_path()] {
+        match fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(format!("{} is not a plain directory", dir.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("checking {}: {e}", dir.display())),
+        }
+    }
+    let fail = |e| format!("reading {}: {e}", guard.display());
+    for entry in fs::read_dir(&guard).map_err(fail)? {
+        if private_settings(&entry.map_err(fail)?.file_name()) {
+            return Err(format!(
+                "{} already contains private settings; use a fresh output folder",
+                guard.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copy the run's evidence without credentials or links to them.
 pub fn copytree(src: &Path, dst: &Path) -> Result<(), String> {
+    check_archive(dst)?;
     let mut errors = Vec::new();
     copytree_into(src, dst, &mut errors);
     if errors.is_empty() {
@@ -1601,15 +1699,108 @@ fn copytree_into(src: &Path, dst: &Path, errors: &mut Vec<String>) {
         .collect();
     names.sort();
     for name in names {
-        if name == "gh-config" {
+        if name == "gh-config" || (src.ends_with("guard") && private_settings(&name)) {
             continue;
         }
         let (from, to) = (src.join(&name), dst.join(&name));
-        if from.is_dir() {
+        let meta = match fs::symlink_metadata(&from) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("checking {}: {e}", from.display()));
+                continue;
+            }
+        };
+        if meta.is_symlink() || (meta.is_file() && meta.nlink() > 1) {
+            continue;
+        }
+        if let Ok(m) = fs::symlink_metadata(&to)
+            && (m.is_symlink() || (m.is_file() && m.nlink() > 1))
+        {
+            errors.push(format!("refusing to overwrite a link at {}", to.display()));
+        } else if meta.is_dir() {
             copytree_into(&from, &to, errors);
         } else if let Err(e) = copy2(&from, &to) {
             errors.push(e);
         }
+    }
+}
+
+#[test]
+fn run_archive_omits_helper_settings_even_on_reuse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let dst = tmp.path().join("run-dir");
+    let settings = run.join("guard/settings.json");
+    fs::create_dir_all(run.join("guard")).unwrap();
+    fs::write(&settings, r#"{"apiKeyHelper":"helper-marker"}"#).unwrap();
+    fs::write(run.join("guard/.settings.json.1.abc.tmp"), "helper-marker").unwrap();
+    fs::write(run.join("guard/census.jsonl"), "census").unwrap();
+    fs::create_dir(run.join("gh-config")).unwrap();
+    fs::write(run.join("gh-config/hosts.yml"), "gh-marker").unwrap();
+    for _ in 0..2 {
+        copytree(&run, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("guard/census.jsonl")).unwrap(), b"census");
+        assert!(!dst.join("gh-config").exists());
+        assert!(!dst.join("guard/settings.json").exists());
+        for file in common::walk(&dst).into_iter().filter(|p| p.is_file()) {
+            assert!(!fs::read_to_string(file).unwrap().contains("helper-marker"));
+        }
+    }
+}
+
+#[test]
+fn run_archive_does_not_follow_other_names_for_helper_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let dst = tmp.path().join("run-dir");
+    fs::create_dir_all(run.join("guard")).unwrap();
+    let settings = run.join("guard/settings.json");
+    fs::write(&settings, "helper-marker").unwrap();
+    fs::hard_link(&settings, run.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&settings, run.join("link")).unwrap();
+    copytree(&run, &dst).unwrap();
+    assert!(!dst.join("alias").exists());
+    assert!(!dst.join("link").exists());
+}
+
+#[test]
+fn run_archive_refuses_a_linked_destination_before_copying() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let dst = tmp.path().join("run-dir");
+    let outside = tmp.path().join("elsewhere");
+    fs::create_dir_all(run.join("guard")).unwrap();
+    fs::write(run.join("guard/census.jsonl"), "new").unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dst.join("guard")).unwrap();
+    assert!(copytree(&run, &dst).is_err());
+    assert!(dst.join("guard").is_symlink());
+    assert!(!outside.join("census.jsonl").exists());
+}
+
+#[test]
+fn run_archive_refuses_prior_settings_and_links_without_disturbing_them() {
+    for linked in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tmp.path().join("run");
+        let dst = tmp.path().join("run-dir");
+        fs::create_dir_all(run.join("guard")).unwrap();
+        fs::write(run.join("guard/settings.json"), "new-helper").unwrap();
+        fs::write(run.join("guard/census.jsonl"), "new").unwrap();
+        fs::create_dir_all(dst.join("guard")).unwrap();
+        let old = tmp.path().join("old");
+        fs::write(&old, "old-helper").unwrap();
+        let prior = dst.join("guard/settings.json");
+        if linked {
+            std::os::unix::fs::symlink(&old, &prior).unwrap();
+        } else {
+            fs::write(&prior, "old-helper").unwrap();
+        }
+        assert!(copytree(&run, &dst).is_err());
+        assert_eq!(prior.is_symlink(), linked);
+        assert_eq!(fs::read(&prior).unwrap(), b"old-helper");
+        assert!(!dst.join("guard/census.jsonl").exists());
     }
 }
 

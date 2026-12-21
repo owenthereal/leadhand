@@ -2,7 +2,6 @@
 //! state only, and `leadhand report`, which writes it and prints its path.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -10,6 +9,7 @@ use std::process::ExitCode;
 
 use crate::engine::release;
 use crate::error::{Error, Result};
+use crate::launch::history;
 use crate::pytext::{pure_path, py_fixed};
 use crate::runsel;
 use crate::state::events;
@@ -69,8 +69,54 @@ fn section(title: &str, lines: Vec<PyStr>) -> Vec<PyStr> {
     out
 }
 
-fn attention(status: &Status) -> Vec<PyStr> {
-    status.attention.iter().map(|a| cat("- ", a)).collect()
+/// One line per rule the run guard refused calls under (C11), with how many and the first
+/// one's reason.
+fn denial_lines(snap: &Snapshot) -> Vec<PyStr> {
+    status::denials_by_rule(&snap.denials)
+        .0
+        .into_iter()
+        .map(|(rule, (count, reason))| {
+            let calls = if count == 1 { "call" } else { "calls" };
+            let mut line = PyStr::from(format!("- The run guard refused {count} {calls} under "));
+            line.push(&rule);
+            line.push_str("; the first: ");
+            line.push(&reason);
+            line
+        })
+        .collect()
+}
+
+/// A run a leadhand before 0.4.0 started, then each unguarded launch, first (D2, D20); then
+/// `status`'s attention items, its line counting the run guard's refusals giving way to one
+/// line per rule (`denial_lines`).
+fn attention(snap: &Snapshot, status: &Status) -> Vec<PyStr> {
+    let before_0_4 = (!history::marked(&snap.events)).then(|| {
+        PyStr::from("- This run was started by a leadhand before 0.4.0, so it is unguarded")
+    });
+    let launches = history::unguarded_launches(&snap.events)
+        .into_iter()
+        .map(|l| {
+            let passed = l.passed.as_deref().unwrap_or_default();
+            let passed = if passed.is_empty() {
+                "none".to_string()
+            } else {
+                passed.join(", ")
+            };
+            PyStr::from(format!(
+                "- Unguarded launch at {} (event {}); the guard's refusals it passed: {passed}",
+                l.ts, l.seq
+            ))
+        });
+    let counted = status::denials_line(&snap.denials);
+    let mut out: Vec<PyStr> = before_0_4.into_iter().chain(launches).collect();
+    for a in &status.attention {
+        if Some(a) == counted.as_ref() {
+            out.extend(denial_lines(snap));
+        } else {
+            out.push(cat("- ", a));
+        }
+    }
+    out
 }
 
 fn result(snap: &Snapshot) -> Vec<PyStr> {
@@ -78,7 +124,11 @@ fn result(snap: &Snapshot) -> Vec<PyStr> {
     let mut base = or_missing(&meta.base_ref, "");
     base.push_str(&format!(" @ {}", short(meta.base_sha.as_deref())));
     let base = base.strip_ascii(b" @", true);
-    let mut out = vec![
+    let mut out = Vec::new();
+    if history::shown_mode(&snap.events) == Some(history::GuardMode::Off) {
+        out.push("- Guard: unguarded".into());
+    }
+    out.extend([
         cat("- Run branch: ", &or_missing(&meta.branch, "unknown")),
         cat("- Workspace: ", &or_missing(&meta.workspace, "unknown")),
         cat(
@@ -89,7 +139,7 @@ fn result(snap: &Snapshot) -> Vec<PyStr> {
                 base
             },
         ),
-    ];
+    ]);
     let accepted: Vec<&events::Accepted> = snap
         .events
         .iter()
@@ -197,14 +247,15 @@ fn unresolved(snap: &Snapshot) -> Vec<PyStr> {
         }
         out.push(line);
     }
-    for reason in snap
+    // As shown after the operator's acknowledgments: never the command that made one.
+    let root = std::path::absolute(&snap.root)
+        .map_or_else(|_| snap.root.clone(), |root| pure_path(root.as_os_str()));
+    let reasons = snap
         .outcome()
-        .and_then(|o| o.reasons.as_ref())
-        .into_iter()
-        .flatten()
-    {
-        if !status::is_park_reason(reason) {
-            out.push(cat("- ", reason));
+        .map(|o| crate::engine::acknowledge::shown_reasons(&snap.events, o, &root));
+    for reason in reasons.into_iter().flatten() {
+        if !status::is_park_reason(&reason) {
+            out.push(cat("- ", &reason));
         }
     }
     out
@@ -426,7 +477,7 @@ pub fn render_report(run_dir: &Path, sessions_dir: &Path) -> Result<PyStr> {
         line.into(),
         PyStr::default(),
     ];
-    parts.extend(section("Needs your attention", attention(&status)));
+    parts.extend(section("Needs your attention", attention(&snap, &status)));
     parts.extend(section("Result", result(&snap)));
     parts.extend(section("Evidence", evidence(&snap)));
     parts.extend(section("Unresolved", unresolved(&snap)));
@@ -465,17 +516,17 @@ struct Written {
 }
 
 /// `leadhand report [RUN] [--json]`: writes the run's `report.md` and prints its path. The
-/// run is found as `runsel::select_run` finds it.
-pub fn command(arg: Option<&OsStr>, json: bool) -> Result<ExitCode> {
-    let cwd = std::env::current_dir().map_err(|e| Error::io(Path::new("."), e))?;
-    let root = pure_path(runsel::select_run("report", arg, &cwd)?.as_os_str());
+/// run is the one `runsel::selection` found.
+pub fn command(run: runsel::Selection, json: bool) -> Result<ExitCode> {
+    let root = pure_path(run.take()?.as_os_str());
     if !run_paths(&root).run_json.is_file() {
         return Err(Error::msg(format!(
             "not a run directory (no run.json): {}",
-            root.display()
+            crate::paths::shown(&root).display()
         )));
     }
     let path = write_report(&root, &usage::default_sessions_dir())?;
+    let path = crate::paths::shown(&path);
     let mut out = std::io::stdout().lock();
     if json {
         let written = Written {
@@ -502,7 +553,8 @@ mod tests {
             .tempdir()
             .unwrap();
         let mut text = String::new();
-        for (i, fields) in events.iter().enumerate() {
+        let mark = r#""kind":"requires_leadhand_0_4""#;
+        for (i, fields) in [mark].iter().chain(events).enumerate() {
             text += &format!("{{\"seq\":{},\"ts\":\"t\",{fields}}}\n", i + 1);
         }
         fs::write(dir.path().join("events.jsonl"), text).unwrap();

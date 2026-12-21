@@ -33,8 +33,15 @@ use common::{
     names_bin, one_line, os_vec, path_str, shlex_join, shlex_quote, shlex_split, str_vec,
 };
 
-const ATTENDED: &str = "leadhand: attended use only. Until the Claude-side run guard lands, keep this session \
-     in view and run it only on fixture and trial repositories.\n\
+const ATTENDED: &str = "leadhand: unguarded, attended use only: keep this session in view and run it only on \
+     fixture and trial repositories. Workers run under your own settings with no run guard, so \
+     nothing of leadhand's stops one writing the run's state or Git metadata. At a worker's \
+     handback leadhand stops only the processes it finds, in one look, outside this session's \
+     process tree carrying the run's variable and started after the dispatch was issued, then \
+     commits; one the worker left running inside the session's tree, one outside it whose \
+     environment it can't read (a macOS system shell) or that dropped the variable, one that \
+     runs leadhand's own binary, which it takes for the supervisor's CLI call, and one started \
+     after that look can still be writing after the commit.\n\
      leadhand: the supervisor runs with --permission-mode auto. Its --settings overlay holds one \
      sandbox.excludedCommands entry, the leadhand CLI ({cli} *); whether it merges with or \
      replaces your own excludedCommands is not established.\n";
@@ -94,7 +101,7 @@ mod launch_line {
         }
         // `run` finds it the same way: from the worktree it launches this run.
         let r = common::cli_with(
-            &os_args!["run"],
+            &os_args!["run", "--unguarded"],
             &w.env,
             &deep,
             None,
@@ -169,6 +176,40 @@ mod launch_line {
     }
 
     #[test]
+    fn test_launch_line_prints_the_guarded_line_and_with_unguarded_the_other() {
+        // D2: `launch-line` prints the guarded line; `--unguarded` the line that launches the
+        // run as 0.3.0 did. Both keep the recorded plugin directory, and `--json` carries each.
+        let w = World::new();
+        let deck = path_str(&w.paths.deck).to_string();
+        let plugin = w.tmp.join("plugin dir");
+        let tail = |extra: &[&str]| {
+            let mut words = vec!["run", deck.as_str(), "--plugin-dir", path_str(&plugin)];
+            words.extend_from_slice(extra);
+            format!(" {}", shlex_join(&os_vec(&words)))
+        };
+        let args = os_args![w.run_dir, "--plugin-dir", plugin];
+        let guarded = one_line(w.launch_line(&args));
+        assert!(
+            common::is_bin_command(&guarded, "", &tail(&[])),
+            "{guarded}"
+        );
+        let mut with_flag = args.to_vec();
+        with_flag.push("--unguarded".as_ref());
+        let unguarded = one_line(w.launch_line(&with_flag));
+        assert!(
+            common::is_bin_command(&unguarded, "", &tail(&["--unguarded"])),
+            "{unguarded}"
+        );
+        with_flag.push("--json".as_ref());
+        let r = w.launch_line(&with_flag).ok();
+        assert_json_eq!(
+            r.json(),
+            Json::object([("command", Json::from(unguarded.as_str()))]),
+            "{r}"
+        );
+    }
+
+    #[test]
     fn test_launch_line_prints_bare_leadhand_when_path_resolves_here() {
         let w = World::new();
         let deck = path_str(&w.paths.deck).to_string();
@@ -203,7 +244,7 @@ mod launch_line {
         );
         // The launch itself still names the binary by its absolute path.
         let r = common::cli_with(
-            &os_args!["run", w.run_dir],
+            &os_args!["run", w.run_dir, "--unguarded"],
             &env,
             &w.elsewhere,
             None,
@@ -296,12 +337,14 @@ mod paths {
         );
         assert_eq!(start.rec["env"]["LEADHAND_CLI"], cli.as_str());
 
-        // The launch line quotes the path as one word, and runs as printed.
+        // The launch line quotes the path as one word, and runs as printed, with `--unguarded`
+        // (0.3.0's launch, D1).
         let line = one_line(w.launch_line(&os_args![w.run_dir]));
         assert_eq!(line, shlex_join(&os_vec(&[&cli, "run", &deck])));
         let words = shlex_split(&line).unwrap();
         assert_eq!(words, str_vec(&[&cli, "run", &deck]));
-        let word_refs: Vec<&std::ffi::OsStr> = words.iter().map(|w| w.as_ref()).collect();
+        let mut word_refs: Vec<&std::ffi::OsStr> = words.iter().map(|w| w.as_ref()).collect();
+        word_refs.push("--unguarded".as_ref());
         let r = common::run_argv(
             &word_refs,
             &w.env,
@@ -394,8 +437,12 @@ mod descriptors {
         let stray = w.tmp.join("inherited.txt");
         fs::write(&stray, "x").unwrap();
         let fd = fs::File::open(&stray).unwrap();
-        let argv: Vec<OsString> =
-            vec![common::bin().into(), "run".into(), w.run_dir.clone().into()];
+        let argv: Vec<OsString> = vec![
+            common::bin().into(),
+            "run".into(),
+            w.run_dir.clone().into(),
+            "--unguarded".into(),
+        ];
         let env = w.env.clone();
         let launcher = w.popen_with(&argv, &env, Some(fd));
         let r = w.finish(&launcher, Duration::from_secs(30));

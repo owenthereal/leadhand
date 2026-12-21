@@ -244,8 +244,7 @@ macro_rules! assert_filled {
 mod briefs {
     use super::*;
     use crate::common::dispatch_world::{World as DispatchWorld, implementer_prompt};
-    use crate::common::engine::{card_section, relaunch_env};
-    use crate::common::supervisor::CliOpts;
+    use crate::common::engine::card_section;
     use crate::common::{index, names_bin, pick, shlex_split};
 
     // -- the card, verbatim -------------------------------------------------------
@@ -482,12 +481,65 @@ mod briefs {
     }
 
     #[test]
+    fn test_no_brief_tells_its_worker_to_commit() {
+        // E1: a worker leaves its changes in the working tree and leadhand commits them, so
+        // every brief of a kind that edits says so, and no brief tells its worker to commit.
+        let w = gates_world();
+        let mut seen = BTreeSet::new();
+        for (did, a, brief) in w.briefs() {
+            let kind = text(&a["kind"]).to_string();
+            let words = brief.split_whitespace().collect::<Vec<_>>().join(" ");
+            let lower = words.to_lowercase();
+            for order in ["commit on", "commit your", "commit everything"] {
+                assert!(!lower.contains(order), "{did}: {order:?} in {brief}");
+            }
+            let edits = ["implement", "fix", "answer", "continue", "final_fix"];
+            if edits.contains(&kind.as_str()) {
+                assert!(
+                    words.contains("for leadhand to commit")
+                        || words.contains("where leadhand commits them"),
+                    "{did}: {brief}"
+                );
+            }
+            seen.insert(kind);
+        }
+        for kind in ["implement", "fix", "answer", "final_fix"] {
+            assert!(seen.contains(kind), "{kind} not in {seen:?}");
+        }
+        // The continue brief, which this run doesn't issue, from its template.
+        let cont = read_text(&common::plugin::root().join("templates/brief-continue.md"));
+        let words = cont.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("for leadhand to commit"), "{cont}");
+        assert!(!words.to_lowercase().contains("commit on"), "{cont}");
+    }
+
+    #[test]
+    fn test_evidence_brief_copies_a_new_test_into_the_base_worktree_with_bash() {
+        // D24: a test the base lacks is copied with Bash into the registered base worktree the
+        // brief names and run there; nothing else is written there, never its Git entry.
+        let w = gates_world();
+        let (_, evidence) = w.brief("run-evidence-1");
+        let words = evidence.join(" ");
+        for phrase in [
+            "copy it with Bash (`cp`) into the base worktree named above",
+            "Write nothing else in the base worktree, and never its Git entry (`.git`);",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {evidence:?}");
+        }
+        assert!(
+            !words.contains("may be copied into the base"),
+            "{evidence:?}"
+        );
+    }
+
+    #[test]
     fn test_continue_brief_carries_on_from_the_branch() {
         // A worker that committed and died with its supervisor session: the relaunch
         // continues it.
         let mut w = BriefWorld::new(&[card(1)], Options::default());
         w.session("supervisor-1");
         w.start();
+        w.guarded();
         w.script(
             1,
             "implement",
@@ -502,15 +554,7 @@ mod briefs {
         assert!(reply.is_none(), "{reply:?}");
         let tip = w.branch_tip(CARD1);
         assert_ne!(tip, w.base);
-        w.session("supervisor-2");
-        w.cli_with(
-            &os_args!["run", run_dir(&w)],
-            CliOpts {
-                env: relaunch_env(&w),
-                ..CliOpts::default()
-            },
-        )
-        .ok();
+        common::recovery::resume_guarded(&mut w);
         let nxt = w.next();
         assert_json_eq!(
             pick(&nxt, &["action", "kind", "dispatch_id"]),
@@ -604,10 +648,11 @@ mod briefs {
     }
 
     #[test]
-    fn test_integrate_permits_rebase_onto_run_tip() {
-        // Covers R15: integrate is the one permitted rewrite. Card 1 asks a question and is
-        // parked; card 2 lands a conflicting change; the unparked card's rebase conflicts, so
-        // an integrate attempt is requested.
+    fn test_integrate_names_each_conflict_and_its_sides_and_forbids_git() {
+        // E4 (was R15, the one permitted rewrite): no worker rebases. Card 1 asks a question
+        // and is parked; card 2 lands a conflicting change; the unparked card's rebase
+        // conflicts, so leadhand replays the merge and an integrate attempt is requested, its
+        // brief naming each conflict, the files that hold its sides and Git's records.
         let mut w = BriefWorld::new(&[card(1), card(2)], Options::default());
         w.session("supervisor-1");
         w.start();
@@ -651,12 +696,38 @@ mod briefs {
         }
         assert_eq!(a["dispatch_id"], "c1-a2-integrate-1", "{a}");
         let lines = lines(&read_text(&os_path(&a["brief"])));
+        assert!(has(&lines, &format!("- Run tip: {run_tip}")), "{lines:?}");
+        // each conflict as a resolution line names it, with the scratch file of each side
+        let scratch = os_path(&a["brief"]).parent().unwrap().to_path_buf();
+        let side = |name: &str| scratch.join(name).to_str().unwrap().to_string();
+        let at = lines
+            .iter()
+            .position(|l| l == "- src/shared.txt")
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert_eq!(
+            lines[at + 1..at + 4],
+            [
+                "  - the merge base: (the path is not there)".to_string(),
+                format!("  - the run tip: {}", side("side-1-run")),
+                format!("  - the card: {}", side("side-1-card")),
+            ],
+            "{lines:?}"
+        );
+        assert_eq!(read_text(&scratch.join("side-1-run")), "card two\n");
+        assert_eq!(read_text(&scratch.join("side-1-card")), "card one\n");
+        // each of Git's records with its number, `Auto-merging` included
         assert!(
-            has(&lines, &format!("- Run tip to rebase onto: {run_tip}")),
+            has(
+                &lines,
+                "1. Auto-merging src/shared.txt (paths: src/shared.txt)"
+            ),
             "{lines:?}"
         );
         assert!(
-            has(&lines, "- Conflicting paths: src/shared.txt"),
+            has(
+                &lines,
+                "2. CONFLICT (add/add): Merge conflict in src/shared.txt (paths: src/shared.txt)"
+            ),
             "{lines:?}"
         );
         assert!(
@@ -673,22 +744,202 @@ mod briefs {
             ),
             "{lines:?}"
         );
+        let said = lines.join(" ");
         assert!(
-            lines.join(" ").contains("rebase the card branch"),
+            said.contains("Run no Git command at all, not even one that only reads"),
             "{lines:?}"
         );
+        assert!(!said.contains("rebase the card branch"), "{lines:?}");
+        assert!(said.contains("`- kept run: <path>`"), "{lines:?}");
         assert!(
             has(&lines, "- Card branch: leadhand/demo--card-1"),
             "{lines:?}"
         );
         assert_filled!(a, lines);
-        // The worker contract the agents carry permits exactly that rewrite.
+        // The worker contract the agents carry has lost the rebase exception too: no brief
+        // tells a worker to rebase, and no worker runs Git that writes (E1, E4).
         let contract = read_text(&common::plugin::root().join("agents/implementer.md"));
         let contract = contract.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            contract.contains("rebase the card branch onto a named commit"),
+            !contract.contains("rebase the card branch onto a named commit"),
             "{contract}"
         );
+        assert!(
+            contract.contains(
+                "**Never** push, merge, rebase, use `git stash`, rewrite history, or start subagents"
+            ),
+            "{contract}"
+        );
+    }
+
+    /// The syntax `parse_resolutions` reads, as its doc in `src/git/replay.rs` quotes it for
+    /// the brief: the `/// > ` lines right above the function, without that mark.
+    fn parse_resolutions_doc() -> String {
+        let src = read_text(&common::plugin::root().join("src/git/replay.rs"));
+        let lines: Vec<&str> = src.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("pub fn parse_resolutions("))
+            .expect("parse_resolutions in src/git/replay.rs");
+        let mut doc: Vec<&str> = lines[..at]
+            .iter()
+            .rev()
+            .take_while(|l| l.starts_with("/// >"))
+            .map(|l| l.strip_prefix("/// > ").unwrap_or(&l["/// >".len()..]))
+            .collect();
+        doc.reverse();
+        assert!(doc.len() > 10, "{doc:?}");
+        doc.join("\n")
+    }
+
+    /// Card 1 asks and is parked, card 2 lands a conflicting change, and card 1 is unparked:
+    /// its next attempt is an integrate, whose worker takes `integrate`.
+    #[track_caller]
+    fn integrating(integrate: Step, guarded: bool) -> FakeSupervisor {
+        let mut w = FakeSupervisor::new(&[card(1), card(2)]);
+        w.session("supervisor-1");
+        w.start();
+        if guarded {
+            w.guarded();
+        }
+        let shared = |text: &str| Some(vec![("src/shared.txt".to_string(), text.to_string())]);
+        w.script(
+            1,
+            "implement",
+            [Step {
+                files: shared("card one\n"),
+                ..with_status("QUESTION")
+            }],
+        );
+        w.script(
+            2,
+            "implement",
+            [Step {
+                files: shared("card two\n"),
+                ..Step::default()
+            }],
+        );
+        w.script(1, "integrate", [integrate]);
+        w.parks
+            .insert(1, "product decision: storage format".to_string());
+        w.run();
+        w.parks.remove(&1).expect("card 1's park");
+        w.cli(&os_args![
+            "unpark",
+            run_dir(&w),
+            "--card",
+            "1",
+            "--note",
+            "Use JSON; it is simpler."
+        ])
+        .ok();
+        w
+    }
+
+    /// Acts on every action until a dispatch of `kind` for card 1, which it returns unacted.
+    #[track_caller]
+    fn card_one(w: &mut FakeSupervisor, kind: &str) -> Json {
+        for _ in 0..80 {
+            let a = w.next();
+            if a["action"] == "dispatch" && a["kind"] == kind && a["card"] == 1 {
+                return a;
+            }
+            w.act(&a);
+        }
+        panic!("no {kind} dispatch for card 1");
+    }
+
+    #[test]
+    fn test_a_continue_of_an_integration_reads_no_commits() {
+        // The continue brief says to read the branch's commits since the base; in an
+        // integration the card branch sits at the run tip and every Git command is forbidden,
+        // so the integration's section sets that aside. The ordinary continue brief is as it
+        // was.
+        let template = read_text(&common::plugin::root().join("templates/brief-continue.md"));
+        assert!(
+            template.contains("Read the branch's\ncommits since the base"),
+            "{template}"
+        );
+        let mut w = integrating(
+            Step {
+                crash: Some("after_commit".into()),
+                files: Some(vec![("src/shared.txt".into(), "both\n".into())]),
+                resolutions: Some(Vec::new()),
+                ..Step::default()
+            },
+            true,
+        );
+        let integrate = card_one(&mut w, "integrate");
+        w.act(&integrate);
+        common::recovery::resume_guarded(&mut w);
+        let cont = card_one(&mut w, "continue");
+        let brief = read_text(&os_path(&cont["brief"]));
+        let words = brief.split_whitespace().collect::<Vec<_>>().join(" ");
+        let section = &words[words
+            .find("## The integration")
+            .expect("the integration's section")..];
+        assert!(
+            section.contains(
+                "Where this brief says to read the branch's commits since the base, skip that: \
+                 the card branch is at the run tip, so those commits are the run's, and reading \
+                 them takes Git. Read the checkout and the integrate brief instead."
+            ),
+            "{brief}"
+        );
+    }
+
+    #[test]
+    fn test_integration_briefs_carry_the_resolutions_syntax_of_parse_resolutions() {
+        // E4, ruling 4: the integrate brief, and an answer or continue brief whose origin is
+        // an integration, give `parse_resolutions`'s syntax word for word, from one source,
+        // and forbid every Git command.
+        let doc = parse_resolutions_doc();
+        let shared = read_text(&common::plugin::root().join("templates/resolutions.md"));
+        let shared = shared.as_str();
+        let syntax = shared
+            .find("Write a `## Resolutions` section")
+            .map(|at| shared[at..].trim_end());
+        assert_eq!(syntax, Some(doc.as_str()));
+        let forbid = "Run no Git command at all";
+        assert!(shared.contains(forbid), "{shared}");
+        let mut briefs = Vec::new();
+        // An integrate worker asks; the answer resumes it.
+        let mut w = integrating(with_status("QUESTION"), false);
+        w.script(1, "answer", [Step::default(), Step::default()]);
+        w.rulings
+            .insert(1, vec!["Keep card one's version.".to_string()]);
+        let integrate = card_one(&mut w, "integrate");
+        briefs.push(("integrate", read_text(&os_path(&integrate["brief"]))));
+        w.act(&integrate);
+        let answer = card_one(&mut w, "answer");
+        assert_eq!(answer["dispatch_id"], "c1-a2-answer-1", "{answer}");
+        briefs.push(("answer", read_text(&os_path(&answer["brief"]))));
+        // An integrate worker dies with no report; the relaunch continues it.
+        let mut w = integrating(
+            Step {
+                crash: Some("after_commit".into()),
+                files: Some(vec![("src/shared.txt".into(), "both\n".into())]),
+                resolutions: Some(Vec::new()),
+                ..Step::default()
+            },
+            true,
+        );
+        let integrate = card_one(&mut w, "integrate");
+        w.act(&integrate);
+        common::recovery::resume_guarded(&mut w);
+        let cont = card_one(&mut w, "continue");
+        assert_eq!(cont["dispatch_id"], "c1-a2-continue-1", "{cont}");
+        briefs.push(("continue", read_text(&os_path(&cont["brief"]))));
+        for (kind, brief) in &briefs {
+            assert!(brief.contains(&doc), "{kind}: {brief}");
+            assert!(brief.contains(shared.trim_end()), "{kind}: {brief}");
+            assert!(brief.contains(forbid), "{kind}: {brief}");
+            assert_eq!(
+                brief.matches("Write a `## Resolutions` section").count(),
+                1,
+                "{kind}"
+            );
+        }
     }
 
     #[test]
@@ -728,10 +979,7 @@ mod briefs {
         }
         assert!(has(&review, "- Branch: leadhand/demo"), "{review:?}");
         let (_, fix) = w.brief("run-w1-final_fix-1");
-        assert!(
-            has(&fix, "- Commit on: leadhand/demo--card-final"),
-            "{fix:?}"
-        );
+        assert!(has(&fix, "- Work on: leadhand/demo--card-final"), "{fix:?}");
         assert!(
             has(&fix, "- Allowed paths: src/, tests/, lib/b.py"),
             "{fix:?}"
@@ -995,36 +1243,43 @@ mod briefs {
     }
 
     #[test]
-    fn test_codex_implementer_prompt_forbids_commits_and_claude_agents_do_not() {
-        let no_commit = "Do not run git commit, git add, or any command that writes under .git; \
-                         leave your changes in the working tree and list the changed files in \
-                         your report. leadhand commits them on your branch after you finish.";
+    fn test_every_write_role_prompt_leaves_the_commit_to_leadhand() {
+        // E1: leadhand commits every worker's work, Claude's and Codex's alike, so the one
+        // worker contract says so, and no prompt carries a Codex-only override of it.
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let leave = "Never stage, commit, change branches or worktrees, or run a Git command \
+                     that writes";
+        let commits = "leadhand commits your changes after you reply";
         let prompts = prompts();
         for role in ["implementer", "implementer_hard"] {
-            let words = prompts[role]
-                .0
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            assert!(words.contains(no_commit), "{role}");
+            let prompt = words(&prompts[role].0);
+            assert!(prompt.contains(leave), "{role}: {prompt}");
+            assert!(prompt.contains(commits), "{role}: {prompt}");
+            assert!(!prompt.contains("overrides the contract"), "{role}");
         }
-        assert!(
-            !prompts["reviewer"].0.contains("leadhand commits them"),
-            "{}",
-            prompts["reviewer"].0
-        );
+        let review = words(&prompts["reviewer"].0);
+        assert!(!review.contains(commits), "{review}");
         let mut agents: Vec<PathBuf> = fs::read_dir(common::plugin::agents())
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|x| x == "md"))
             .collect();
         agents.sort();
+        assert_eq!(agents.len(), 6);
         for agent in agents {
-            assert!(
-                !read_text(&agent).contains("leadhand commits them"),
-                "{}",
-                agent.display()
-            );
+            let name = agent.file_stem().unwrap().to_str().unwrap().to_string();
+            let text = words(&read_text(&agent));
+            let carrier = ["implementer", "verifier", "scout"].contains(&name.as_str());
+            assert_eq!(text.contains(commits), carrier, "{name}");
+            assert_eq!(text.contains(leave), carrier, "{name}");
+            for old in [
+                "Commit on the card branch",
+                "Commit everything you want kept",
+                "rebase the card branch onto a named commit",
+                "<one full commit SHA per line, oldest first>",
+            ] {
+                assert!(!text.contains(old), "{name}: {old:?}");
+            }
         }
     }
 

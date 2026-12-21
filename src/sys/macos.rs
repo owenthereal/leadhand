@@ -5,18 +5,32 @@
 //!   `kp_proc.p_starttime` as `"<sec>.<usec:06>"`. A session's processes are the whole table's,
 //!   each asked `getsid(2)` (rustix; macOS has no `kern.proc.session`).
 //! - `KERN_PROCARGS2` gives a process's initial argv and environment.
+//! - `proc_pidpath` gives the path of the file a process runs.
+//! - `proc_listallpids` gives every pid there is as of one moment, which no read of the
+//!   table does.
+//! - `sandbox_check` says whether a process is sandboxed, and whether its sandbox lets it
+//!   write a path (Claude Code's sandbox allows asking it of any process).
 //!
-//! The `unsafe` blocks are the `sysctl(3)` call, whose output is parsed from bytes, and, in
-//! test builds only, the `proc_pidinfo` thread count.
+//! The `unsafe` blocks are the `sysctl(3)` call, whose output is parsed from bytes, the
+//! `proc_pidpath` call, which fills a byte buffer, the two `proc_listallpids` calls, which
+//! fill a buffer of pids, the two `sandbox_check` calls, which pass integers and strings and
+//! get an integer back, and, in test builds only, the `proc_pidinfo` thread count.
 
+use std::ffi::{CString, OsStr};
+use std::fs;
 use std::io;
 #[cfg(test)]
 use std::mem::{self, MaybeUninit};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::ptr;
 
-use libc::{CTL_KERN, KERN_ARGMAX, KERN_PROC, KERN_PROC_ALL, KERN_PROC_PID, KERN_PROCARGS2, c_int};
+use libc::{
+    CTL_KERN, KERN_ARGMAX, KERN_PROC, KERN_PROC_ALL, KERN_PROC_PID, KERN_PROCARGS2, c_char, c_int,
+};
 
-use super::{Lookup, ProcInfo};
+use super::{Life, Lookup, ProcInfo};
 
 // `struct kinfo_proc` (<sys/sysctl.h>: `struct extern_proc kp_proc` from <sys/proc.h>, then
 // `struct eproc kp_eproc`). The size and offsets are the Python `procs` module's, and match
@@ -26,6 +40,8 @@ use super::{Lookup, ProcInfo};
 const KINFO_SIZE: usize = 648;
 /// `kp_proc.p_un.__p_starttime`: `struct timeval { int64 tv_sec; int32 tv_usec }`.
 const OFF_START: usize = 0;
+/// `kp_proc.p_flag` (`int`).
+const OFF_FLAG: usize = 32;
 /// `kp_proc.p_stat` (`char`).
 const OFF_STAT: usize = 36;
 /// `kp_proc.p_pid` (`pid_t`).
@@ -38,6 +54,10 @@ const OFF_PPID: usize = 560;
 const OFF_PGID: usize = 564;
 /// `p_stat` of a zombie (<sys/proc.h>).
 const SZOMB: i8 = 5;
+/// `P_WEXIT` in `p_flag` (<sys/proc.h>): the process is working on exiting.
+const P_WEXIT: i32 = 0x2000;
+/// Room for the processes that start between asking how many pids there are and listing them.
+const PIDS_SPARE: usize = 64;
 /// Fetches of the whole table, when it grows between the size query and the fetch (ENOMEM).
 const ATTEMPTS: usize = 5;
 /// `KERN_PROCARGS2`'s buffer when `kern.argmax` cannot be read.
@@ -138,6 +158,52 @@ pub(super) fn proc_lookup(pid: i32) -> Lookup {
     parse_record(pid, &raw).map_or(Lookup::Unreadable, Lookup::Found)
 }
 
+/// How far through its life the process `pid` is, from one `KERN_PROC_PID` record: ending when
+/// it is a zombie or its flags hold `P_WEXIT`, which the kernel sets as the exit begins and
+/// never clears.
+pub(super) fn proc_life(pid: i32) -> Life {
+    let Some(raw) = fetch(
+        &mut [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid],
+        Some(KINFO_SIZE),
+    ) else {
+        return Life::Unreadable;
+    };
+    if raw.is_empty() {
+        return Life::Missing;
+    }
+    match parse_record(pid, &raw) {
+        Some(info) if info.zombie || i32_at(&raw, OFF_FLAG) & P_WEXIT != 0 => Life::Ending(info),
+        Some(info) => Life::Running(info),
+        None => Life::Unreadable,
+    }
+}
+
+/// The pid of every process there is, zombies included, as of one moment: `proc_listallpids`
+/// copies them out of the kernel's process lists under the lock that every fork and every
+/// exit takes. `None` when the call fails, or the list keeps outgrowing the room given it.
+pub(super) fn all_pids() -> Option<Vec<i32>> {
+    // SAFETY: a null buffer of no bytes asks only how many pids there are: nothing is
+    // written.
+    let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+    let mut room = usize::try_from(count).ok()? + PIDS_SPARE;
+    for _ in 0..ATTEMPTS {
+        let mut pids: Vec<libc::pid_t> = vec![0; room];
+        let bytes = c_int::try_from(room * size_of::<libc::pid_t>()).ok()?;
+        // SAFETY: `pids` is `room` initialised `pid_t`s, `bytes` bytes in all, borrowed
+        // mutably for the call; the kernel writes whole `pid_t`s there, `bytes` bytes at
+        // most, and returns how many it wrote. Nothing is retained after the call returns.
+        let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        let listed = usize::try_from(listed).ok().filter(|&n| n > 0)?;
+        // A list that fills the room may have been cut short.
+        if listed < room {
+            pids.truncate(listed);
+            return Some(pids);
+        }
+        room *= 2;
+    }
+    None
+}
+
 /// The `KERN_PROC_PID` answer `raw` for `pid`, read as `procs._darwin_pid` reads it: `None`
 /// when it is shorter than one record (no such pid) or names another pid.
 pub(super) fn parse_record(pid: i32, raw: &[u8]) -> Option<ProcInfo> {
@@ -229,6 +295,86 @@ fn environment(raw: &[u8]) -> Option<Vec<&[u8]>> {
             .take_while(|s| !s.is_empty())
             .collect(),
     )
+}
+
+/// The file `pid` runs: the path the kernel keeps of its executable (`exe_path`), and that
+/// file's device and inode. `None` when either cannot be read.
+pub(super) fn exe_file(pid: i32) -> Option<(u64, u64)> {
+    let meta = fs::metadata(OsStr::from_bytes(&exe_path(pid)?)).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// The path of the file `pid` runs, from `proc_pidpath` (<libproc.h>): the kernel's own path
+/// of the process's executable, not the one `KERN_PROCARGS2` begins with, which is read out
+/// of the process's memory. `None` when there is no such process, or it is a zombie or
+/// another user's.
+fn exe_path(pid: i32) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).ok()?];
+    let size = u32::try_from(buf.len()).ok()?;
+    // SAFETY: `buf` is `size` writable bytes, borrowed mutably for the call: the kernel
+    // writes the path there, `size` bytes at most, and returns its length, or 0 or less when
+    // it fails. Nothing is retained after the call.
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast::<libc::c_void>(), size) };
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&n| 0 < n && n <= buf.len())?;
+    buf.truncate(len);
+    Some(buf)
+}
+
+unsafe extern "C" {
+    /// libSystem's query of one process's sandbox (Seatbelt), which no public header
+    /// declares: 0 when the process may do `operation`, 1 when it may not, -1 with `errno`
+    /// when the question can't be asked. `filter` says what follows it: nothing
+    /// (`SANDBOX_FILTER_NONE`, 0), or one path (`SANDBOX_FILTER_PATH`) the operation is asked
+    /// about. With a null `operation` the question is whether the process is sandboxed at
+    /// all: 0 when it isn't, 1 when it is.
+    fn sandbox_check(pid: libc::pid_t, operation: *const c_char, filter: c_int, ...) -> c_int;
+}
+
+/// `SANDBOX_FILTER_PATH`: one `const char *` follows, the path the operation is asked about.
+const SANDBOX_FILTER_PATH: c_int = 1;
+/// `SANDBOX_CHECK_NO_REPORT`: a refusal is an answer only, and is not logged as a violation.
+const SANDBOX_CHECK_NO_REPORT: c_int = 0x4000_0000;
+
+/// `sandbox_check`'s answer as yes or no (1 or 0); anything else is an error, `errno`'s for
+/// -1.
+fn yes_or_no(answer: c_int) -> io::Result<bool> {
+    match answer {
+        0 => Ok(false),
+        1 => Ok(true),
+        -1 => Err(io::Error::last_os_error()),
+        other => Err(io::Error::other(format!("sandbox_check answered {other}"))),
+    }
+}
+
+/// Whether the process `pid` is sandboxed, as `sandbox_check` says. The system answers yes
+/// for a pid no process has: `sys::sandboxed` checks the process afterwards.
+pub(super) fn sandboxed(pid: i32) -> io::Result<bool> {
+    // SAFETY: a null operation with no filter takes no further argument, so nothing is read
+    // through a pointer: the call passes two integers and a null pointer by value, and
+    // returns an integer.
+    yes_or_no(unsafe { sandbox_check(pid, ptr::null(), 0) })
+}
+
+/// Whether the sandbox of the process `pid` lets it write `path` (`file-write-data`), as
+/// `sandbox_check` says: no for a path that isn't there, and for a pid no process has.
+pub(super) fn sandbox_may_write(pid: i32, path: &Path) -> io::Result<bool> {
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: the operation is a NUL-terminated literal and `path` an owned NUL-terminated
+    // string, both alive through the call. The path filter takes exactly one more argument,
+    // a `const char *`, which is what is passed. The call only reads the two strings, and
+    // keeps neither pointer.
+    let denied = yes_or_no(unsafe {
+        sandbox_check(
+            pid,
+            c"file-write-data".as_ptr(),
+            SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT,
+            path.as_ptr(),
+        )
+    })?;
+    Ok(!denied)
 }
 
 /// The number of threads in this process, from `proc_pidinfo(PROC_PIDTASKINFO)`

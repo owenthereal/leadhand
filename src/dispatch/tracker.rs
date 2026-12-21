@@ -133,6 +133,9 @@ pub struct Tracker {
     /// chains they needed: what is left in Codex's session, or what left its tree, is not
     /// known to be stopped. Each snapshot sets it afresh.
     escapes_unread: bool,
+    /// Whether a snapshot keeps `procs.json` in `wd`: not for a tracker with no dispatch
+    /// folder (`of_recorded`).
+    keeps_file: bool,
 }
 
 impl Tracker {
@@ -173,7 +176,20 @@ impl Tracker {
             session_unproved: false,
             escapes_refused: Vec::new(),
             escapes_unread: false,
+            keeps_file: true,
         }
+    }
+
+    /// A tracker of processes recorded elsewhere (the guard's census, `quiesce::account`), for
+    /// the stop ladder: no Codex, no tag and no session to follow, and no dispatch folder, so
+    /// it keeps no `procs.json`.
+    pub fn of_recorded(procs: Vec<StoppedProc>) -> Tracker {
+        let mut tracker = Tracker::new(Path::new(""), None, None, None);
+        tracker.keeps_file = false;
+        for rec in procs {
+            tracker.add(rec);
+        }
+        tracker
     }
 
     /// The tracker of a dispatch whose runner is gone (`_Tracker.load`): Codex as `runner.json`
@@ -567,8 +583,10 @@ impl Tracker {
             tag_refused: self.all_refused(),
         };
         if self.saved.as_ref() != Some(&current) {
-            // As the Python: a snapshot that cannot be written is not a failure.
-            let _ = write_json_atomic(&self.wd.join(PROCS), &current);
+            if self.keeps_file {
+                // As the Python: a snapshot that cannot be written is not a failure.
+                let _ = write_json_atomic(&self.wd.join(PROCS), &current);
+            }
             self.saved = Some(current);
         }
     }
@@ -747,8 +765,9 @@ fn before_floor(p: &ProcInfo, floor: Option<&str>) -> bool {
 /// needed and unknown. Unknown chains are treated as holding every match: a match D1 does not
 /// leave out on its own is left out too (never signalled), and the sweep says it could not
 /// decide it, so a stop is not confirmed while it may still be running. What `screen` refuses
-/// is still refused.
-fn screen_with(
+/// is still refused. The guard's sweep of a Claude dispatch's processes applies it too
+/// (`quiesce::account`).
+pub(crate) fn screen_with(
     found: Vec<ProcInfo>,
     floor: Option<&str>,
     protected: Option<&[i32]>,
@@ -1452,6 +1471,44 @@ mod tests {
         assert!(stopped.contains(&stray_pid), "{stopped:?}");
         let procs_json = fs::read_to_string(tmp.path().join("procs.json")).unwrap();
         assert!(procs_json.contains("\"descendants\": []"), "{procs_json}");
+    }
+
+    #[test]
+    fn a_tracker_of_recorded_processes_stops_them_and_keeps_no_file() {
+        // Processes recorded elsewhere (here the test's own children, each in a session of its
+        // own), with no Codex and no dispatch folder: the ladder stops each once, and no
+        // `procs.json` is written anywhere.
+        let record = |child: &Child| {
+            let pid = pid_of(child);
+            StoppedProc {
+                pid,
+                pgid: Some(pid),
+                start: procs::identify(pid).map(|id| id.start),
+            }
+        };
+        let mut first = sleeper(None);
+        let mut second = sleeper(None);
+        let (a, b) = (record(&first), record(&second));
+        let _guards = [a.id().map(Stray), b.id().map(Stray)];
+        let mut tracker = Tracker::of_recorded(vec![a.clone(), b.clone(), a.clone()]);
+        let mut want = vec![a.clone(), b.clone()];
+        want.sort_by_key(|p| p.pid);
+        assert_eq!(tracker.stopped(), want);
+        assert!(!tracker.codex_alive());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        assert_eq!(stop(&mut tracker, Some(deadline)), []);
+        assert!(!tracker.unconfirmed());
+        for child in [&mut first, &mut second] {
+            assert_eq!(child.wait().unwrap().signal(), Some(Signal::TERM.as_raw()));
+        }
+        assert_eq!(tracker.stopped(), want);
+        // The folder a tracker with none would have written to is the working directory.
+        assert!(!Path::new(PROCS).exists());
+        // Nothing recorded: nothing to stop.
+        let mut empty = Tracker::of_recorded(Vec::new());
+        assert_eq!(stop(&mut empty, Some(deadline)), []);
+        assert_eq!(empty.stopped(), []);
+        assert!(!Path::new(PROCS).exists());
     }
 
     #[test]

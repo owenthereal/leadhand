@@ -14,13 +14,14 @@ use std::collections::BTreeMap;
 
 /// The contract's names: the actions `next` prints, the kinds `record` takes, the end-of-run
 /// gates.
-const ACTIONS: [&str; 6] = [
+const ACTIONS: [&str; 7] = [
     "dispatch",
     "wait",
     "check_diff",
     "answer",
     "stop_worker",
     "done",
+    "probe",
 ];
 const RECORD_KINDS: [&str; 5] = ["started", "result", "ruling", "park", "diff-check"];
 const GATES: [&str; 4] = ["final_review", "evidence", "security", "verify"];
@@ -36,7 +37,7 @@ mod agent_files {
     use super::*;
     use crate::common::plugin::{agents, contract, read, split};
 
-    const TOOLS_READ_BASH: &str = "Read, Grep, Glob, Bash";
+    const TOOLS_READ_BASH: &str = "Read, Bash";
     const CARRY_CONTRACT: [&str; 3] = ["implementer", "verifier", "scout"];
 
     fn expected() -> BTreeMap<&'static str, BTreeMap<String, String>> {
@@ -50,7 +51,7 @@ mod agent_files {
                     ("maxTurns", "150"),
                     ("autoCompactWindow", "200000"),
                     ("experimental", "{cacheTtl: 5m}"),
-                    ("tools", "Read, Edit, Write, Bash, Grep, Glob"),
+                    ("tools", "Read, Edit, Write, Bash"),
                 ]),
             ),
             (
@@ -149,10 +150,80 @@ mod agent_files {
             "Report: <path of the report file>",
             "implementer's report",
             "`## Tests`",
-            "throwaway worktree",
-            "never in the workspace",
+            "Never run anything at `<base>` yourself",
+            "never add a worktree",
         ] {
             assert!(body.contains(phrase), "{phrase:?} not in the reviewer");
+        }
+    }
+
+    #[test]
+    fn test_contract_lets_a_brief_forbid_git_that_only_reads() {
+        // The integration briefs forbid every Git command: the contract's read-only allowance
+        // gives way to them in its own words, in every file that carries it.
+        let contract = read(&contract());
+        let words = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains(
+                "Git commands that only read (`status`, `diff`, `log`, `show`) are fine, unless \
+                 your brief forbids them."
+            ),
+            "{words}"
+        );
+        for stem in CARRY_CONTRACT {
+            assert!(body(stem).contains(contract.trim()), "{stem}");
+        }
+    }
+
+    #[test]
+    fn test_reviewer_reads_leadhands_evidence_and_adds_no_worktree() {
+        // Ruling 6: the reviewer runs nothing at the base itself; it reads leadhand's evidence
+        // where its brief gives it, and no Git worktree is added or removed for it.
+        let body = body("reviewer");
+        let words = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("where the brief gives leadhand's evidence for the base"),
+            "{words}"
+        );
+        assert!(words.contains("add or remove a worktree"), "{words}");
+        for old in [
+            "throwaway worktree",
+            "git worktree add",
+            "git worktree remove",
+        ] {
+            assert!(!words.contains(old), "{old:?} in the reviewer");
+        }
+    }
+
+    #[test]
+    fn test_verifier_copies_a_new_test_into_the_registered_base_worktree_with_bash() {
+        // D24: the verifier has no Write tool; a test the base lacks is copied with Bash into
+        // the base worktree the brief names, and nothing else is written there.
+        let body = body("verifier");
+        let words = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "copied with Bash (`cp`) into the registered base worktree the brief names",
+            "Write nothing else in the base worktree, and never its Git entry (`.git`)",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+        assert!(
+            !words.contains("may be copied into the base worktree"),
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn test_implementer_explains_assertion_based_evidence() {
+        let body = body("implementer");
+        let words = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "fails on the base by an assertion",
+            "compile or import error",
+            "assert its presence before calling it",
+            "test its actual behavior",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in the implementer");
         }
     }
 
@@ -199,6 +270,10 @@ mod supervisor_files {
                 ("model", "opus"),
                 ("effort", "medium"),
                 ("skills", "[leadhand:run]"),
+                (
+                    "tools",
+                    "Bash, Agent, SendMessage, TaskStop, Write, Read, Grep, Glob, Skill, ToolSearch"
+                ),
             ])
         );
         // P2: the preload is not relied on; the body invokes the skill first.
@@ -274,6 +349,144 @@ mod supervisor_files {
             !results.iter().any(|a| a.contains("--reply -")),
             "{results:?}"
         );
+    }
+
+    #[test]
+    fn test_run_skill_starts_the_timer_with_the_plain_command() {
+        // Every `<cli>` call matches the sandbox's exclusion as written: the timer above all,
+        // which runs in the background, is the plain command and nothing else. (That each
+        // call's command is one the guard approves is `guard::rules`' unit test.)
+        let (_, body) = split(&skill());
+        let calls = cli_calls(&body);
+        let timers: Vec<&String> = calls
+            .iter()
+            .filter(|(name, _)| name == "timer")
+            .map(|(_, args)| args)
+            .collect();
+        assert_eq!(timers.len(), 3, "{timers:?}");
+        for args in timers {
+            assert_eq!(args, " <run_dir> --dispatch <dispatch_id>");
+        }
+    }
+
+    #[test]
+    fn test_run_skill_waits_for_leadhands_commit_at_the_handback() {
+        // E1: `record result` is the handback, where leadhand commits the worker's work; the
+        // supervisor waits for it, and never takes a worker's words, a finished Agent call or a
+        // TaskStop as the commit or as the worker having stopped.
+        let (_, body) = split(&skill());
+        let notice = section(&body, "### A worker's completion notice");
+        let words = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+        let record = words
+            .find("<cli> record <run_dir> result --dispatch <dispatch_id> --worker <agent id> --reply-file '<reply_file>'")
+            .expect("the handback's record");
+        let waits = words
+            .find("leadhand checks the worker's processes and, for a worker that edits, commits its work itself")
+            .expect("the handback's commit");
+        let next = words.find("3. Run `next`.").expect("the next step");
+        assert!(record < waits && waits < next, "{words}");
+        for phrase in [
+            "Wait for it to return before anything else",
+            "A read-only worker's result (a review, a check, a scout's answer) has no `committed`: nothing of it is committed.",
+            "The worker's reply is never the commit: not its READY, not its `## Commits`.",
+            "A finished Agent call or a TaskStop does not show that a worker's processes have stopped",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+        let hygiene = section(&body, "## Hygiene");
+        let words = hygiene.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("Never run Git, and never stage or commit anything"),
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn test_run_skill_stops_on_a_blocked_dispatch_and_never_acknowledges() {
+        // A dispatch leadhand could not account for ends the run blocked (environment) naming
+        // it with the operator's `acknowledge` command: the supervisor prints it and stops,
+        // and never runs it (the CLI refuses it inside a run).
+        let (_, body) = split(&skill());
+        let done = section(&body, "### `done`");
+        let words = done.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "If `outcome` is `blocked` and `qualifier` is `environment`",
+            "`dispatch <id> is blocked: …`",
+            "also print the action's `reasons` verbatim",
+            "the operator's `acknowledge` command",
+            "Never run `acknowledge` yourself",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+        assert!(
+            !cli_calls(&body)
+                .iter()
+                .any(|(name, _)| name == "acknowledge"),
+            "the skill gives the supervisor an acknowledge call"
+        );
+        let hygiene = section(&body, "## Hygiene");
+        assert!(hygiene.contains("Never run `acknowledge`"), "{hygiene}");
+        let (_, supervisor_body) = split(&supervisor());
+        let words = supervisor_body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in [
+            "leadhand commits every worker's work itself, at the handback `record result` makes",
+            "You never stage, commit or run Git, and you never run `acknowledge`",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+    }
+
+    #[test]
+    fn test_run_skill_prints_the_reasons_of_a_blocked_run_that_give_the_operator_a_command() {
+        // Any run that ends blocked with a reason giving the operator a command (D23's
+        // integration waiting on the operator's check of its tree, a parked card's open
+        // integration): the supervisor prints the reasons verbatim, as the report's first ten
+        // lines may not reach the command, and runs none of it.
+        let (_, body) = split(&skill());
+        let done = section(&body, "### `done`");
+        let words = done.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "If `outcome` is `blocked` and any reason gives the operator a command",
+            "an `acknowledge` or `unpark` command",
+            "an integration waiting on the operator to check the tree leadhand would commit",
+            "also print the action's `reasons` verbatim, then stop",
+            "the report's first ten lines may not reach it",
+            "Run none of those commands yourself",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+    }
+
+    #[test]
+    fn test_run_skill_runs_the_probe_as_given_then_next() {
+        // A guarded launch's first action (design C): the probe's command, exactly as given,
+        // in the foreground so its output stays bound to its call (D8), then `next`, which
+        // judges it; a probe that failed ends the run blocked, and the supervisor stops.
+        let (_, body) = split(&skill());
+        let probe = section(&body, "### `probe`");
+        let words = probe.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "Run the action's `command` with the Bash tool exactly as given",
+            "in the foreground (never `run_in_background`)",
+            "the command unchanged and nothing added to it",
+            "run `next` right after it, and nothing else in between",
+            "the run ends blocked and `next` returns `done`",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+        let done = section(&body, "### `done`");
+        let words = done.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "If a reason names the launch probe (`the launch probe: …`)",
+            "also print the action's `reasons` verbatim, then stop",
+        ] {
+            assert!(words.contains(phrase), "{phrase:?} not in {words}");
+        }
+        // The probe's command is no `<cli>` call: the skill writes none for it.
+        assert!(!probe.contains("<cli>"), "{probe}");
     }
 
     /// `re.sub(r"<[a-z_ ]+>", "", text)`.
@@ -801,11 +1014,11 @@ fn git_discover_is_called_only_where_no_run_exists() {
     assert!(found > 0, "no production Git::discover calls were checked");
 }
 
-/// Ruling S3-R13: every manifest is valid JSON at version 0.3.0, and so is the package. The
-/// 0.3.0 release moved this pin with the manifests.
+/// Ruling S3-R13: every manifest is valid JSON at version 0.4.0, and so is the package. The
+/// 0.4.0 release moved this pin with the manifests.
 #[test]
-fn manifests_are_valid_json_with_version_0_3_0() {
-    const VERSION: &str = "0.3.0";
+fn manifests_are_valid_json_with_version_0_4_0() {
+    const VERSION: &str = "0.4.0";
     let root = common::plugin::root();
     let json = |rel: &str| -> serde_json::Value {
         serde_json::from_str(&common::plugin::read(&root.join(rel)))
